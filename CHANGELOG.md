@@ -6,9 +6,9 @@ One line per batch: what changed · migrations · API.
 - An upgrade to migration 002 on a database where raw samples were already partly deleted can overwrite a correct hourly summary with one computed from the remaining raw rows only.
 - Raw deletion trusts the roll-up time marks; a sample that becomes visible late with an earlier write time can be deleted before it is in any hourly summary.
 - A collection started before a signal's target or metric changed can still count toward the new target's consecutive count (false Red possible).
-- Long `varchar` measured values that were not cut can be reported as cut (`sql_value_truncated`), because every string is assumed to use 2 bytes per character.
 
 ## Unreleased
+- **P-6 SQL value size** — a `varchar(max)`/`text` value is measured in the bytes the server keeps: ASCII 1 byte a character, other text re-encoded in the column's code page (asked from the server); `varchar(n)` is never treated as cut; `iconv-lite` 0.7.3 (MIT, already bundled through `mssql`) is a direct dependency · migrations: none · API: no change
 - **Browser tests** — `playwright-core` 1.63.0 is a dev dependency (Apache-2.0, not bundled); Chromium comes from `npx playwright-core install chromium` · migrations: none · API: no change
 - **License** — MIT (`LICENSE`, `package.json`) · migrations: none · API: no change
 - **B1 repository setup** — CI (tests on SQL Server, license gate, migration paths, Windows executable), Dependabot, Node 24 pin, ADRs 001–009, self-review checklist · migrations: none · API: no change

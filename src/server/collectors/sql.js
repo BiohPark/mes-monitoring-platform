@@ -2,6 +2,7 @@
 // sql_scan adapter: one read-only query -> numbers (named columns of the first row) + row_count.
 // Guardrails: statement check (SELECT/WITH only), read-only intent, query timeout, row and size caps.
 const sql = require('mssql');
+const iconv = require('iconv-lite');
 const { envErrors, readEnv } = require('./creds');
 
 const DENY = /\b(insert|update|delete|merge|exec|execute|drop|alter|create|truncate|grant|revoke|deny|dbcc|backup|restore|shutdown|kill|openrowset|opendatasource|openquery|bulk|waitfor|use|declare|set|into|reconfigure)\b|\bxp_|\bsp_/i;
@@ -46,9 +47,49 @@ function failReason(e) {
 }
 
 const textSizeFor = maxBytes => Math.min(2147483647, Math.max(1024, Number(maxBytes) || 1048576) + 1);
-// A text or binary value at least half the TEXTSIZE cap may have been cut on the server (nvarchar counts 2 bytes a
-// character). A measured column is never that long, so such a value is reported as cut instead of being read as a number.
-const maybeCut = (v, textsize) => (typeof v === 'string' && v.length * 2 >= textsize - 1) || (Buffer.isBuffer(v) && v.length >= textsize - 1);
+// TEXTSIZE cuts only (n)varchar(max), varbinary(max), text, ntext and image values on the server. A measured value is
+// reported as cut when its size on the server reaches the cap, counted in the column's own unit: nvarchar/ntext 2 bytes a
+// UTF-16 unit, binary 1 byte. varchar/text bytes depend on the column's code page: all-ASCII text is 1 byte a character in
+// every code page; other text is re-encoded in the code page the server reports for that column (see codePageOf), and
+// counted at the widest (4 bytes a character) only when the server cannot tell. A cut in a multi-byte code page can drop a
+// partial character, hence the slack.
+const MAX_LEN = 65535;   // the length the driver reports for a (max) column
+const isAscii = str => { for (let i = 0; i < str.length; i++) if (str.charCodeAt(i) >= 0x80) return false; return true; };
+const SINGLE_BYTE = new Set([437, 850, 874, 1250, 1251, 1252, 1253, 1254, 1255, 1256, 1257, 1258]);
+function encodedBytes(str, codePage) {
+  if (codePage === 65001) return { bytes: Buffer.byteLength(str, 'utf8'), slack: 4 };
+  if (SINGLE_BYTE.has(codePage)) return { bytes: str.length, slack: 1 };   // every character the server sent is one byte
+  if (codePage && iconv.encodingExists(`cp${codePage}`)) return { bytes: iconv.encode(str, `cp${codePage}`).length, slack: 2 };
+  return null;
+}
+function serverSize(v, col, codePage) {
+  if (v == null || (typeof v !== 'string' && !Buffer.isBuffer(v))) return null;
+  const t = col && col.type;
+  if (!t) return Buffer.isBuffer(v) ? { bytes: v.length, slack: 1 } : { bytes: v.length * 4, slack: 4 };   // no column info: widest unit
+  const max = col.length === MAX_LEN;
+  if (t === sql.NText || (t === sql.NVarChar && max)) return { bytes: String(v).length * 2, slack: 1 };
+  if (t === sql.Image || (t === sql.VarBinary && max)) return { bytes: v.length, slack: 1 };
+  if (t === sql.Text || (t === sql.VarChar && max)) {
+    const str = String(v);
+    if (isAscii(str)) return { bytes: str.length, slack: 1 };
+    return encodedBytes(str, codePage) || { bytes: str.length * 4, slack: 4 };
+  }
+  return null;
+}
+const maybeCut = (v, col, textsize, codePage) => { const z = serverSize(v, col, codePage); return !!z && z.bytes >= textsize - z.slack; };
+// Only a non-ASCII varchar/text value whose widest size reaches the cap needs the column's code page from the server.
+const needsCodePage = (v, col, textsize) => typeof v === 'string' && !!col && (col.type === sql.Text || (col.type === sql.VarChar && col.length === MAX_LEN))
+  && !isAscii(v) && v.length * 4 >= textsize - 4;
+// The code page of one result column, as the server describes the query (the query is not run again). null when the server
+// cannot describe it (temporary tables, dynamic SQL) — the caller then counts at the widest.
+async function codePageOf(pool, query, column) {
+  try {
+    const r = await new sql.Request(pool).input('q', sql.NVarChar(sql.MAX), query).input('c', sql.NVarChar(128), column)
+      .query("SELECT TOP 1 CONVERT(int, COLLATIONPROPERTY(collation_name, 'CodePage')) AS cp FROM sys.dm_exec_describe_first_result_set(@q, NULL, 0) WHERE name = @c ORDER BY column_ordinal");
+    const cp = r.recordset[0] && r.recordset[0].cp;
+    return Number.isInteger(cp) && cp > 0 ? cp : null;
+  } catch { return null; }
+}
 
 async function collect(cfg, ctx) {
   const env = ctx.env || process.env;
@@ -71,10 +112,12 @@ async function collect(cfg, ctx) {
   try {
     await pool.connect();
     const textsize = textSizeFor(ctx.max_bytes);
+    let columns = null;   // the first result set's column types
     const rows = await new Promise((resolve, reject) => {
       req = new sql.Request(pool);
       req.stream = true;
       const got = []; let bytes = 0; let cut = null;
+      req.on('recordset', c => { if (!columns) columns = c; });
       req.on('row', r => {
         if (cut) return;
         bytes += Buffer.byteLength(JSON.stringify(r), 'utf8');
@@ -91,7 +134,9 @@ async function collect(cfg, ctx) {
     const out = [{ metric: 'row_count', value: rows.length, quality: 'ok' }];
     const first = rows[0] || {};
     for (const [m, col] of Object.entries(cfg.values || {})) {
-      if (maybeCut(first[col], textsize)) { out.push({ metric: m, value: null, quality: 'collector_fail', reason_code: 'sql_value_truncated' }); continue; }
+      const meta = columns && columns[col];
+      const cp = needsCodePage(first[col], meta, textsize) ? await codePageOf(pool, cfg.query, col) : null;
+      if (maybeCut(first[col], meta, textsize, cp)) { out.push({ metric: m, value: null, quality: 'collector_fail', reason_code: 'sql_value_truncated' }); continue; }
       const v = first[col] == null ? NaN : Number(first[col]);
       out.push(Number.isFinite(v) ? { metric: m, value: v, quality: 'ok' } : { metric: m, value: null, quality: 'collector_fail', reason_code: 'sql_result_shape' });
     }
@@ -105,4 +150,4 @@ async function collect(cfg, ctx) {
   }
 }
 
-module.exports = { textSizeFor, type: 'sql_scan', validate, collect, guard, failReason };
+module.exports = { textSizeFor, maybeCut, type: 'sql_scan', validate, collect, guard, failReason };

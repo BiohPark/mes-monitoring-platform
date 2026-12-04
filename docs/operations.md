@@ -4,7 +4,7 @@ One executable (`ems.exe`), one SQL Server database, a Windows scheduled task. T
 
 ## Install
 1. **Database** — create an empty database (e.g. `ems`) and a SQL login `ems_app` that is `db_owner` of it (the first start creates the 18 tables; later starts apply only new migrations).
-2. **Reader for SQL collectors** — a separate read-only login per monitored server. DB-server OS numbers come from DMVs: `GRANT VIEW SERVER STATE` (and `VIEW ANY DEFINITION` for `db_health`). Collectors only run `SELECT`/`WITH`, one statement, with a row/byte cap; long text values are cut on the server, and a measured column that was cut is reported as 모름 (`sql_value_truncated`), never as a number.
+2. **Reader for SQL collectors** — a separate read-only login per monitored server. DB-server OS numbers come from DMVs: `GRANT VIEW SERVER STATE` (and `VIEW ANY DEFINITION` for `db_health`). Collectors only run `SELECT`/`WITH`, one statement, with a row/byte cap; long text values are cut on the server, and a measured column that was cut is reported as 모름 (`sql_value_truncated`), never as a number. A long non-ASCII `varchar(max)` value is measured in its column's code page, which the collector asks the server for (`sys.dm_exec_describe_first_result_set`, no extra permission); if the server cannot describe the query, the value is counted at 4 bytes a character.
 3. **Files** — copy `ems.exe` and `THIRD_PARTY_LICENSES` to e.g. `D:\ems\`. Check the SHA-256 against the release note.
 4. **Task** — in an elevated PowerShell:
    `.\ops\install-task.ps1 -ExePath D:\ems\ems.exe -RunAs 'SVR\ems-svc' -DbServer <host>` (add `-DryRun` to print the task XML first).
