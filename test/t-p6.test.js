@@ -56,3 +56,37 @@ test('SQL: byte units without a server (column types, code pages, unknown code p
   assert.strictEqual(sqlc.maybeCut(Buffer.alloc(4096), { type: sql.VarBinary, length: M }, 4097), true);
   assert.strictEqual(sqlc.maybeCut('0'.repeat(8000), { type: sql.VarChar, length: 8000 }, 4097), false, 'TEXTSIZE does not cut varchar(n)');
 });
+
+// Review (rollup v2 ①②, 6): the code-page lookup runs once per result column, and the engine deadline cancels it.
+test('SQL: one code-page lookup per column, cancelled with the engine deadline', { skip: skipNoDb }, async () => {
+  const env = await ensureReader('p6');
+  const db = { server: '127.0.0.1', port: Number(process.env.EMS_TEST_DB_PORT || 14330), database: 'master', user_env: 'EMS_SRC_READER_USER', password_env: 'EMS_SRC_READER_PASSWORD', trust_cert: true };
+  const e = "CAST(REPLICATE(CAST(NCHAR(160) AS nvarchar(max)), 1100) + N'7' COLLATE Latin1_General_100_CI_AS AS varchar(max))";
+  const q = sql.Request.prototype.query;
+  let lookups = 0, cancelled = 0, hang = false;
+  sql.Request.prototype.query = function (text, ...rest) {
+    if (typeof text === 'string' && text.includes('dm_exec_describe_first_result_set')) {
+      lookups++;
+      if (hang) {   // a slow metadata answer: only cancel() ends it
+        const c = this.cancel.bind(this);
+        return new Promise((_, reject) => { this.cancel = () => { cancelled++; c(); reject(new Error('cancelled')); return true; }; });
+      }
+    }
+    return q.call(this, text, ...rest);
+  };
+  try {
+    const out = await sqlc.collect({ ...db, query: `SELECT ${e} AS v`, values: { a: 'v', b: 'v', c: 'v' } }, ctx({ env }));
+    assert.deepStrictEqual(out.filter(x => x.metric !== 'row_count').map(x => [x.metric, x.quality, x.value]), [['a', 'ok', 7], ['b', 'ok', 7], ['c', 'ok', 7]]);
+    assert.strictEqual(lookups, 1, 'three metrics on one column: one lookup');
+    lookups = 0; hang = true;
+    const ac = new AbortController();
+    const t0 = Date.now();
+    const p = sqlc.collect({ ...db, query: `SELECT ${e} AS v`, values: { a: 'v' } }, ctx({ env, timeout_ms: 20000, signal: ac.signal }));
+    while (!lookups && Date.now() - t0 < 10000) await new Promise(r => setTimeout(r, 20));
+    assert.strictEqual(lookups, 1);
+    ac.abort();   // the engine deadline
+    await p;
+    assert.strictEqual(cancelled, 1, 'the lookup was cancelled, not left to its own request timeout');
+    assert.ok(Date.now() - t0 < 10000);
+  } finally { sql.Request.prototype.query = q; }
+});

@@ -82,9 +82,12 @@ const needsCodePage = (v, col, textsize) => typeof v === 'string' && !!col && (c
   && !isAscii(v) && v.length * 4 >= textsize - 4;
 // The code page of one result column, as the server describes the query (the query is not run again). null when the server
 // cannot describe it (temporary tables, dynamic SQL) — the caller then counts at the widest.
-async function codePageOf(pool, query, column) {
+// track(r) hands the request to the caller's abort handler, so the engine deadline cancels this lookup like the main query.
+async function codePageOf(pool, query, column, track = () => {}) {
   try {
-    const r = await new sql.Request(pool).input('q', sql.NVarChar(sql.MAX), query).input('c', sql.NVarChar(128), column)
+    const req = new sql.Request(pool);
+    track(req);
+    const r = await req.input('q', sql.NVarChar(sql.MAX), query).input('c', sql.NVarChar(128), column)
       .query("SELECT TOP 1 CONVERT(int, COLLATIONPROPERTY(collation_name, 'CodePage')) AS cp FROM sys.dm_exec_describe_first_result_set(@q, NULL, 0) WHERE name = @c ORDER BY column_ordinal");
     const cp = r.recordset[0] && r.recordset[0].cp;
     return Number.isInteger(cp) && cp > 0 ? cp : null;
@@ -133,9 +136,14 @@ async function collect(cfg, ctx) {
     });
     const out = [{ metric: 'row_count', value: rows.length, quality: 'ok' }];
     const first = rows[0] || {};
+    const pages = new Map();   // one code-page lookup per result column, however many metrics read it
+    const pageOf = col => {
+      if (!pages.has(col)) pages.set(col, ctx.signal && ctx.signal.aborted ? Promise.resolve(null) : codePageOf(pool, cfg.query, col, r => { req = r; }));
+      return pages.get(col);
+    };
     for (const [m, col] of Object.entries(cfg.values || {})) {
       const meta = columns && columns[col];
-      const cp = needsCodePage(first[col], meta, textsize) ? await codePageOf(pool, cfg.query, col) : null;
+      const cp = needsCodePage(first[col], meta, textsize) ? await pageOf(col) : null;
       if (maybeCut(first[col], meta, textsize, cp)) { out.push({ metric: m, value: null, quality: 'collector_fail', reason_code: 'sql_value_truncated' }); continue; }
       const v = first[col] == null ? NaN : Number(first[col]);
       out.push(Number.isFinite(v) ? { metric: m, value: v, quality: 'ok' } : { metric: m, value: null, quality: 'collector_fail', reason_code: 'sql_result_shape' });
@@ -150,4 +158,4 @@ async function collect(cfg, ctx) {
   }
 }
 
-module.exports = { textSizeFor, maybeCut, type: 'sql_scan', validate, collect, guard, failReason };
+module.exports = { textSizeFor, maybeCut, codePageOf, type: 'sql_scan', validate, collect, guard, failReason };
