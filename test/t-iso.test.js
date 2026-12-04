@@ -10,7 +10,7 @@ const { register } = require('../src/server/collectors');
 
 test('T-ISO: a misbehaving source does not hold up the others', { skip: skipNoDb }, async () => {
   const pool = await freshDb('iso');
-  const env = await ensureReader();
+  const env = await ensureReader('iso');
   register({ type: 'throw_test', validate: () => [], collect: async () => { throw new Error('boom'); } });
   register({ type: 'never_test', validate: () => [], collect: () => new Promise(() => {}) });
   const ok = createFakeTarget(), hang = createFakeTarget(), big = createFakeTarget();
@@ -21,7 +21,7 @@ test('T-ISO: a misbehaving source does not hold up the others', { skip: skipNoDb
     const c = await client(app.base);
     const cats = await catIds(c);
     await c.put('/api/v1/admin/settings/cycle_s', { value: '1' });
-    const db = { server: '127.0.0.1', port: Number(process.env.EMS_TEST_DB_PORT || 14330), database: 'master', user_env: 'EMS_READER_USER', password_env: 'EMS_READER_PASSWORD', trust_cert: true };
+    const db = { server: '127.0.0.1', port: Number(process.env.EMS_TEST_DB_PORT || 14330), database: 'master', user_env: 'EMS_SRC_READER_USER', password_env: 'EMS_SRC_READER_PASSWORD', trust_cert: true };
     const defs = {
       healthy: { source_type: 'http_check', timeout_ms: 1000, config_json: { url: `http://127.0.0.1:${pOk}/health`, conditions: [{ field: 'body.status', op: '==', value: 'UP' }] } },
       hang: { source_type: 'http_check', timeout_ms: 800, config_json: { url: `http://127.0.0.1:${pHang}/health` } },
@@ -62,4 +62,32 @@ test('T-ISO: a misbehaving source does not hold up the others', { skip: skipNoDb
     assert.ok(hb.length && (await pool.request().query('SELECT SUM(skipped) AS n FROM heartbeat')).recordset[0].n > 0, 'overrun skips counted in heartbeat');
     assert.ok(app.logLines.some(l => l.includes('sources_skipped_overrun')));
   } finally { await app.close(); for (const f of [ok, hang, big]) await f.close().catch(() => {}); await pool.close(); }
+});
+
+// Review fix 2: a result that finishes after the cycle budget is queued, not overwritten by the next result of the same
+// source — every finished result is evaluated exactly once, in the order the results finished.
+test('T-ISO: late results are evaluated exactly once, in order', { skip: skipNoDb }, async () => {
+  const { sql } = require('./helpers');
+  const pool = await freshDb('iso2');
+  let calls = 0;
+  register({ type: 'seq_test', validate: () => [], collect: () => { const n = ++calls; return new Promise(r => setTimeout(() => r([{ metric: 'v', value: n, quality: 'ok' }]), n === 1 ? 900 : 0)); } });
+  const app = await startApp(pool, { budgetMs: 300, graceMs: 2000 });
+  try {
+    const c = await client(app.base);
+    const cats = await catIds(c);
+    const src = await c.post('/api/v1/admin/sources', { name: 'src-seq', source_type: 'seq_test', interval_s: 1, timeout_ms: 3000, config_json: {} });
+    const t = await c.post('/api/v1/admin/targets', { name: 't-seq' });
+    const sig = await c.post('/api/v1/admin/signals', { name: 'sig seq', category_id: cats.app, target_id: t.id, metric: 'v', source_id: src.id });
+    await c.post('/api/v1/admin/policies', { signal_id: sig.id, direction: 'high', red_on: 2, enter_n: 1, exit_n: 1 });
+
+    const r1 = await app.engine.runCycle({ force: true });   // call 1 is still running when the budget ends
+    assert.strictEqual(r1.sources_run, 0);
+    await sleep(1000);                                        // call 1 finishes between cycles
+    await app.engine.runCycle({ force: true });               // call 2 finishes at once: both are evaluated, 1 first
+    await app.engine.runCycle({ force: true });               // call 3
+    const rows = (await pool.request().input('s', sql.Int, sig.id).query('SELECT value FROM sample_raw WHERE signal_id = @s ORDER BY ts_utc, id')).recordset.map(r => r.value);
+    assert.deepStrictEqual(rows, [1, 2, 3], 'each result stored once, in completion order');
+    const tr = (await pool.request().input('s', sql.Int, sig.id).query('SELECT to_state, value FROM state_transition WHERE signal_id = @s ORDER BY id')).recordset;
+    assert.deepStrictEqual(tr.map(x => [x.to_state, x.value]), [['green', 1], ['red', 2]], 'the late value 1 was evaluated before 2');
+  } finally { await app.close(); await pool.close(); }
 });

@@ -26,9 +26,15 @@ function ensureBuilt() {
   if (built < newest(path.join(ROOT, 'src'))) execFileSync(process.execPath, [path.join(ROOT, 'build/build.mjs'), 'main'], { cwd: ROOT, stdio: 'ignore' });
 }
 
+// A launch failure (sandbox, permissions, missing libraries) is reported as such, not as a failed UI assertion.
 async function launch() {
   const { chromium } = require(PW);
-  return chromium.launch({ executablePath: CHROME, headless: true });
+  try {
+    return await chromium.launch({ executablePath: CHROME, headless: true });
+  } catch (e) {
+    const first = String(e && e.message || e).split('\n').find(l => l.trim()) || 'unknown error';
+    throw new Error(`Chromium could not start (${CHROME}): ${first.slice(0, 300)} — check that this process may launch it (sandbox / execute permission) or point EMS_CHROMIUM at another headless Chromium`);
+  }
 }
 async function loggedInPage(browser, base, login, password) {
   const ctx = await browser.newContext({ timezoneId: 'Asia/Seoul' });

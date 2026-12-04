@@ -49,3 +49,38 @@ test('T-OPEN: admin API registration is picked up by the next cycle', { skip: sk
     await assert.rejects(c.post('/api/v1/admin/channels', { name: 'mail', kind: 'email', enabled: true }), e => e.status === 400);
   } finally { await app.close(); await fake.close(); await pool.close(); }
 });
+
+// Review fix 3: a session carries only who logged in. Role changes apply to existing sessions at once,
+// a disabled account or a changed password ends them, and viewers cannot use the admin API.
+test('T-OPEN: role change, disable and password change reach existing sessions', { skip: skipNoDb }, async () => {
+  const pool = await freshDb('open2');
+  const app = await startApp(pool);
+  try {
+    const c = await client(app.base);
+    const PW1 = 'ops-first-password-1', PW2 = 'ops-second-password-2';
+    const u = await c.post('/api/v1/admin/users', { login: 'ops1', role: 'admin', password: PW1 });
+    const old = await client(app.base, 'ops1', PW1);
+    assert.ok(Array.isArray(await old.get('/api/v1/admin/users')), 'admin session works');
+
+    await c.put(`/api/v1/admin/users/${u.id}`, { role: 'viewer' });
+    await assert.rejects(old.get('/api/v1/admin/users'), e => e.status === 403, 'demoted: the old session lost admin at once');
+    await assert.rejects(old.put('/api/v1/admin/settings/cycle_s', { value: '5' }), e => e.status === 403, 'viewer cannot change settings');
+    await assert.rejects(old.post('/api/v1/admin/targets', { name: 'x' }), e => e.status === 403, 'viewer cannot create');
+    assert.strictEqual((await old.get('/api/v1/me')).role, 'viewer');
+    assert.ok((await old.get('/api/v1/summary')).tiles, 'viewer still reads');
+    const viewer = await client(app.base, 'ops1', PW1);
+    await assert.rejects(viewer.get('/api/v1/admin/audit'), e => e.status === 403, 'new viewer session: admin refused');
+
+    await c.put(`/api/v1/admin/users/${u.id}`, { disabled: true });
+    await assert.rejects(old.get('/api/v1/summary'), e => e.status === 401, 'disabled: session ended');
+    await assert.rejects(viewer.get('/api/v1/summary'), e => e.status === 401);
+    await assert.rejects(client(app.base, 'ops1', PW1), e => e.status === 401, 'disabled: cannot log in');
+
+    await c.put(`/api/v1/admin/users/${u.id}`, { disabled: false, role: 'admin' });
+    const s3 = await client(app.base, 'ops1', PW1);
+    await c.put(`/api/v1/admin/users/${u.id}`, { password: PW2 });
+    await assert.rejects(s3.get('/api/v1/summary'), e => e.status === 401, 'password changed: old session ended');
+    assert.ok(Array.isArray(await (await client(app.base, 'ops1', PW2)).get('/api/v1/admin/users')), 'new password works');
+    await assert.rejects(client(app.base, 'ops1', PW1), e => e.status === 401);
+  } finally { await app.close(); await pool.close(); }
+});

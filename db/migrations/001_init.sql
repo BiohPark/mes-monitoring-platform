@@ -76,10 +76,12 @@ CREATE TABLE sample_raw (
   quality      nvarchar(16)  NOT NULL CHECK (quality IN ('ok', 'target_fail', 'collector_fail')),
   reason_code  nvarchar(64)  NULL,
   source_id    int           NULL,
+  ingested_utc datetime2(3)  NOT NULL DEFAULT SYSUTCDATETIME(),   -- when the row was written: late rows are found by this
   CONSTRAINT pk_sample_raw PRIMARY KEY NONCLUSTERED (id)
 );
 CREATE CLUSTERED INDEX ix_sample_raw_signal_ts ON sample_raw (signal_id, ts_utc);
 CREATE INDEX ix_sample_raw_ts ON sample_raw (ts_utc);
+CREATE INDEX ix_sample_raw_ingested ON sample_raw (ingested_utc) INCLUDE (ts_utc);
 CREATE TABLE sample_hourly (
   signal_id             int           NOT NULL,
   hour_utc              datetime2(0)  NOT NULL,
@@ -127,6 +129,7 @@ CREATE TABLE alert (
   ack_utc              datetime2(3)  NULL,
   ack_by               nvarchar(64)  NULL,
   resolved_utc         datetime2(3)  NULL,
+  resolved_reason      nvarchar(32)  NULL,   -- recovered | signal_disabled | target_disabled | key_changed
   last_notified_utc    datetime2(3)  NULL,
   notify_count         int           NOT NULL DEFAULT 0,
   repeat_count         int           NOT NULL DEFAULT 0,   -- red re-entries attached to this alert
@@ -195,7 +198,8 @@ GO
 INSERT signal_category (code, name, sort) VALUES ('web_was', N'Web/WAS', 1), ('os', N'OS', 2), ('db', N'DB', 3), ('app', N'App', 4), ('platform', N'Platform', 99);
 INSERT setting ([key], value) VALUES
   ('cycle_s', '10'), ('self_stale_s', '30'), ('raw_days', '30'), ('hourly_days', '730'), ('heartbeat_days', '7'),
-  ('retention_hour_local', '3'), ('retention_batch', '5000'), ('display_tz', 'Asia/Seoul'), ('buffer_max', '10000');
+  ('retention_hour_local', '3'), ('retention_batch', '5000'), ('display_tz', 'Asia/Seoul'), ('buffer_max', '10000'),
+  ('rollup_hour_utc', ''), ('rollup_mark_utc', ''), ('raw_purged_before_utc', '');   -- rollup progress (system-managed)
 INSERT channel (name, kind, config_json, enabled) VALUES ('log', 'log', '{"file":"alerts.log"}', 1);
 INSERT failure_class_map (source_type, reason_code, default_class, overridable, [rule], note) VALUES
   ('http_check', 'http_conn_refused', 'target', 0, NULL, 'the check measures reachability itself'),
@@ -208,6 +212,7 @@ INSERT failure_class_map (source_type, reason_code, default_class, overridable, 
   ('http_check', 'http_4xx_other', 'collector', 1, NULL, 'usually a wrong address'),
   ('http_check', 'http_body_parse', 'collector', 1, NULL, 'parse failure'),
   ('http_check', 'http_too_large', 'collector', 0, NULL, 'guardrail cut'),
+  ('http_check', 'http_request_error', 'collector', 0, NULL, 'request could not be prepared or sent for an unknown reason'),
   ('sql_scan', 'sql_conn_fail', 'collector', 1, 'category=db:target', 'for a DB signal a failed connection is the outage'),
   ('sql_scan', 'sql_query_timeout', 'collector', 1, 'category=db:target', 'DB overload or a heavy query'),
   ('sql_scan', 'sql_login_fail', 'collector', 0, NULL, 'our account'),
@@ -222,4 +227,5 @@ INSERT failure_class_map (source_type, reason_code, default_class, overridable, 
   ('*', 'not_collectable', 'collector', 0, NULL, 'no source can measure this signal'),
   ('*', 'stale', 'collector', 0, NULL, 'last sample older than stale_after_s'),
   ('*', 'secret_env_missing', 'collector', 0, NULL, 'credential environment variable is not set'),
+  ('*', 'secret_env_forbidden', 'collector', 0, NULL, 'variable is outside the collector prefix (EMS_SRC_)'),
   ('*', 'unclassified', 'collector', 0, NULL, 'reason code missing from this table');

@@ -11,6 +11,13 @@ const { daily } = require('./retention');
 
 const SESSION_MS = 12 * 3600 * 1000;
 const WIDGETS = ['category_tiles', 'red_list', 'unknown_gray_list', 'platform_status', 'signal_table'];
+// whole-number settings: [min, max]. Lower limits keep retention from deleting unrolled data or looping on DELETE TOP (0).
+const SETTING_LIMITS = {
+  cycle_s: [1, 3600],
+  self_stale_s: [6, 86400],   // the browser polls the summary every 5 s: a shorter limit would flash 「데이터가 멈춤」 while the loop runs
+  raw_days: [1, 3650], hourly_days: [1, 36500], heartbeat_days: [1, 3650], retention_hour_local: [0, 23], retention_batch: [100, 100000], buffer_max: [0, 1000000],
+};
+const SYSTEM_SETTINGS = ['rollup_hour_utc', 'rollup_mark_utc', 'raw_purged_before_utc', 'last_purge_local_date'];
 const SECRETISH = /(pass(word)?|pwd|secret|token|api[_-]?key|credential)$/i;
 
 class Invalid extends Error { constructor(errors) { super('invalid'); this.errors = errors; } }
@@ -34,19 +41,25 @@ function createApi({ pool, engine, log = () => {}, cookieSecure = false }) {
   const sessions = new Map();
   const fails = new Map();
 
-  const audit = (actor, action, entity, id, before, after) => pool.request().input('a', sql.NVarChar(64), actor).input('ac', sql.NVarChar(32), action).input('e', sql.NVarChar(32), entity)
+  // req: request factory of the caller's transaction, so a change and its audit row commit together
+  const audit = (actor, action, entity, id, before, after, req = () => pool.request()) => req().input('a', sql.NVarChar(64), actor).input('ac', sql.NVarChar(32), action).input('e', sql.NVarChar(32), entity)
     .input('id', sql.NVarChar(64), id == null ? null : String(id)).input('b', sql.NVarChar(sql.MAX), before ? JSON.stringify(before) : null).input('af', sql.NVarChar(sql.MAX), after ? JSON.stringify(after) : null)
     .query('INSERT audit_log (actor, action, entity, entity_id, before_json, after_json) VALUES (@a, @ac, @e, @id, @b, @af)');
 
   function cookieOf(req) { const m = /(?:^|;\s*)ems_sid=([A-Za-z0-9_-]+)/.exec(req.headers.cookie || ''); return m && m[1]; }
-  function session(req) {
+  // A session holds only who logged in; role, disabled and the password are read from the account on every request,
+  // so a role change applies at once and a disabled account or a changed password ends the session.
+  async function session(req) {
     const sid = cookieOf(req); const s = sid && sessions.get(sid);
     if (!s) return null;
     if (s.expires < Date.now()) { sessions.delete(sid); return null; }
-    return s;
+    const u = (await pool.request().input('id', sql.Int, s.userId).query('SELECT id, login, role, disabled, pw_hash FROM app_user WHERE id = @id')).recordset[0];
+    if (!u || u.disabled || u.pw_hash !== s.pwHash) { sessions.delete(sid); return null; }
+    return { login: u.login, role: u.role, userId: u.id };
   }
+  const dropSessions = userId => { for (const [sid, s] of sessions) if (s.userId === userId) sessions.delete(sid); };
   const need = roles => async (req, reply) => {
-    const s = session(req);
+    const s = await session(req);
     if (!s) return reply.code(401).send({ error: 'login required' });
     if (roles && !roles.includes(s.role)) return reply.code(403).send({ error: 'not allowed' });
     req.user = s;
@@ -76,7 +89,7 @@ function createApi({ pool, engine, log = () => {}, cookieSecure = false }) {
     }
     fails.delete(login);
     const sid = crypto.randomBytes(32).toString('base64url');
-    sessions.set(sid, { login: u.login, role: u.role, expires: Date.now() + SESSION_MS });
+    sessions.set(sid, { userId: u.id, pwHash: u.pw_hash, expires: Date.now() + SESSION_MS });
     await audit(u.login, 'login', 'app_user', u.id, null, null);
     reply.header('set-cookie', `ems_sid=${sid}; Path=/; HttpOnly; SameSite=Strict; Max-Age=${SESSION_MS / 1000}${cookieSecure ? '; Secure' : ''}`);
     return { login: u.login, role: u.role };
@@ -140,9 +153,15 @@ function createApi({ pool, engine, log = () => {}, cookieSecure = false }) {
   app.get('/api/v1/alerts', { preHandler: anyRole }, async () =>
     (await pool.request().query('SELECT TOP (200) id, dedup_key, signal_id, status, reason_code, opened_utc, ack_utc, ack_by, resolved_utc, notify_count, repeat_count, last_channel_result FROM alert ORDER BY id DESC')).recordset);
   app.post('/api/v1/alerts/:id/ack', { preHandler: admin }, async (req, reply) => {
-    const ok = await engine.alerts.ack(Number(req.params.id), req.user.login);
-    if (!ok) return reply.code(409).send({ error: 'alert is not open' });
-    await audit(req.user.login, 'ack', 'alert', req.params.id, null, { status: 'ack' });
+    const tx = new sql.Transaction(pool);
+    await tx.begin();
+    try {
+      const txReq = () => new sql.Request(tx);
+      const ok = await engine.alerts.ack(Number(req.params.id), req.user.login, new Date(), txReq);
+      if (!ok) { await tx.rollback(); return reply.code(409).send({ error: 'alert is not open' }); }
+      await audit(req.user.login, 'ack', 'alert', req.params.id, null, { status: 'ack' }, txReq);
+      await tx.commit();
+    } catch (e) { await tx.rollback().catch(() => {}); throw e; }
     return { ok: true };
   });
   app.get('/api/v1/boards', { preHandler: anyRole }, async () =>
@@ -261,7 +280,7 @@ function createApi({ pool, engine, log = () => {}, cookieSecure = false }) {
   for (const [name, spec] of Object.entries(ENTITIES)) {
     const key = spec.key || 'id';
     const keyType = key === 'id' ? sql.Int : sql.NVarChar(64);
-    const getOne = async id => (await pool.request().input('k', keyType, key === 'id' ? Number(id) : id).query(`SELECT * FROM ${spec.table} WHERE ${key === 'uid' ? 'uid' : 'id'} = @k`)).recordset[0];
+    const getOne = async (id, req = () => pool.request()) => (await req().input('k', keyType, key === 'id' ? Number(id) : id).query(`SELECT * FROM ${spec.table} WHERE ${key === 'uid' ? 'uid' : 'id'} = @k`)).recordset[0];
     app.get(`/api/v1/admin/${name}`, { preHandler: admin }, async () => (await pool.request().query(`SELECT * FROM ${spec.table}`)).recordset.map(r => fromRow(spec, r)));
 
     async function save(req, reply, before) {
@@ -273,28 +292,36 @@ function createApi({ pool, engine, log = () => {}, cookieSecure = false }) {
       await spec.check(o, errs, before, req.user.login);
       if (errs.length) throw new Invalid(errs);
       const cols = Object.keys(spec.cols).filter(c => c in o && !(key === 'id' && c === 'id'));
-      const r = pool.request();
-      for (const c of cols) {
-        let v = o[c];
-        if (spec.cols[c] === 'json') v = v == null ? null : JSON.stringify(v);
-        if (spec.cols[c] === 'bit') v = v == null ? null : !!v;
-        r.input(c, TYPES[spec.cols[c]], v);
-      }
-      let id;
-      if (before) {
-        r.input('k', keyType, before[key]);
-        const extra = spec.table === 'board' || spec.table === 'source' ? ', updated_utc = SYSUTCDATETIME()' : '';
-        await r.query(`UPDATE ${spec.table} SET ${cols.filter(c => c !== key).map(c => `[${c}] = @${c}`).join(', ')}${extra} WHERE ${key} = @k`);
-        id = before[key];
-      } else {
-        const ins = await r.query(`INSERT ${spec.table} (${cols.map(c => `[${c}]`).join(', ')}) OUTPUT inserted.${key} AS k VALUES (${cols.map(c => `@${c}`).join(', ')})`).catch(e => {
-          if (e.number === 2627 || e.number === 2601) throw new Invalid(['already exists (unique name or key)']);
-          throw e;
-        });
-        id = ins.recordset[0].k;
-      }
-      const after = await getOne(id);
-      await audit(req.user.login, before ? 'update' : 'create', spec.table, id, before ? fromRow(spec, before) : null, fromRow(spec, after));
+      const tx = new sql.Transaction(pool);
+      await tx.begin();
+      const txReq = () => new sql.Request(tx);
+      let after, id;
+      try {
+        const r = txReq();
+        for (const c of cols) {
+          let v = o[c];
+          if (spec.cols[c] === 'json') v = v == null ? null : JSON.stringify(v);
+          if (spec.cols[c] === 'bit') v = v == null ? null : !!v;
+          r.input(c, TYPES[spec.cols[c]], v);
+        }
+        if (before) {
+          r.input('k', keyType, before[key]);
+          const extra = spec.table === 'board' || spec.table === 'source' ? ', updated_utc = SYSUTCDATETIME()' : '';
+          await r.query(`UPDATE ${spec.table} SET ${cols.filter(c => c !== key).map(c => `[${c}] = @${c}`).join(', ')}${extra} WHERE ${key} = @k`);
+          id = before[key];
+        } else {
+          const ins = await r.query(`INSERT ${spec.table} (${cols.map(c => `[${c}]`).join(', ')}) OUTPUT inserted.${key} AS k VALUES (${cols.map(c => `@${c}`).join(', ')})`).catch(e => {
+            if (e.number === 2627 || e.number === 2601) throw new Invalid(['already exists (unique name or key)']);
+            throw e;
+          });
+          id = ins.recordset[0].k;
+        }
+        after = await getOne(id, txReq);
+        await audit(req.user.login, before ? 'update' : 'create', spec.table, id, before ? fromRow(spec, before) : null, fromRow(spec, after), txReq);
+        await tx.commit();
+      } catch (e) { await tx.rollback().catch(() => {}); throw e; }
+      // disabled or new password: end that user's sessions now (session() also checks on every request; role is read live)
+      if (spec.table === 'app_user' && before && (after.disabled || after.pw_hash !== before.pw_hash)) dropSessions(before.id);
       return reply.code(before ? 200 : 201).send(fromRow(spec, after));
     }
     app.post(`/api/v1/admin/${name}`, { preHandler: admin }, (req, reply) => save(req, reply, null));
@@ -312,13 +339,18 @@ function createApi({ pool, engine, log = () => {}, cookieSecure = false }) {
     const before = (await pool.request().input('k', sql.NVarChar(64), req.params.key).query('SELECT * FROM setting WHERE [key] = @k')).recordset[0];
     if (!before) return reply.code(404).send({ error: 'unknown setting' });
     if (typeof v !== 'string' || !v.length || v.length > 400) throw new Invalid(['value must be a non-empty string']);
-    if (/_(s|days|hour_local|batch|max)$/.test(req.params.key) && !/^\d+$/.test(v)) throw new Invalid(['value must be a whole number']);
-    // the browser polls the summary every 5 s: a shorter stale limit would flash 「데이터가 멈춤」 while the loop runs
-    if (req.params.key === 'self_stale_s' && Number(v) < 6) throw new Invalid(['self_stale_s must be at least 6']);
-    if (req.params.key === 'cycle_s' && Number(v) < 1) throw new Invalid(['cycle_s must be at least 1']);
-    await pool.request().input('k', sql.NVarChar(64), req.params.key).input('v', sql.NVarChar(400), v).input('by', sql.NVarChar(64), req.user.login)
-      .query('UPDATE setting SET value = @v, updated_by = @by, updated_utc = SYSUTCDATETIME() WHERE [key] = @k');
-    await audit(req.user.login, 'update', 'setting', req.params.key, { value: before.value }, { value: v });
+    if (SYSTEM_SETTINGS.includes(req.params.key)) throw new Invalid([`${req.params.key} is managed by the system`]);
+    const lim = SETTING_LIMITS[req.params.key];
+    if ((lim || /_(s|days|hour_local|batch|max)$/.test(req.params.key)) && !/^\d+$/.test(v)) throw new Invalid(['value must be a whole number']);
+    if (lim && (Number(v) < lim[0] || Number(v) > lim[1])) throw new Invalid([`${req.params.key} must be ${lim[0]}..${lim[1]}`]);
+    const tx = new sql.Transaction(pool);
+    await tx.begin();
+    try {
+      await new sql.Request(tx).input('k', sql.NVarChar(64), req.params.key).input('v', sql.NVarChar(400), v).input('by', sql.NVarChar(64), req.user.login)
+        .query('UPDATE setting SET value = @v, updated_by = @by, updated_utc = SYSUTCDATETIME() WHERE [key] = @k');
+      await audit(req.user.login, 'update', 'setting', req.params.key, { value: before.value }, { value: v }, () => new sql.Request(tx));
+      await tx.commit();
+    } catch (e) { await tx.rollback().catch(() => {}); throw e; }
     return { key: req.params.key, value: v };
   });
   app.get('/api/v1/admin/audit', { preHandler: admin }, async () => (await pool.request().query('SELECT TOP (200) * FROM audit_log ORDER BY id DESC')).recordset);
@@ -339,4 +371,4 @@ function createApi({ pool, engine, log = () => {}, cookieSecure = false }) {
   return { app, summary, sessions };
 }
 
-module.exports = { createApi, WIDGETS };
+module.exports = { createApi, WIDGETS, SETTING_LIMITS };

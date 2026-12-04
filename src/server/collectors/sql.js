@@ -2,6 +2,7 @@
 // sql_scan adapter: one read-only query -> numbers (named columns of the first row) + row_count.
 // Guardrails: statement check (SELECT/WITH only), read-only intent, query timeout, row and size caps.
 const sql = require('mssql');
+const { envErrors, readEnv } = require('./creds');
 
 const DENY = /\b(insert|update|delete|merge|exec|execute|drop|alter|create|truncate|grant|revoke|deny|dbcc|backup|restore|shutdown|kill|openrowset|opendatasource|openquery|bulk|waitfor|use|declare|set|into|reconfigure)\b|\bxp_|\bsp_/i;
 
@@ -23,6 +24,7 @@ function validate(cfg) {
   if (!cfg.server) errs.push('server is required');
   if (!cfg.database) errs.push('database is required');
   if (!cfg.user_env || !cfg.password_env) errs.push('user_env and password_env (environment variable names) are required');
+  errs.push(...envErrors(cfg));
   const g = guard(cfg.query);
   if (g) errs.push(`query: ${g}`);
   for (const [m, col] of Object.entries(cfg.values || {})) if (!/^[A-Za-z0-9_]+$/.test(m) || typeof col !== 'string' || !col) errs.push(`value "${m}" must name a result column`);
@@ -48,23 +50,28 @@ async function collect(cfg, ctx) {
   const fail = (reason_code, quality = 'collector_fail') => [{ metric: '*', value: null, quality, reason_code }];
   const g = guard(cfg.query);
   if (g) return fail('sql_guard_reject');
-  const user = env[cfg.user_env], password = env[cfg.password_env];
-  if (user == null || password == null) return fail('secret_env_missing');
+  const cred = readEnv(env, [cfg.user_env, cfg.password_env]);
+  if (cred.reason) return fail(cred.reason);
+  const [user, password] = cred.values;
+  if (ctx.signal && ctx.signal.aborted) return fail('plat_adapter_error');
   const pool = new sql.ConnectionPool({
     server: cfg.server, port: Number(cfg.port || 1433), database: cfg.database, user, password,
     options: { encrypt: cfg.encrypt !== false, trustServerCertificate: !!cfg.trust_cert, readOnlyIntent: true, appName: 'ems-monitor' },
     pool: { max: 1, min: 0 }, connectionTimeout: ctx.timeout_ms, requestTimeout: ctx.timeout_ms,
   });
   pool.on('error', () => {});
+  let req = null;
+  const onAbort = () => { if (req) req.cancel(); pool.close().catch(() => {}); };   // engine deadline: stop the query, not just stop waiting
+  if (ctx.signal) ctx.signal.addEventListener('abort', onAbort, { once: true });
   try {
     await pool.connect();
     const rows = await new Promise((resolve, reject) => {
-      const req = new sql.Request(pool);
+      req = new sql.Request(pool);
       req.stream = true;
       const got = []; let bytes = 0; let cut = null;
       req.on('row', r => {
         if (cut) return;
-        bytes += JSON.stringify(r).length;
+        bytes += Buffer.byteLength(JSON.stringify(r), 'utf8');
         if (got.length >= ctx.max_rows) cut = 'sql_row_limit';
         else if (bytes > ctx.max_bytes) cut = 'sql_row_limit';
         else got.push(r);
@@ -72,7 +79,9 @@ async function collect(cfg, ctx) {
       });
       req.on('error', e => { if (!cut) reject(e); });
       req.on('done', () => (cut ? reject(Object.assign(new Error('cut'), { ems_reason: cut })) : resolve(got)));
-      req.query(cfg.query);
+      // TEXTSIZE caps every (n)varchar(max)/varbinary(max) value on the server, so one huge value never reaches memory whole
+      const textsize = Math.min(2147483647, Math.max(1024, Number(ctx.max_bytes) || 1048576) + 1);
+      req.query(`SET TEXTSIZE ${textsize};\n${cfg.query}`);
     });
     const out = [{ metric: 'row_count', value: rows.length, quality: 'ok' }];
     const first = rows[0] || {};
@@ -84,7 +93,10 @@ async function collect(cfg, ctx) {
   } catch (e) {
     if (e.ems_reason) return fail(e.ems_reason);
     return fail(failReason(e));   // the classifier decides target vs collector; this is only the reason code
-  } finally { pool.close().catch(() => {}); }
+  } finally {
+    if (ctx.signal) ctx.signal.removeEventListener('abort', onAbort);
+    pool.close().catch(() => {});
+  }
 }
 
 module.exports = { type: 'sql_scan', validate, collect, guard, failReason };

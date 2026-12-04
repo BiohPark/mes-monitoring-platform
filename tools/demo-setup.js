@@ -19,7 +19,7 @@ async function call(method, path, body) {
   const cats = Object.fromEntries((await call('GET', '/api/v1/admin/categories')).map(c => [c.code, c.id]));
   const target = await call('POST', '/api/v1/admin/targets', { name: 'demo-app', kind: 'system' });
   const fake = process.env.FAKE_URL || 'http://127.0.0.1:18080';
-  const db = { server: process.env.DB_HOST || '127.0.0.1', port: Number(process.env.DB_PORT || 1433), database: 'master', user_env: 'EMS_READER_USER', password_env: 'EMS_READER_PASSWORD', trust_cert: true };
+  const db = { server: process.env.DB_HOST || '127.0.0.1', port: Number(process.env.DB_PORT || 1433), database: 'master', user_env: 'EMS_SRC_READER_USER', password_env: 'EMS_SRC_READER_PASSWORD', trust_cert: true };
   const sources = {
     web: await call('POST', '/api/v1/admin/sources', { source_type: 'http_check', name: 'demo-web-health', interval_s: 10, timeout_ms: 2000, config_json: { url: `${fake}/health`, conditions: [{ field: 'status', op: '==', value: 200 }, { field: 'body.status', op: '==', value: 'UP' }], values: { queue: 'body.queue' } } }),
     os: await call('POST', '/api/v1/admin/sources', { source_type: 'sql_scan', name: 'demo-db-os-memory', interval_s: 30, timeout_ms: 5000, config_json: { ...db, query: DMV.os_memory.query, values: DMV.os_memory.values } }),

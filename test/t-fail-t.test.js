@@ -8,7 +8,7 @@ const { createFakeTarget } = require('../tools/fake-target');
 
 test('T-FAIL-T: target failures go Red, recover to Green', { skip: skipNoDb }, async () => {
   const pool = await freshDb('failt');
-  const env = await ensureReader();
+  const env = await ensureReader('failt');
   const fakes = { refused: createFakeTarget(), hang: createFakeTarget(), err500: createFakeTarget(), cond: createFakeTarget() };
   const ports = {};
   for (const [k, f] of Object.entries(fakes)) ports[k] = await f.listen();
@@ -24,7 +24,7 @@ test('T-FAIL-T: target failures go Red, recover to Green', { skip: skipNoDb }, a
       sigs[k] = await c.post('/api/v1/admin/signals', { name: `up ${k}`, category_id: cats.web_was, target_id: t.id, metric: 'up', source_id: s.id });
     }
     const dbs = await c.post('/api/v1/admin/sources', { source_type: 'sql_scan', name: 'db-via-proxy', timeout_ms: 2000,
-      config_json: { server: '127.0.0.1', port: proxy.port, database: 'master', user_env: 'EMS_READER_USER', password_env: 'EMS_READER_PASSWORD', trust_cert: true, query: "SELECT CAST(COUNT(*) AS float) AS not_online FROM sys.databases WHERE state_desc <> N'ONLINE'", values: { not_online: 'not_online' } } });
+      config_json: { server: '127.0.0.1', port: proxy.port, database: 'master', user_env: 'EMS_SRC_READER_USER', password_env: 'EMS_SRC_READER_PASSWORD', trust_cert: true, query: "SELECT CAST(COUNT(*) AS float) AS not_online FROM sys.databases WHERE state_desc <> N'ONLINE'", values: { not_online: 'not_online' } } });
     const t = await c.post('/api/v1/admin/targets', { name: 'synthetic-db' });
     sigs.db = await c.post('/api/v1/admin/signals', { name: 'db not online', category_id: cats.db, target_id: t.id, metric: 'not_online', source_id: dbs.id });
     for (const s of Object.values(sigs)) await c.post('/api/v1/admin/policies', { signal_id: s.id, direction: s.metric === 'up' ? 'low' : 'high', red_on: s.metric === 'up' ? 0 : 1, enter_n: 2, exit_n: 2 });

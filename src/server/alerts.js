@@ -1,6 +1,7 @@
 'use strict';
 // Alerts: dedup_key = signal + target + metric; open -> ack -> resolved. Red attaches to an active alert,
-// ack suppresses re-notification, a red after resolve opens a new alert. Channels are data; 1a sends to the log channel only.
+// ack suppresses re-notification, a red after resolve opens a new alert. Disabling a signal/target or changing its key
+// closes its open alerts. Channels are data; 1a sends to the log channel only.
 const fs = require('node:fs');
 const path = require('node:path');
 const { sql } = require('./db');
@@ -29,41 +30,72 @@ function createAlerts({ pool, logDir, log = () => {} }) {
     return results.join(',').slice(0, 200);
   }
 
+  // Delivery after the database writes are committed: send, then record the channel result (best effort).
+  async function deliver(note) {
+    const result = await notify(note.payload);
+    const counted = note.payload.kind === 'alert_open' ? ', last_notified_utc = @t, notify_count = notify_count + 1' : '';
+    await pool.request().input('id', sql.BigInt, note.id).input('t', sql.DateTime2(3), new Date()).input('res', sql.NVarChar(200), result)
+      .query(`UPDATE alert SET last_channel_result = @res${counted} WHERE id = @id`).catch(e => log({ event: 'alert_result_save_failed', code: e.code || e.name }));
+    return result;
+  }
+
+  // All writes go through req() (the caller's transaction); notifications are pushed to notes and delivered after commit.
   // signal: { id, target_id, metric, name, target_name }; tr: transition row.
-  async function onTransition(signal, tr) {
+  async function onTransition(req, signal, tr, notes) {
     const key = dedupKey(signal);
-    const active = (await pool.request().input('k', sql.NVarChar(200), key)
+    const active = (await req().input('k', sql.NVarChar(200), key)
       .query("SELECT id, status FROM alert WHERE dedup_key = @k AND status <> 'resolved'")).recordset[0];
     if (tr.to_state === 'red') {
       if (active) {   // same key already open or acknowledged: attach, no new notification
-        await pool.request().input('id', sql.BigInt, active.id).query('UPDATE alert SET repeat_count = repeat_count + 1 WHERE id = @id');
+        await req().input('id', sql.BigInt, active.id).query('UPDATE alert SET repeat_count = repeat_count + 1 WHERE id = @id');
         return { action: 'attached', id: active.id, status: active.status };
       }
-      const n = { kind: 'alert_open', at_utc: tr.at_utc, dedup_key: key, signal: signal.name, target: signal.target_name, metric: signal.metric, state: 'red', value: tr.value, quality: tr.quality, reason_code: tr.reason_code };
-      const ins = await pool.request().input('k', sql.NVarChar(200), key).input('s', sql.Int, signal.id).input('r', sql.NVarChar(64), tr.reason_code).input('t', sql.DateTime2(3), tr.at_utc)
+      const ins = await req().input('k', sql.NVarChar(200), key).input('s', sql.Int, signal.id).input('r', sql.NVarChar(64), tr.reason_code).input('t', sql.DateTime2(3), tr.at_utc)
         .query("INSERT alert (dedup_key, signal_id, status, reason_code, opened_utc) OUTPUT inserted.id VALUES (@k, @s, 'open', @r, @t)");
       const id = ins.recordset[0].id;
-      const result = await notify({ ...n, alert_id: String(id) });
-      await pool.request().input('id', sql.BigInt, id).input('t', sql.DateTime2(3), new Date()).input('res', sql.NVarChar(200), result)
-        .query('UPDATE alert SET last_notified_utc = @t, notify_count = notify_count + 1, last_channel_result = @res WHERE id = @id');
+      notes.push({ id, payload: { kind: 'alert_open', at_utc: tr.at_utc, alert_id: String(id), dedup_key: key, signal: signal.name, target: signal.target_name, metric: signal.metric, state: 'red', value: tr.value, quality: tr.quality, reason_code: tr.reason_code } });
       return { action: 'opened', id };
     }
     if (tr.to_state === 'green' && active) {
-      await pool.request().input('id', sql.BigInt, active.id).input('t', sql.DateTime2(3), tr.at_utc).query("UPDATE alert SET status = 'resolved', resolved_utc = @t WHERE id = @id");
-      const result = await notify({ kind: 'alert_resolved', at_utc: tr.at_utc, alert_id: String(active.id), dedup_key: key, signal: signal.name, target: signal.target_name, metric: signal.metric });
-      await pool.request().input('id', sql.BigInt, active.id).input('res', sql.NVarChar(200), result).query('UPDATE alert SET last_channel_result = @res WHERE id = @id');
+      await resolve(req, active.id, key, signal, 'recovered', tr.at_utc, notes);
       return { action: 'resolved', id: active.id };
     }
     return { action: 'none' };
   }
 
-  async function ack(id, by, at = new Date()) {
-    const r = await pool.request().input('id', sql.BigInt, id).input('by', sql.NVarChar(64), by).input('t', sql.DateTime2(3), at)
+  async function resolve(req, id, key, signal, reason, at, notes) {
+    await req().input('id', sql.BigInt, id).input('t', sql.DateTime2(3), at).input('why', sql.NVarChar(32), reason)
+      .query("UPDATE alert SET status = 'resolved', resolved_utc = @t, resolved_reason = @why WHERE id = @id AND status <> 'resolved'");
+    notes.push({ id, payload: { kind: 'alert_resolved', at_utc: at, alert_id: String(id), dedup_key: key, signal: signal.name, target: signal.target_name, metric: signal.metric, resolved_reason: reason } });
+  }
+
+  // Close a signal's unresolved alerts that no longer apply: the signal or its target was disabled (every key),
+  // or its target/metric changed (keys other than the current one).
+  async function closeFor(req, signal, reason, at, notes) {
+    const keep = reason === 'key_changed' ? dedupKey(signal) : null;
+    const open = (await req().input('s', sql.Int, signal.id).query("SELECT id, dedup_key FROM alert WHERE signal_id = @s AND status <> 'resolved'")).recordset;
+    let n = 0;
+    for (const a of open) if (a.dedup_key !== keep) { await resolve(req, a.id, a.dedup_key, signal, reason, at, notes); n++; }
+    return n;
+  }
+
+  // signal_id -> [dedup_key] of unresolved alerts (one cheap read per cycle)
+  async function openKeys() {
+    const m = new Map();
+    for (const r of (await pool.request().query("SELECT signal_id, dedup_key FROM alert WHERE status <> 'resolved'")).recordset) {
+      if (!m.has(r.signal_id)) m.set(r.signal_id, []);
+      m.get(r.signal_id).push(r.dedup_key);
+    }
+    return m;
+  }
+
+  async function ack(id, by, at = new Date(), req = () => pool.request()) {
+    const r = await req().input('id', sql.BigInt, id).input('by', sql.NVarChar(64), by).input('t', sql.DateTime2(3), at)
       .query("UPDATE alert SET status = 'ack', ack_utc = @t, ack_by = @by OUTPUT inserted.id WHERE id = @id AND status = 'open'");
     return r.recordset.length === 1;
   }
 
-  return { onTransition, ack, notify, dedupKey };
+  return { onTransition, closeFor, openKeys, deliver, ack, notify, dedupKey };
 }
 
 module.exports = { createAlerts, dedupKey };

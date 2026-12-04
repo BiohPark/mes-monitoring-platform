@@ -8,7 +8,7 @@ const assert = require('node:assert');
 const fs = require('node:fs');
 const path = require('node:path');
 const net = require('node:net');
-const { skipNoDb, freshDb, startApp, client, catIds, stateOf, transitionsOf, ensureReader, sleep } = require('./helpers');
+const { skipNoDb, freshDb, startApp, client, catIds, stateOf, transitionsOf, ensureReader, readerPassword, sleep } = require('./helpers');
 const { createFakeTarget } = require('../tools/fake-target');
 const { register } = require('../src/server/collectors');
 
@@ -17,7 +17,7 @@ const closedPort = () => new Promise(r => { const s = net.createServer().listen(
 test('T-FAIL-C: collector failures go unknown Gray, escalate the self signal, leak no secret', { skip: skipNoDb }, async () => {
   const pool = await freshDb('failc');
   const BAD = 'wrong-reader-pw-Zq81x';
-  const env = { ...(await ensureReader()), EMS_BAD_PASSWORD: BAD };
+  const env = { ...(await ensureReader('failc')), EMS_SRC_BAD_PASSWORD: BAD };
   register({ type: 'boom_test', validate: () => [], collect: async () => { throw new Error('adapter blew up'); } });
   const fakes = { badjson: createFakeTarget(), big: createFakeTarget(), auth: createFakeTarget() };
   const ports = {};
@@ -27,10 +27,10 @@ test('T-FAIL-C: collector failures go unknown Gray, escalate the self signal, le
   try {
     const c = await client(app.base);
     const cats = await catIds(c);
-    const db = { server: '127.0.0.1', port: Number(process.env.EMS_TEST_DB_PORT || 14330), database: 'master', user_env: 'EMS_READER_USER', password_env: 'EMS_READER_PASSWORD', trust_cert: true };
+    const db = { server: '127.0.0.1', port: Number(process.env.EMS_TEST_DB_PORT || 14330), database: 'master', user_env: 'EMS_SRC_READER_USER', password_env: 'EMS_SRC_READER_PASSWORD', trust_cert: true };
     const sources = {
-      sql_login_fail: { source_type: 'sql_scan', config_json: { ...db, password_env: 'EMS_BAD_PASSWORD', query: 'SELECT CAST(1 AS float) AS v', values: { v: 'v' } } },
-      secret_env_missing: { source_type: 'sql_scan', config_json: { ...db, password_env: 'EMS_NOT_SET_ANYWHERE', query: 'SELECT CAST(1 AS float) AS v', values: { v: 'v' } } },
+      sql_login_fail: { source_type: 'sql_scan', config_json: { ...db, password_env: 'EMS_SRC_BAD_PASSWORD', query: 'SELECT CAST(1 AS float) AS v', values: { v: 'v' } } },
+      secret_env_missing: { source_type: 'sql_scan', config_json: { ...db, password_env: 'EMS_SRC_NOT_SET_ANYWHERE', query: 'SELECT CAST(1 AS float) AS v', values: { v: 'v' } } },
       sql_syntax: { source_type: 'sql_scan', config_json: { ...db, query: 'SELECT CAST(1 AS float) AS v FROM WHERE', values: { v: 'v' } } },
       sql_row_limit: { source_type: 'sql_scan', max_rows: 5, config_json: { ...db, query: 'SELECT CAST(object_id AS float) AS v FROM sys.all_objects', values: { v: 'v' } } },
       http_body_parse: { source_type: 'http_check', config_json: { url: `http://127.0.0.1:${ports.badjson}/health`, conditions: [{ field: 'body.status', op: '==', value: 'UP' }] } },
@@ -90,7 +90,7 @@ test('T-FAIL-C: collector failures go unknown Gray, escalate the self signal, le
     assert.ok(JSON.stringify(s).includes('sql_login_fail'), 'reason code shown');
 
     // no secret value anywhere
-    const secrets = [BAD, process.env.EMS_READER_PASSWORD, process.env.EMS_SA_PASSWORD, process.env.EMS_ADMIN_PASSWORD].filter(Boolean);
+    const secrets = [BAD, readerPassword(), process.env.EMS_SA_PASSWORD, process.env.EMS_ADMIN_PASSWORD].filter(Boolean);
     const tables = (await pool.request().query("SELECT name FROM sys.tables")).recordset.map(r => r.name);
     let dump = '';
     for (const t of tables) dump += JSON.stringify((await pool.request().query(`SELECT * FROM [${t}]`)).recordset);
@@ -103,6 +103,6 @@ test('T-FAIL-C: collector failures go unknown Gray, escalate the self signal, le
       assert.ok(!files.includes(v), 'secret in logs');
       assert.ok(!api.includes(v), 'secret in API');
     }
-    assert.ok(dump.includes('EMS_BAD_PASSWORD'), 'env variable names are stored instead of values');
+    assert.ok(dump.includes('EMS_SRC_BAD_PASSWORD'), 'env variable names are stored instead of values');
   } finally { await app.close(); for (const f of Object.values(fakes)) await f.close().catch(() => {}); await pool.close(); }
 });

@@ -1,11 +1,15 @@
 'use strict';
-// http_check adapter: status code, response time and body conditions -> samples. Credentials come from env var names only.
+// http_check adapter: status code, response time and body conditions -> samples. Credentials come only from auth
+// references to EMS_SRC_ variables; other headers are limited to a short allow list.
+const { envErrors, readEnv } = require('./creds');
 
 const OPS = {
   '==': (a, b) => a == b, '!=': (a, b) => a != b, // eslint-disable-line eqeqeq
   '<': (a, b) => a < b, '<=': (a, b) => a <= b, '>': (a, b) => a > b, '>=': (a, b) => a >= b,
   contains: (a, b) => String(a ?? '').includes(String(b)),
 };
+const HEADERS = ['accept', 'accept-language', 'cache-control', 'user-agent', 'x-request-id'];
+const HEADER_MAX = 200;
 const FIELD = /^(status|response_ms|body(\.[A-Za-z0-9_]+)*)$/;
 
 function validate(cfg) {
@@ -17,7 +21,17 @@ function validate(cfg) {
     if (!OPS[c.op]) errs.push(`condition op "${c.op}" is not one of ${Object.keys(OPS).join(' ')}`);
   }
   for (const [m, f] of Object.entries(cfg.values || {})) if (!/^body(\.[A-Za-z0-9_]+)+$/.test(f)) errs.push(`value "${m}" must point at body.<path>`);
-  if (cfg.auth && !['basic', 'bearer'].includes(cfg.auth.type)) errs.push('auth.type must be basic or bearer');
+  if (cfg.headers != null && (typeof cfg.headers !== 'object' || Array.isArray(cfg.headers))) errs.push('headers must be an object');
+  for (const [k, v] of Object.entries(cfg.headers || {})) {
+    if (!HEADERS.includes(k.toLowerCase())) errs.push(`header "${k}" is not allowed (allowed: ${HEADERS.join(', ')}; credentials go in auth)`);
+    if (typeof v !== 'string' || v.length > HEADER_MAX || /[\r\n]/.test(v)) errs.push(`header "${k}" must be a single-line string of at most ${HEADER_MAX} characters`);
+  }
+  if (cfg.auth) {
+    if (cfg.auth.type === 'basic') { if (!cfg.auth.user_env || !cfg.auth.password_env) errs.push('auth basic needs user_env and password_env'); }
+    else if (cfg.auth.type === 'bearer') { if (!cfg.auth.token_env) errs.push('auth bearer needs token_env'); }
+    else errs.push('auth.type must be basic or bearer');
+  }
+  errs.push(...envErrors(cfg));
   return errs;
 }
 
@@ -30,23 +44,33 @@ function failReason(e) {
   if (c === 'UND_ERR_CONNECT_TIMEOUT' || c === 'UND_ERR_HEADERS_TIMEOUT' || c === 'UND_ERR_BODY_TIMEOUT' || c === 'ETIMEDOUT') return 'http_timeout';
   if (c === 'ENOTFOUND' || c === 'EAI_AGAIN') return 'http_dns';
   if (/CERT|TLS|SSL|SELF_SIGNED|UNABLE_TO_VERIFY/.test(c)) return 'http_tls';
-  return 'http_conn_refused';
+  return 'http_request_error';   // unknown: never guessed as a target failure
 }
 
 function headersFor(cfg, env) {
-  const h = { 'user-agent': 'ems-monitor', ...(cfg.headers || {}) };
+  const h = { 'user-agent': 'ems-monitor' };
+  for (const [k, v] of Object.entries(cfg.headers || {})) {   // a row written around the API still only gets allowed headers
+    if (HEADERS.includes(k.toLowerCase()) && typeof v === 'string' && v.length <= HEADER_MAX && !/[\r\n]/.test(v)) h[k.toLowerCase()] = v;
+  }
   const a = cfg.auth;
   if (!a) return { h };
   if (a.type === 'basic') {
-    const u = env[a.user_env], p = env[a.password_env];
-    if (u == null || p == null) return { missing: true };
-    h.authorization = 'Basic ' + Buffer.from(`${u}:${p}`).toString('base64');
-  } else {
-    const t = env[a.token_env];
-    if (t == null) return { missing: true };
-    h.authorization = `Bearer ${t}`;
-  }
+    const r = readEnv(env, [a.user_env, a.password_env]);
+    if (r.reason) return { reason: r.reason };
+    h.authorization = 'Basic ' + Buffer.from(`${r.values[0]}:${r.values[1]}`).toString('base64');
+  } else if (a.type === 'bearer') {
+    const r = readEnv(env, [a.token_env]);
+    if (r.reason) return { reason: r.reason };
+    h.authorization = `Bearer ${r.values[0]}`;
+  } else return { reason: 'secret_env_forbidden' };
   return { h };
+}
+
+// A measured value must be a finite number or a numeric string; null, missing, booleans and text are parse failures.
+function numberOf(v) {
+  if (typeof v === 'number') return Number.isFinite(v) ? v : null;
+  if (typeof v === 'string' && /^\s*[-+]?(\d+(\.\d*)?|\.\d+)([eE][-+]?\d+)?\s*$/.test(v)) return Number(v);
+  return null;
 }
 
 async function readCapped(res, maxBytes) {
@@ -66,21 +90,25 @@ async function readCapped(res, maxBytes) {
 // -> [{ metric, value, quality, reason_code }]; metric '*' = applies to every signal of this source.
 async function collect(cfg, ctx) {
   const fail = (quality, reason_code, extra = {}) => [{ metric: '*', value: null, quality, reason_code, ...extra }];
-  const { h, missing } = headersFor(cfg, ctx.env || process.env);
-  if (missing) return fail('collector_fail', 'secret_env_missing');
+  const { h, reason } = headersFor(cfg, ctx.env || process.env);
+  if (reason) return fail('collector_fail', reason);
   const t0 = performance.now();
+  const signal = ctx.signal ? AbortSignal.any([ctx.signal, AbortSignal.timeout(ctx.timeout_ms)]) : AbortSignal.timeout(ctx.timeout_ms);
   let res;
   try {
-    res = await fetch(cfg.url, { method: cfg.method || 'GET', headers: h, body: cfg.method === 'POST' ? cfg.body || '' : undefined, redirect: 'manual', signal: AbortSignal.timeout(ctx.timeout_ms) });
+    res = await fetch(cfg.url, { method: cfg.method || 'GET', headers: h, body: cfg.method === 'POST' ? cfg.body || '' : undefined, redirect: 'manual', signal });
   } catch (e) { return fail('target_fail', failReason(e)); }
+  // the status decides first: a failed response is that failure whatever its body size
+  const s = res.status;
+  const failed = s >= 500 ? ['target_fail', 'http_5xx'] : s === 401 || s === 403 ? ['collector_fail', 'http_auth'] : s >= 400 ? ['collector_fail', 'http_4xx_other'] : null;
+  if (failed) {
+    if (res.body) res.body.cancel().catch(() => {});
+    return fail(failed[0], failed[1], { status: s, response_ms: Math.round(performance.now() - t0) });
+  }
   let body;
   try { body = await readCapped(res, ctx.max_bytes); } catch (e) { return fail('target_fail', failReason(e)); }
   const ms = Math.round(performance.now() - t0);
-  if (body.tooLarge) return fail('collector_fail', 'http_too_large', { response_ms: ms });
-  const s = res.status;
-  if (s >= 500) return fail('target_fail', 'http_5xx', { status: s, response_ms: ms });
-  if (s === 401 || s === 403) return fail('collector_fail', 'http_auth', { status: s });
-  if (s >= 400) return fail('collector_fail', 'http_4xx_other', { status: s });
+  if (body.tooLarge) return fail('collector_fail', 'http_too_large', { status: s, response_ms: ms });
 
   const needsBody = (cfg.conditions || []).some(c => c.field.startsWith('body')) || Object.keys(cfg.values || {}).length > 0;
   let json;
@@ -91,10 +119,10 @@ async function collect(cfg, ctx) {
 
   const out = [{ metric: 'up', value: 1, quality: 'ok' }, { metric: 'status', value: s, quality: 'ok' }, { metric: 'response_ms', value: ms, quality: 'ok' }];
   for (const [m, f] of Object.entries(cfg.values || {})) {
-    const v = Number(pick(json, f));
-    out.push(Number.isFinite(v) ? { metric: m, value: v, quality: 'ok' } : { metric: m, value: null, quality: 'collector_fail', reason_code: 'http_body_parse' });
+    const v = numberOf(pick(json, f));
+    out.push(v != null ? { metric: m, value: v, quality: 'ok' } : { metric: m, value: null, quality: 'collector_fail', reason_code: 'http_body_parse' });
   }
   return out;
 }
 
-module.exports = { type: 'http_check', validate, collect, failReason };
+module.exports = { type: 'http_check', validate, collect, failReason, numberOf, HEADERS };

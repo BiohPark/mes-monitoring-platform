@@ -62,15 +62,25 @@ async function client(base, login = 'admin', password = ADMIN_PW) {
 const catIds = async c => Object.fromEntries((await c.get('/api/v1/admin/categories')).map(x => [x.code, x.id]));
 const stateOf = async (pool, signalId) => (await pool.request().input('s', sql.Int, signalId).query('SELECT * FROM signal_state WHERE signal_id = @s')).recordset[0];
 const transitionsOf = async (pool, signalId) => (await pool.request().input('s', sql.Int, signalId).query('SELECT from_state, to_state, gray_kind, quality, reason_code, value FROM state_transition WHERE signal_id = @s ORDER BY id')).recordset;
-// read-only login for SQL sources (created once in the dev container; password from EMS_READER_PASSWORD)
-async function ensureReader() {
-  const m = await connect(dbConfig({ ...dbEnv(), EMS_DB_NAME: 'master' }), { retries: 1 });
-  await m.request().input('p', sql.NVarChar(128), process.env.EMS_READER_PASSWORD).batch(`
-    IF SUSER_ID('ems_reader') IS NULL BEGIN DECLARE @s nvarchar(max) = N'CREATE LOGIN ems_reader WITH PASSWORD = ' + QUOTENAME(@p, '''') + N', CHECK_POLICY = OFF'; EXEC (@s); END;
-    GRANT VIEW SERVER STATE TO ems_reader; GRANT VIEW ANY DEFINITION TO ems_reader;`);
-  await m.close();
-  return { ...process.env, EMS_READER_USER: 'ems_reader' };
+// Read-only login for SQL sources. Each test file creates (or resets) its own login ems_t_rd_<name> with a fresh random
+// password, so nothing depends on logins already in the container and parallel files do not reset each other. Returns an env with the collector variables (EMS_SRC_ prefix).
+let readerPw = null; let READER_LOGIN = null;
+async function ensureReader(name = 'reader') {
+  if (!readerPw) {
+    READER_LOGIN = `ems_t_rd_${String(name).replace(/[^a-z0-9_]/gi, '')}`;
+    readerPw = 'Rd-' + require('node:crypto').randomBytes(18).toString('base64url') + '9a';
+    const m = await connect(dbConfig({ ...dbEnv(), EMS_DB_NAME: 'master' }), { retries: 1 });
+    await m.request().input('p', sql.NVarChar(128), readerPw).batch(`
+      DECLARE @s nvarchar(max) = CASE WHEN SUSER_ID('${READER_LOGIN}') IS NULL
+        THEN N'CREATE LOGIN ${READER_LOGIN} WITH PASSWORD = ' + QUOTENAME(@p, '''') + N', CHECK_POLICY = OFF'
+        ELSE N'ALTER LOGIN ${READER_LOGIN} WITH PASSWORD = ' + QUOTENAME(@p, '''') + N', CHECK_POLICY = OFF; ALTER LOGIN ${READER_LOGIN} ENABLE' END;
+      EXEC (@s);
+      GRANT VIEW SERVER STATE TO ${READER_LOGIN}; GRANT VIEW ANY DEFINITION TO ${READER_LOGIN};`);
+    await m.close();
+  }
+  return { ...process.env, EMS_SRC_READER_USER: READER_LOGIN, EMS_SRC_READER_PASSWORD: readerPw };
 }
+const readerPassword = () => readerPw;
 
 // TCP proxy in front of the dev DB: down() simulates "the DB is off", up() brings it back on the same port.
 function dbProxy(targetPort = Number(process.env.EMS_TEST_DB_PORT || 14330)) {
@@ -94,4 +104,4 @@ function dbProxy(targetPort = Number(process.env.EMS_TEST_DB_PORT || 14330)) {
 
 const sleep = ms => new Promise(r => setTimeout(r, ms));
 
-module.exports = { ensureReader, dbProxy, hasDb, skipNoDb, freshDb, startApp, client, catIds, stateOf, transitionsOf, sleep, dbEnv, ADMIN_PW, sql };
+module.exports = { ensureReader, readerPassword, dbProxy, hasDb, skipNoDb, freshDb, startApp, client, catIds, stateOf, transitionsOf, sleep, dbEnv, ADMIN_PW, sql };

@@ -2,6 +2,7 @@
 // Collection scheduler: reloads configuration every cycle (no restart), runs due sources in isolation
 // (per-source concurrency 1, hard timeout, overrun skipped and recorded), turns results into samples,
 // evaluates RAG, writes states/transitions/alerts, a heartbeat row and the platform's own signal.
+// Every finished result is evaluated exactly once, in completion order; a signal's writes for a cycle share one transaction.
 const { sql } = require('./db');
 const rag = require('./rag');
 const { adapters } = require('./collectors');
@@ -19,12 +20,12 @@ async function settings(pool) {
 }
 
 // budgetMs: how long a cycle waits for due sources before moving on (default half a cycle). A slower source's
-// result lands in the inbox and is evaluated by a later cycle, so it never delays the others.
+// result is queued and evaluated by a later cycle, so it never delays the others.
 function createEngine({ pool, log = () => {}, now = () => new Date(), env = process.env, logDir, graceMs = 2000, budgetMs = null }) {
   const alerts = createAlerts({ pool, logDir, log });
   const running = new Map();   // source_id -> promise still in flight
   const lastRun = new Map();   // source_id -> ms
-  const inbox = new Map();     // source_id -> finished result not yet evaluated
+  const pending = [];          // finished results in completion order, not yet evaluated (never overwritten)
   let timer = null; let stopped = true; let processStart = now(); let restartCount = 0; let selfSignalId = null;
 
   async function ensureSelfSignal() {
@@ -59,19 +60,37 @@ function createEngine({ pool, log = () => {}, now = () => new Date(), env = proc
     direction: s.direction, amber_on: s.amber_on, red_on: s.red_on, inclusive: !!s.inclusive, enter_n: s.enter_n, exit_n: s.exit_n, target_fail_state: s.target_fail_state, gray_escalate_s: s.gray_escalate_s,
   });
 
+  const active = s => !!s.enabled && !!s.target_enabled;
+
+  // One transaction for writes that belong together (state, transition, alert, sample); notifications after commit.
+  async function inTx(fn) {
+    const tx = new sql.Transaction(pool);
+    await tx.begin();
+    const notes = [];
+    let out;
+    try {
+      out = await fn(() => new sql.Request(tx), notes);
+      await tx.commit();
+    } catch (e) { await tx.rollback().catch(() => {}); throw e; }
+    for (const n of notes) await alerts.deliver(n).catch(e => log({ event: 'alert_delivery_failed', alert_id: String(n.id), code: e.code || e.name }));
+    return out;
+  }
+
   // Run one source with a hard deadline. Never throws. A still-running previous call -> overrun skip.
+  // At the deadline the adapter is told to stop (ctx.signal): HTTP aborts the request, SQL cancels the query.
   function runSource(src) {
     if (running.has(src.id)) return Promise.resolve({ skipped: true, samples: [{ metric: '*', value: null, quality: 'collector_fail', reason_code: 'plat_skipped_overrun' }] });
     const adapter = adapters.get(src.source_type);
     if (!adapter) return Promise.resolve({ samples: [{ metric: '*', value: null, quality: 'collector_fail', reason_code: 'plat_adapter_error' }] });
     let cfg;
     try { cfg = JSON.parse(src.config_json || '{}'); } catch { return Promise.resolve({ samples: [{ metric: '*', value: null, quality: 'collector_fail', reason_code: 'plat_internal' }] }); }
-    const ctx = { env, timeout_ms: src.timeout_ms, max_rows: src.max_rows, max_bytes: src.max_bytes };
+    const ac = new AbortController();
+    const ctx = { env, timeout_ms: src.timeout_ms, max_rows: src.max_rows, max_bytes: src.max_bytes, signal: ac.signal };
     const p = Promise.resolve().then(() => adapter.collect(cfg, ctx));
     running.set(src.id, p);
     p.catch(() => {}).finally(() => running.delete(src.id));
     let t;
-    const deadline = new Promise(res => { t = setTimeout(() => res({ timedOut: true }), src.timeout_ms + graceMs); });
+    const deadline = new Promise(res => { t = setTimeout(() => { ac.abort(); res({ timedOut: true }); }, src.timeout_ms + graceMs); });
     return Promise.race([p.then(samples => ({ samples }), () => ({ samples: [{ metric: '*', value: null, quality: 'collector_fail', reason_code: 'plat_adapter_error' }] })), deadline])
       .then(r => (r.timedOut ? { samples: [{ metric: '*', value: null, quality: 'collector_fail', reason_code: 'plat_adapter_error' }], timedOut: true } : r))
       .then(r => {
@@ -81,8 +100,8 @@ function createEngine({ pool, log = () => {}, now = () => new Date(), env = proc
       .finally(() => clearTimeout(t));
   }
 
-  async function saveState(signalId, next) {
-    await pool.request().input('id', sql.Int, signalId).input('st', sql.NVarChar(8), next.state).input('gk', sql.NVarChar(8), next.state === 'gray' ? next.gray_kind : null)
+  async function saveState(req, signalId, next) {
+    await req().input('id', sql.Int, signalId).input('st', sql.NVarChar(8), next.state).input('gk', sql.NVarChar(8), next.state === 'gray' ? next.gray_kind : null)
       .input('since', sql.DateTime2(3), next.since_utc).input('ps', sql.NVarChar(8), next.pending_state || null).input('pc', sql.Int, next.pending_count || 0)
       .input('lq', sql.NVarChar(16), next.last_quality || null).input('lr', sql.NVarChar(64), next.last_reason_code || null).input('lv', sql.Float, next.last_value ?? null)
       .input('ls', sql.DateTime2(3), next.last_sample_utc || null).input('lo', sql.DateTime2(3), next.last_ok_utc || null)
@@ -92,21 +111,21 @@ function createEngine({ pool, log = () => {}, now = () => new Date(), env = proc
           VALUES (@id, @st, @gk, @since, @ps, @pc, @lq, @lr, @lv, @ls, @lo);`);
   }
 
-  async function saveTransition(signal, tr) {
-    await pool.request().input('s', sql.Int, signal.id).input('f', sql.NVarChar(8), tr.from_state).input('t', sql.NVarChar(8), tr.to_state).input('gk', sql.NVarChar(8), tr.gray_kind)
+  async function saveTransition(req, notes, signal, tr) {
+    await req().input('s', sql.Int, signal.id).input('f', sql.NVarChar(8), tr.from_state).input('t', sql.NVarChar(8), tr.to_state).input('gk', sql.NVarChar(8), tr.gray_kind)
       .input('at', sql.DateTime2(3), tr.at_utc).input('v', sql.Float, tr.value).input('q', sql.NVarChar(16), tr.quality).input('r', sql.NVarChar(64), tr.reason_code)
       .query('INSERT state_transition (signal_id, from_state, to_state, gray_kind, at_utc, value, quality, reason_code) VALUES (@s, @f, @t, @gk, @at, @v, @q, @r)');
-    await alerts.onTransition(signal, tr);
+    await alerts.onTransition(req, signal, tr, notes);
   }
 
-  async function apply(signal, prev, result) {
-    if (result.next !== prev) await saveState(signal.id, result.next);
-    if (result.transition) await saveTransition(signal, result.transition);
+  async function apply(req, notes, signal, prev, result) {
+    if (result.next !== prev) await saveState(req, signal.id, result.next);
+    if (result.transition) await saveTransition(req, notes, signal, result.transition);
     return result.next;
   }
 
-  async function insertSample(signal, sample) {
-    await pool.request().input('s', sql.Int, signal.id).input('ts', sql.DateTime2(3), sample.ts_utc).input('v', sql.Float, sample.value)
+  async function insertSample(req, signal, sample) {
+    await req().input('s', sql.Int, signal.id).input('ts', sql.DateTime2(3), sample.ts_utc).input('v', sql.Float, sample.value)
       .input('q', sql.NVarChar(16), sample.quality).input('r', sql.NVarChar(64), sample.reason_code || null).input('src', sql.Int, signal.source_id)
       .query('INSERT sample_raw (signal_id, ts_utc, value, quality, reason_code, source_id) VALUES (@s, @ts, @v, @q, @r, @src)');
   }
@@ -118,64 +137,84 @@ function createEngine({ pool, log = () => {}, now = () => new Date(), env = proc
     if (selfSignalId == null) await ensureSelfSignal();
     const nowMs = started.getTime();
 
-    // 1. which sources are due
-    const used = new Set(cfg.signals.filter(s => s.enabled && s.source_id != null).map(s => s.source_id));
+    // 1. which sources are due (only for enabled signals on enabled targets)
+    const used = new Set(cfg.signals.filter(s => active(s) && s.source_id != null).map(s => s.source_id));
     const due = [...cfg.sources.values()].filter(s => s.enabled && used.has(s.id) && (force || nowMs - (lastRun.get(s.id) ?? -Infinity) >= s.interval_s * 1000));
     const setting = await settings(pool);
     const budget = budgetMs ?? Math.max(200, Number(setting.cycle_s || 10) * 500);
     const all = due.map(src => {
       if (!running.has(src.id)) lastRun.set(src.id, nowMs);
-      return runSource(src).then(r => { inbox.set(src.id, { ...r, ts_utc: now() }); });
+      return runSource(src).then(r => { pending.push({ ...r, source_id: src.id, ts_utc: now() }); });
     });
     let bt;
     await Promise.race([Promise.all(all), new Promise(r => { bt = setTimeout(r, budget); })]);
     clearTimeout(bt);
-    const results = new Map(inbox);
-    inbox.clear();
+    const batch = pending.splice(0);   // everything finished so far, in completion order (late ones from earlier cycles first)
+    const bySource = new Map();
+    for (const r of batch) { if (!bySource.has(r.source_id)) bySource.set(r.source_id, []); bySource.get(r.source_id).push(r); }
     const ts = now();
-    let targetFail = 0, collectorFail = 0, skipped = 0;
-    for (const r of results.values()) if (r.skipped) skipped++;
+    let targetFail = 0, collectorFail = 0;
+    const skipped = batch.filter(r => r.skipped).length;
+    const openKeys = await alerts.openKeys();
 
-    // 2. every signal: hold / not collectable / sample / stale
+    // 2. every signal: disabled / key changed / hold / not collectable / samples / stale
     const evalStates = [];
     for (const s of cfg.signals) {
-      if (!s.enabled || s.id === selfSignalId) continue;
+      if (s.id === selfSignalId) continue;
       const prev = cfg.states.get(s.id) || null;
+      if (!active(s)) {   // switched off: no collection, no notification; open alerts close and the state starts over when back on
+        const why = !s.enabled ? 'signal_disabled' : 'target_disabled';
+        const toGray = prev && !(prev.state === 'gray' && prev.gray_kind === 'unknown' && prev.last_reason_code === why);
+        if (!toGray && !openKeys.has(s.id)) continue;
+        try {
+          await inTx(async (req, notes) => {
+            if (toGray) await apply(req, notes, s, prev, rag.forceGray(prev, 'unknown', why, ts));
+            await alerts.closeFor(req, s, why, ts, notes);
+          });
+        } catch (e) { log({ event: 'signal_eval_failed', signal_id: s.id, code: e.code || e.name }); }
+        continue;
+      }
       const policy = policyOf(s);
       try {
-        let next;
-        if (s.hold_reason) next = await apply(s, prev, rag.forceGray(prev, 'hold', 'hold', ts));
-        else {
+        const next = await inTx(async (req, notes) => {
           let base = prev;
-          if (prev && prev.state === 'gray' && prev.gray_kind === 'hold') {   // hold lifted: start over as unknown
-            base = { ...prev, gray_kind: 'unknown', pending_state: null, pending_count: 0 };
-            const r0 = rag.forceGray(prev, 'unknown', 'hold_released', ts);
-            base = await apply(s, prev, r0);
+          if ((openKeys.get(s.id) || []).some(k => k !== alerts.dedupKey(s))) {   // target or metric changed under an open alert
+            await alerts.closeFor(req, s, 'key_changed', ts, notes);
+            base = await apply(req, notes, s, base, rag.forceGray(base, 'unknown', 'key_changed', ts));
+          }
+          if (s.hold_reason) return apply(req, notes, s, base, rag.forceGray(base, 'hold', 'hold', ts));
+          if (base && base.state === 'gray' && base.gray_kind === 'hold') {   // hold lifted: start over as unknown
+            base = await apply(req, notes, s, base, rag.forceGray(base, 'unknown', 'hold_released', ts));
           }
           const src = s.source_id != null ? cfg.sources.get(s.source_id) : null;
-          if (!src || !src.enabled || !adapters.has(src.source_type)) next = await apply(s, base, rag.forceGray(base, 'unknown', 'not_collectable', ts));
-          else if (results.has(src.id)) {
-            const out = results.get(src.id).samples;
-            let raw = out.find(x => x.metric === '*') || out.find(x => x.metric === s.metric);
-            if (!raw) raw = { value: null, quality: 'collector_fail', reason_code: src.source_type === 'sql_scan' ? 'sql_result_shape' : 'http_body_parse' };
-            let sample = { ts_utc: results.get(src.id).ts_utc || ts, value: raw.quality === 'ok' ? raw.value : null, quality: 'ok', reason_code: null };
-            if (raw.quality !== 'ok') {
-              let overrides = null;
-              try { overrides = src.failure_overrides_json ? JSON.parse(src.failure_overrides_json) : null; } catch { overrides = null; }
-              const c = cfg.classify(src.source_type, raw.reason_code, s.category, overrides);
-              sample = { ...sample, quality: c.quality, reason_code: c.reason_code };
-              if (c.quality === 'target_fail') targetFail++; else collectorFail++;
+          if (!src || !src.enabled || !adapters.has(src.source_type)) return apply(req, notes, s, base, rag.forceGray(base, 'unknown', 'not_collectable', ts));
+          const list = bySource.get(src.id);
+          if (list && list.length) {
+            let overrides = null;
+            try { overrides = src.failure_overrides_json ? JSON.parse(src.failure_overrides_json) : null; } catch { overrides = null; }
+            for (const r of list) {   // each finished result once, oldest first, at the time it finished
+              const out = r.samples;
+              let raw = out.find(x => x.metric === '*') || out.find(x => x.metric === s.metric);
+              if (!raw) raw = { value: null, quality: 'collector_fail', reason_code: src.source_type === 'sql_scan' ? 'sql_result_shape' : 'http_body_parse' };
+              const at = r.ts_utc || ts;
+              let sample = { ts_utc: at, value: raw.quality === 'ok' ? raw.value : null, quality: 'ok', reason_code: null };
+              if (raw.quality !== 'ok') {
+                const c = cfg.classify(src.source_type, raw.reason_code, s.category, overrides);
+                sample = { ...sample, quality: c.quality, reason_code: c.reason_code };
+                if (c.quality === 'target_fail') targetFail++; else collectorFail++;
+              }
+              await insertSample(req, s, sample);
+              base = await apply(req, notes, s, base, rag.evaluate(policy, base, sample, at));
             }
-            await insertSample(s, sample);
-            next = await apply(s, base, rag.evaluate(policy, base, sample, ts));
-          } else {
-            const last = base && base.last_sample_utc ? new Date(base.last_sample_utc).getTime() : null;
-            const age = last == null ? Infinity : ts.getTime() - last;
-            if (s.stale_after_s > 0 && age > s.stale_after_s * 1000 && !(base && base.state === 'gray' && base.gray_kind === 'unknown' && base.last_reason_code === 'stale')) {
-              next = await apply(s, base, rag.forceGray(base, 'unknown', 'stale', ts));
-            } else next = base;
+            return base;
           }
-        }
+          const last = base && base.last_sample_utc ? new Date(base.last_sample_utc).getTime() : null;
+          const age = last == null ? Infinity : ts.getTime() - last;
+          if (s.stale_after_s > 0 && age > s.stale_after_s * 1000 && !(base && base.state === 'gray' && base.gray_kind === 'unknown' && base.last_reason_code === 'stale')) {
+            return apply(req, notes, s, base, rag.forceGray(base, 'unknown', 'stale', ts));
+          }
+          return base;
+        });
         if (next) evalStates.push({ signal: s, policy, state: next });
       } catch (e) {
         log({ event: 'signal_eval_failed', signal_id: s.id, code: e.code || e.name });
@@ -187,11 +226,11 @@ function createEngine({ pool, log = () => {}, now = () => new Date(), env = proc
       && ts.getTime() - new Date(x.state.since_utc).getTime() >= x.policy.gray_escalate_s * 1000).length;
     const selfSig = cfg.signals.find(s => s.id === selfSignalId) || { id: selfSignalId, target_id: null, metric: SELF.metric, name: SELF.name, target_name: SELF.target };
     const selfPrev = cfg.states.get(selfSignalId) || null;
-    await apply(selfSig, selfPrev, rag.evaluate(SELF_POLICY, selfPrev, { ts_utc: ts, value: escalated, quality: 'ok', reason_code: escalated ? 'gray_escalated' : null }, ts));
+    await inTx((req, notes) => apply(req, notes, selfSig, selfPrev, rag.evaluate(SELF_POLICY, selfPrev, { ts_utc: ts, value: escalated, quality: 'ok', reason_code: escalated ? 'gray_escalated' : null }, ts)));
 
     // 4. heartbeat
     const cycleMs = Date.now() - t0;
-    const ran = [...results.values()].filter(r => !r.skipped).length;
+    const ran = batch.filter(r => !r.skipped).length;
     await pool.request().input('at', sql.DateTime2(3), now()).input('ms', sql.Int, cycleMs).input('n', sql.Int, ran).input('tf', sql.Int, targetFail).input('cf', sql.Int, collectorFail)
       .input('sk', sql.Int, skipped).input('ps', sql.DateTime2(3), processStart).input('rc', sql.Int, restartCount)
       .query('INSERT heartbeat (at_utc, cycle_ms, sources_run, target_fail, collector_fail, skipped, process_start_utc, restart_count) VALUES (@at, @ms, @n, @tf, @cf, @sk, @ps, @rc)');
@@ -213,8 +252,10 @@ function createEngine({ pool, log = () => {}, now = () => new Date(), env = proc
       const gapS = Math.round((processStart.getTime() - new Date(last.at_utc).getTime()) / 1000);
       const p = prev || rag.initialState(processStart);
       const next = { ...p, state: 'red', gray_kind: null, since_utc: processStart, pending_state: null, pending_count: 0, last_quality: 'ok', last_reason_code: 'plat_heartbeat_gap', last_value: gapS };
-      await saveState(selfSignalId, next);
-      if (p.state !== 'red') await saveTransition(sig, { from_state: p.state, to_state: 'red', gray_kind: null, at_utc: processStart, value: gapS, quality: 'ok', reason_code: 'plat_heartbeat_gap' });
+      await inTx(async (req, notes) => {
+        await saveState(req, selfSignalId, next);
+        if (p.state !== 'red') await saveTransition(req, notes, sig, { from_state: p.state, to_state: 'red', gray_kind: null, at_utc: processStart, value: gapS, quality: 'ok', reason_code: 'plat_heartbeat_gap' });
+      });
     }
     log({ event: 'engine_start', restart_count: restartCount });
     return { restart_count: restartCount };
