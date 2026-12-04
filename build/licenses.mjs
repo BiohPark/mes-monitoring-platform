@@ -53,17 +53,40 @@ export function render(rows) {
   return head + rows.map(r => `\n${'='.repeat(72)}\n${r.name}@${r.version} (${r.license})\n${'='.repeat(72)}\n${r.text || '(no license file in package; license field only)'}\n`).join('');
 }
 
+export const METAS = ['meta-server.json', 'meta-web.json'];
+
+// The gate every build path calls. Both metafiles are required (a missing one would mean "0 packages checked").
+// On failure nothing is written and any old THIRD_PARTY_LICENSES is removed.
+export function gate({ root, runtimeLicense = null, write = true }) {
+  const dist = path.join(root, 'dist');
+  const out = path.join(dist, 'THIRD_PARTY_LICENSES');
+  const missing = METAS.filter(f => !fs.existsSync(path.join(dist, f)));
+  const result = { packages: 0, by_license: {}, rejected: [], missing_metafiles: missing, zero_bsd: [] };
+  if (!missing.length) {
+    const metas = METAS.map(f => JSON.parse(fs.readFileSync(path.join(dist, f), 'utf8')));
+    const extra = [];
+    if (runtimeLicense) {
+      if (!fs.existsSync(runtimeLicense)) result.missing_metafiles.push('runtime LICENSE');
+      else extra.push({ name: 'node (runtime)', version: process.version.slice(1), license: 'MIT', text: fs.readFileSync(runtimeLicense, 'utf8').trim() });
+    }
+    const rows = collect(packagesFrom(metas, root), extra);
+    result.packages = rows.length;
+    result.by_license = rows.reduce((a, r) => ((a[r.license || 'none'] = (a[r.license || 'none'] || 0) + 1), a), {});
+    result.rejected = check(rows).map(r => `${r.name}@${r.version}:${r.license || 'none'}`);
+    result.zero_bsd = rows.filter(r => /\b0BSD\b/.test(r.license)).map(r => `${r.name}@${r.version}`);
+    result.rows = rows;
+  }
+  result.ok = result.missing_metafiles.length === 0 && result.rejected.length === 0;
+  if (result.ok && write) fs.writeFileSync(out, render(result.rows));
+  if (!result.ok) fs.rmSync(out, { force: true });
+  delete result.rows;
+  return result;
+}
+
 if (import.meta.url === pathToFileURL(process.argv[1]).href) {
   // usage: licenses.mjs [--root DIR] [--runtime-license FILE]   (reads DIR/dist/meta-*.json, writes DIR/dist/THIRD_PARTY_LICENSES)
   const arg = k => { const i = process.argv.indexOf(k); return i > 0 ? process.argv[i + 1] : null; };
-  const root = path.resolve(arg('--root') || path.join(import.meta.dirname, '..'));
-  const metas = ['meta-server.json', 'meta-web.json'].filter(f => fs.existsSync(path.join(root, 'dist', f))).map(f => JSON.parse(fs.readFileSync(path.join(root, 'dist', f), 'utf8')));
-  const extra = [];
-  const rt = arg('--runtime-license');   // the Node.js runtime LICENSE that ships inside the executable
-  if (rt && fs.existsSync(rt)) extra.push({ name: 'node (runtime)', version: process.version.slice(1), license: 'MIT', text: fs.readFileSync(rt, 'utf8').trim() });
-  const rows = collect(packagesFrom(metas, root), extra);
-  fs.writeFileSync(path.join(root, 'dist', 'THIRD_PARTY_LICENSES'), render(rows));
-  const bad = check(rows);
-  console.log(JSON.stringify({ event: 'licenses', packages: rows.length, by_license: rows.reduce((a, r) => ((a[r.license] = (a[r.license] || 0) + 1), a), {}), rejected: bad.map(r => `${r.name}@${r.version}:${r.license || 'none'}`) }));
-  if (bad.length) { console.error('license check failed'); process.exit(1); }
+  const r = gate({ root: path.resolve(arg('--root') || path.join(import.meta.dirname, '..')), runtimeLicense: arg('--runtime-license') });
+  console.log(JSON.stringify({ event: 'licenses', ...r }));
+  if (!r.ok) { console.error('license check failed'); process.exit(1); }
 }

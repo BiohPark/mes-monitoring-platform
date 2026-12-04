@@ -2,6 +2,7 @@
 import * as esbuild from 'esbuild';
 import fs from 'node:fs';
 import path from 'node:path';
+import { gate } from './licenses.mjs';
 
 const root = path.resolve(import.meta.dirname, '..');
 const dist = path.join(root, 'dist');
@@ -24,4 +25,13 @@ for (const f of fs.readdirSync(path.join(root, 'src/web'))) if (/\.(html|css|svg
 fs.writeFileSync(path.join(dist, 'meta-server.json'), JSON.stringify(server.metafile));
 fs.writeFileSync(path.join(dist, 'meta-web.json'), JSON.stringify(web.metafile));
 const kb = f => Math.round(fs.statSync(f).size / 1024);
-console.log(JSON.stringify({ event: 'bundled', entry, server_kb: kb(path.join(dist, 'server.cjs')), web_kb: kb(path.join(dist, 'web/app.js')) }));
+const sizes = { server_kb: kb(path.join(dist, 'server.cjs')), web_kb: kb(path.join(dist, 'web/app.js')) };
+// license gate: a bundle with a package outside the allow-list (or a missing metafile) is not a build
+const lic = gate({ root });
+console.log(JSON.stringify({ event: 'licenses', ...lic }));
+if (!lic.ok) {
+  fs.rmSync(dist, { recursive: true, force: true });
+  console.error('build failed: license check');
+  process.exit(1);
+}
+console.log(JSON.stringify({ event: 'bundled', entry, ...sizes }));
