@@ -5,6 +5,9 @@ Ships as **one executable** (Node.js single executable application with the web 
 
 - Build: `npm ci && npm run build && npm run sea:win` → `dist/ems.exe`, `dist/THIRD_PARTY_LICENSES`
 - Dev database (synthetic data only): `EMS_SA_PASSWORD=… docker compose up -d`
+- Tests (1a: T-OPEN, T-BOUND, T-FAIL-T, T-FAIL-C, T-ISO, T-TIMER, T-DEDUP, T-SELF, T-RET, T-LIC): `EMS_SA_PASSWORD=… EMS_READER_PASSWORD=… EMS_ADMIN_PASSWORD=… npm test` — DB tests skip without `EMS_SA_PASSWORD`; T-SELF/T-TIMER need playwright-core and Chromium (`EMS_PLAYWRIGHT_CORE`, `EMS_CHROMIUM`)
+- Synthetic demo: `node tools/fake-target.js 18080` + `node tools/demo-setup.js`
+- Operations (install, upgrade, rollback, credentials): [docs/operations.md](docs/operations.md)
 - Windows Server service: `ops/install-task.ps1` (Task Scheduler — start at boot, restart if the process dies)
 - Credentials are environment variables only. Nothing secret is stored in this repository or in the database.
 - Dependencies: MIT, Apache-2.0, BSD-2/3-Clause, ISC only — the build fails otherwise.

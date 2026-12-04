@@ -1,0 +1,342 @@
+'use strict';
+// HTTP API: login/session, summary, boards, signals, alerts, admin CRUD (validated, audited, no deletes — disable instead).
+const crypto = require('node:crypto');
+const Fastify = require('fastify');
+const { sql } = require('./db');
+const { hashPassword, verifyPassword } = require('./auth');
+const { adapters } = require('./collectors');
+const rag = require('./rag');
+const { readAsset, typeOf } = require('./assets');
+const { daily } = require('./retention');
+
+const SESSION_MS = 12 * 3600 * 1000;
+const WIDGETS = ['category_tiles', 'red_list', 'unknown_gray_list', 'platform_status', 'signal_table'];
+const SECRETISH = /(pass(word)?|pwd|secret|token|api[_-]?key|credential)$/i;
+
+class Invalid extends Error { constructor(errors) { super('invalid'); this.errors = errors; } }
+
+function noSecretValues(obj, where, errs) {
+  const walk = (o, p) => {
+    if (!o || typeof o !== 'object') return;
+    for (const [k, v] of Object.entries(o)) {
+      if (SECRETISH.test(k) && !/_env$/.test(k)) errs.push(`${where}.${p}${k}: put the environment variable name in "${k}_env", never the value`);
+      if (k.toLowerCase() === 'authorization') errs.push(`${where}.${p}${k}: use auth.token_env instead of a literal header`);
+      walk(v, `${p}${k}.`);
+    }
+  };
+  walk(obj, '');
+}
+const envNamesOf = cfg => [...new Set(JSON.stringify(cfg).match(/"[a-z_]*_env":"([A-Za-z_][A-Za-z0-9_]*)"/g)?.map(m => m.split(':')[1].replace(/"/g, '')) || [])].join(',');
+const isInt = (v, lo, hi) => Number.isInteger(v) && v >= lo && v <= hi;
+
+function createApi({ pool, engine, log = () => {}, cookieSecure = false }) {
+  const app = Fastify({ logger: false, bodyLimit: 1048576 });
+  const sessions = new Map();
+  const fails = new Map();
+
+  const audit = (actor, action, entity, id, before, after) => pool.request().input('a', sql.NVarChar(64), actor).input('ac', sql.NVarChar(32), action).input('e', sql.NVarChar(32), entity)
+    .input('id', sql.NVarChar(64), id == null ? null : String(id)).input('b', sql.NVarChar(sql.MAX), before ? JSON.stringify(before) : null).input('af', sql.NVarChar(sql.MAX), after ? JSON.stringify(after) : null)
+    .query('INSERT audit_log (actor, action, entity, entity_id, before_json, after_json) VALUES (@a, @ac, @e, @id, @b, @af)');
+
+  function cookieOf(req) { const m = /(?:^|;\s*)ems_sid=([A-Za-z0-9_-]+)/.exec(req.headers.cookie || ''); return m && m[1]; }
+  function session(req) {
+    const sid = cookieOf(req); const s = sid && sessions.get(sid);
+    if (!s) return null;
+    if (s.expires < Date.now()) { sessions.delete(sid); return null; }
+    return s;
+  }
+  const need = roles => async (req, reply) => {
+    const s = session(req);
+    if (!s) return reply.code(401).send({ error: 'login required' });
+    if (roles && !roles.includes(s.role)) return reply.code(403).send({ error: 'not allowed' });
+    req.user = s;
+  };
+  const anyRole = need(null); const admin = need(['admin']);
+
+  app.setErrorHandler((e, req, reply) => {
+    if (e instanceof Invalid) return reply.code(400).send({ error: 'invalid', errors: e.errors });
+    if (e.validation) return reply.code(400).send({ error: 'invalid', errors: [e.message] });
+    if (e.statusCode && e.statusCode < 500) return reply.code(e.statusCode).send({ error: e.code || 'bad request' });
+    log({ event: 'api_error', route: req.routeOptions && req.routeOptions.url, code: e.code || e.name, number: e.number });
+    return reply.code(500).send({ error: 'internal' });
+  });
+
+  // --- auth
+  app.post('/api/v1/login', async (req, reply) => {
+    const { login, password } = req.body || {};
+    if (typeof login !== 'string' || typeof password !== 'string') return reply.code(400).send({ error: 'login and password required' });
+    const f = fails.get(login);
+    if (f && f.count >= 5 && Date.now() - f.at < 60000) return reply.code(429).send({ error: 'too many attempts, wait a minute' });
+    const u = (await pool.request().input('l', sql.NVarChar(64), login).query('SELECT id, login, pw_hash, role, disabled FROM app_user WHERE login = @l')).recordset[0];
+    const ok = u && !u.disabled && (await verifyPassword(password, u.pw_hash));
+    if (!ok) {
+      fails.set(login, { count: (f && Date.now() - f.at < 60000 ? f.count : 0) + 1, at: Date.now() });
+      await audit(login.slice(0, 64), 'login_failed', 'app_user', null, null, null);
+      return reply.code(401).send({ error: 'wrong login or password' });
+    }
+    fails.delete(login);
+    const sid = crypto.randomBytes(32).toString('base64url');
+    sessions.set(sid, { login: u.login, role: u.role, expires: Date.now() + SESSION_MS });
+    await audit(u.login, 'login', 'app_user', u.id, null, null);
+    reply.header('set-cookie', `ems_sid=${sid}; Path=/; HttpOnly; SameSite=Strict; Max-Age=${SESSION_MS / 1000}${cookieSecure ? '; Secure' : ''}`);
+    return { login: u.login, role: u.role };
+  });
+  app.post('/api/v1/logout', async (req, reply) => {
+    const sid = cookieOf(req); if (sid) sessions.delete(sid);
+    reply.header('set-cookie', 'ems_sid=; Path=/; HttpOnly; SameSite=Strict; Max-Age=0');
+    return { ok: true };
+  });
+  app.get('/api/v1/me', { preHandler: anyRole }, async req => ({ login: req.user.login, role: req.user.role }));
+
+  // --- read side
+  async function signalRows() {
+    return (await pool.request().query(`SELECT s.id, s.name, c.code AS category, c.name AS category_name, s.target_id, t.name AS target, s.metric, s.source_id, s.hold_reason, s.enabled,
+        st.state, st.gray_kind, st.since_utc, st.last_quality, st.last_reason_code, st.last_value, st.last_sample_utc, st.pending_state, st.pending_count
+      FROM signal s JOIN signal_category c ON c.id = s.category_id JOIN target t ON t.id = s.target_id LEFT JOIN signal_state st ON st.signal_id = s.id
+      WHERE s.enabled = 1 AND t.enabled = 1 ORDER BY c.sort, t.name, s.name`)).recordset.map(r => ({ ...r, state: r.state || 'gray', gray_kind: r.state ? r.gray_kind : 'unknown', last_reason_code: r.state ? r.last_reason_code : 'no_data' }));
+  }
+
+  async function summary() {
+    const [cats, sigs, hb, st, tr, al] = await Promise.all([
+      pool.request().query("SELECT id, code, name, sort FROM signal_category WHERE code <> 'platform' ORDER BY sort"),
+      signalRows(),
+      pool.request().query('SELECT TOP (1) at_utc, cycle_ms, sources_run, target_fail, collector_fail, skipped, process_start_utc, restart_count FROM heartbeat ORDER BY id DESC'),
+      pool.request().query("SELECT [key], value FROM setting WHERE [key] IN ('self_stale_s', 'display_tz')"),
+      pool.request().query(`SELECT COUNT(*) AS n FROM state_transition WHERE at_utc >= CAST(CAST(CAST((SYSUTCDATETIME() AT TIME ZONE 'UTC') AT TIME ZONE 'Korea Standard Time' AS date) AS datetime2) AT TIME ZONE 'Korea Standard Time' AT TIME ZONE 'UTC' AS datetime2)`),
+      pool.request().query("SELECT COUNT(*) AS n FROM alert WHERE status <> 'resolved'"),
+    ]);
+    const set = Object.fromEntries(st.recordset.map(r => [r.key, r.value]));
+    const nowMs = Date.now();
+    const tiles = cats.recordset.map(c => {
+      const mine = sigs.filter(s => s.category === c.code);
+      const counts = { green: 0, amber: 0, red: 0, gray_unknown: 0, gray_hold: 0 };
+      for (const s of mine) counts[s.state === 'gray' ? `gray_${s.gray_kind || 'unknown'}` : s.state]++;
+      const agg = rag.aggregate(mine) || { state: 'gray', gray_kind: 'unknown' };
+      return { code: c.code, name: c.name, state: agg.state, gray_kind: agg.gray_kind, counts, total: mine.length, empty: mine.length === 0 };
+    });
+    const live = sigs.filter(s => s.category !== 'platform');
+    const self = sigs.find(s => s.category === 'platform');
+    const h = hb.recordset[0];
+    return {
+      generated_utc: new Date(nowMs).toISOString(),
+      tiles,
+      red: live.filter(s => s.state === 'red').map(s => ({ id: s.id, name: s.name, target: s.target, metric: s.metric, since_utc: s.since_utc, duration_s: Math.round((nowMs - new Date(s.since_utc)) / 1000), value: s.last_value, reason_code: s.last_reason_code })),
+      unknown_gray: live.filter(s => s.state === 'gray' && s.gray_kind !== 'hold').map(s => ({ id: s.id, name: s.name, target: s.target, metric: s.metric, since_utc: s.since_utc, reason_code: s.last_reason_code })),
+      hold_gray_count: live.filter(s => s.state === 'gray' && s.gray_kind === 'hold').length,
+      transitions_today: tr.recordset[0].n,
+      open_alerts: al.recordset[0].n,
+      platform: {
+        state: self ? self.state : 'gray', reason_code: self ? self.last_reason_code : null,
+        last_heartbeat_utc: h ? h.at_utc : null, cycle_ms: h ? h.cycle_ms : null, process_start_utc: h ? h.process_start_utc : null, restart_count: h ? h.restart_count : null,
+        self_stale_s: Number(set.self_stale_s || 30), display_tz: set.display_tz || 'Asia/Seoul',
+      },
+    };
+  }
+  app.get('/api/v1/summary', { preHandler: anyRole }, summary);
+  app.get('/api/v1/signals', { preHandler: anyRole }, signalRows);
+  app.get('/api/v1/signals/:id/transitions', { preHandler: anyRole }, async req =>
+    (await pool.request().input('s', sql.Int, Number(req.params.id)).query('SELECT TOP (200) id, from_state, to_state, gray_kind, at_utc, value, quality, reason_code FROM state_transition WHERE signal_id = @s ORDER BY id DESC')).recordset);
+  app.get('/api/v1/signals/:id/daily', { preHandler: anyRole }, async req => daily(pool, Number(req.params.id)));
+  app.get('/api/v1/alerts', { preHandler: anyRole }, async () =>
+    (await pool.request().query('SELECT TOP (200) id, dedup_key, signal_id, status, reason_code, opened_utc, ack_utc, ack_by, resolved_utc, notify_count, repeat_count, last_channel_result FROM alert ORDER BY id DESC')).recordset);
+  app.post('/api/v1/alerts/:id/ack', { preHandler: admin }, async (req, reply) => {
+    const ok = await engine.alerts.ack(Number(req.params.id), req.user.login);
+    if (!ok) return reply.code(409).send({ error: 'alert is not open' });
+    await audit(req.user.login, 'ack', 'alert', req.params.id, null, { status: 'ack' });
+    return { ok: true };
+  });
+  app.get('/api/v1/boards', { preHandler: anyRole }, async () =>
+    (await pool.request().query('SELECT uid, kind, title, version, origin, enabled FROM board ORDER BY kind, uid')).recordset);
+  app.get('/api/v1/boards/:uid', { preHandler: anyRole }, async (req, reply) => {
+    const b = (await pool.request().input('u', sql.NVarChar(64), req.params.uid).query('SELECT uid, kind, title, definition_json, version, enabled FROM board WHERE uid = @u')).recordset[0];
+    if (!b || !b.enabled) return reply.code(404).send({ error: 'no such board' });
+    return { uid: b.uid, kind: b.kind, title: b.title, version: b.version, definition: JSON.parse(b.definition_json) };
+  });
+
+  // --- admin CRUD
+  async function fcmRows() { return (await pool.request().query('SELECT source_type, reason_code, overridable FROM failure_class_map')).recordset; }
+  async function exists(table, id) { return id != null && (await pool.request().input('id', sql.Int, id).query(`SELECT 1 AS x FROM ${table} WHERE id = @id`)).recordset.length === 1; }
+
+  const ENTITIES = {
+    targets: { table: 'target', cols: { name: 'str', kind: 'str', enabled: 'bit' },
+      async check(o, errs) { if (!o.name) errs.push('name is required'); } },
+    sources: { table: 'source', cols: { source_type: 'str', path: 'str', name: 'str', config_json: 'json', failure_overrides_json: 'json', secret_env_names: 'str', interval_s: 'int', timeout_ms: 'int', max_rows: 'int', max_bytes: 'int', enabled: 'bit' },
+      defaults: { path: 'agentless', interval_s: 60, timeout_ms: 5000, max_rows: 100, max_bytes: 1048576, enabled: true, config_json: {} },
+      async check(o, errs) {
+        if (!o.name) errs.push('name is required');
+        const a = adapters.get(o.source_type);
+        if (!a) errs.push(`source_type must be one of ${[...adapters.keys()].join(', ')}`);
+        if (!['agentless', 'installed'].includes(o.path)) errs.push('path must be agentless or installed');
+        const cfg = o.config_json || {};
+        noSecretValues(cfg, 'config', errs);
+        if (a) errs.push(...a.validate(cfg));
+        if (!isInt(o.interval_s, 1, 86400)) errs.push('interval_s must be 1..86400');
+        if (!isInt(o.timeout_ms, 100, 120000)) errs.push('timeout_ms must be 100..120000');
+        if (!isInt(o.max_rows, 1, 100000)) errs.push('max_rows must be 1..100000');
+        if (!isInt(o.max_bytes, 1024, 16 * 1048576)) errs.push('max_bytes must be 1024..16777216');
+        if (o.failure_overrides_json) {
+          const rows = await fcmRows();
+          for (const [reason, cls] of Object.entries(o.failure_overrides_json)) {
+            const row = rows.find(r => (r.source_type === o.source_type || r.source_type === '*') && r.reason_code === reason);
+            if (!row) errs.push(`failure_overrides: unknown reason ${reason}`);
+            else if (!row.overridable) errs.push(`failure_overrides: ${reason} cannot be overridden`);
+            if (cls !== 'target' && cls !== 'collector') errs.push(`failure_overrides: ${reason} must be target or collector`);
+          }
+        }
+        o.secret_env_names = envNamesOf(cfg) || null;
+      } },
+    signals: { table: 'signal', cols: { name: 'str', category_id: 'int', target_id: 'int', metric: 'str', source_id: 'int', stale_after_s: 'int', hold_reason: 'str', enabled: 'bit' },
+      defaults: { stale_after_s: 300, enabled: true, source_id: null, hold_reason: null },
+      async check(o, errs) {
+        if (!o.name) errs.push('name is required');
+        if (!/^[A-Za-z0-9_.]{1,64}$/.test(o.metric || '')) errs.push('metric must be letters, digits, _ or .');
+        if (!(await exists('signal_category', o.category_id))) errs.push('category_id does not exist');
+        if (!(await exists('target', o.target_id))) errs.push('target_id does not exist');
+        if (o.source_id != null && !(await exists('source', o.source_id))) errs.push('source_id does not exist');
+        if (!isInt(o.stale_after_s, 0, 7 * 86400)) errs.push('stale_after_s must be 0..604800');
+      } },
+    policies: { table: 'rag_policy', cols: { signal_id: 'int', direction: 'str', amber_on: 'float', red_on: 'float', inclusive: 'bit', enter_n: 'int', exit_n: 'int', target_fail_state: 'str', gray_escalate_s: 'int', version: 'int' },
+      defaults: { direction: 'high', inclusive: true, enter_n: 3, exit_n: 2, target_fail_state: 'red', gray_escalate_s: 900, amber_on: null, red_on: null, version: 1 },
+      async check(o, errs, before) {
+        if (!(await exists('signal', o.signal_id))) errs.push('signal_id does not exist');
+        if (!['high', 'low'].includes(o.direction)) errs.push('direction must be high or low');
+        if (!['red', 'amber'].includes(o.target_fail_state)) errs.push('target_fail_state must be red or amber');
+        if (!isInt(o.enter_n, 1, 100) || !isInt(o.exit_n, 1, 100)) errs.push('enter_n and exit_n must be 1..100');
+        if (!isInt(o.gray_escalate_s, 0, 7 * 86400)) errs.push('gray_escalate_s must be 0..604800');
+        for (const k of ['amber_on', 'red_on']) if (o[k] != null && !Number.isFinite(o[k])) errs.push(`${k} must be a number or null`);
+        if (o.amber_on != null && o.red_on != null && (o.direction === 'high' ? o.amber_on > o.red_on : o.amber_on < o.red_on)) errs.push('amber_on must come before red_on in the bad direction');
+        if (before) o.version = before.version + 1;
+      } },
+    channels: { table: 'channel', cols: { name: 'str', kind: 'str', config_json: 'json', enabled: 'bit', group_wait_s: 'int', group_interval_s: 'int', repeat_interval_s: 'int' },
+      defaults: { config_json: {}, enabled: false, group_wait_s: 30, group_interval_s: 300, repeat_interval_s: 14400 },
+      async check(o, errs) {
+        if (!o.name || !o.kind) errs.push('name and kind are required');
+        noSecretValues(o.config_json || {}, 'config', errs);
+        if (o.enabled && o.kind !== 'log') errs.push('stage 1a: only the log channel may be enabled');
+      } },
+    boards: { table: 'board', key: 'uid', cols: { uid: 'str', kind: 'str', title: 'str', definition_json: 'json', enabled: 'bit', version: 'int', origin: 'str', updated_by: 'str' },
+      defaults: { kind: 'board', enabled: true, version: 1, origin: 'user' },
+      async check(o, errs, before, actor) {
+        if (!/^[a-z0-9-]{1,64}$/.test(o.uid || '')) errs.push('uid must be lowercase letters, digits or -');
+        if (!o.title) errs.push('title is required');
+        const d = o.definition_json || {};
+        if (o.kind === 'board') {
+          if (!Array.isArray(d.widgets) || !d.widgets.length) errs.push('definition.widgets must be a non-empty list');
+          for (const w of d.widgets || []) {
+            if (!WIDGETS.includes(w.kind)) errs.push(`widget kind "${w.kind}" is not one of ${WIDGETS.join(', ')}`);
+            if (w.w != null && !isInt(w.w, 1, 12)) errs.push('widget w must be 1..12');
+          }
+        } else if (o.kind === 'rotation') {
+          if (!Array.isArray(d.boards) || !d.boards.length) errs.push('definition.boards must list board uids');
+          for (const u of d.boards || []) {
+            const b = (await pool.request().input('u', sql.NVarChar(64), u).query("SELECT kind FROM board WHERE uid = @u")).recordset[0];
+            if (!b || b.kind !== 'board') errs.push(`definition.boards: ${u} is not a board`);
+          }
+          if (!isInt(d.interval_s, 5, 3600)) errs.push('definition.interval_s must be 5..3600');
+        } else errs.push('kind must be board or rotation');
+        if (before) { o.version = before.version + 1; o.origin = 'user'; }
+        o.updated_by = actor;
+      } },
+    users: { table: 'app_user', cols: { login: 'str', pw_hash: 'str', role: 'str', disabled: 'bit' }, hidden: ['pw_hash'],
+      defaults: { disabled: false },
+      async check(o, errs, before) {
+        if (!/^[A-Za-z0-9_.-]{1,64}$/.test(o.login || '')) errs.push('login must be 1..64 letters, digits, _ . -');
+        if (!['admin', 'viewer', 'wall'].includes(o.role)) errs.push('role must be admin, viewer or wall');
+        if (o.password != null) {
+          if (typeof o.password !== 'string' || o.password.length < 12) errs.push('password must be at least 12 characters');
+          else o.pw_hash = await hashPassword(o.password);
+        } else if (!before) errs.push('password is required');
+        delete o.password;
+      } },
+  };
+
+  const TYPES = { str: sql.NVarChar(sql.MAX), json: sql.NVarChar(sql.MAX), int: sql.Int, float: sql.Float, bit: sql.Bit };
+  const fromRow = (spec, r) => {
+    const o = { ...r };
+    for (const [k, t] of Object.entries(spec.cols)) if (t === 'json' && o[k] != null) { try { o[k] = JSON.parse(o[k]); } catch { /* leave text */ } }
+    for (const h of spec.hidden || []) delete o[h];
+    return o;
+  };
+
+  for (const [name, spec] of Object.entries(ENTITIES)) {
+    const key = spec.key || 'id';
+    const keyType = key === 'id' ? sql.Int : sql.NVarChar(64);
+    const getOne = async id => (await pool.request().input('k', keyType, key === 'id' ? Number(id) : id).query(`SELECT * FROM ${spec.table} WHERE ${key === 'uid' ? 'uid' : 'id'} = @k`)).recordset[0];
+    app.get(`/api/v1/admin/${name}`, { preHandler: admin }, async () => (await pool.request().query(`SELECT * FROM ${spec.table}`)).recordset.map(r => fromRow(spec, r)));
+
+    async function save(req, reply, before) {
+      const body = req.body && typeof req.body === 'object' ? req.body : {};
+      const o = before ? { ...fromRow({ ...spec, hidden: [] }, before) } : { ...(spec.defaults || {}) };
+      for (const [k, v] of Object.entries(body)) if (k in spec.cols || k === 'password') o[k] = v;
+      if (before && key === 'uid') o.uid = before.uid;
+      const errs = [];
+      await spec.check(o, errs, before, req.user.login);
+      if (errs.length) throw new Invalid(errs);
+      const cols = Object.keys(spec.cols).filter(c => c in o && !(key === 'id' && c === 'id'));
+      const r = pool.request();
+      for (const c of cols) {
+        let v = o[c];
+        if (spec.cols[c] === 'json') v = v == null ? null : JSON.stringify(v);
+        if (spec.cols[c] === 'bit') v = v == null ? null : !!v;
+        r.input(c, TYPES[spec.cols[c]], v);
+      }
+      let id;
+      if (before) {
+        r.input('k', keyType, before[key]);
+        const extra = spec.table === 'board' || spec.table === 'source' ? ', updated_utc = SYSUTCDATETIME()' : '';
+        await r.query(`UPDATE ${spec.table} SET ${cols.filter(c => c !== key).map(c => `[${c}] = @${c}`).join(', ')}${extra} WHERE ${key} = @k`);
+        id = before[key];
+      } else {
+        const ins = await r.query(`INSERT ${spec.table} (${cols.map(c => `[${c}]`).join(', ')}) OUTPUT inserted.${key} AS k VALUES (${cols.map(c => `@${c}`).join(', ')})`).catch(e => {
+          if (e.number === 2627 || e.number === 2601) throw new Invalid(['already exists (unique name or key)']);
+          throw e;
+        });
+        id = ins.recordset[0].k;
+      }
+      const after = await getOne(id);
+      await audit(req.user.login, before ? 'update' : 'create', spec.table, id, before ? fromRow(spec, before) : null, fromRow(spec, after));
+      return reply.code(before ? 200 : 201).send(fromRow(spec, after));
+    }
+    app.post(`/api/v1/admin/${name}`, { preHandler: admin }, (req, reply) => save(req, reply, null));
+    app.put(`/api/v1/admin/${name}/:k`, { preHandler: admin }, async (req, reply) => {
+      const before = await getOne(req.params.k);
+      if (!before) return reply.code(404).send({ error: 'not found' });
+      return save(req, reply, before);
+    });
+  }
+  app.get('/api/v1/admin/categories', { preHandler: admin }, async () => (await pool.request().query('SELECT * FROM signal_category ORDER BY sort')).recordset);
+  app.get('/api/v1/admin/failure-classes', { preHandler: admin }, async () => (await pool.request().query('SELECT * FROM failure_class_map ORDER BY source_type, reason_code')).recordset);
+  app.get('/api/v1/admin/settings', { preHandler: admin }, async () => (await pool.request().query('SELECT * FROM setting')).recordset);
+  app.put('/api/v1/admin/settings/:key', { preHandler: admin }, async (req, reply) => {
+    const v = req.body && req.body.value;
+    const before = (await pool.request().input('k', sql.NVarChar(64), req.params.key).query('SELECT * FROM setting WHERE [key] = @k')).recordset[0];
+    if (!before) return reply.code(404).send({ error: 'unknown setting' });
+    if (typeof v !== 'string' || !v.length || v.length > 400) throw new Invalid(['value must be a non-empty string']);
+    if (/_(s|days|hour_local|batch|max)$/.test(req.params.key) && !/^\d+$/.test(v)) throw new Invalid(['value must be a whole number']);
+    // the browser polls the summary every 5 s: a shorter stale limit would flash 「데이터가 멈춤」 while the loop runs
+    if (req.params.key === 'self_stale_s' && Number(v) < 6) throw new Invalid(['self_stale_s must be at least 6']);
+    if (req.params.key === 'cycle_s' && Number(v) < 1) throw new Invalid(['cycle_s must be at least 1']);
+    await pool.request().input('k', sql.NVarChar(64), req.params.key).input('v', sql.NVarChar(400), v).input('by', sql.NVarChar(64), req.user.login)
+      .query('UPDATE setting SET value = @v, updated_by = @by, updated_utc = SYSUTCDATETIME() WHERE [key] = @k');
+    await audit(req.user.login, 'update', 'setting', req.params.key, { value: before.value }, { value: v });
+    return { key: req.params.key, value: v };
+  });
+  app.get('/api/v1/admin/audit', { preHandler: admin }, async () => (await pool.request().query('SELECT TOP (200) * FROM audit_log ORDER BY id DESC')).recordset);
+
+  // --- static web
+  app.get('/*', async (req, reply) => {
+    let name = req.params['*'] || 'index.html';
+    if (name.startsWith('api/')) return reply.code(404).send({ error: 'not found' });
+    let buf = readAsset(name);
+    if (!buf) { name = 'index.html'; buf = readAsset(name); }
+    if (!buf) return reply.code(404).send('not found');
+    reply.header('cache-control', name === 'index.html' ? 'no-store' : 'no-cache');
+    reply.header('x-content-type-options', 'nosniff');
+    reply.header('content-security-policy', "default-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; frame-ancestors 'none'");
+    return reply.type(typeOf(name)).send(buf);
+  });
+
+  return { app, summary, sessions };
+}
+
+module.exports = { createApi, WIDGETS };

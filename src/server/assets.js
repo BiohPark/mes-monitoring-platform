@@ -16,8 +16,11 @@ function readAsset(name) {
   if (inSea) {
     try { buf = Buffer.from(sea.getAsset(`web/${name}`)); } catch { buf = null; }
   } else {
-    const p = path.join(__dirname, 'web', name);
-    if (fs.existsSync(p)) buf = fs.readFileSync(p);
+    // bundled: dist/server.cjs next to dist/web; unbundled (tests): src/server -> dist/web
+    for (const dir of [path.join(__dirname, 'web'), path.join(__dirname, '..', '..', 'dist', 'web')]) {
+      const p = path.join(dir, name);
+      if (p.startsWith(dir + path.sep) && fs.existsSync(p)) { buf = fs.readFileSync(p); break; }
+    }
   }
   if (buf) cache.set(name, buf);
   return buf;

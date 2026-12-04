@@ -1,0 +1,97 @@
+'use strict';
+// Shared test setup: a fresh database per test file in the local dev MSSQL container (synthetic data only),
+// the API + engine in-process, and a logged-in client. DB tests skip when EMS_SA_PASSWORD is not set.
+const fs = require('node:fs');
+const os = require('node:os');
+const path = require('node:path');
+const { dbConfig, connect, migrate, sql } = require('../src/server/db');
+const { createEngine } = require('../src/server/engine');
+const { createApi } = require('../src/server/api');
+const { hashPassword } = require('../src/server/auth');
+const { BOARDS } = require('../src/server/presets');
+
+const ADMIN_PW = 'test-admin-password-1';
+const dbEnv = () => ({
+  EMS_DB_SERVER: process.env.EMS_TEST_DB_HOST || '127.0.0.1', EMS_DB_PORT: process.env.EMS_TEST_DB_PORT || '14330',
+  EMS_DB_USER: 'sa', EMS_DB_PASSWORD: process.env.EMS_SA_PASSWORD, EMS_DB_TRUST_CERT: '1',
+});
+const hasDb = () => !!process.env.EMS_SA_PASSWORD;
+const skipNoDb = hasDb() ? false : 'EMS_SA_PASSWORD not set (dev MSSQL container needed)';
+
+async function freshDb(name) {
+  const cfg = dbConfig({ ...dbEnv(), EMS_DB_NAME: 'master' });
+  const m = await connect(cfg, { retries: 1 });
+  const db = `ems_t_${name}`;
+  await m.request().batch(`IF DB_ID('${db}') IS NOT NULL BEGIN ALTER DATABASE [${db}] SET SINGLE_USER WITH ROLLBACK IMMEDIATE; DROP DATABASE [${db}] END; CREATE DATABASE [${db}]`);
+  await m.close();
+  const pool = await connect(dbConfig({ ...dbEnv(), EMS_DB_NAME: db }), { retries: 1 });
+  await migrate(pool, { dir: path.join(__dirname, '../db/migrations') });
+  await pool.request().input('h', sql.NVarChar(256), await hashPassword(ADMIN_PW)).query("INSERT app_user (login, pw_hash, role) VALUES ('admin', @h, 'admin')");
+  for (const b of BOARDS) await pool.request().input('u', sql.NVarChar(64), b.uid).input('k', sql.NVarChar(16), b.kind).input('t', sql.NVarChar(128), b.title).input('d', sql.NVarChar(sql.MAX), JSON.stringify(b.definition))
+    .query("INSERT board (uid, kind, title, definition_json, origin) VALUES (@u, @k, @t, @d, 'preset')");
+  return pool;
+}
+
+async function startApp(pool, { env = process.env, budgetMs = 4000, graceMs = 500, now } = {}) {
+  const logDir = fs.mkdtempSync(path.join(os.tmpdir(), 'ems-log-'));
+  const logLines = [];
+  const log = o => logLines.push(JSON.stringify(o));
+  const engine = createEngine({ pool, log, env, logDir, budgetMs, graceMs, now });
+  await engine.startup();
+  const { app } = createApi({ pool, engine, log });
+  await app.listen({ port: 0, host: '127.0.0.1' });
+  const base = `http://127.0.0.1:${app.server.address().port}`;
+  return { engine, app, base, logDir, logLines, close: async () => { engine.stop(); await app.close(); } };
+}
+
+async function client(base, login = 'admin', password = ADMIN_PW) {
+  let cookie = '';
+  const raw = [];
+  const call = async (method, p, body) => {
+    const r = await fetch(base + p, { method, headers: { 'content-type': 'application/json', cookie }, body: body ? JSON.stringify(body) : undefined });
+    const sc = r.headers.get('set-cookie'); if (sc) cookie = sc.split(';')[0];
+    const text = await r.text(); raw.push(text);
+    const j = text ? JSON.parse(text) : null;
+    if (!r.ok) throw Object.assign(new Error(`${method} ${p} -> ${r.status} ${text}`), { status: r.status, body: j });
+    return j;
+  };
+  await call('POST', '/api/v1/login', { login, password });
+  return { call, raw, get: p => call('GET', p), post: (p, b) => call('POST', p, b), put: (p, b) => call('PUT', p, b) };
+}
+
+const catIds = async c => Object.fromEntries((await c.get('/api/v1/admin/categories')).map(x => [x.code, x.id]));
+const stateOf = async (pool, signalId) => (await pool.request().input('s', sql.Int, signalId).query('SELECT * FROM signal_state WHERE signal_id = @s')).recordset[0];
+const transitionsOf = async (pool, signalId) => (await pool.request().input('s', sql.Int, signalId).query('SELECT from_state, to_state, gray_kind, quality, reason_code, value FROM state_transition WHERE signal_id = @s ORDER BY id')).recordset;
+// read-only login for SQL sources (created once in the dev container; password from EMS_READER_PASSWORD)
+async function ensureReader() {
+  const m = await connect(dbConfig({ ...dbEnv(), EMS_DB_NAME: 'master' }), { retries: 1 });
+  await m.request().input('p', sql.NVarChar(128), process.env.EMS_READER_PASSWORD).batch(`
+    IF SUSER_ID('ems_reader') IS NULL BEGIN DECLARE @s nvarchar(max) = N'CREATE LOGIN ems_reader WITH PASSWORD = ' + QUOTENAME(@p, '''') + N', CHECK_POLICY = OFF'; EXEC (@s); END;
+    GRANT VIEW SERVER STATE TO ems_reader; GRANT VIEW ANY DEFINITION TO ems_reader;`);
+  await m.close();
+  return { ...process.env, EMS_READER_USER: 'ems_reader' };
+}
+
+// TCP proxy in front of the dev DB: down() simulates "the DB is off", up() brings it back on the same port.
+function dbProxy(targetPort = Number(process.env.EMS_TEST_DB_PORT || 14330)) {
+  const net = require('node:net');
+  const socks = new Set(); let server = null; let port = 0;
+  const listen = () => new Promise(r => {
+    server = net.createServer(c => {
+      const u = net.connect(targetPort, '127.0.0.1');
+      socks.add(c); socks.add(u);
+      c.pipe(u); u.pipe(c);
+      const end = () => { c.destroy(); u.destroy(); socks.delete(c); socks.delete(u); };
+      c.on('error', end); u.on('error', end); c.on('close', end); u.on('close', end);
+    });
+    server.listen(port, '127.0.0.1', () => { port = server.address().port; r(port); });
+  });
+  return {
+    up: listen, get port() { return port; },
+    down: () => new Promise(r => { for (const s of socks) s.destroy(); socks.clear(); server.close(() => r()); }),
+  };
+}
+
+const sleep = ms => new Promise(r => setTimeout(r, ms));
+
+module.exports = { ensureReader, dbProxy, hasDb, skipNoDb, freshDb, startApp, client, catIds, stateOf, transitionsOf, sleep, dbEnv, ADMIN_PW, sql };

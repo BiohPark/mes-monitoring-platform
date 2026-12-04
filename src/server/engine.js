@@ -1,0 +1,238 @@
+'use strict';
+// Collection scheduler: reloads configuration every cycle (no restart), runs due sources in isolation
+// (per-source concurrency 1, hard timeout, overrun skipped and recorded), turns results into samples,
+// evaluates RAG, writes states/transitions/alerts, a heartbeat row and the platform's own signal.
+const { sql } = require('./db');
+const rag = require('./rag');
+const { adapters } = require('./collectors');
+const { makeClassifier } = require('./classify');
+const { createAlerts } = require('./alerts');
+
+const DEFAULT_POLICY = { direction: 'high', amber_on: null, red_on: null, inclusive: true, enter_n: 3, exit_n: 2, target_fail_state: 'red', gray_escalate_s: 900 };
+const SELF = { category: 'platform', target: 'platform', metric: 'self', name: 'Platform' };
+const SELF_POLICY = { direction: 'high', amber_on: null, red_on: 1, inclusive: true, enter_n: 1, exit_n: 1, target_fail_state: 'red', gray_escalate_s: 0 };
+
+async function settings(pool) {
+  const out = {};
+  for (const r of (await pool.request().query('SELECT [key], value FROM setting')).recordset) out[r.key] = r.value;
+  return out;
+}
+
+// budgetMs: how long a cycle waits for due sources before moving on (default half a cycle). A slower source's
+// result lands in the inbox and is evaluated by a later cycle, so it never delays the others.
+function createEngine({ pool, log = () => {}, now = () => new Date(), env = process.env, logDir, graceMs = 2000, budgetMs = null }) {
+  const alerts = createAlerts({ pool, logDir, log });
+  const running = new Map();   // source_id -> promise still in flight
+  const lastRun = new Map();   // source_id -> ms
+  const inbox = new Map();     // source_id -> finished result not yet evaluated
+  let timer = null; let stopped = true; let processStart = now(); let restartCount = 0; let selfSignalId = null;
+
+  async function ensureSelfSignal() {
+    const r = await pool.request().input('t', sql.NVarChar(128), SELF.target).input('c', sql.NVarChar(32), SELF.category).input('m', sql.NVarChar(64), SELF.metric).input('n', sql.NVarChar(128), SELF.name).batch(`
+      IF NOT EXISTS (SELECT 1 FROM target WHERE name = @t) INSERT target (name, kind) VALUES (@t, 'platform');
+      DECLARE @tid int = (SELECT id FROM target WHERE name = @t), @cid int = (SELECT id FROM signal_category WHERE code = @c);
+      IF NOT EXISTS (SELECT 1 FROM signal WHERE category_id = @cid AND target_id = @tid AND metric = @m)
+        INSERT signal (name, category_id, target_id, metric, source_id, stale_after_s) VALUES (@n, @cid, @tid, @m, NULL, 0);
+      DECLARE @sid int = (SELECT id FROM signal WHERE category_id = @cid AND target_id = @tid AND metric = @m);
+      IF NOT EXISTS (SELECT 1 FROM rag_policy WHERE signal_id = @sid)
+        INSERT rag_policy (signal_id, direction, red_on, inclusive, enter_n, exit_n, gray_escalate_s) VALUES (@sid, 'high', 1, 1, 1, 1, 0);
+      SELECT @sid AS id;`);
+    selfSignalId = r.recordset[0].id;
+    return selfSignalId;
+  }
+
+  async function loadConfig() {
+    const [sources, signals, states, fcm] = await Promise.all([
+      pool.request().query('SELECT * FROM source'),
+      pool.request().query(`SELECT s.id, s.name, s.category_id, c.code AS category, s.target_id, t.name AS target_name, t.enabled AS target_enabled,
+          s.metric, s.source_id, s.stale_after_s, s.hold_reason, s.enabled,
+          p.direction, p.amber_on, p.red_on, p.inclusive, p.enter_n, p.exit_n, p.target_fail_state, p.gray_escalate_s, p.id AS policy_id
+        FROM signal s JOIN signal_category c ON c.id = s.category_id JOIN target t ON t.id = s.target_id LEFT JOIN rag_policy p ON p.signal_id = s.id`),
+      pool.request().query('SELECT * FROM signal_state'),
+      pool.request().query('SELECT * FROM failure_class_map'),
+    ]);
+    const st = new Map(states.recordset.map(r => [r.signal_id, r]));
+    return { sources: new Map(sources.recordset.map(r => [r.id, r])), signals: signals.recordset, states: st, classify: makeClassifier(fcm.recordset) };
+  }
+
+  const policyOf = s => (s.policy_id == null ? { ...DEFAULT_POLICY } : {
+    direction: s.direction, amber_on: s.amber_on, red_on: s.red_on, inclusive: !!s.inclusive, enter_n: s.enter_n, exit_n: s.exit_n, target_fail_state: s.target_fail_state, gray_escalate_s: s.gray_escalate_s,
+  });
+
+  // Run one source with a hard deadline. Never throws. A still-running previous call -> overrun skip.
+  function runSource(src) {
+    if (running.has(src.id)) return Promise.resolve({ skipped: true, samples: [{ metric: '*', value: null, quality: 'collector_fail', reason_code: 'plat_skipped_overrun' }] });
+    const adapter = adapters.get(src.source_type);
+    if (!adapter) return Promise.resolve({ samples: [{ metric: '*', value: null, quality: 'collector_fail', reason_code: 'plat_adapter_error' }] });
+    let cfg;
+    try { cfg = JSON.parse(src.config_json || '{}'); } catch { return Promise.resolve({ samples: [{ metric: '*', value: null, quality: 'collector_fail', reason_code: 'plat_internal' }] }); }
+    const ctx = { env, timeout_ms: src.timeout_ms, max_rows: src.max_rows, max_bytes: src.max_bytes };
+    const p = Promise.resolve().then(() => adapter.collect(cfg, ctx));
+    running.set(src.id, p);
+    p.catch(() => {}).finally(() => running.delete(src.id));
+    let t;
+    const deadline = new Promise(res => { t = setTimeout(() => res({ timedOut: true }), src.timeout_ms + graceMs); });
+    return Promise.race([p.then(samples => ({ samples }), () => ({ samples: [{ metric: '*', value: null, quality: 'collector_fail', reason_code: 'plat_adapter_error' }] })), deadline])
+      .then(r => (r.timedOut ? { samples: [{ metric: '*', value: null, quality: 'collector_fail', reason_code: 'plat_adapter_error' }], timedOut: true } : r))
+      .then(r => {
+        if (!Array.isArray(r.samples)) r.samples = [{ metric: '*', value: null, quality: 'collector_fail', reason_code: 'plat_adapter_error' }];
+        return r;
+      })
+      .finally(() => clearTimeout(t));
+  }
+
+  async function saveState(signalId, next) {
+    await pool.request().input('id', sql.Int, signalId).input('st', sql.NVarChar(8), next.state).input('gk', sql.NVarChar(8), next.state === 'gray' ? next.gray_kind : null)
+      .input('since', sql.DateTime2(3), next.since_utc).input('ps', sql.NVarChar(8), next.pending_state || null).input('pc', sql.Int, next.pending_count || 0)
+      .input('lq', sql.NVarChar(16), next.last_quality || null).input('lr', sql.NVarChar(64), next.last_reason_code || null).input('lv', sql.Float, next.last_value ?? null)
+      .input('ls', sql.DateTime2(3), next.last_sample_utc || null).input('lo', sql.DateTime2(3), next.last_ok_utc || null)
+      .query(`MERGE signal_state AS d USING (SELECT @id AS signal_id) AS s ON d.signal_id = s.signal_id
+        WHEN MATCHED THEN UPDATE SET state = @st, gray_kind = @gk, since_utc = @since, pending_state = @ps, pending_count = @pc, last_quality = @lq, last_reason_code = @lr, last_value = @lv, last_sample_utc = @ls, last_ok_utc = @lo
+        WHEN NOT MATCHED THEN INSERT (signal_id, state, gray_kind, since_utc, pending_state, pending_count, last_quality, last_reason_code, last_value, last_sample_utc, last_ok_utc)
+          VALUES (@id, @st, @gk, @since, @ps, @pc, @lq, @lr, @lv, @ls, @lo);`);
+  }
+
+  async function saveTransition(signal, tr) {
+    await pool.request().input('s', sql.Int, signal.id).input('f', sql.NVarChar(8), tr.from_state).input('t', sql.NVarChar(8), tr.to_state).input('gk', sql.NVarChar(8), tr.gray_kind)
+      .input('at', sql.DateTime2(3), tr.at_utc).input('v', sql.Float, tr.value).input('q', sql.NVarChar(16), tr.quality).input('r', sql.NVarChar(64), tr.reason_code)
+      .query('INSERT state_transition (signal_id, from_state, to_state, gray_kind, at_utc, value, quality, reason_code) VALUES (@s, @f, @t, @gk, @at, @v, @q, @r)');
+    await alerts.onTransition(signal, tr);
+  }
+
+  async function apply(signal, prev, result) {
+    if (result.next !== prev) await saveState(signal.id, result.next);
+    if (result.transition) await saveTransition(signal, result.transition);
+    return result.next;
+  }
+
+  async function insertSample(signal, sample) {
+    await pool.request().input('s', sql.Int, signal.id).input('ts', sql.DateTime2(3), sample.ts_utc).input('v', sql.Float, sample.value)
+      .input('q', sql.NVarChar(16), sample.quality).input('r', sql.NVarChar(64), sample.reason_code || null).input('src', sql.Int, signal.source_id)
+      .query('INSERT sample_raw (signal_id, ts_utc, value, quality, reason_code, source_id) VALUES (@s, @ts, @v, @q, @r, @src)');
+  }
+
+  async function runCycle({ force = false } = {}) {   // force: run every source now (tests)
+    const started = now();
+    const t0 = Date.now();
+    const cfg = await loadConfig();
+    if (selfSignalId == null) await ensureSelfSignal();
+    const nowMs = started.getTime();
+
+    // 1. which sources are due
+    const used = new Set(cfg.signals.filter(s => s.enabled && s.source_id != null).map(s => s.source_id));
+    const due = [...cfg.sources.values()].filter(s => s.enabled && used.has(s.id) && (force || nowMs - (lastRun.get(s.id) ?? -Infinity) >= s.interval_s * 1000));
+    const setting = await settings(pool);
+    const budget = budgetMs ?? Math.max(200, Number(setting.cycle_s || 10) * 500);
+    const all = due.map(src => {
+      if (!running.has(src.id)) lastRun.set(src.id, nowMs);
+      return runSource(src).then(r => { inbox.set(src.id, { ...r, ts_utc: now() }); });
+    });
+    let bt;
+    await Promise.race([Promise.all(all), new Promise(r => { bt = setTimeout(r, budget); })]);
+    clearTimeout(bt);
+    const results = new Map(inbox);
+    inbox.clear();
+    const ts = now();
+    let targetFail = 0, collectorFail = 0, skipped = 0;
+    for (const r of results.values()) if (r.skipped) skipped++;
+
+    // 2. every signal: hold / not collectable / sample / stale
+    const evalStates = [];
+    for (const s of cfg.signals) {
+      if (!s.enabled || s.id === selfSignalId) continue;
+      const prev = cfg.states.get(s.id) || null;
+      const policy = policyOf(s);
+      try {
+        let next;
+        if (s.hold_reason) next = await apply(s, prev, rag.forceGray(prev, 'hold', 'hold', ts));
+        else {
+          let base = prev;
+          if (prev && prev.state === 'gray' && prev.gray_kind === 'hold') {   // hold lifted: start over as unknown
+            base = { ...prev, gray_kind: 'unknown', pending_state: null, pending_count: 0 };
+            const r0 = rag.forceGray(prev, 'unknown', 'hold_released', ts);
+            base = await apply(s, prev, r0);
+          }
+          const src = s.source_id != null ? cfg.sources.get(s.source_id) : null;
+          if (!src || !src.enabled || !adapters.has(src.source_type)) next = await apply(s, base, rag.forceGray(base, 'unknown', 'not_collectable', ts));
+          else if (results.has(src.id)) {
+            const out = results.get(src.id).samples;
+            let raw = out.find(x => x.metric === '*') || out.find(x => x.metric === s.metric);
+            if (!raw) raw = { value: null, quality: 'collector_fail', reason_code: src.source_type === 'sql_scan' ? 'sql_result_shape' : 'http_body_parse' };
+            let sample = { ts_utc: results.get(src.id).ts_utc || ts, value: raw.quality === 'ok' ? raw.value : null, quality: 'ok', reason_code: null };
+            if (raw.quality !== 'ok') {
+              let overrides = null;
+              try { overrides = src.failure_overrides_json ? JSON.parse(src.failure_overrides_json) : null; } catch { overrides = null; }
+              const c = cfg.classify(src.source_type, raw.reason_code, s.category, overrides);
+              sample = { ...sample, quality: c.quality, reason_code: c.reason_code };
+              if (c.quality === 'target_fail') targetFail++; else collectorFail++;
+            }
+            await insertSample(s, sample);
+            next = await apply(s, base, rag.evaluate(policy, base, sample, ts));
+          } else {
+            const last = base && base.last_sample_utc ? new Date(base.last_sample_utc).getTime() : null;
+            const age = last == null ? Infinity : ts.getTime() - last;
+            if (s.stale_after_s > 0 && age > s.stale_after_s * 1000 && !(base && base.state === 'gray' && base.gray_kind === 'unknown' && base.last_reason_code === 'stale')) {
+              next = await apply(s, base, rag.forceGray(base, 'unknown', 'stale', ts));
+            } else next = base;
+          }
+        }
+        if (next) evalStates.push({ signal: s, policy, state: next });
+      } catch (e) {
+        log({ event: 'signal_eval_failed', signal_id: s.id, code: e.code || e.name });
+      }
+    }
+
+    // 3. platform self signal: unknown Gray older than gray_escalate_s -> Red (monitoring failure)
+    const escalated = evalStates.filter(x => x.state.state === 'gray' && x.state.gray_kind === 'unknown' && x.policy.gray_escalate_s > 0
+      && ts.getTime() - new Date(x.state.since_utc).getTime() >= x.policy.gray_escalate_s * 1000).length;
+    const selfSig = cfg.signals.find(s => s.id === selfSignalId) || { id: selfSignalId, target_id: null, metric: SELF.metric, name: SELF.name, target_name: SELF.target };
+    const selfPrev = cfg.states.get(selfSignalId) || null;
+    await apply(selfSig, selfPrev, rag.evaluate(SELF_POLICY, selfPrev, { ts_utc: ts, value: escalated, quality: 'ok', reason_code: escalated ? 'gray_escalated' : null }, ts));
+
+    // 4. heartbeat
+    const cycleMs = Date.now() - t0;
+    const ran = [...results.values()].filter(r => !r.skipped).length;
+    await pool.request().input('at', sql.DateTime2(3), now()).input('ms', sql.Int, cycleMs).input('n', sql.Int, ran).input('tf', sql.Int, targetFail).input('cf', sql.Int, collectorFail)
+      .input('sk', sql.Int, skipped).input('ps', sql.DateTime2(3), processStart).input('rc', sql.Int, restartCount)
+      .query('INSERT heartbeat (at_utc, cycle_ms, sources_run, target_fail, collector_fail, skipped, process_start_utc, restart_count) VALUES (@at, @ms, @n, @tf, @cf, @sk, @ps, @rc)');
+    if (skipped) log({ event: 'sources_skipped_overrun', count: skipped });
+    return { cycle_ms: cycleMs, due: due.length, sources_run: ran, target_fail: targetFail, collector_fail: collectorFail, skipped, escalated };
+  }
+
+  // On start: count restarts and, if the heartbeat stopped longer than self_stale_s, record it on the platform signal.
+  async function startup() {
+    processStart = now();
+    await ensureSelfSignal();
+    const s = await settings(pool);
+    const last = (await pool.request().query('SELECT TOP (1) at_utc, restart_count FROM heartbeat ORDER BY id DESC')).recordset[0];
+    restartCount = last ? last.restart_count + 1 : 0;
+    const staleS = Number(s.self_stale_s || 30);
+    if (last && processStart.getTime() - new Date(last.at_utc).getTime() > staleS * 1000) {
+      const prev = (await pool.request().input('id', sql.Int, selfSignalId).query('SELECT * FROM signal_state WHERE signal_id = @id')).recordset[0] || null;
+      const sig = (await pool.request().input('id', sql.Int, selfSignalId).query('SELECT s.id, s.target_id, s.metric, s.name, t.name AS target_name FROM signal s JOIN target t ON t.id = s.target_id WHERE s.id = @id')).recordset[0];
+      const gapS = Math.round((processStart.getTime() - new Date(last.at_utc).getTime()) / 1000);
+      const p = prev || rag.initialState(processStart);
+      const next = { ...p, state: 'red', gray_kind: null, since_utc: processStart, pending_state: null, pending_count: 0, last_quality: 'ok', last_reason_code: 'plat_heartbeat_gap', last_value: gapS };
+      await saveState(selfSignalId, next);
+      if (p.state !== 'red') await saveTransition(sig, { from_state: p.state, to_state: 'red', gray_kind: null, at_utc: processStart, value: gapS, quality: 'ok', reason_code: 'plat_heartbeat_gap' });
+    }
+    log({ event: 'engine_start', restart_count: restartCount });
+    return { restart_count: restartCount };
+  }
+
+  function start() {
+    stopped = false;
+    const loop = async () => {
+      if (stopped) return;
+      let cycleS = 10;
+      try { cycleS = Math.max(1, Number((await settings(pool)).cycle_s) || 10); await runCycle(); } catch (e) { log({ event: 'cycle_failed', code: e.code || e.name }); }
+      if (!stopped) timer = setTimeout(loop, cycleS * 1000);
+    };
+    loop();
+  }
+  function stop() { stopped = true; clearTimeout(timer); }
+
+  return { startup, start, stop, runCycle, ensureSelfSignal, alerts, get selfSignalId() { return selfSignalId; }, get restartCount() { return restartCount; }, get processStart() { return processStart; }, running };
+}
+
+module.exports = { createEngine, settings, DEFAULT_POLICY };

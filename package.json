@@ -13,7 +13,7 @@
     "sea:mac": "node build/sea.mjs darwin-arm64",
     "sea:win": "node build/sea.mjs win-x64",
     "licenses": "node build/licenses.mjs",
-    "test": "node --test test/*.test.js"
+    "test": "node --test --test-force-exit test/*.test.js"
   },
   "dependencies": {
     "fastify": "5.12.8",
