@@ -1,0 +1,75 @@
+<#
+.SYNOPSIS
+  Register EMS as a Windows Server 2022 scheduled task: start at boot, come back after a crash. No extra service wrapper.
+
+.DESCRIPTION
+  - Trigger 1: at system startup.
+  - Trigger 2: every minute, forever. With MultipleInstances = IgnoreNew this is a no-op while EMS runs and
+    restarts it within a minute if the process died (Task Scheduler's own "restart on failure" only covers
+    a failed *start*, not a process that exits later — both are set).
+  - Runs as a dedicated local/domain account (not SYSTEM) with "run whether user is logged on or not".
+  - Credentials are machine environment variables (EMS_DB_PASSWORD etc.), entered here as secure input,
+    never written to files or the task definition.
+
+.EXAMPLE
+  .\install-task.ps1 -ExePath D:\ems\ems.exe -RunAs 'SVR\ems-svc' -DbServer 'db.example.local'
+  .\install-task.ps1 -Uninstall
+  .\install-task.ps1 -ExePath D:\ems\ems.exe -RunAs 'SVR\ems-svc' -DbServer 'db.example.local' -DryRun   # print the task XML only
+#>
+[CmdletBinding()]
+param(
+  [string]$TaskName = 'EMS',
+  [string]$ExePath,
+  [string]$RunAs,
+  [string]$DbServer,
+  [int]$DbPort = 1433,
+  [string]$DbName = 'ems',
+  [string]$DbUser = 'ems_app',
+  [int]$Port = 8480,
+  [string]$LogDir = 'C:\ProgramData\EMS\logs',
+  [switch]$Uninstall,
+  [switch]$DryRun
+)
+$ErrorActionPreference = 'Stop'
+
+if ($Uninstall) {
+  if (Get-ScheduledTask -TaskName $TaskName -ErrorAction SilentlyContinue) {
+    Stop-ScheduledTask -TaskName $TaskName -ErrorAction SilentlyContinue
+    Unregister-ScheduledTask -TaskName $TaskName -Confirm:$false
+    Write-Host "removed task $TaskName (environment variables are left in place)"
+  } else { Write-Host "task $TaskName not found" }
+  return
+}
+
+foreach ($p in 'ExePath', 'RunAs', 'DbServer') { if (-not $PSBoundParameters.ContainsKey($p)) { throw "-$p is required" } }
+if (-not $DryRun -and -not (Test-Path $ExePath)) { throw "not found: $ExePath" }
+
+$action   = New-ScheduledTaskAction -Execute $ExePath -WorkingDirectory (Split-Path $ExePath -Parent)
+$boot     = New-ScheduledTaskTrigger -AtStartup
+$watchdog = New-ScheduledTaskTrigger -Once -At (Get-Date).AddMinutes(1) -RepetitionInterval (New-TimeSpan -Minutes 1)
+$settings = New-ScheduledTaskSettingsSet `
+  -MultipleInstances IgnoreNew `
+  -RestartCount 999 -RestartInterval (New-TimeSpan -Minutes 1) `
+  -ExecutionTimeLimit ([TimeSpan]::Zero) `
+  -StartWhenAvailable -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -DontStopOnIdleEnd
+$task = New-ScheduledTask -Action $action -Trigger $boot, $watchdog -Settings $settings -Description 'EMS monitoring platform (single executable)'
+
+if ($DryRun) { $task | Export-ScheduledTask -ErrorAction SilentlyContinue; Write-Host '(dry run — nothing registered)'; return }
+
+# machine environment: names only in this script, values typed by the operator
+$vars = @{ EMS_DB_SERVER = $DbServer; EMS_DB_PORT = "$DbPort"; EMS_DB_NAME = $DbName; EMS_DB_USER = $DbUser; EMS_PORT = "$Port"; EMS_HOST = '0.0.0.0'; EMS_LOG_DIR = $LogDir }
+foreach ($k in $vars.Keys) { [Environment]::SetEnvironmentVariable($k, $vars[$k], 'Machine') }
+foreach ($k in 'EMS_DB_PASSWORD', 'EMS_ADMIN_PASSWORD') {
+  if (-not [Environment]::GetEnvironmentVariable($k, 'Machine')) {
+    $s = Read-Host "$k" -AsSecureString
+    $plain = [Runtime.InteropServices.Marshal]::PtrToStringAuto([Runtime.InteropServices.Marshal]::SecureStringToBSTR($s))
+    [Environment]::SetEnvironmentVariable($k, $plain, 'Machine'); $plain = $null
+  }
+}
+New-Item -ItemType Directory -Force -Path $LogDir | Out-Null
+
+$cred = Get-Credential -UserName $RunAs -Message "Password for $RunAs (stored by Task Scheduler)"
+Register-ScheduledTask -TaskName $TaskName -InputObject $task -User $cred.UserName -Password $cred.GetNetworkCredential().Password -Force | Out-Null
+Start-ScheduledTask -TaskName $TaskName
+Write-Host "registered and started $TaskName → http://localhost:$Port/"
+Write-Host "check: Get-ScheduledTaskInfo -TaskName $TaskName ; kill test: Stop-Process -Name ems -Force, then wait 1 minute"

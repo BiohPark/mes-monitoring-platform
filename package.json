@@ -1,0 +1,28 @@
+{
+  "name": "ems-v2",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Agentless monitoring platform — single executable, MSSQL backend",
+  "license": "UNLICENSED",
+  "type": "commonjs",
+  "engines": {
+    "node": ">=24 <25"
+  },
+  "scripts": {
+    "build": "node build/build.mjs",
+    "sea:mac": "node build/sea.mjs darwin-arm64",
+    "sea:win": "node build/sea.mjs win-x64",
+    "licenses": "node build/licenses.mjs",
+    "test": "node --test test/*.test.js"
+  },
+  "dependencies": {
+    "fastify": "5.12.8",
+    "mssql": "12.8.4",
+    "react": "19.3.1",
+    "react-dom": "19.3.1"
+  },
+  "devDependencies": {
+    "esbuild": "0.28.2",
+    "postject": "1.0.0-alpha.6"
+  }
+}
