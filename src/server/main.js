@@ -44,12 +44,14 @@ async function main() {
   await engine.startup();
   engine.start();
   const maintenance = createMaintenance({ pool, log });
-  const mt = setInterval(() => settings(pool).then(maintenance).catch(e => log({ event: 'maintenance_failed', code: e.code || e.name })), 60000);
+  let mt = null;   // the next run is scheduled when the previous one has finished, so two never overlap
+  const loop = () => { mt = setTimeout(() => settings(pool).then(maintenance).catch(e => log({ event: 'maintenance_failed', code: e.code || e.name })).finally(loop), 60000); };
+  loop();
   const { app } = createApi({ pool, engine, log, cookieSecure: env.EMS_COOKIE_SECURE === '1' });
   const port = Number(env.EMS_PORT || 8480);
   await app.listen({ port, host: env.EMS_HOST || '127.0.0.1' });
   log({ event: 'ready', port, sea: inSea, startup_ms: Math.round(Number(process.hrtime.bigint() - t0) / 1e6), restart_count: engine.restartCount });
-  const shutdown = async () => { engine.stop(); clearInterval(mt); await app.close().catch(() => {}); await pool.close().catch(() => {}); process.exit(0); };
+  const shutdown = async () => { engine.stop(); clearTimeout(mt); mt = null; await app.close().catch(() => {}); await pool.close().catch(() => {}); process.exit(0); };
   process.on('SIGINT', shutdown); process.on('SIGTERM', shutdown);
 }
 

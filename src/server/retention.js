@@ -169,8 +169,9 @@ function limited(s, key) {
   return Number.isInteger(v) ? Math.min(hi, Math.max(lo, v)) : def;
 }
 
-// Purge: never touches state_transition, alert, audit_log. A raw row is deleted only when its hour is rolled up,
-// it was ingested before the rollup mark and its hourly row exists.
+// Purge: never touches state_transition, alert, audit_log. A raw row is deleted only when its hour is rolled up and
+// it was ingested before the rollup mark — both marks say it is in the rollup. This does not depend on the hourly row
+// still existing: hourly may be kept for a shorter time than raw (hourly_days < raw_days) and is purged on its own.
 async function purge(pool, s, now = new Date(), opts = {}) {
   const batch = limited(s, 'retention_batch');
   const day = 24 * HOUR;
@@ -184,8 +185,7 @@ async function purge(pool, s, now = new Date(), opts = {}) {
     if (!m.raw_purged_before_utc || cutoff > m.raw_purged_before_utc) await setMark(req, 'raw_purged_before_utc', cutoff);
     for (;;) {
       const r = await req().input('c', sql.DateTime2(3), cutoff).input('m', sql.DateTime2(3), m.rollup_mark_utc).input('n', sql.Int, batch).query(`
-        DELETE TOP (@n) r FROM sample_raw r WHERE r.ts_utc < @c AND r.ingested_utc <= @m
-          AND EXISTS (SELECT 1 FROM sample_hourly h WHERE h.signal_id = r.signal_id AND h.hour_utc = DATEADD(hour, DATEDIFF(hour, '2000-01-01', r.ts_utc), '2000-01-01'))`);
+        DELETE TOP (@n) FROM sample_raw WHERE ts_utc < @c AND ingested_utc <= @m`);
       raw += r.rowsAffected[0];
       if (r.rowsAffected[0] < batch) break;
     }
@@ -198,9 +198,16 @@ async function purge(pool, s, now = new Date(), opts = {}) {
 }
 
 // Called every cycle: rollup when a new hour completed; purge once a day at retention_hour_local (display tz).
+// One run at a time: a call while the previous run is still going returns { skipped: 'busy' } and does nothing.
 function createMaintenance({ pool, log = () => {}, now = () => new Date(), settleMs = 5000 }) {
   let lastRollHour = null;
+  let busy = false;
   return async function tick(s) {
+    if (busy) return { skipped: 'busy' };
+    busy = true;
+    try { return await run(s); } finally { busy = false; }
+  };
+  async function run(s) {
     const n = now();
     const h = floorHour(n).getTime();
     if (lastRollHour !== h) { const r = await rollup(pool, n, { settleMs }); lastRollHour = h; if (r.rows) log({ event: 'rollup', ...r }); }
@@ -212,7 +219,8 @@ function createMaintenance({ pool, log = () => {}, now = () => new Date(), settl
         WHEN MATCHED THEN UPDATE SET value = @v, updated_utc = SYSUTCDATETIME(), updated_by = 'system' WHEN NOT MATCHED THEN INSERT ([key], value, updated_by) VALUES ('last_purge_local_date', @v, 'system');`);
       log({ event: 'purge', local_date: lp.date, ...r });
     }
-  };
+    return { done: true };
+  }
 }
 
 // Daily aggregate by local date (display tz), from the hourly rollup.

@@ -339,19 +339,21 @@ function createApi({ pool, engine, log = () => {}, cookieSecure = false }) {
     const before = (await pool.request().input('k', sql.NVarChar(64), req.params.key).query('SELECT * FROM setting WHERE [key] = @k')).recordset[0];
     if (!before) return reply.code(404).send({ error: 'unknown setting' });
     if (typeof v !== 'string' || !v.length || v.length > 400) throw new Invalid(['value must be a non-empty string']);
-    if (SYSTEM_SETTINGS.includes(req.params.key)) throw new Invalid([`${req.params.key} is managed by the system`]);
-    const lim = SETTING_LIMITS[req.params.key];
-    if ((lim || /_(s|days|hour_local|batch|max)$/.test(req.params.key)) && !/^\d+$/.test(v)) throw new Invalid(['value must be a whole number']);
-    if (lim && (Number(v) < lim[0] || Number(v) > lim[1])) throw new Invalid([`${req.params.key} must be ${lim[0]}..${lim[1]}`]);
+    // the database compares keys without case; every check below uses the key as stored, not as typed in the URL
+    const key = before.key;
+    if (SYSTEM_SETTINGS.includes(key)) throw new Invalid([`${key} is managed by the system`]);
+    const lim = SETTING_LIMITS[key];
+    if ((lim || /_(s|days|hour_local|batch|max)$/.test(key)) && !/^\d+$/.test(v)) throw new Invalid(['value must be a whole number']);
+    if (lim && (Number(v) < lim[0] || Number(v) > lim[1])) throw new Invalid([`${key} must be ${lim[0]}..${lim[1]}`]);
     const tx = new sql.Transaction(pool);
     await tx.begin();
     try {
-      await new sql.Request(tx).input('k', sql.NVarChar(64), req.params.key).input('v', sql.NVarChar(400), v).input('by', sql.NVarChar(64), req.user.login)
+      await new sql.Request(tx).input('k', sql.NVarChar(64), key).input('v', sql.NVarChar(400), v).input('by', sql.NVarChar(64), req.user.login)
         .query('UPDATE setting SET value = @v, updated_by = @by, updated_utc = SYSUTCDATETIME() WHERE [key] = @k');
-      await audit(req.user.login, 'update', 'setting', req.params.key, { value: before.value }, { value: v }, () => new sql.Request(tx));
+      await audit(req.user.login, 'update', 'setting', key, { value: before.value }, { value: v }, () => new sql.Request(tx));
       await tx.commit();
     } catch (e) { await tx.rollback().catch(() => {}); throw e; }
-    return { key: req.params.key, value: v };
+    return { key, value: v };
   });
   app.get('/api/v1/admin/audit', { preHandler: admin }, async () => (await pool.request().query('SELECT TOP (200) * FROM audit_log ORDER BY id DESC')).recordset);
 

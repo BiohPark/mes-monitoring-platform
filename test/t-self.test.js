@@ -15,11 +15,12 @@ const { skipNoBrowser, ensureBuilt, launch, loggedInPage, ROOT } = require('./br
 const freePort = () => new Promise(r => { const s = net.createServer().listen(0, '127.0.0.1', () => { const p = s.address().port; s.close(() => r(p)); }); });
 const until = async (fn, ms, what) => { const end = Date.now() + ms; for (;;) { const v = await fn(); if (v) return v; if (Date.now() > end) throw new Error(`timeout: ${what}`); await sleep(200); } };
 
-test('T-SELF: stale band, restart count and heartbeat gap', { skip: skipNoDb || skipNoBrowser, timeout: 120e3 }, async () => {
+test('T-SELF: stale band, restart count and heartbeat gap', { skip: skipNoDb || skipNoBrowser, timeout: 120e3 }, async t => {
   ensureBuilt();
   const pool = await freshDb('self');
   await pool.request().query("UPDATE setting SET value = '8' WHERE [key] = 'self_stale_s'; UPDATE setting SET value = '1' WHERE [key] = 'cycle_s'");
   const browser = await launch();
+  t.diagnostic(`browser ${browser.version()}`);
   let child = null; let app = null;
   try {
     // (1) loop stopped, API alive
@@ -33,9 +34,12 @@ test('T-SELF: stale band, restart count and heartbeat gap', { skip: skipNoDb || 
     app.engine.stop();
     const band = page.locator('[data-testid=stale-band]');
     await band.waitFor({ timeout: 25000 });
-    assert.match(await band.innerText(), /^데이터가 멈춤 — 마지막 갱신 \d\d:\d\d$/);
+    const bandText = await band.innerText();
+    t.diagnostic(`loop stopped -> band "${bandText}"`);
+    assert.match(bandText, /^데이터가 멈춤 — 마지막 갱신 \d\d:\d\d$/);
     app.engine.start();
     await band.waitFor({ state: 'detached', timeout: 25000 });
+    t.diagnostic('loop restarted -> band gone');
     app.engine.stop();
     await page.context().close();
     await app.close(); app = null;
@@ -64,6 +68,7 @@ test('T-SELF: stale band, restart count and heartbeat gap', { skip: skipNoDb || 
     assert.strictEqual(gap.length, 1, 'heartbeat gap recorded on the self signal');
     assert.strictEqual(gap[0].to_state, 'red');
     assert.ok(gap[0].value >= 9, `gap ${gap[0].value} s`);
+    t.diagnostic(`SIGKILL + respawn: restart_count ${first.rc} -> ${second.rc} · plat_heartbeat_gap ${gap[0].to_state} ${gap[0].value} s`);
     const c = await client(`http://127.0.0.1:${second.port}`);
     assert.strictEqual((await c.get('/api/v1/summary')).platform.restart_count, second.rc);
   } finally {

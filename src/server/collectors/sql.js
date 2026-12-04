@@ -45,6 +45,11 @@ function failReason(e) {
   return 'plat_adapter_error';
 }
 
+const textSizeFor = maxBytes => Math.min(2147483647, Math.max(1024, Number(maxBytes) || 1048576) + 1);
+// A text or binary value at least half the TEXTSIZE cap may have been cut on the server (nvarchar counts 2 bytes a
+// character). A measured column is never that long, so such a value is reported as cut instead of being read as a number.
+const maybeCut = (v, textsize) => (typeof v === 'string' && v.length * 2 >= textsize - 1) || (Buffer.isBuffer(v) && v.length >= textsize - 1);
+
 async function collect(cfg, ctx) {
   const env = ctx.env || process.env;
   const fail = (reason_code, quality = 'collector_fail') => [{ metric: '*', value: null, quality, reason_code }];
@@ -65,6 +70,7 @@ async function collect(cfg, ctx) {
   if (ctx.signal) ctx.signal.addEventListener('abort', onAbort, { once: true });
   try {
     await pool.connect();
+    const textsize = textSizeFor(ctx.max_bytes);
     const rows = await new Promise((resolve, reject) => {
       req = new sql.Request(pool);
       req.stream = true;
@@ -80,12 +86,12 @@ async function collect(cfg, ctx) {
       req.on('error', e => { if (!cut) reject(e); });
       req.on('done', () => (cut ? reject(Object.assign(new Error('cut'), { ems_reason: cut })) : resolve(got)));
       // TEXTSIZE caps every (n)varchar(max)/varbinary(max) value on the server, so one huge value never reaches memory whole
-      const textsize = Math.min(2147483647, Math.max(1024, Number(ctx.max_bytes) || 1048576) + 1);
       req.query(`SET TEXTSIZE ${textsize};\n${cfg.query}`);
     });
     const out = [{ metric: 'row_count', value: rows.length, quality: 'ok' }];
     const first = rows[0] || {};
     for (const [m, col] of Object.entries(cfg.values || {})) {
+      if (maybeCut(first[col], textsize)) { out.push({ metric: m, value: null, quality: 'collector_fail', reason_code: 'sql_value_truncated' }); continue; }
       const v = first[col] == null ? NaN : Number(first[col]);
       out.push(Number.isFinite(v) ? { metric: m, value: v, quality: 'ok' } : { metric: m, value: null, quality: 'collector_fail', reason_code: 'sql_result_shape' });
     }
@@ -99,4 +105,4 @@ async function collect(cfg, ctx) {
   }
 }
 
-module.exports = { type: 'sql_scan', validate, collect, guard, failReason };
+module.exports = { textSizeFor, type: 'sql_scan', validate, collect, guard, failReason };

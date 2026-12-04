@@ -69,7 +69,7 @@ function headersFor(cfg, env) {
 // A measured value must be a finite number or a numeric string; null, missing, booleans and text are parse failures.
 function numberOf(v) {
   if (typeof v === 'number') return Number.isFinite(v) ? v : null;
-  if (typeof v === 'string' && /^\s*[-+]?(\d+(\.\d*)?|\.\d+)([eE][-+]?\d+)?\s*$/.test(v)) return Number(v);
+  if (typeof v === 'string' && /^\s*[-+]?(\d+(\.\d*)?|\.\d+)([eE][-+]?\d+)?\s*$/.test(v)) { const n = Number(v); return Number.isFinite(n) ? n : null; }   // '1e999' is not a measurement
   return null;
 }
 

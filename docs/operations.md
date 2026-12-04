@@ -4,7 +4,7 @@ One executable (`ems.exe`), one SQL Server database, a Windows scheduled task. T
 
 ## Install
 1. **Database** — create an empty database (e.g. `ems`) and a SQL login `ems_app` that is `db_owner` of it (the first start creates the 18 tables; later starts apply only new migrations).
-2. **Reader for SQL collectors** — a separate read-only login per monitored server. DB-server OS numbers come from DMVs: `GRANT VIEW SERVER STATE` (and `VIEW ANY DEFINITION` for `db_health`). Collectors only run `SELECT`/`WITH`, one statement, with a row/byte cap.
+2. **Reader for SQL collectors** — a separate read-only login per monitored server. DB-server OS numbers come from DMVs: `GRANT VIEW SERVER STATE` (and `VIEW ANY DEFINITION` for `db_health`). Collectors only run `SELECT`/`WITH`, one statement, with a row/byte cap; long text values are cut on the server, and a measured column that was cut is reported as 모름 (`sql_value_truncated`), never as a number.
 3. **Files** — copy `ems.exe` and `THIRD_PARTY_LICENSES` to e.g. `D:\ems\`. Check the SHA-256 against the release note.
 4. **Task** — in an elevated PowerShell:
    `.\ops\install-task.ps1 -ExePath D:\ems\ems.exe -RunAs 'SVR\ems-svc' -DbServer <host>` (add `-DryRun` to print the task XML first).
@@ -22,7 +22,7 @@ One executable (`ems.exe`), one SQL Server database, a Windows scheduled task. T
 - Rotation: set the new value, restart the task, confirm the signal returns to 정상.
 
 ## Upgrade
-1. Back up the database (`BACKUP DATABASE ems TO DISK = …`). Migrations are forward-only.
+1. Back up the database (`BACKUP DATABASE ems TO DISK = …`). Migrations are forward-only: a released script is never edited, every change ships as a new numbered file (a test pins the released hashes).
 2. `Stop-ScheduledTask EMS`; keep the old exe as `ems.prev.exe`; copy the new `ems.exe` in place.
 3. `Start-ScheduledTask EMS`; check `ems.log` for `migration_applied` / `engine_start` and the summary for `restart_count` + 1 and `platform.state`.
    A `migration_changed_after_apply` line means a shipped script differs from what ran — stop and report; it is never re-run.
@@ -33,4 +33,4 @@ One executable (`ems.exe`), one SQL Server database, a Windows scheduled task. T
 - Uninstall: `.\ops\install-task.ps1 -Uninstall` (removes the task; environment variables stay — remove them by hand).
 
 ## Retention (automatic)
-Every hour the completed hours are rolled up (each hour in its own transaction, progress kept in `rollup_hour_utc` / `rollup_mark_utc`; samples that arrive late for an already rolled hour are added on the next run). Daily at `retention_hour_local` (03 KST) raw older than `raw_days` (30, whole hours) is deleted — only rows already reflected in the hourly rollup — then hourly older than `hourly_days` (730) and heartbeats older than `heartbeat_days` (7), in batches of `retention_batch`. Limits: days ≥ 1, `retention_batch` 100..100000, `retention_hour_local` 0..23; the progress settings are system-managed. Transitions, alerts and the audit log are never deleted. Settings are under 관리 → settings.
+Every hour the completed hours are rolled up (each hour in its own transaction, progress kept in `rollup_hour_utc` / `rollup_mark_utc`; samples that arrive late for an already rolled hour are added on the next run). Daily at `retention_hour_local` (03 KST) raw older than `raw_days` (30, whole hours) is deleted — only rows the rollup progress marks show as reflected, whether or not their hourly row is still kept — then hourly older than `hourly_days` (730) and heartbeats older than `heartbeat_days` (7), in batches of `retention_batch`. `hourly_days` may be shorter than `raw_days`; each is kept for its own period. Limits: days ≥ 1, `retention_batch` 100..100000, `retention_hour_local` 0..23; the progress settings are system-managed. Transitions, alerts and the audit log are never deleted. Settings are under 관리 → settings.

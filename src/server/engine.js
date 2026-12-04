@@ -104,11 +104,11 @@ function createEngine({ pool, log = () => {}, now = () => new Date(), env = proc
     await req().input('id', sql.Int, signalId).input('st', sql.NVarChar(8), next.state).input('gk', sql.NVarChar(8), next.state === 'gray' ? next.gray_kind : null)
       .input('since', sql.DateTime2(3), next.since_utc).input('ps', sql.NVarChar(8), next.pending_state || null).input('pc', sql.Int, next.pending_count || 0)
       .input('lq', sql.NVarChar(16), next.last_quality || null).input('lr', sql.NVarChar(64), next.last_reason_code || null).input('lv', sql.Float, next.last_value ?? null)
-      .input('ls', sql.DateTime2(3), next.last_sample_utc || null).input('lo', sql.DateTime2(3), next.last_ok_utc || null)
+      .input('ls', sql.DateTime2(3), next.last_sample_utc || null).input('lo', sql.DateTime2(3), next.last_ok_utc || null).input('ek', sql.NVarChar(200), next.eval_key || null)
       .query(`MERGE signal_state AS d USING (SELECT @id AS signal_id) AS s ON d.signal_id = s.signal_id
-        WHEN MATCHED THEN UPDATE SET state = @st, gray_kind = @gk, since_utc = @since, pending_state = @ps, pending_count = @pc, last_quality = @lq, last_reason_code = @lr, last_value = @lv, last_sample_utc = @ls, last_ok_utc = @lo
-        WHEN NOT MATCHED THEN INSERT (signal_id, state, gray_kind, since_utc, pending_state, pending_count, last_quality, last_reason_code, last_value, last_sample_utc, last_ok_utc)
-          VALUES (@id, @st, @gk, @since, @ps, @pc, @lq, @lr, @lv, @ls, @lo);`);
+        WHEN MATCHED THEN UPDATE SET state = @st, gray_kind = @gk, since_utc = @since, pending_state = @ps, pending_count = @pc, last_quality = @lq, last_reason_code = @lr, last_value = @lv, last_sample_utc = @ls, last_ok_utc = @lo, eval_key = @ek
+        WHEN NOT MATCHED THEN INSERT (signal_id, state, gray_kind, since_utc, pending_state, pending_count, last_quality, last_reason_code, last_value, last_sample_utc, last_ok_utc, eval_key)
+          VALUES (@id, @st, @gk, @since, @ps, @pc, @lq, @lr, @lv, @ls, @lo, @ek);`);
   }
 
   async function saveTransition(req, notes, signal, tr) {
@@ -119,9 +119,21 @@ function createEngine({ pool, log = () => {}, now = () => new Date(), env = proc
   }
 
   async function apply(req, notes, signal, prev, result) {
-    if (result.next !== prev) await saveState(req, signal.id, result.next);
+    let next = result.next;
+    const key = alerts.dedupKey(signal);
+    if (next.eval_key !== key) next = { ...next, eval_key: key };
+    if (next !== prev) await saveState(req, signal.id, next);
     if (result.transition) await saveTransition(req, notes, signal, result.transition);
-    return result.next;
+    return next;
+  }
+
+  // Target or metric changed: the old state and its consecutive counts belong to something else. Start over as unknown.
+  async function restart(req, notes, signal, prev, at) {
+    const r = rag.forceGray(prev, 'unknown', 'key_changed', at);
+    const next = { ...r.next, pending_state: null, pending_count: 0, last_value: null, eval_key: alerts.dedupKey(signal) };
+    await saveState(req, signal.id, next);
+    if (r.transition) await saveTransition(req, notes, signal, r.transition);
+    return next;
   }
 
   async function insertSample(req, signal, sample) {
@@ -178,10 +190,10 @@ function createEngine({ pool, log = () => {}, now = () => new Date(), env = proc
       try {
         const next = await inTx(async (req, notes) => {
           let base = prev;
-          if ((openKeys.get(s.id) || []).some(k => k !== alerts.dedupKey(s))) {   // target or metric changed under an open alert
-            await alerts.closeFor(req, s, 'key_changed', ts, notes);
-            base = await apply(req, notes, s, base, rag.forceGray(base, 'unknown', 'key_changed', ts));
-          }
+          const key = alerts.dedupKey(s);
+          const openOld = (openKeys.get(s.id) || []).some(k => k !== key);   // an open alert under the old target or metric
+          if (openOld) await alerts.closeFor(req, s, 'key_changed', ts, notes);
+          if (base && (openOld || (base.eval_key != null && base.eval_key !== key))) base = await restart(req, notes, s, base, ts);
           if (s.hold_reason) return apply(req, notes, s, base, rag.forceGray(base, 'hold', 'hold', ts));
           if (base && base.state === 'gray' && base.gray_kind === 'hold') {   // hold lifted: start over as unknown
             base = await apply(req, notes, s, base, rag.forceGray(base, 'unknown', 'hold_released', ts));
