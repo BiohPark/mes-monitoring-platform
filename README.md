@@ -14,4 +14,4 @@ Ships as **one executable** (Node.js single executable application with the web 
 - Node: 24, pinned in `.nvmrc` (CI and the executable use the same release; `npm test` stops on another major).
 - CI (`.github/workflows/ci.yml`): tests on SQL Server with headless Chromium, license gate, migrations on a new install and on every earlier release point, Windows executable build and start check.
 - Design decisions: [docs/adr/](docs/adr/) · before review: [docs/checklist.md](docs/checklist.md) · changes: [CHANGELOG.md](CHANGELOG.md)
-- License: to be decided — a `LICENSE` file will be added once it is chosen. Until then no license is granted (`UNLICENSED`).
+- License: [MIT](LICENSE). Bundled third-party packages keep their own licenses (`dist/THIRD_PARTY_LICENSES`).

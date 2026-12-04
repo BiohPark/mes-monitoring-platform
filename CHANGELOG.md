@@ -2,7 +2,14 @@
 
 One line per batch: what changed · migrations · API.
 
+## Known issues (1a, being fixed)
+- An upgrade to migration 002 on a database where raw samples were already partly deleted can overwrite a correct hourly summary with one computed from the remaining raw rows only.
+- Raw deletion trusts the roll-up time marks; a sample that becomes visible late with an earlier write time can be deleted before it is in any hourly summary.
+- A collection started before a signal's target or metric changed can still count toward the new target's consecutive count (false Red possible).
+- Long `varchar` measured values that were not cut can be reported as cut (`sql_value_truncated`), because every string is assumed to use 2 bytes per character.
+
 ## Unreleased
+- **License** — MIT (`LICENSE`, `package.json`) · migrations: none · API: no change
 - **B1 repository setup** — CI (tests on SQL Server, license gate, migration paths, Windows executable), Dependabot, Node 24 pin, ADRs 001–009, self-review checklist · migrations: none · API: no change
 - **1a re-review fixes** — cut SQL values become 모름 (`sql_value_truncated`), raw deletion follows the roll-up marks, settings checked with the stored key, signal key change restarts the state, non-finite HTTP numbers are parse failures, maintenance never overlaps · migrations: 001 restored to its released text, **002** added (`ingested_utc`, `resolved_reason`, `eval_key`, progress settings, three reason codes) · API: settings responses use the stored key
 - **1a review fixes** — roll-up progress and late samples, each collector result evaluated once, roles read on every request, HTTP failure classes, `EMS_SRC_` credential scope, disabled targets stop, one transaction per signal and per admin change · migrations: 001 (before release) · API: limits on retention settings, `auth` references for HTTP sources

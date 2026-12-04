@@ -3,7 +3,7 @@
   "version": "0.1.0",
   "private": true,
   "description": "Agentless monitoring platform — single executable, MSSQL backend",
-  "license": "UNLICENSED",
+  "license": "MIT",
   "type": "commonjs",
   "engines": {
     "node": ">=24 <25"

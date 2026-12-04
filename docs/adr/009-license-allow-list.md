@@ -17,7 +17,7 @@ The repository is public and the executable is copied into a company network. Bu
 
 ## Consequences
 - `@azure/identity` is stubbed (003). A package under 0BSD in the lockfile is fine as long as it is not bundled.
-- The project's own license is still to be chosen; `package.json` says `UNLICENSED` until then.
+- The project itself is MIT (`LICENSE`, chosen 2026-12-04).
 
 ## Revisit when
 - A needed package has another permissive license (decide case by case, update this ADR).
