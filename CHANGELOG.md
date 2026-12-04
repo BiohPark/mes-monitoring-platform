@@ -9,6 +9,7 @@ One line per batch: what changed · migrations · API.
 - Long `varchar` measured values that were not cut can be reported as cut (`sql_value_truncated`), because every string is assumed to use 2 bytes per character.
 
 ## Unreleased
+- **Browser tests** — `playwright-core` 1.63.0 is a dev dependency (Apache-2.0, not bundled); Chromium comes from `npx playwright-core install chromium` · migrations: none · API: no change
 - **License** — MIT (`LICENSE`, `package.json`) · migrations: none · API: no change
 - **B1 repository setup** — CI (tests on SQL Server, license gate, migration paths, Windows executable), Dependabot, Node 24 pin, ADRs 001–009, self-review checklist · migrations: none · API: no change
 - **1a re-review fixes** — cut SQL values become 모름 (`sql_value_truncated`), raw deletion follows the roll-up marks, settings checked with the stored key, signal key change restarts the state, non-finite HTTP numbers are parse failures, maintenance never overlaps · migrations: 001 restored to its released text, **002** added (`ingested_utc`, `resolved_reason`, `eval_key`, progress settings, three reason codes) · API: settings responses use the stored key
