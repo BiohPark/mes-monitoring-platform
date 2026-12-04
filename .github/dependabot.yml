@@ -1,0 +1,26 @@
+# Dependency updates. Security updates (turned on in the repository settings) open PRs as advisories appear.
+# Routine version bumps are off for npm (open-pull-requests-limit: 0) — they are done by hand once a month
+# together with the Node 24 patch release, a full test run and a rebuilt executable hash (docs/adr/009).
+# Actions are pinned to commit hashes; Dependabot proposes the new hash monthly, grouped into one PR.
+version: 2
+updates:
+  - package-ecosystem: npm
+    directory: /
+    schedule:
+      interval: monthly
+    open-pull-requests-limit: 0
+    groups:
+      security:
+        applies-to: security-updates
+        patterns: ['*']
+    labels: [dependencies]
+
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: monthly
+    open-pull-requests-limit: 2
+    groups:
+      actions:
+        patterns: ['*']
+    labels: [dependencies, ci]

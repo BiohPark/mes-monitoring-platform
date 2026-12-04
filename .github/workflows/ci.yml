@@ -1,0 +1,173 @@
+# CI: tests on SQL Server, license gate, migrations on two paths, Windows single-executable build.
+# Node is pinned by .nvmrc (checked below; `npm test` also stops on another major). Third-party actions are pinned to commit hashes.
+# No repository secrets are used: the test SQL Server gets a fresh random SA password on every run.
+name: ci
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  EMS_TEST_DB_HOST: 127.0.0.1
+  EMS_TEST_DB_PORT: '14330'
+  PLAYWRIGHT_CORE_VERSION: 1.63.0
+
+jobs:
+  test:
+    name: tests (MSSQL + headless Chromium)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version-file: .nvmrc
+          cache: npm
+      - name: Node version matches .nvmrc
+        run: test "$(node -v)" = "v$(cat .nvmrc)"
+      - run: npm ci
+      - name: SQL Server (random SA password per run)
+        run: bash .github/scripts/start-mssql.sh ems_ci_smoke
+      - name: Headless Chromium for T-SELF / T-TIMER (outside the project dependencies)
+        run: |
+          npm install --prefix "$RUNNER_TEMP/pw" --no-audit --no-fund "playwright-core@$PLAYWRIGHT_CORE_VERSION"
+          node "$RUNNER_TEMP/pw/node_modules/playwright-core/cli.js" install --with-deps --only-shell chromium
+          shell="$(find "$HOME/.cache/ms-playwright" -type f -name chrome-headless-shell | head -n 1)"
+          test -x "$shell"
+          echo "EMS_PLAYWRIGHT_CORE=$RUNNER_TEMP/pw/node_modules/playwright-core" >> "$GITHUB_ENV"
+          echo "EMS_CHROMIUM=$shell" >> "$GITHUB_ENV"
+      - name: Tests (no test may skip in CI)
+        run: |
+          npm run pretest
+          node --test --test-force-exit \
+            --test-reporter=spec --test-reporter-destination=stdout \
+            --test-reporter=tap --test-reporter-destination=test-results.tap \
+            test/*.test.js
+          grep -qx '# fail 0' test-results.tap
+          grep -qx '# skipped 0' test-results.tap || { echo '::error::tests were skipped (DB or browser missing)'; exit 1; }
+      - name: Bundle starts against the database
+        env:
+          EMS_DB_SERVER: 127.0.0.1
+          EMS_DB_PORT: ${{ env.EMS_TEST_DB_PORT }}
+          EMS_DB_NAME: ems_ci_smoke
+          EMS_DB_USER: sa
+          EMS_DB_TRUST_CERT: '1'
+          EMS_PORT: '18480'
+          EMS_LOG_DIR: ${{ runner.temp }}/ems-logs
+        run: |
+          npm run build
+          EMS_DB_PASSWORD="$EMS_SA_PASSWORD" node .github/scripts/smoke.js ready 90000 --get http://127.0.0.1:18480/ -- node dist/server.cjs
+      - if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: test-results
+          path: test-results.tap
+          if-no-files-found: ignore
+          retention-days: 14
+
+  licenses:
+    name: license gate
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version-file: .nvmrc
+          cache: npm
+      - run: npm ci
+      - name: Gate rejects GPL / AGPL / 0BSD / no license (T-LIC)
+        run: node --test --test-reporter=spec test/t-lic.test.js
+      - name: Build (fails when a bundled package is outside MIT, Apache-2.0, BSD-2/3-Clause, ISC)
+        run: npm run build
+      - name: Bundled package count (baseline 69, warn above 79)
+        run: |
+          n="$(awk '/^====/{exit} /^- /{n++} END{print n+0}' dist/THIRD_PARTY_LICENSES)"
+          echo "bundled packages: $n"
+          if [ "$n" -gt 79 ]; then echo "::warning::bundled packages $n (baseline 69) — record why in an ADR"; fi
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: THIRD_PARTY_LICENSES
+          path: dist/THIRD_PARTY_LICENSES
+          retention-days: 90
+
+  migrations:
+    name: migrations (new install + upgrade)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version-file: .nvmrc
+          cache: npm
+      - run: npm ci
+      - name: Released migrations are append-only
+        env:
+          BASE: ${{ github.event_name == 'pull_request' && github.event.pull_request.base.sha || github.event.before }}
+        run: |
+          if [ -z "$BASE" ] || ! git cat-file -e "$BASE^{commit}" 2>/dev/null; then echo 'no base commit (first push) — nothing to compare'; exit 0; fi
+          changed="$(git diff --name-status "$BASE" HEAD -- db/migrations | grep -v '^A' || true)"
+          if [ -n "$changed" ]; then echo "$changed"; echo '::error::a released migration was edited, renamed or deleted — add a new numbered file instead'; exit 1; fi
+      - name: SQL Server (random SA password per run)
+        run: bash .github/scripts/start-mssql.sh
+      - name: New install and upgrade from every earlier release point
+        run: node .github/scripts/migration-paths.js
+
+  windows:
+    name: Windows single executable
+    if: github.event_name != 'pull_request'
+    runs-on: windows-2025
+    timeout-minutes: 15
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version-file: .nvmrc
+          cache: npm
+      - run: npm ci
+      - name: Tools the SEA build calls
+        run: command -v unzip || { echo '::error::unzip not found on the runner'; exit 1; }
+      - name: Build + SEA (license gate runs in both)
+        run: npm run build && npm run sea:win
+      - name: Executable starts (no database here — waits for the first connection attempt)
+        env:
+          EMS_DB_SERVER: 127.0.0.1
+          EMS_DB_PORT: '9'
+          EMS_DB_USER: ci
+          EMS_DB_PASSWORD: not-a-secret-ci-placeholder
+          EMS_LOG_DIR: ${{ runner.temp }}/ems-logs
+        run: node .github/scripts/smoke.js db_connect_failed 60000 -- dist/ems.exe
+      - name: SHA-256 matches build-info
+        run: |
+          want="$(node -p "require('./dist/build-info-win-x64.json').sha256")"
+          got="$(sha256sum dist/ems.exe | cut -d' ' -f1)"
+          echo "ems.exe sha256 $got"
+          test "$want" = "$got"
+      # Only the build record is kept. The executable itself is not uploaded: publishing a binary is a release decision.
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: build-info-win-x64
+          path: dist/build-info-win-x64.json
+          retention-days: 90
