@@ -42,12 +42,12 @@ test('SQL: varchar bytes follow the column code page (single-byte, UTF-8, double
 });
 
 test('SQL: byte units without a server (column types, code pages, unknown code page)', () => {
-  const nbsp = ' '.repeat(1100) + '7';
+  const nbsp = '\u00a0'.repeat(1100) + '7';
   const vc = { type: sql.VarChar, length: M };
   assert.strictEqual(sqlc.maybeCut(nbsp, vc, 4097, 1252), false, 'single byte: 1101 bytes');
   assert.strictEqual(sqlc.maybeCut(nbsp, vc, 4097, 65001), false, 'UTF-8: 2201 bytes');
   assert.strictEqual(sqlc.maybeCut(nbsp, vc, 4097, null), true, 'code page unknown: counted at the widest');
-  assert.strictEqual(sqlc.maybeCut(' '.repeat(4096), vc, 4097, 1252), true, 'single byte at the cap');
+  assert.strictEqual(sqlc.maybeCut('\u00a0'.repeat(4096), vc, 4097, 1252), true, 'single byte at the cap');
   assert.strictEqual(sqlc.maybeCut('\u3000'.repeat(2048) + '\ufffd', vc, 4097, 949), true, 'double byte cut: 4097 bytes, the last half character decodes as one');
   assert.strictEqual(sqlc.maybeCut('\u3000'.repeat(2000), vc, 4097, 949), false);
   assert.strictEqual(sqlc.maybeCut('0'.repeat(3001), vc, 4097, null), false, 'ASCII is one byte in every code page');
@@ -85,8 +85,10 @@ test('SQL: one code-page lookup per column, cancelled with the engine deadline',
     while (!lookups && Date.now() - t0 < 10000) await new Promise(r => setTimeout(r, 20));
     assert.strictEqual(lookups, 1);
     ac.abort();   // the engine deadline
-    await p;
+    const res = await p;
     assert.strictEqual(cancelled, 1, 'the lookup was cancelled, not left to its own request timeout');
+    assert.deepStrictEqual(res, [{ metric: '*', value: null, quality: 'collector_fail', reason_code: 'plat_adapter_error' }],
+      'an aborted collection fails as aborted, not as a cut value');
     assert.ok(Date.now() - t0 < 10000);
   } finally { sql.Request.prototype.query = q; }
 });

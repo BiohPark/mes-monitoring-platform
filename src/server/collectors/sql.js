@@ -144,6 +144,7 @@ async function collect(cfg, ctx) {
     for (const [m, col] of Object.entries(cfg.values || {})) {
       const meta = columns && columns[col];
       const cp = needsCodePage(first[col], meta, textsize) ? await pageOf(col) : null;
+      if (ctx.signal && ctx.signal.aborted) return fail('plat_adapter_error');   // deadline hit during the lookup: aborted, not "cut"
       if (maybeCut(first[col], meta, textsize, cp)) { out.push({ metric: m, value: null, quality: 'collector_fail', reason_code: 'sql_value_truncated' }); continue; }
       const v = first[col] == null ? NaN : Number(first[col]);
       out.push(Number.isFinite(v) ? { metric: m, value: v, quality: 'ok' } : { metric: m, value: null, quality: 'collector_fail', reason_code: 'sql_result_shape' });
