@@ -8,6 +8,7 @@ One line per batch: what changed · migrations · API.
 - A collection started before a signal's target or metric changed can still count toward the new target's consecutive count (false Red possible).
 
 ## Unreleased
+- **P-1 storage admission gate** — rollup-v2 storage tables at plan size fit SQL Server Express (3.0 of 8 GB, no late ingest, timeout or deadlock, 19 of 19 checks); enough to keep building on Express, re-measured on the target server with the product write path before release (`docs/storage-gate.md`, with the lock rules P-3 must keep) · migrations: none (candidate `db/next/001_init.sql`, not loaded yet) · API: no change
 - **P-6 SQL value size** — a `varchar(max)`/`text` value is measured in the bytes the server keeps: ASCII 1 byte a character, other text re-encoded in the column's code page (asked from the server); `varchar(n)` is never treated as cut; `iconv-lite` 0.7.3 (MIT, already bundled through `mssql`) is a direct dependency · migrations: none · API: no change
 - **Browser tests** — `playwright-core` 1.63.0 is a dev dependency (Apache-2.0, not bundled); Chromium comes from `npx playwright-core install chromium` · migrations: none · API: no change
 - **License** — MIT (`LICENSE`, `package.json`) · migrations: none · API: no change
