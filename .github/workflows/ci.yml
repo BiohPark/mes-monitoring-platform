@@ -124,13 +124,12 @@ jobs:
           node-version-file: .nvmrc
           cache: npm
       - run: npm ci
-      - name: Released migrations are append-only
+      - name: Frozen migrations do not change (db/migrations/FROZEN.json)
         env:
           BASE: ${{ github.event_name == 'pull_request' && github.event.pull_request.base.sha || github.event.before }}
         run: |
-          if [ -z "$BASE" ] || ! git cat-file -e "$BASE^{commit}" 2>/dev/null; then echo 'no base commit (first push) — nothing to compare'; exit 0; fi
-          changed="$(git diff --name-status "$BASE" HEAD -- db/migrations | grep -v '^A' || true)"
-          if [ -n "$changed" ]; then echo "$changed"; echo '::error::a released migration was edited, renamed or deleted — add a new numbered file instead'; exit 1; fi
+          if [ -n "$BASE" ] && ! git cat-file -e "$BASE^{commit}" 2>/dev/null; then BASE=''; fi
+          BASE="$BASE" node .github/scripts/frozen-migrations.js
       - name: SQL Server (random SA password per run)
         run: bash .github/scripts/start-mssql.sh
       - name: New install and upgrade from every earlier release point

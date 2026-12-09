@@ -37,7 +37,7 @@ const ko = {
   'admin.hint': '지우기 대신 enabled: false', 'admin.json': '설정(JSON)', 'admin.save': '저장', 'admin.reset': '새로',
   'admin.saved': '저장했습니다 — 다음 수집 사이클부터 반영', 'admin.bad_json': 'JSON 형식이 아닙니다',
   'admin.tab.targets': '대상', 'admin.tab.sources': '수집 원천', 'admin.tab.signals': '신호', 'admin.tab.policies': '임계 정책',
-  'admin.tab.channels': '알림 채널', 'admin.tab.diagnostics': '진단',
+  'admin.tab.service_groups': '업무 서비스', 'admin.tab.maintenance': '점검 창', 'admin.tab.channels': '알림 채널', 'admin.tab.diagnostics': '진단',
   'diag.copy': '공유용 복사', 'diag.reload': '새로 읽기', 'diag.copied': '복사했습니다 — 대화에 붙여 넣으세요',
   'diag.copy_manual': '자동 복사가 막혀 있습니다. 아래 글을 직접 복사하세요', 'diag.share_text': '공유용 글',
   'diag.copy_hint': '공유용 글에는 대상·원천 이름, 주소, 계정, 폴더 경로가 없습니다(번호로 바뀜). 아래 화면에는 모두 보입니다 — 화면 캡처는 밖으로 보내지 마세요.',

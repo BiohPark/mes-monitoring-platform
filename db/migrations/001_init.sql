@@ -1,5 +1,10 @@
--- EMS v2 · 1a schema (18 tables). All times are UTC datetime2; the UI converts to Asia/Seoul.
+-- EMS v2 schema (20 tables). All times are UTC datetime2; the UI converts to the display time zone.
 -- Batches are separated by lines containing only GO.
+-- Before the pilot candidate this file may still change (earlier 001 + 002 were folded into it): a database made from an
+-- earlier version is refused at start (hash_mismatch) and is made again. db/migrations/FROZEN.json lists the files that
+-- can no longer change; from then on a change is a new numbered file.
+-- Every configuration table has updated_utc: an editor sends back the value it read (expected_updated_utc) and a save
+-- over someone else's change is refused (409) instead of overwriting it.
 
 CREATE TABLE schema_version (
   version      int           NOT NULL PRIMARY KEY,
@@ -17,7 +22,14 @@ CREATE TABLE target (
   id       int IDENTITY PRIMARY KEY,
   name     nvarchar(128) NOT NULL UNIQUE,
   kind     nvarchar(32)  NOT NULL DEFAULT 'system',
-  enabled  bit           NOT NULL DEFAULT 1
+  enabled  bit           NOT NULL DEFAULT 1,
+  updated_utc  datetime2(3)  NOT NULL DEFAULT SYSUTCDATETIME()
+);
+CREATE TABLE service_group (   -- business service, one level: a signal belongs to at most one (S-31)
+  id           int IDENTITY PRIMARY KEY,
+  name         nvarchar(128) NOT NULL UNIQUE,
+  enabled      bit           NOT NULL DEFAULT 1,
+  updated_utc  datetime2(3)  NOT NULL DEFAULT SYSUTCDATETIME()
 );
 CREATE TABLE failure_class_map (
   source_type    nvarchar(32)  NOT NULL,
@@ -53,6 +65,9 @@ CREATE TABLE signal (
   stale_after_s  int           NOT NULL DEFAULT 300,
   hold_reason    nvarchar(128) NULL,                          -- set = Gray(hold): known pause, not rolled up
   enabled        bit           NOT NULL DEFAULT 1,
+  unit           nvarchar(16)  NULL,                          -- shown next to values (ms, %, count)
+  service_group_id int         NULL REFERENCES service_group(id),
+  updated_utc    datetime2(3)  NOT NULL DEFAULT SYSUTCDATETIME(),
   CONSTRAINT uq_signal_key UNIQUE (category_id, target_id, metric)
 );
 CREATE TABLE rag_policy (
@@ -66,7 +81,8 @@ CREATE TABLE rag_policy (
   exit_n             int          NOT NULL DEFAULT 2 CHECK (exit_n >= 1),
   target_fail_state  nvarchar(8)  NOT NULL DEFAULT 'red' CHECK (target_fail_state IN ('red', 'amber')),
   gray_escalate_s    int          NOT NULL DEFAULT 900,
-  version            int          NOT NULL DEFAULT 1
+  version            int          NOT NULL DEFAULT 1,
+  updated_utc        datetime2(3) NOT NULL DEFAULT SYSUTCDATETIME()
 );
 CREATE TABLE sample_raw (
   id           bigint IDENTITY NOT NULL,
@@ -76,10 +92,12 @@ CREATE TABLE sample_raw (
   quality      nvarchar(16)  NOT NULL CHECK (quality IN ('ok', 'target_fail', 'collector_fail')),
   reason_code  nvarchar(64)  NULL,
   source_id    int           NULL,
+  ingested_utc datetime2(3)  NOT NULL CONSTRAINT df_sample_raw_ingested DEFAULT SYSUTCDATETIME(),   -- when the row was written: late rows are found by this
   CONSTRAINT pk_sample_raw PRIMARY KEY NONCLUSTERED (id)
 );
 CREATE CLUSTERED INDEX ix_sample_raw_signal_ts ON sample_raw (signal_id, ts_utc);
 CREATE INDEX ix_sample_raw_ts ON sample_raw (ts_utc);
+CREATE INDEX ix_sample_raw_ingested ON sample_raw (ingested_utc) INCLUDE (ts_utc);
 CREATE TABLE sample_hourly (
   signal_id             int           NOT NULL,
   hour_utc              datetime2(0)  NOT NULL,
@@ -103,7 +121,8 @@ CREATE TABLE signal_state (
   last_reason_code  nvarchar(64)  NULL,
   last_value        float         NULL,
   last_sample_utc   datetime2(3)  NULL,
-  last_ok_utc       datetime2(3)  NULL
+  last_ok_utc       datetime2(3)  NULL,
+  eval_key          nvarchar(200) NULL   -- target and metric the state was built on; a change starts the state over
 );
 CREATE TABLE state_transition (
   id           bigint IDENTITY PRIMARY KEY,
@@ -127,6 +146,10 @@ CREATE TABLE alert (
   ack_utc              datetime2(3)  NULL,
   ack_by               nvarchar(64)  NULL,
   resolved_utc         datetime2(3)  NULL,
+  resolved_reason      nvarchar(32)  NULL,   -- recovered | signal_disabled | target_disabled | source_disabled | key_changed
+  assignee             nvarchar(64)  NULL,   -- who took it (U2a); the history of ack / assign / note is in audit_log
+  ack_expires_utc      datetime2(3)  NULL,   -- an acknowledgement ends (shift end): the alert shows as unacknowledged again
+  note_count           int           NOT NULL DEFAULT 0,
   last_notified_utc    datetime2(3)  NULL,
   notify_count         int           NOT NULL DEFAULT 0,
   repeat_count         int           NOT NULL DEFAULT 0,   -- red re-entries attached to this alert
@@ -141,7 +164,8 @@ CREATE TABLE channel (
   enabled            bit           NOT NULL DEFAULT 0,
   group_wait_s       int           NOT NULL DEFAULT 30,
   group_interval_s   int           NOT NULL DEFAULT 300,
-  repeat_interval_s  int           NOT NULL DEFAULT 14400
+  repeat_interval_s  int           NOT NULL DEFAULT 14400,
+  updated_utc        datetime2(3)  NOT NULL DEFAULT SYSUTCDATETIME()
 );
 CREATE TABLE board (
   uid              nvarchar(64)  NOT NULL PRIMARY KEY,
@@ -170,9 +194,12 @@ CREATE TABLE app_user (
   id           int IDENTITY PRIMARY KEY,
   login        nvarchar(64)  NOT NULL UNIQUE,
   pw_hash      nvarchar(256) NOT NULL,   -- scrypt$N$r$p$salt$hash (salt travels inside the hash string)
-  role         nvarchar(8)   NOT NULL CHECK (role IN ('admin', 'viewer', 'wall')),
+  role         nvarchar(8)   NOT NULL CHECK (role IN ('admin', 'operator', 'viewer', 'wall')),   -- operator: acknowledge, note, take (A3)
   disabled     bit           NOT NULL DEFAULT 0,
-  created_utc  datetime2(3)  NOT NULL DEFAULT SYSUTCDATETIME()
+  wall_board_uid nvarchar(64) NULL REFERENCES board(uid),   -- the board or rotation a wall account shows
+  created_utc  datetime2(3)  NOT NULL DEFAULT SYSUTCDATETIME(),
+  updated_utc  datetime2(3)  NOT NULL DEFAULT SYSUTCDATETIME(),
+  CONSTRAINT ck_app_user_wall_board CHECK (wall_board_uid IS NULL OR role = 'wall')
 );
 CREATE TABLE audit_log (
   id           bigint IDENTITY PRIMARY KEY,
@@ -183,6 +210,35 @@ CREATE TABLE audit_log (
   entity_id    nvarchar(64)  NULL,
   before_json  nvarchar(max) NULL,
   after_json   nvarchar(max) NULL
+);
+-- the audit trail is also the version history of boards and thresholds and the acknowledgement history of alerts (S-31):
+-- read by entity, newest first
+CREATE INDEX ix_audit_entity ON audit_log (entity, entity_id, at_utc);
+-- maintenance window (S-31): signals in scope keep being collected and recorded; the engine (S-30) decides what that
+-- means for state and alerts. once = [start_utc, end_utc), at most 7 days; weekly = on the days in weekdays
+-- (Mon 1, Tue 2, Wed 4, Thu 8, Fri 16, Sat 32, Sun 64), from local_start in tz, for duration_min elapsed minutes.
+CREATE TABLE maintenance_window (
+  id            int IDENTITY PRIMARY KEY,
+  name          nvarchar(128) NOT NULL,
+  reason        nvarchar(400) NULL,
+  scope         nvarchar(16)  NOT NULL CHECK (scope IN ('all', 'service_group', 'target', 'signal')),
+  scope_id      int           NULL,
+  kind          nvarchar(8)   NOT NULL CHECK (kind IN ('once', 'weekly')),
+  start_utc     datetime2(0)  NULL,
+  end_utc       datetime2(0)  NULL,
+  weekdays      tinyint       NULL CHECK (weekdays BETWEEN 1 AND 127),
+  local_start   char(5)       NULL CHECK (local_start LIKE '[01][0-9]:[0-5][0-9]' OR local_start LIKE '2[0-3]:[0-5][0-9]'),
+  duration_min  int           NULL CHECK (duration_min BETWEEN 1 AND 1440),
+  tz            nvarchar(64)  NOT NULL DEFAULT 'Asia/Seoul',
+  enabled       bit           NOT NULL DEFAULT 1,
+  created_by    nvarchar(64)  NOT NULL,
+  created_utc   datetime2(3)  NOT NULL DEFAULT SYSUTCDATETIME(),
+  updated_utc   datetime2(3)  NOT NULL DEFAULT SYSUTCDATETIME(),
+  CONSTRAINT ck_mw_scope CHECK (scope = 'all' AND scope_id IS NULL OR scope <> 'all' AND scope_id IS NOT NULL),
+  CONSTRAINT ck_mw_kind CHECK (
+    kind = 'once' AND start_utc IS NOT NULL AND end_utc IS NOT NULL AND end_utc > start_utc AND end_utc <= DATEADD(day, 7, start_utc)
+      AND weekdays IS NULL AND local_start IS NULL AND duration_min IS NULL
+    OR kind = 'weekly' AND weekdays IS NOT NULL AND local_start IS NOT NULL AND duration_min IS NOT NULL AND start_utc IS NULL AND end_utc IS NULL)
 );
 CREATE TABLE setting (
   [key]        nvarchar(64)  NOT NULL PRIMARY KEY,
@@ -195,7 +251,8 @@ GO
 INSERT signal_category (code, name, sort) VALUES ('web_was', N'Web/WAS', 1), ('os', N'OS', 2), ('db', N'DB', 3), ('app', N'App', 4), ('platform', N'Platform', 99);
 INSERT setting ([key], value) VALUES
   ('cycle_s', '10'), ('self_stale_s', '30'), ('raw_days', '30'), ('hourly_days', '730'), ('heartbeat_days', '7'),
-  ('retention_hour_local', '3'), ('retention_batch', '5000'), ('display_tz', 'Asia/Seoul'), ('buffer_max', '10000');
+  ('retention_hour_local', '3'), ('retention_batch', '5000'), ('display_tz', 'Asia/Seoul'), ('buffer_max', '10000'),
+  ('rollup_hour_utc', ''), ('rollup_mark_utc', ''), ('raw_purged_before_utc', '');   -- rollup progress (system-managed)
 INSERT channel (name, kind, config_json, enabled) VALUES ('log', 'log', '{"file":"alerts.log"}', 1);
 INSERT failure_class_map (source_type, reason_code, default_class, overridable, [rule], note) VALUES
   ('http_check', 'http_conn_refused', 'target', 0, NULL, 'the check measures reachability itself'),
@@ -222,4 +279,7 @@ INSERT failure_class_map (source_type, reason_code, default_class, overridable, 
   ('*', 'not_collectable', 'collector', 0, NULL, 'no source can measure this signal'),
   ('*', 'stale', 'collector', 0, NULL, 'last sample older than stale_after_s'),
   ('*', 'secret_env_missing', 'collector', 0, NULL, 'credential environment variable is not set'),
-  ('*', 'unclassified', 'collector', 0, NULL, 'reason code missing from this table');
+  ('*', 'unclassified', 'collector', 0, NULL, 'reason code missing from this table'),
+  ('http_check', 'http_request_error', 'collector', 0, NULL, 'request could not be prepared or sent for an unknown reason'),
+  ('sql_scan', 'sql_value_truncated', 'collector', 0, NULL, 'a measured value was longer than the server-side text cap'),
+  ('*', 'secret_env_forbidden', 'collector', 0, NULL, 'variable is outside the collector prefix (EMS_SRC_)');

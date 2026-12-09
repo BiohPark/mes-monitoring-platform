@@ -25,6 +25,8 @@ GRANT INSERT, UPDATE ON dbo.channel TO ems_runtime;
 GRANT INSERT, UPDATE ON dbo.board TO ems_runtime;
 GRANT INSERT, UPDATE ON dbo.app_user TO ems_runtime;
 GRANT INSERT, UPDATE ON dbo.setting TO ems_runtime;
+GRANT INSERT, UPDATE ON dbo.service_group TO ems_runtime;
+GRANT INSERT, UPDATE ON dbo.maintenance_window TO ems_runtime;
 -- live state
 GRANT INSERT, UPDATE ON dbo.signal_state TO ems_runtime;
 GRANT INSERT, UPDATE ON dbo.alert TO ems_runtime;

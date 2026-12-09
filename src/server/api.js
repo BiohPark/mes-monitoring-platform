@@ -127,10 +127,13 @@ function createApi({ pool, engine, log = () => {}, cookieSecure = false, diag = 
 
   // --- read side
   async function signalRows() {
+    // the signals the engine works on (engine.js active()): signal, target and its source switched on
     return (await pool.request().query(`SELECT s.id, s.name, c.code AS category, c.name AS category_name, s.target_id, t.name AS target, s.metric, s.source_id, s.hold_reason, s.enabled,
+        s.unit, s.service_group_id, g.name AS service_group,
         st.state, st.gray_kind, st.since_utc, st.last_quality, st.last_reason_code, st.last_value, st.last_sample_utc, st.pending_state, st.pending_count
       FROM signal s JOIN signal_category c ON c.id = s.category_id JOIN target t ON t.id = s.target_id LEFT JOIN signal_state st ON st.signal_id = s.id
-      WHERE s.enabled = 1 AND t.enabled = 1 ORDER BY c.sort, t.name, s.name`)).recordset.map(r => ({ ...r, state: r.state || 'gray', gray_kind: r.state ? r.gray_kind : 'unknown', last_reason_code: r.state ? r.last_reason_code : 'no_data' }));
+        LEFT JOIN source src ON src.id = s.source_id LEFT JOIN service_group g ON g.id = s.service_group_id
+      WHERE s.enabled = 1 AND t.enabled = 1 AND (s.source_id IS NULL OR src.enabled = 1) ORDER BY c.sort, t.name, s.name`)).recordset.map(r => ({ ...r, state: r.state || 'gray', gray_kind: r.state ? r.gray_kind : 'unknown', last_reason_code: r.state ? r.last_reason_code : 'no_data' }));
   }
 
   async function summary() {
@@ -198,15 +201,18 @@ function createApi({ pool, engine, log = () => {}, cookieSecure = false, diag = 
   });
 
   // --- admin CRUD
-  async function fcmRows() { return (await pool.request().query('SELECT source_type, reason_code, overridable FROM failure_class_map')).recordset; }
-  async function exists(table, id) { return id != null && (await pool.request().input('id', sql.Int, id).query(`SELECT 1 AS x FROM ${table} WHERE id = @id`)).recordset.length === 1; }
+  // checks read through the save's own transaction (req), so what they see is what the save writes against
+  const poolReq = () => pool.request();
+  async function fcmRows(req = poolReq) { return (await req().query('SELECT source_type, reason_code, overridable FROM failure_class_map')).recordset; }
+  async function exists(table, id, req = poolReq) { return id != null && Number.isInteger(Number(id)) && (await req().input('id', sql.Int, Number(id)).query(`SELECT 1 AS x FROM ${table} WHERE id = @id`)).recordset.length === 1; }
+  const validTz = z => { try { new Intl.DateTimeFormat('en', { timeZone: z }); return typeof z === 'string' && z.length <= 64; } catch { return false; } };
 
   const ENTITIES = {
     targets: { table: 'target', cols: { name: 'str', kind: 'str', enabled: 'bit' },
       async check(o, errs) { if (!o.name) errs.push('name is required'); } },
     sources: { table: 'source', cols: { source_type: 'str', path: 'str', name: 'str', config_json: 'json', failure_overrides_json: 'json', secret_env_names: 'str', interval_s: 'int', timeout_ms: 'int', max_rows: 'int', max_bytes: 'int', enabled: 'bit' },
       defaults: { path: 'agentless', interval_s: 60, timeout_ms: 5000, max_rows: 100, max_bytes: 1048576, enabled: true, config_json: {} },
-      async check(o, errs) {
+      async check(o, errs, before, actor, { req }) {
         if (!o.name) errs.push('name is required');
         const a = adapters.get(o.source_type);
         if (!a) errs.push(`source_type must be one of ${[...adapters.keys()].join(', ')}`);
@@ -219,7 +225,7 @@ function createApi({ pool, engine, log = () => {}, cookieSecure = false, diag = 
         if (!isInt(o.max_rows, 1, 100000)) errs.push('max_rows must be 1..100000');
         if (!isInt(o.max_bytes, 1024, 16 * 1048576)) errs.push('max_bytes must be 1024..16777216');
         if (o.failure_overrides_json) {
-          const rows = await fcmRows();
+          const rows = await fcmRows(req);
           for (const [reason, cls] of Object.entries(o.failure_overrides_json)) {
             const row = rows.find(r => (r.source_type === o.source_type || r.source_type === '*') && r.reason_code === reason);
             if (!row) errs.push(`failure_overrides: unknown reason ${reason}`);
@@ -229,20 +235,22 @@ function createApi({ pool, engine, log = () => {}, cookieSecure = false, diag = 
         }
         o.secret_env_names = envNamesOf(cfg) || null;
       } },
-    signals: { table: 'signal', cols: { name: 'str', category_id: 'int', target_id: 'int', metric: 'str', source_id: 'int', stale_after_s: 'int', hold_reason: 'str', enabled: 'bit' },
-      defaults: { stale_after_s: 300, enabled: true, source_id: null, hold_reason: null },
-      async check(o, errs) {
+    signals: { table: 'signal', cols: { name: 'str', category_id: 'int', target_id: 'int', metric: 'str', source_id: 'int', stale_after_s: 'int', hold_reason: 'str', enabled: 'bit', unit: 'str', service_group_id: 'int' },
+      defaults: { stale_after_s: 300, enabled: true, source_id: null, hold_reason: null, unit: null, service_group_id: null },
+      async check(o, errs, before, actor, { req }) {
         if (!o.name) errs.push('name is required');
         if (!/^[A-Za-z0-9_.]{1,64}$/.test(o.metric || '')) errs.push('metric must be letters, digits, _ or .');
-        if (!(await exists('signal_category', o.category_id))) errs.push('category_id does not exist');
-        if (!(await exists('target', o.target_id))) errs.push('target_id does not exist');
-        if (o.source_id != null && !(await exists('source', o.source_id))) errs.push('source_id does not exist');
+        if (!(await exists('signal_category', o.category_id, req))) errs.push('category_id does not exist');
+        if (!(await exists('target', o.target_id, req))) errs.push('target_id does not exist');
+        if (o.source_id != null && !(await exists('source', o.source_id, req))) errs.push('source_id does not exist');
+        if (o.service_group_id != null && !(await exists('service_group', o.service_group_id, req))) errs.push('service_group_id does not exist');
+        if (o.unit != null && (typeof o.unit !== 'string' || o.unit.length > 16)) errs.push('unit must be text of at most 16 characters');
         if (!isInt(o.stale_after_s, 0, 7 * 86400)) errs.push('stale_after_s must be 0..604800');
       } },
     policies: { table: 'rag_policy', cols: { signal_id: 'int', direction: 'str', amber_on: 'float', red_on: 'float', inclusive: 'bit', enter_n: 'int', exit_n: 'int', target_fail_state: 'str', gray_escalate_s: 'int', version: 'int' },
       defaults: { direction: 'high', inclusive: true, enter_n: 3, exit_n: 2, target_fail_state: 'red', gray_escalate_s: 900, amber_on: null, red_on: null, version: 1 },
-      async check(o, errs, before) {
-        if (!(await exists('signal', o.signal_id))) errs.push('signal_id does not exist');
+      async check(o, errs, before, actor, { req }) {
+        if (!(await exists('signal', o.signal_id, req))) errs.push('signal_id does not exist');
         if (!['high', 'low'].includes(o.direction)) errs.push('direction must be high or low');
         if (!['red', 'amber'].includes(o.target_fail_state)) errs.push('target_fail_state must be red or amber');
         if (!isInt(o.enter_n, 1, 100) || !isInt(o.exit_n, 1, 100)) errs.push('enter_n and exit_n must be 1..100');
@@ -260,7 +268,7 @@ function createApi({ pool, engine, log = () => {}, cookieSecure = false, diag = 
       } },
     boards: { table: 'board', key: 'uid', cols: { uid: 'str', kind: 'str', title: 'str', definition_json: 'json', enabled: 'bit', version: 'int', origin: 'str', updated_by: 'str' },
       defaults: { kind: 'board', enabled: true, version: 1, origin: 'user' },
-      async check(o, errs, before, actor) {
+      async check(o, errs, before, actor, { req }) {
         if (!/^[a-z0-9-]{1,64}$/.test(o.uid || '')) errs.push('uid must be lowercase letters, digits or -');
         if (!o.title) errs.push('title is required');
         const d = o.definition_json || {};
@@ -273,7 +281,7 @@ function createApi({ pool, engine, log = () => {}, cookieSecure = false, diag = 
         } else if (o.kind === 'rotation') {
           if (!Array.isArray(d.boards) || !d.boards.length) errs.push('definition.boards must list board uids');
           for (const u of d.boards || []) {
-            const b = (await pool.request().input('u', sql.NVarChar(64), u).query("SELECT kind FROM board WHERE uid = @u")).recordset[0];
+            const b = (await req().input('u', sql.NVarChar(64), u).query("SELECT kind FROM board WHERE uid = @u")).recordset[0];
             if (!b || b.kind !== 'board') errs.push(`definition.boards: ${u} is not a board`);
           }
           if (!isInt(d.interval_s, 5, 3600)) errs.push('definition.interval_s must be 5..3600');
@@ -281,20 +289,50 @@ function createApi({ pool, engine, log = () => {}, cookieSecure = false, diag = 
         if (before) { o.version = before.version + 1; o.origin = 'user'; }
         o.updated_by = actor;
       } },
-    users: { table: 'app_user', cols: { login: 'str', pw_hash: 'str', role: 'str', disabled: 'bit' }, hidden: ['pw_hash'],
-      defaults: { disabled: false },
-      async check(o, errs, before) {
+    users: { table: 'app_user', cols: { login: 'str', pw_hash: 'str', role: 'str', disabled: 'bit', wall_board_uid: 'str' }, hidden: ['pw_hash'],
+      defaults: { disabled: false, wall_board_uid: null },
+      async check(o, errs, before, actor, { req, pwHash }) {
         if (!/^[A-Za-z0-9_.-]{1,64}$/.test(o.login || '')) errs.push('login must be 1..64 letters, digits, _ . -');
-        if (!['admin', 'viewer', 'wall'].includes(o.role)) errs.push('role must be admin, viewer or wall');
+        if (!['admin', 'operator', 'viewer', 'wall'].includes(o.role)) errs.push('role must be admin, operator, viewer or wall');
+        if (o.role !== 'wall') o.wall_board_uid = null;   // only a wall account has a wall board; leaving the role clears it
+        else if (o.wall_board_uid != null && !(await req().input('u', sql.NVarChar(64), String(o.wall_board_uid)).query('SELECT 1 AS x FROM board WHERE uid = @u')).recordset.length) errs.push('wall_board_uid: no such board');
         if (o.password != null) {
           if (typeof o.password !== 'string' || o.password.length < 12) errs.push('password must be at least 12 characters');
-          else o.pw_hash = await hashPassword(o.password);
+          else o.pw_hash = pwHash;   // hashed before the transaction: scrypt is slow and must not hold the user lock
         } else if (!before) errs.push('password is required');
         delete o.password;
       } },
+    service_groups: { table: 'service_group', cols: { name: 'str', enabled: 'bit' }, defaults: { enabled: true },
+      async check(o, errs) { if (!o.name || String(o.name).length > 128) errs.push('name is required (at most 128 characters)'); } },
+    // maintenance windows (S-31): what they do to state and alerts is the engine's (S-30, maintenance.js)
+    maintenance: { table: 'maintenance_window',
+      cols: { name: 'str', reason: 'str', scope: 'str', scope_id: 'int', kind: 'str', start_utc: 'date', end_utc: 'date', weekdays: 'int', local_start: 'str', duration_min: 'int', tz: 'str', enabled: 'bit', created_by: 'str' },
+      defaults: { scope: 'all', scope_id: null, reason: null, start_utc: null, end_utc: null, weekdays: null, local_start: null, duration_min: null, tz: 'Asia/Seoul', enabled: true },
+      async check(o, errs, before, actor, { req }) {
+        if (!o.name || String(o.name).length > 128) errs.push('name is required (at most 128 characters)');
+        if (o.reason != null && String(o.reason).length > 400) errs.push('reason must be at most 400 characters');
+        const tables = { service_group: 'service_group', target: 'target', signal: 'signal' };
+        if (o.scope === 'all') o.scope_id = null;
+        else if (!tables[o.scope]) errs.push('scope must be all, service_group, target or signal');
+        else if (!(await exists(tables[o.scope], o.scope_id, req))) errs.push(`scope_id: no such ${o.scope}`);   // existence only: a window over something switched off may still be edited
+        if (!validTz(o.tz)) errs.push('tz must be a time zone name such as Asia/Seoul');
+        if (o.kind === 'once') {
+          const a = o.start_utc == null ? NaN : new Date(o.start_utc).getTime(); const b = o.end_utc == null ? NaN : new Date(o.end_utc).getTime();
+          if (!Number.isFinite(a) || !Number.isFinite(b)) errs.push('a one-time window needs start_utc and end_utc');
+          else if (b <= a) errs.push('end_utc must be after start_utc');
+          else if (b - a > 7 * 86400000) errs.push('a one-time window is at most 7 days');
+          o.weekdays = null; o.local_start = null; o.duration_min = null;
+        } else if (o.kind === 'weekly') {
+          if (!isInt(o.weekdays, 1, 127)) errs.push('weekdays must be 1..127 (Mon 1, Tue 2, Wed 4, Thu 8, Fri 16, Sat 32, Sun 64)');
+          if (!/^([01]\d|2[0-3]):[0-5]\d$/.test(o.local_start || '')) errs.push('local_start must be HH:MM (00:00..23:59)');
+          if (!isInt(o.duration_min, 1, 1440)) errs.push('duration_min must be 1..1440');
+          o.start_utc = null; o.end_utc = null;
+        } else errs.push('kind must be once or weekly');
+        o.created_by = before ? before.created_by : actor;
+      } },
   };
 
-  const TYPES = { str: sql.NVarChar(sql.MAX), json: sql.NVarChar(sql.MAX), int: sql.Int, float: sql.Float, bit: sql.Bit };
+  const TYPES = { str: sql.NVarChar(sql.MAX), json: sql.NVarChar(sql.MAX), int: sql.Int, float: sql.Float, bit: sql.Bit, date: sql.DateTime2(0) };
   const fromRow = (spec, r) => {
     const o = { ...r };
     for (const [k, t] of Object.entries(spec.cols)) if (t === 'json' && o[k] != null) { try { o[k] = JSON.parse(o[k]); } catch { /* leave text */ } }
@@ -305,37 +343,50 @@ function createApi({ pool, engine, log = () => {}, cookieSecure = false, diag = 
   for (const [name, spec] of Object.entries(ENTITIES)) {
     const key = spec.key || 'id';
     const keyType = key === 'id' ? sql.Int : sql.NVarChar(64);
-    const getOne = async (id, req = () => pool.request()) => (await req().input('k', keyType, key === 'id' ? Number(id) : id).query(`SELECT * FROM ${spec.table} WHERE ${key === 'uid' ? 'uid' : 'id'} = @k`)).recordset[0];
+    const getOne = async (id, req = poolReq, lock = false) => (await req().input('k', keyType, key === 'id' ? Number(id) : id)
+      .query(`SELECT * FROM ${spec.table}${lock ? ' WITH (UPDLOCK, HOLDLOCK)' : ''} WHERE ${key === 'uid' ? 'uid' : 'id'} = @k`)).recordset[0];
     app.get(`/api/v1/admin/${name}`, { preHandler: admin }, async () => (await pool.request().query(`SELECT * FROM ${spec.table}`)).recordset.map(r => fromRow(spec, r)));
 
-    async function save(req, reply, before) {
+    // One transaction: the row is read again under an update lock (S-32: never merged into a copy read before), the
+    // editor's copy is compared with it when the editor sends what it read (expected_updated_utc, or expected_version for
+    // boards and policies) — a save over someone else's change is refused with 409 and the current row — then checked
+    // (the checks read through the same transaction), written, and audited.
+    async function save(req, reply, k) {
       const body = req.body && typeof req.body === 'object' ? req.body : {};
-      const o = before ? { ...fromRow({ ...spec, hidden: [] }, before) } : { ...(spec.defaults || {}) };
-      for (const [k, v] of Object.entries(body)) if (k in spec.cols || k === 'password') o[k] = v;
-      if (before && key === 'uid') o.uid = before.uid;
-      const errs = [];
-      await spec.check(o, errs, before, req.user.login);
-      if (errs.length) throw new Invalid(errs);
-      const cols = Object.keys(spec.cols).filter(c => c in o && !(key === 'id' && c === 'id'));
+      const pwHash = spec.table === 'app_user' && typeof body.password === 'string' && body.password.length >= 12 ? await hashPassword(body.password) : null;
       const tx = new sql.Transaction(pool);
       await tx.begin();
       const txReq = () => new sql.Request(tx);
-      let after, id;
+      let after, id, before = null;
       try {
-        // user changes one at a time: the last-administrator check below reads every row with locks held, and two changes
-        // to different users would otherwise each hold a row the other one's check waits for (deadlock)
+        // user changes one at a time, taken before any user row is read: the last-administrator check reads every row with
+        // locks held, and two changes to different users would otherwise each hold a row the other one's check waits for
         if (spec.table === 'app_user') await txReq().query("EXEC sp_getapplock @Resource = 'ems_app_user', @LockMode = 'Exclusive', @LockOwner = 'Transaction', @LockTimeout = 10000");
+        if (k != null) {
+          before = await getOne(k, txReq, true);
+          if (!before) { await tx.rollback(); return reply.code(404).send({ error: 'not found' }); }
+          const stale = (body.expected_updated_utc != null && new Date(body.expected_updated_utc).getTime() !== new Date(before.updated_utc).getTime())
+            || (body.expected_version != null && before.version != null && Number(body.expected_version) !== before.version);
+          if (stale) { await tx.rollback(); return reply.code(409).send({ error: 'conflict', current: fromRow(spec, before) }); }
+        }
+        const o = before ? { ...fromRow({ ...spec, hidden: [] }, before) } : { ...(spec.defaults || {}) };
+        for (const [c, v] of Object.entries(body)) if (c in spec.cols || c === 'password') o[c] = v;
+        if (before && key === 'uid') o.uid = before.uid;
+        const errs = [];
+        await spec.check(o, errs, before, req.user.login, { req: txReq, pwHash });
+        if (errs.length) throw new Invalid(errs);
+        const cols = Object.keys(spec.cols).filter(c => c in o && !(key === 'id' && c === 'id'));
         const r = txReq();
         for (const c of cols) {
           let v = o[c];
           if (spec.cols[c] === 'json') v = v == null ? null : JSON.stringify(v);
           if (spec.cols[c] === 'bit') v = v == null ? null : !!v;
+          if (spec.cols[c] === 'date') v = v == null ? null : new Date(v);
           r.input(c, TYPES[spec.cols[c]], v);
         }
         if (before) {
           r.input('k', keyType, before[key]);
-          const extra = spec.table === 'board' || spec.table === 'source' ? ', updated_utc = SYSUTCDATETIME()' : '';
-          await r.query(`UPDATE ${spec.table} SET ${cols.filter(c => c !== key).map(c => `[${c}] = @${c}`).join(', ')}${extra} WHERE ${key} = @k`);
+          await r.query(`UPDATE ${spec.table} SET ${cols.filter(c => c !== key).map(c => `[${c}] = @${c}`).join(', ')}, updated_utc = SYSUTCDATETIME() WHERE ${key} = @k`);
           id = before[key];
         } else {
           const ins = await r.query(`INSERT ${spec.table} (${cols.map(c => `[${c}]`).join(', ')}) OUTPUT inserted.${key} AS k VALUES (${cols.map(c => `@${c}`).join(', ')})`).catch(e => {
@@ -345,8 +396,7 @@ function createApi({ pool, engine, log = () => {}, cookieSecure = false, diag = 
           id = ins.recordset[0].k;
         }
         // the last active administrator cannot be disabled or demoted: the platform refuses to start without one (S-26).
-        // Checked after every user change (not only when `before` was an administrator: `before` is read outside the
-        // transaction and can be stale), inside the transaction, with locks held to the end, so concurrent changes cannot all pass.
+        // Checked after every user change, inside the transaction, with locks held to the end.
         if (spec.table === 'app_user' && before) {
           const n = (await txReq().query("SELECT COUNT(*) AS n FROM app_user WITH (UPDLOCK, HOLDLOCK) WHERE role = 'admin' AND disabled = 0")).recordset[0].n;
           if (!n) throw new Invalid(['this is the last active administrator']);
@@ -360,11 +410,7 @@ function createApi({ pool, engine, log = () => {}, cookieSecure = false, diag = 
       return reply.code(before ? 200 : 201).send(fromRow(spec, after));
     }
     app.post(`/api/v1/admin/${name}`, { preHandler: admin }, (req, reply) => save(req, reply, null));
-    app.put(`/api/v1/admin/${name}/:k`, { preValidation: admin, schema: key === 'id' ? idParam('k') : undefined }, async (req, reply) => {
-      const before = await getOne(req.params.k);
-      if (!before) return reply.code(404).send({ error: 'not found' });
-      return save(req, reply, before);
-    });
+    app.put(`/api/v1/admin/${name}/:k`, { preValidation: admin, schema: key === 'id' ? idParam('k') : undefined }, (req, reply) => save(req, reply, req.params.k));
   }
   // --- diagnostics (D1): the full view for the site's screen; the share text (safe fields only) for a support conversation;
   // one source collected now with its saved settings, nothing saved (one at a time)

@@ -49,9 +49,10 @@ function createEngine({ pool, log = () => {}, now = () => new Date(), env = proc
     const [sources, signals, states, fcm] = await Promise.all([
       pool.request().query('SELECT * FROM source'),
       pool.request().query(`SELECT s.id, s.name, s.category_id, c.code AS category, s.target_id, t.name AS target_name, t.enabled AS target_enabled,
-          s.metric, s.source_id, s.stale_after_s, s.hold_reason, s.enabled,
+          s.metric, s.source_id, s.stale_after_s, s.hold_reason, s.enabled, src.enabled AS source_enabled,
           p.direction, p.amber_on, p.red_on, p.inclusive, p.enter_n, p.exit_n, p.target_fail_state, p.gray_escalate_s, p.id AS policy_id
-        FROM signal s JOIN signal_category c ON c.id = s.category_id JOIN target t ON t.id = s.target_id LEFT JOIN rag_policy p ON p.signal_id = s.id`),
+        FROM signal s JOIN signal_category c ON c.id = s.category_id JOIN target t ON t.id = s.target_id LEFT JOIN rag_policy p ON p.signal_id = s.id
+          LEFT JOIN source src ON src.id = s.source_id`),
       pool.request().query('SELECT * FROM signal_state'),
       pool.request().query('SELECT * FROM failure_class_map'),
     ]);
@@ -63,7 +64,9 @@ function createEngine({ pool, log = () => {}, now = () => new Date(), env = proc
     direction: s.direction, amber_on: s.amber_on, red_on: s.red_on, inclusive: !!s.inclusive, enter_n: s.enter_n, exit_n: s.exit_n, target_fail_state: s.target_fail_state, gray_escalate_s: s.gray_escalate_s,
   });
 
-  const active = s => !!s.enabled && !!s.target_enabled;
+  // switched off: the signal, its target, or the source that collects it (S-32: a switched-off source used to leave the
+  // signal "on" but never collected, with its alerts open)
+  const active = s => !!s.enabled && !!s.target_enabled && (s.source_id == null || !!s.source_enabled);
 
   // One transaction for writes that belong together (state, transition, alert, sample); notifications after commit.
   async function inTx(fn) {
@@ -211,7 +214,7 @@ function createEngine({ pool, log = () => {}, now = () => new Date(), env = proc
       if (s.id === selfSignalId) continue;
       const prev = cfg.states.get(s.id) || null;
       if (!active(s)) {   // switched off: no collection, no notification; open alerts close and the state starts over when back on
-        const why = !s.enabled ? 'signal_disabled' : 'target_disabled';
+        const why = !s.enabled ? 'signal_disabled' : !s.target_enabled ? 'target_disabled' : 'source_disabled';
         const toGray = prev && !(prev.state === 'gray' && prev.gray_kind === 'unknown' && prev.last_reason_code === why);
         if (!toGray && !openKeys.has(s.id)) continue;
         try {

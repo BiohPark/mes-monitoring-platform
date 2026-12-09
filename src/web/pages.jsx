@@ -99,7 +99,7 @@ export function Alerts({ query }) {
   </Page>;
 }
 
-export const ADMIN_TABS = ['targets', 'sources', 'signals', 'policies', 'channels', 'boards', 'users', 'diagnostics'];
+export const ADMIN_TABS = ['targets', 'sources', 'signals', 'policies', 'service_groups', 'maintenance', 'channels', 'boards', 'users', 'diagnostics'];
 export function Admin({ tab }) {
   return <Page title={t('page.admin', { tab: t(`admin.tab.${tab}`) })}>
     <nav aria-label={t('admin.tabs')} className="tabs">{ADMIN_TABS.map(k => <a key={k} href={href(['admin', k])} aria-current={k === tab ? 'page' : undefined}>{t(`admin.tab.${k}`)}</a>)}</nav>

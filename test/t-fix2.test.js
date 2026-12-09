@@ -2,7 +2,7 @@
 // Re-review items (fix round 2). Each test reproduces one finding and fails on c234d57:
 // SQL value cut by TEXTSIZE · HTTP exponent beyond the number range · raw kept past raw_days when hourly is kept for
 // less · setting keys typed in another case · a target change without an open alert · overlapping maintenance runs ·
-// alert ack and its audit row · migrations (001 is never edited, a 001 database upgrades with 002).
+// alert ack and its audit row · migrations (one 001 before the pilot candidate; an earlier 001 database is refused).
 const test = require('node:test');
 const assert = require('node:assert');
 const fs = require('node:fs');
@@ -140,7 +140,8 @@ test('Maintenance: a run still going is not overlapped', { skip: skipNoDb }, asy
     const tick = createMaintenance({ pool, settleMs: 0 });
     const s = await settingsOf(pool);
     await lock.begin();
-    await new sql.Request(lock).query("UPDATE setting SET value = value WHERE [key] = 'rollup_hour_utc'");   // the first run waits on this row
+    // the first run waits on this row (a real change: a no-op update leaves the page clean and a reader may skip the lock)
+    await new sql.Request(lock).query("UPDATE setting SET updated_utc = SYSUTCDATETIME() WHERE [key] = 'rollup_hour_utc'");
     const first = tick(s);
     await sleep(300);
     const second = await Promise.race([tick(s), sleep(2000).then(() => 'still waiting')]);
@@ -153,32 +154,21 @@ test('Maintenance: a run still going is not overlapped', { skip: skipNoDb }, asy
   assert.ok(!/setInterval\([^)]*maintenance/.test(main), 'the timer schedules the next run after the previous one');
 });
 
-test('Migrations: 001 stays as released; a 001 database upgrades with 002', { skip: skipNoDb }, async () => {
+test('Migrations: 001 holds what 002 added; a database from the earlier 001 is refused, not patched', { skip: skipNoDb }, async () => {
+  // before the pilot candidate 001 may be rewritten (master plan A1′); FROZEN.json lists what can no longer change
   const files = fs.readdirSync(MIGRATIONS).filter(f => /^\d{3}_.+\.sql$/.test(f)).sort();
-  const sha = f => crypto.createHash('sha256').update(fs.readFileSync(path.join(MIGRATIONS, f))).digest('hex');
-  // released script hashes: an applied migration is never edited, changes go into a new file
-  const RELEASED = { '001_init.sql': '10a0bfa778b51a56f5ba1886968329b49becb2184f0c224e78674ec8a1ec2ffc' };
-  for (const [f, h] of Object.entries(RELEASED)) assert.strictEqual(sha(f), h, `${f} changed after release`);
-  assert.ok(files.includes('002_review_fixes.sql'));
+  assert.deepStrictEqual(files, ['001_init.sql']);
+  const frozen = JSON.parse(fs.readFileSync(path.join(MIGRATIONS, 'FROZEN.json'), 'utf8')).frozen;
+  const sha = f => crypto.createHash('sha256').update(fs.readFileSync(path.join(MIGRATIONS, f), 'utf8')).digest('hex');
+  for (const [f, h] of Object.entries(frozen)) assert.strictEqual(sha(f), h, `${f} is frozen`);
 
   const name = 'ems_t_fix2_up';
   const m = await connect(dbConfig({ ...dbEnv(), EMS_DB_NAME: 'master' }), { retries: 1 });
   await m.request().batch(`IF DB_ID('${name}') IS NOT NULL BEGIN ALTER DATABASE [${name}] SET SINGLE_USER WITH ROLLBACK IMMEDIATE; DROP DATABASE [${name}] END; CREATE DATABASE [${name}]`);
   await m.close();
   const pool = await connect(dbConfig({ ...dbEnv(), EMS_DB_NAME: name }), { retries: 1 });
-  const only001 = fs.mkdtempSync(path.join(os.tmpdir(), 'ems-mig-'));
   try {
-    fs.copyFileSync(path.join(MIGRATIONS, '001_init.sql'), path.join(only001, '001_init.sql'));
-    await migrate(pool, { dir: only001 });
-    const cat = (await pool.request().query("SELECT id FROM signal_category WHERE code = 'app'")).recordset[0].id;
-    const tid = (await pool.request().query("INSERT target (name) OUTPUT inserted.id VALUES (N'synthetic-up')")).recordset[0].id;
-    const sid = (await pool.request().input('c', cat).input('t', tid).query("INSERT signal (name, category_id, target_id, metric) OUTPUT inserted.id VALUES (N'u', @c, @t, 'u')")).recordset[0].id;
-    await pool.request().input('s', sid).input('t', sql.DateTime2(3), new Date(Date.now() - 3 * HOUR)).query("INSERT sample_raw (signal_id, ts_utc, value, quality) VALUES (@s, @t, 4, 'ok')");
-
-    const events = [];
-    await migrate(pool, { dir: MIGRATIONS, log: e => events.push(e) });
-    assert.deepStrictEqual(events.filter(e => e.event === 'migration_changed_after_apply'), [], 'no applied script differs');
-    assert.deepStrictEqual((await pool.request().query('SELECT version FROM schema_version ORDER BY version')).recordset.map(r => r.version), files.map(f => Number(f.slice(0, 3))));
+    await migrate(pool, { dir: MIGRATIONS });
     const cols = (await pool.request().query(`SELECT OBJECT_NAME(object_id) + '.' + name AS c FROM sys.columns
       WHERE (object_id = OBJECT_ID('sample_raw') AND name = 'ingested_utc') OR (object_id = OBJECT_ID('alert') AND name = 'resolved_reason') OR (object_id = OBJECT_ID('signal_state') AND name = 'eval_key')`)).recordset.map(r => r.c).sort();
     assert.deepStrictEqual(cols, ['alert.resolved_reason', 'sample_raw.ingested_utc', 'signal_state.eval_key']);
@@ -186,11 +176,8 @@ test('Migrations: 001 stays as released; a 001 database upgrades with 002', { sk
     assert.strictEqual(reasons, 3);
     const set = await settingsOf(pool);
     assert.deepStrictEqual([set.rollup_hour_utc, set.rollup_mark_utc, set.raw_purged_before_utc], ['', '', '']);
-    await sleep(300);
-    const r = await rollup(pool, new Date(), { settleMs: 150 });
-    assert.ok(r.hours >= 1, 'rows from before the upgrade are rolled up');
-    // running the migrations again is a no-op
-    await migrate(pool, { dir: MIGRATIONS, log: e => events.push(e) });
-    assert.strictEqual(events.filter(e => e.event === 'migration_changed_after_apply').length, 0);
-  } finally { fs.rmSync(only001, { recursive: true, force: true }); await pool.close(); }
+    // the 001 released with 1a (before the fold) ran here: refused with nothing changed
+    await pool.request().query("UPDATE schema_version SET script_hash = '10a0bfa778b51a56f5ba1886968329b49becb2184f0c224e78674ec8a1ec2ffc' WHERE version = 1");
+    await assert.rejects(migrate(pool, { dir: MIGRATIONS }), e => e.code === 'schema_refused' && e.problems[0].code === 'hash_mismatch');
+  } finally { await pool.close(); }
 });
