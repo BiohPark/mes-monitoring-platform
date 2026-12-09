@@ -64,6 +64,9 @@ test('Administration: service groups, units, maintenance windows, operator and w
       [{ kind: 'once', start_utc: '2026-12-01T02:00:00Z', end_utc: '2026-12-01T01:00:00Z' }, /after/],
       [{ kind: 'once', scope: 'signal', scope_id: 99999, start_utc: '2026-12-01T00:00:00Z', end_utc: '2026-12-01T01:00:00Z' }, /no such signal/],
       [{ kind: 'sometimes' }, /kind/],
+      [{ kind: 'once', start_utc: '2026-12-10T01:00:00.100Z', end_utc: '2026-12-10T01:00:00.900Z' }, /after/],   // the same second once stored
+      [{ kind: 'once', scope: 'target', scope_id: 9999999999, start_utc: '2026-12-01T00:00:00Z', end_utc: '2026-12-01T01:00:00Z' }, /no such target/],
+      [{ kind: 'once', scope: 'target', scope_id: true, start_utc: '2026-12-01T00:00:00Z', end_utc: '2026-12-01T01:00:00Z' }, /no such target/],
     ]) await assert.rejects(c.post('/api/v1/admin/maintenance', { name: 'bad', scope: 'all', ...body }), e => e.status === 400 && re.test(e.message), JSON.stringify(body));
 
     // operator: reads like a viewer for now (acknowledging comes with U2a); administration is refused
@@ -102,6 +105,11 @@ test('S-32: a switched-off source closes its alerts; saves refuse to overwrite a
     assert.deepStrictEqual(closed, { status: 'resolved', resolved_reason: 'source_disabled' });
     assert.ok(!(await c.get('/api/v1/signals')).some(x => x.id === s.id), 'not listed while its source is off');
     assert.strictEqual((await app.engine.runCycle({ force: true })).save_failed, 0);
+    // back on: listed again, collected again, and red again opens a new alert
+    await c.put(`/api/v1/admin/sources/${src.id}`, { enabled: true });
+    await app.engine.runCycle({ force: true });
+    assert.ok((await c.get('/api/v1/signals')).some(x => x.id === s.id && x.state === 'red'));
+    assert.ok((await c.get('/api/v1/alerts')).some(a => a.signal_id === s.id && a.status === 'open' && a.id !== open.id));
 
     // optimistic check: the copy the editor read must still be current
     const cur = (await c.get('/api/v1/admin/targets')).find(x => x.id === t.id);
@@ -110,8 +118,16 @@ test('S-32: a switched-off source closes its alerts; saves refuse to overwrite a
     assert.strictEqual(late && late.status, 409);
     assert.deepStrictEqual([late.body.error, late.body.current.name], ['conflict', 's32-t2'], 'refused, with the current row');
     assert.strictEqual(ok.name, 's32-t2');
+    // versions: two editors read the same board (or policy); the first save wins, the second is refused
     const bd = (await c.get('/api/v1/admin/boards')).find(b => b.uid === 't1-summary');
-    await assert.rejects(c.put('/api/v1/admin/boards/t1-summary', { title: 'x', expected_version: bd.version + 1 }), e => e.status === 409);
+    await c.put('/api/v1/admin/boards/t1-summary', { title: 'first', expected_version: bd.version });
+    await assert.rejects(c.put('/api/v1/admin/boards/t1-summary', { title: 'second', expected_version: bd.version }), e => e.status === 409 && e.body.current.title === 'first');
+    const pol = (await c.get('/api/v1/admin/policies')).find(x => x.signal_id === s.id);
+    await c.put(`/api/v1/admin/policies/${pol.id}`, { red_on: 1, expected_version: pol.version });
+    await assert.rejects(c.put(`/api/v1/admin/policies/${pol.id}`, { red_on: 2, expected_version: pol.version }), e => e.status === 409);
+    // a rename onto an existing name is a clear refusal, not a server error
+    await c.post('/api/v1/admin/targets', { name: 'taken' });
+    await assert.rejects(c.put(`/api/v1/admin/targets/${t.id}`, { name: 'taken' }), e => e.status === 400 && /already exists/.test(e.message));
     // without the check, two saves at once of different fields both land (each reads the row again under a lock)
     await Promise.all([
       c.put(`/api/v1/admin/targets/${t.id}`, { name: 'both' }),
@@ -132,8 +148,8 @@ test('S-32: a switched-off source closes its alerts; saves refuse to overwrite a
     assert.deepStrictEqual(Object.keys(after).sort(), ['definition_json', 'enabled', 'kind', 'origin', 'title', 'uid', 'updated_by', 'updated_utc', 'version']);
     assert.ok(Array.isArray(after.definition_json.widgets), 'the definition is stored whole, as JSON');
     assert.deepStrictEqual([before.version + 1, after.version, after.title], [after.version, before.version + 1, 'Summary 2']);
-    const pol = (await pool.request().query("SELECT TOP (1) after_json FROM audit_log WHERE entity = 'rag_policy' ORDER BY id DESC")).recordset[0];
-    assert.deepStrictEqual(Object.keys(JSON.parse(pol.after_json)).sort(), ['amber_on', 'direction', 'enter_n', 'exit_n', 'gray_escalate_s', 'id', 'inclusive', 'red_on', 'signal_id', 'target_fail_state', 'updated_utc', 'version']);
+    const polA = (await pool.request().query("SELECT TOP (1) after_json FROM audit_log WHERE entity = 'rag_policy' ORDER BY id DESC")).recordset[0];
+    assert.deepStrictEqual(Object.keys(JSON.parse(polA.after_json)).sort(), ['amber_on', 'direction', 'enter_n', 'exit_n', 'gray_escalate_s', 'id', 'inclusive', 'red_on', 'signal_id', 'target_fail_state', 'updated_utc', 'version']);
     assert.ok(!JSON.parse((await pool.request().query("SELECT TOP (1) after_json FROM audit_log WHERE entity = 'app_user' ORDER BY id DESC")).recordset[0].after_json).pw_hash, 'no password hash in the audit');
   } finally { await app.close(); await pool.close(); await f.close(); }
 });

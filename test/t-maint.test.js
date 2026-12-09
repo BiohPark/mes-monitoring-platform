@@ -47,6 +47,22 @@ test('time zone with clock changes: gap, overlap, elapsed minutes', () => {
   assert.deepStrictEqual(['06:29', '06:30', '07:29', '07:30'].map(x => inWindow(s, at(`2026-03-08T${x}:00Z`))), [false, true, true, false]);
 });
 
+test('a day of 23 or 25 hours, and zones beyond UTC+12', () => {
+  // Sunday 2026-03-08 in New York has 23 hours: Sun 23:30 EDT + 90 min still covers Mon 00:30 EDT (04:30Z)
+  const ny = weekly({ tz: 'America/New_York', weekdays: 64, local_start: '23:30', duration_min: 90 });
+  assert.deepStrictEqual(['03:29', '03:30', '04:30', '04:59', '05:00'].map(x => inWindow(ny, at(`2026-03-09T${x}:00Z`))), [false, true, true, true, false]);
+  // Sunday 2026-11-01 has 25 hours: Sun 23:30 EST = 04:30Z Mon
+  const ny2 = weekly({ tz: 'America/New_York', weekdays: 64, local_start: '23:30', duration_min: 60 });
+  assert.deepStrictEqual(['04:29', '04:30', '05:29', '05:30'].map(x => inWindow(ny2, at(`2026-11-02T${x}:00Z`))), [false, true, true, false]);
+  // Auckland (UTC+12/+13): 2026-09-27 02:30 does not exist (02:00 -> 03:00 NZDT): 03:30 NZDT = 14:30Z the day before
+  const ak = 'Pacific/Auckland';
+  assert.strictEqual(new Date(localToUtc(2026, 9, 27, 2, 30, ak)).toISOString(), '2026-09-26T14:30:00.000Z');
+  // 2026-04-05 02:30 happens twice (03:00 NZDT -> 02:00 NZST): the first, NZDT (+13) = 13:30Z
+  assert.strictEqual(new Date(localToUtc(2026, 4, 5, 2, 30, ak)).toISOString(), '2026-04-04T13:30:00.000Z');
+  // Kiritimati (UTC+14), no clock changes
+  assert.strictEqual(new Date(localToUtc(2026, 12, 10, 9, 0, 'Pacific/Kiritimati')).toISOString(), '2026-12-09T19:00:00.000Z');
+});
+
 test('scope', () => {
   const sig = { id: 7, target_id: 3, service_group_id: 2 };
   assert.deepStrictEqual(

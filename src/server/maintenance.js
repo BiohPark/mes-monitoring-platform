@@ -11,9 +11,9 @@
 const DAY = 86400000;
 const fmts = new Map();
 function parts(ms, tz) {
-  if (!fmts.has(tz)) fmts.set(tz, new Intl.DateTimeFormat('en-US', { timeZone: tz, hourCycle: 'h23', year: 'numeric', month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit', second: '2-digit', weekday: 'short' }));
+  if (!fmts.has(tz)) fmts.set(tz, new Intl.DateTimeFormat('en-US', { timeZone: tz, hourCycle: 'h23', year: 'numeric', month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit', second: '2-digit' }));
   const p = Object.fromEntries(fmts.get(tz).formatToParts(new Date(ms)).map(x => [x.type, x.value]));
-  return { y: +p.year, m: +p.month, d: +p.day, h: +p.hour, mi: +p.minute, s: +p.second, wd: p.weekday };
+  return { y: +p.year, m: +p.month, d: +p.day, h: +p.hour, mi: +p.minute, s: +p.second };
 }
 // offset of tz from UTC at instant ms, in ms (local = utc + offset)
 function offset(ms, tz) {
@@ -23,14 +23,16 @@ function offset(ms, tz) {
 // the instant at which the local wall-clock time y-m-d h:mi happens in tz (rules above for a gap or an overlap)
 function localToUtc(y, m, d, h, mi, tz) {
   const wall = Date.UTC(y, m - 1, d, h, mi);
-  const before = wall - offset(wall - DAY / 2, tz);   // read with the offset in force half a day earlier / later
-  const after = wall - offset(wall + DAY / 2, tz);
+  // read with the offset in force a day earlier / later (a whole day: offsets reach +14 h, so half a day can already be
+  // past the change)
+  const before = wall - offset(wall - DAY, tz);
+  const after = wall - offset(wall + DAY, tz);
   const ok = t => { const p = parts(t, tz); return p.y === y && p.m === m && p.d === d && p.h === h && p.mi === mi; };
   const hits = [before, after].filter(ok);
   if (hits.length) return Math.min(...hits);   // the first of two in an overlap
   return before;   // in a gap: as much later as the clock jumped (02:30 -> 03:30)
 }
-const BIT = { Mon: 1, Tue: 2, Wed: 4, Thu: 8, Fri: 16, Sat: 32, Sun: 64 };
+const WEEKDAY_BIT = [64, 1, 2, 4, 8, 16, 32];   // by Date.getUTCDay(): Sun 64, Mon 1 … Sat 32
 
 function inWindow(w, atMs) {
   if (!w.enabled) return false;
@@ -38,12 +40,12 @@ function inWindow(w, atMs) {
   if (w.kind !== 'weekly') return false;
   const [hh, mm] = String(w.local_start).split(':').map(Number);
   const dur = w.duration_min * 60000;
-  // the window may have started today or yesterday (local), at most 24 h ago
+  // the window may have started today or yesterday — calendar days in the window's zone (a day can be 23 or 25 hours)
+  const today = parts(atMs, w.tz);
   for (const back of [0, 1]) {
-    const p = parts(atMs - back * DAY, w.tz);
-    const start = localToUtc(p.y, p.m, p.d, hh, mm, w.tz);
-    const startDay = parts(start, w.tz);
-    if (!(w.weekdays & BIT[startDay.wd])) continue;
+    const day = new Date(Date.UTC(today.y, today.m - 1, today.d - back));
+    if (!(w.weekdays & WEEKDAY_BIT[day.getUTCDay()])) continue;
+    const start = localToUtc(day.getUTCFullYear(), day.getUTCMonth() + 1, day.getUTCDate(), hh, mm, w.tz);
     if (atMs >= start && atMs < start + dur) return true;
   }
   return false;

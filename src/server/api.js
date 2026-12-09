@@ -204,7 +204,7 @@ function createApi({ pool, engine, log = () => {}, cookieSecure = false, diag = 
   // checks read through the save's own transaction (req), so what they see is what the save writes against
   const poolReq = () => pool.request();
   async function fcmRows(req = poolReq) { return (await req().query('SELECT source_type, reason_code, overridable FROM failure_class_map')).recordset; }
-  async function exists(table, id, req = poolReq) { return id != null && Number.isInteger(Number(id)) && (await req().input('id', sql.Int, Number(id)).query(`SELECT 1 AS x FROM ${table} WHERE id = @id`)).recordset.length === 1; }
+  async function exists(table, id, req = poolReq) { return (typeof id === 'number' || /^\d+$/.test(String(id))) && isInt(Number(id), 1, 2147483647) && (await req().input('id', sql.Int, Number(id)).query(`SELECT 1 AS x FROM ${table} WHERE id = @id`)).recordset.length === 1; }
   const validTz = z => { try { new Intl.DateTimeFormat('en', { timeZone: z }); return typeof z === 'string' && z.length <= 64; } catch { return false; } };
 
   const ENTITIES = {
@@ -317,7 +317,10 @@ function createApi({ pool, engine, log = () => {}, cookieSecure = false, diag = 
         else if (!(await exists(tables[o.scope], o.scope_id, req))) errs.push(`scope_id: no such ${o.scope}`);   // existence only: a window over something switched off may still be edited
         if (!validTz(o.tz)) errs.push('tz must be a time zone name such as Asia/Seoul');
         if (o.kind === 'once') {
-          const a = o.start_utc == null ? NaN : new Date(o.start_utc).getTime(); const b = o.end_utc == null ? NaN : new Date(o.end_utc).getTime();
+          // whole seconds, as stored (datetime2(0)): checked on what the database will keep
+          const sec = v => (v == null ? NaN : Math.floor(new Date(v).getTime() / 1000) * 1000);
+          const a = sec(o.start_utc); const b = sec(o.end_utc);
+          if (Number.isFinite(a) && Number.isFinite(b)) { o.start_utc = new Date(a); o.end_utc = new Date(b); }
           if (!Number.isFinite(a) || !Number.isFinite(b)) errs.push('a one-time window needs start_utc and end_utc');
           else if (b <= a) errs.push('end_utc must be after start_utc');
           else if (b - a > 7 * 86400000) errs.push('a one-time window is at most 7 days');
@@ -361,7 +364,9 @@ function createApi({ pool, engine, log = () => {}, cookieSecure = false, diag = 
       try {
         // user changes one at a time, taken before any user row is read: the last-administrator check reads every row with
         // locks held, and two changes to different users would otherwise each hold a row the other one's check waits for
-        if (spec.table === 'app_user') await txReq().query("EXEC sp_getapplock @Resource = 'ems_app_user', @LockMode = 'Exclusive', @LockOwner = 'Transaction', @LockTimeout = 10000");
+        if (spec.table === 'app_user' && (await txReq().query("DECLARE @rc int; EXEC @rc = sp_getapplock @Resource = 'ems_app_user', @LockMode = 'Exclusive', @LockOwner = 'Transaction', @LockTimeout = 10000; SELECT @rc AS rc")).recordset[0].rc < 0) {
+          await tx.rollback(); return reply.code(503).send({ error: 'busy', hint: 'another user change is in progress; try again' });   // not past the lock without it
+        }
         if (k != null) {
           before = await getOne(k, txReq, true);
           if (!before) { await tx.rollback(); return reply.code(404).send({ error: 'not found' }); }
@@ -386,7 +391,10 @@ function createApi({ pool, engine, log = () => {}, cookieSecure = false, diag = 
         }
         if (before) {
           r.input('k', keyType, before[key]);
-          await r.query(`UPDATE ${spec.table} SET ${cols.filter(c => c !== key).map(c => `[${c}] = @${c}`).join(', ')}, updated_utc = SYSUTCDATETIME() WHERE ${key} = @k`);
+          await r.query(`UPDATE ${spec.table} SET ${cols.filter(c => c !== key).map(c => `[${c}] = @${c}`).join(', ')}, updated_utc = SYSUTCDATETIME() WHERE ${key} = @k`).catch(e => {
+            if (e.number === 2627 || e.number === 2601) throw new Invalid(['already exists (unique name or key)']);
+            throw e;
+          });
           id = before[key];
         } else {
           const ins = await r.query(`INSERT ${spec.table} (${cols.map(c => `[${c}]`).join(', ')}) OUTPUT inserted.${key} AS k VALUES (${cols.map(c => `@${c}`).join(', ')})`).catch(e => {
