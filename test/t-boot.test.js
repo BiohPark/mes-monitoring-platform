@@ -50,7 +50,13 @@ test('Start refusals and --migrate-only', { skip: skipNoDb, timeout: 180e3 }, as
     try {
       await ok.wait('ready', 30000);
       await refused({ ...saEnv(db), EMS_MIGRATE_LOCK_MS: '500' }, 'migrate_locked', 3, ['--migrate-only']);
+      // one platform per database: a second one is refused, the first keeps running
+      await refused({ ...rt.env, EMS_PORT: '0' }, 'instance_running', 3);
+      assert.strictEqual(ok.child.exitCode, null, 'the first platform is still running');
     } finally { await ok.kill(); }
+    // the instance lock goes with the process: a killed platform does not block the next one
+    const next = spawnEms({ ...rt.env, EMS_PORT: '0' });
+    try { await next.wait('ready', 30000); } finally { await next.kill(); }
     // and a migration in progress (lock held exclusively) keeps the platform from starting
     const holder = new sql.Transaction(pool); await holder.begin();
     try {
@@ -73,6 +79,12 @@ test('Start refusals and --migrate-only', { skip: skipNoDb, timeout: 180e3 }, as
     await pool.request().query('DELETE FROM schema_version WHERE version = 2');
     const p3 = await refused(rt.env, 'schema_behind', 3);
     assert.deepStrictEqual(p3.events.find(e => e.event === 'schema_behind').pending, [2]);
+    // a platform that lost its lock connection for a moment still writes heartbeats: a schema change is refused then too
+    await pool.request().query('INSERT heartbeat (at_utc, cycle_ms, sources_run, target_fail, collector_fail, process_start_utc, restart_count) VALUES (SYSUTCDATETIME(), 1, 0, 0, 0, SYSUTCDATETIME(), 0)');
+    const p3m = await refused(saEnv(db), 'migrate_locked', 3, ['--migrate-only']);
+    assert.strictEqual(p3m.events.find(e => e.event === 'migrate_locked').reason, 'heartbeat_recent');
+    assert.strictEqual((await pool.request().query('SELECT COUNT(*) AS n FROM schema_version WHERE version = 2')).recordset[0].n, 0, 'nothing applied');
+    await pool.request().query('DELETE FROM heartbeat');
     await pool.request().input('h', sql.Char(64), hash).query('INSERT schema_version (version, script_hash) VALUES (2, @h)');
 
     await pool.request().query("UPDATE app_user SET disabled = 1 WHERE login = 'admin'");
@@ -95,6 +107,8 @@ test('Start refusals and --migrate-only', { skip: skipNoDb, timeout: 180e3 }, as
       [`ALTER ROLE db_securityadmin ADD MEMBER ${rt.login}`, `ALTER ROLE db_securityadmin DROP MEMBER ${rt.login}`, 'db_securityadmin'],
       [`GRANT ALTER ON SCHEMA::dbo TO ${rt.login}`, `REVOKE ALTER ON SCHEMA::dbo FROM ${rt.login}`, 'schema_alter'],
       [`GRANT UPDATE (actor) ON dbo.audit_log TO ems_runtime`, `REVOKE UPDATE (actor) ON dbo.audit_log FROM ems_runtime`, 'audit_log.actor:UPDATE'],   // on the same principal a column grant beats the table DENY
+      [`GRANT DELETE ON dbo.app_user TO ${rt.login}`, `REVOKE DELETE ON dbo.app_user FROM ${rt.login}`, 'app_user:DELETE'],   // anything grants.sql does not give
+      [`GRANT UPDATE (name) ON dbo.signal_category TO ${rt.login}`, `REVOKE UPDATE (name) ON dbo.signal_category FROM ${rt.login}`, 'signal_category.name:UPDATE'],   // a column, on a table with no UPDATE
       [`GRANT DELETE ON dbo.audit_log TO ${rt.login}`, `REVOKE DELETE ON dbo.audit_log FROM ${rt.login}`, null],   // the role's DENY wins: still starts, and still cannot delete
     ]) {
       await pool.request().query(give);
@@ -214,6 +228,13 @@ test('Route ids, last administrator, health', { skip: skipNoDb, timeout: 90e3 },
     // (the running loop, not a forced cycle: its first read is the settings, which must count as a failure too)
     await sa.request().query("UPDATE setting SET value = '1' WHERE [key] = 'cycle_s'");
     await sleep(1500);
+    // settings unreadable: the loop fails before any cycle runs, and health says degraded (not merely stale later)
+    await sa.request().query('DENY SELECT ON dbo.setting TO ems_runtime');
+    let d = null;
+    for (let i = 0; i < 60 && !(d && d.body.status === 'degraded'); i++) { await sleep(250); d = await health(); }
+    assert.deepStrictEqual(d, { code: 503, body: { status: 'degraded' }, cache: 'no-store' });
+    await sa.request().query('REVOKE SELECT ON dbo.setting FROM ems_runtime');
+    for (let i = 0; i < 60 && (await health()).code !== 200; i++) await sleep(250);
     await proxy.down();
     // a query to a vanished server can wait for the driver's timeout: then the missing complete save says it (stale)
     let h = null;

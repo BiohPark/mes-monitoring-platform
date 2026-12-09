@@ -76,6 +76,7 @@ foreach ($dir in $LogDir, $RunDir) {
   New-Item -ItemType Directory -Force -Path $dir | Out-Null
   $acl = New-Object System.Security.AccessControl.DirectorySecurity
   $acl.SetAccessRuleProtection($true, $false)
+  $acl.SetOwner((New-Object System.Security.Principal.SecurityIdentifier 'S-1-5-32-544'))   # an earlier owner could change the ACL back
   $inherit = 'ContainerInherit, ObjectInherit'
   foreach ($who in 'S-1-5-18', 'S-1-5-32-544') {
     $acl.AddAccessRule((New-Object System.Security.AccessControl.FileSystemAccessRule((New-Object System.Security.Principal.SecurityIdentifier $who), 'FullControl', $inherit, 'None', 'Allow')))

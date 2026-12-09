@@ -69,7 +69,8 @@ function grantRules(text = grantsText()) {
 // S-25: the runtime login must not be able to change the schema, its own permissions or history, and must hold every
 // grant it needs. Two steps, so a database that is merely behind is reported as such (schema_behind), not as privileged:
 //   runtimePrivileges(pool) -> names of role/database/schema-level powers the login has (must be none)
-//   runtimeObjectAccess(pool) -> { missing: ["table:PERM"], denied: ["table:PERM" a DENY line does not hold] }
+//   runtimeObjectAccess(pool) -> { missing: ["table:PERM"], denied: ["table:PERM" a DENY line does not hold, or held
+//   although grants.sql does not grant it] }
 const POWERS = {
   sysadmin: "IS_SRVROLEMEMBER('sysadmin')", securityadmin: "IS_SRVROLEMEMBER('securityadmin')",
   db_owner: "IS_ROLEMEMBER('db_owner')", db_ddladmin: "IS_ROLEMEMBER('db_ddladmin')", db_securityadmin: "IS_ROLEMEMBER('db_securityadmin')",
@@ -94,12 +95,21 @@ async function runtimeObjectAccess(pool, rules = grantRules()) {
       if (r.want && row.ok !== 1) missing.push(`${r.table}:${r.perm}`);
       if (!r.want && row.ok !== 0) denied.push(`${r.table}:${r.perm}`);   // NULL (object not visible) is not proof of a deny
     }
-    // a column-level GRANT beats a table-level DENY: every column of a table whose UPDATE is denied must be denied too
-    for (const r of rules.filter(x => !x.want && x.perm === 'UPDATE')) {
-      const cols = (await pool.request().input('t', sql.NVarChar(200), `dbo.${r.table}`)
-        .query("SELECT c.name FROM sys.columns c WHERE c.object_id = OBJECT_ID(@t) AND HAS_PERMS_BY_NAME(@t, 'OBJECT', 'UPDATE', c.name, 'COLUMN') <> 0")).recordset;
-      for (const c of cols) denied.push(`${r.table}.${c.name}:UPDATE`);
-    }
+  }
+  // nothing beyond grants.sql: on every table, any write or ownership permission it does not grant (a direct grant to the
+  // login, another role, a grant left by someone else) refuses the start; so does a column UPDATE on a table whose UPDATE
+  // it does not grant (a column-level GRANT beats a table-level DENY on the same principal)
+  const given = new Set(rules.filter(r => r.want).map(r => `${r.table}:${r.perm}`));
+  const held = (await pool.request().query(`SELECT t.name AS t, p.perm, c.name AS col
+    FROM sys.tables t CROSS JOIN (VALUES ('INSERT'), ('UPDATE'), ('DELETE'), ('ALTER'), ('CONTROL'), ('TAKE OWNERSHIP')) p(perm)
+    LEFT JOIN sys.columns c ON p.perm = 'UPDATE' AND c.object_id = t.object_id
+    WHERE t.schema_id = SCHEMA_ID('dbo') AND t.is_ms_shipped = 0
+      AND (c.name IS NULL AND HAS_PERMS_BY_NAME(QUOTENAME(SCHEMA_NAME(t.schema_id)) + '.' + QUOTENAME(t.name), 'OBJECT', p.perm) = 1
+        OR c.name IS NOT NULL AND HAS_PERMS_BY_NAME(QUOTENAME(SCHEMA_NAME(t.schema_id)) + '.' + QUOTENAME(t.name), 'OBJECT', 'UPDATE', c.name, 'COLUMN') = 1)`)).recordset;
+  for (const h of held) {
+    if (given.has(`${h.t}:${h.perm}`)) continue;
+    const name = h.col ? `${h.t}.${h.col}:UPDATE` : `${h.t}:${h.perm}`;
+    if (!denied.includes(name)) denied.push(name);
   }
   return { missing, denied };
 }
@@ -140,6 +150,12 @@ async function migrate(pool, { dir, files, log = () => {}, grants = true, admin 
     if (lock.recordset[0].rc < 0) throw Object.assign(new Error('a platform or another migration is running'), { code: 'migrate_locked' });
     const check = await checkSchema({ request: r }, files || migrationFiles(dir));
     if (check.problems.length) throw Object.assign(new Error('schema check failed'), { code: 'schema_refused', problems: check.problems });
+    // a second guard for schema changes: a platform whose lock connection dropped for a moment no longer holds the lock,
+    // but it still writes its heartbeat every cycle. A heartbeat newer than two cycles + 10 s means one is running.
+    if (check.pending.length && (await r().query(`IF OBJECT_ID('dbo.heartbeat') IS NOT NULL AND OBJECT_ID('dbo.setting') IS NOT NULL
+        SELECT CASE WHEN MAX(at_utc) > DATEADD(second, -(2 * ISNULL((SELECT TRY_CAST(value AS int) FROM setting WHERE [key] = 'cycle_s'), 10) + 10), SYSUTCDATETIME()) THEN 1 ELSE 0 END AS busy FROM heartbeat
+      ELSE SELECT 0 AS busy`)).recordset[0].busy === 1)
+      throw Object.assign(new Error('a platform wrote its heartbeat moments ago'), { code: 'migrate_locked', reason: 'heartbeat_recent' });
     for (const f of check.pending) {
       for (const b of batches(f.text)) await r().batch(b);
       await r().input('v', sql.Int, f.version).input('h', sql.Char(64), f.hash).query('INSERT schema_version (version, script_hash) VALUES (@v, @h)');
@@ -166,21 +182,36 @@ async function migrate(pool, { dir, files, log = () => {}, grants = true, admin 
 
 // S-24: a running platform holds the 'ems_migrate' app lock shared on its own connection, from before its schema check
 // until it stops, so --migrate-only (exclusive) cannot change the schema under it, and it cannot start during a migration.
-// check() -> 'held' | 'unreachable' | 'retaken' (the connection was lost and the lock taken again: check the schema
-// again) | 'lost' (reachable, but a migration holds it).
+// The same connection holds 'ems_instance' exclusively: one platform per database (two would collect and alert twice).
+// The server releases both when the process dies, so a crash never leaves them behind.
+// holdRuntimeLock(cfg) -> { check(), close() } | { busy: 'migration' | 'instance' }; a connection error is thrown, not
+// reported as busy.
+// check() -> 'held' | 'unreachable' | 'retaken' (the connection was lost and the locks taken again: check the schema
+// again) | 'lost' (reachable, but a migration holds the schema lock) | 'lost_instance' (another platform took over).
 async function holdRuntimeLock(cfg) {
   const pool = new sql.ConnectionPool({ ...cfg, pool: { max: 1, min: 1, idleTimeoutMillis: 2147483647 } });
   pool.on('error', () => {});
   await pool.connect();
-  const take = async () => (await pool.request().query("DECLARE @rc int; EXEC @rc = sp_getapplock @Resource = 'ems_migrate', @LockMode = 'Shared', @LockOwner = 'Session', @LockTimeout = 0; SELECT @rc AS rc")).recordset[0].rc >= 0;
-  if (!(await take().catch(() => false))) { await pool.close().catch(() => {}); return null; }
+  const take = async () => {
+    const r = (await pool.request().query(`DECLARE @i int, @m int;
+      EXEC @i = sp_getapplock @Resource = 'ems_instance', @LockMode = 'Exclusive', @LockOwner = 'Session', @LockTimeout = 0;
+      IF @i >= 0 EXEC @m = sp_getapplock @Resource = 'ems_migrate', @LockMode = 'Shared', @LockOwner = 'Session', @LockTimeout = 0;
+      IF @i >= 0 AND @m < 0 EXEC sp_releaseapplock @Resource = 'ems_instance', @LockOwner = 'Session';
+      SELECT @i AS i, @m AS m`)).recordset[0];
+    return r.i < 0 ? 'instance' : r.m < 0 ? 'migration' : null;
+  };
+  let busy;
+  try { busy = await take(); } catch (e) { await pool.close().catch(() => {}); throw e; }
+  if (busy) { await pool.close().catch(() => {}); return { busy }; }
   return {
     async check() {
-      const m = await pool.request().query("SELECT APPLOCK_MODE('public', 'ems_migrate', 'Session') AS m").then(r => r.recordset[0].m, () => undefined);
-      if (m === 'Shared') return 'held';
+      const m = await pool.request().query("SELECT APPLOCK_MODE('public', 'ems_migrate', 'Session') AS m, APPLOCK_MODE('public', 'ems_instance', 'Session') AS i")
+        .then(r => r.recordset[0], () => undefined);
       if (m === undefined) return 'unreachable';   // database gone: health already says so; try again next time
+      if (m.m === 'Shared' && m.i === 'Exclusive') return 'held';
+      if (m.m === 'Shared' || m.i === 'Exclusive') return 'lost';   // half of it: cannot happen on one session unless someone released it
       const got = await take().catch(() => undefined);
-      return got === undefined ? 'unreachable' : got ? 'retaken' : 'lost';   // retaken after a reconnect: the schema may have changed meanwhile
+      return got === undefined ? 'unreachable' : got === 'instance' ? 'lost_instance' : got === 'migration' ? 'lost' : 'retaken';
     },
     close: () => pool.close().catch(() => {}),
   };

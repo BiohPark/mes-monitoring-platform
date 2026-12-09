@@ -23,6 +23,7 @@ EMS checks before it reads or writes anything and logs one line with the reason;
 |---|---|---|
 | 3 | `schema_behind` | migrations not applied · `migrate.ps1` |
 | 3 | `migration_running`, `schema_lock_lost` | a migrate run holds the schema lock (at start, or got it after a lost connection) · wait for it, then start |
+| 3 | `instance_running`, `instance_lock_lost` | another EMS uses the same database (one per database: two would collect and alert twice) · stop the other one (`ops/stop.ps1` on its server) |
 | 3 | `schema_refused` | `hash_mismatch` (an applied script differs from this exe's), `schema_newer` (the database is ahead of this exe — after putting an older exe back, restore the matching backup), `gap` · stop and report; never edit `schema_version` by hand |
 | 4 | `admin_missing` | no active administrator · re-enable one as the schema owner (`UPDATE app_user SET disabled = 0 WHERE login = 'admin'`), or `migrate.ps1 -FirstInstall` when there is no `admin` login at all (it refuses, `admin_disabled`, when a disabled one exists) |
 | 5 | `runtime_privileged`, `runtime_grants_missing` | wrong runtime login · see Install 1 |
@@ -43,7 +44,7 @@ EMS checks before it reads or writes anything and logs one line with the reason;
 1. `.\ops\stop.ps1 -Disable` — wait for `EMS stopped`.
 2. Back up the database (`BACKUP DATABASE ems TO DISK = …`). Migrations are forward-only: a released script is never edited, every change ships as a new numbered file (a test pins the released hashes).
 3. Keep the old exe as `ems.prev.exe`; copy the new `ems.exe` in place.
-4. `.\ops\migrate.ps1 -ExePath D:\ems\ems.exe -MigrateUser ems_schema` — all pending migrations and `grants.sql` in one transaction. It refuses with nothing changed (`migrate_locked`) while a platform or another migrate run holds the schema lock — every running EMS holds it — and on `schema_refused`. Releases before B1 do not take the lock: stop them first.
+4. `.\ops\migrate.ps1 -ExePath D:\ems\ems.exe -MigrateUser ems_schema` — all pending migrations and `grants.sql` in one transaction. It refuses with nothing changed (`migrate_locked`) while a platform or another migrate run holds the schema lock — every running EMS holds it — or, when there are migrations to apply, while a heartbeat is younger than two cycles + 10 s (`reason: heartbeat_recent`: after a crash, wait a minute), and on `schema_refused`. Releases before B1 do not take the lock: stop them first.
    **First upgrade to B1 or later**: the runtime login must change from `db_owner` to a member of `ems_runtime` only (`ALTER ROLE db_owner DROP MEMBER ems_app; ALTER ROLE ems_runtime ADD MEMBER ems_app;` as the schema owner), or the start is refused (exit 5).
 5. `Enable-ScheduledTask EMS; Start-ScheduledTask EMS`; check `ems.log` for `ready` and the summary for `restart_count` + 1 and `platform.health`.
 

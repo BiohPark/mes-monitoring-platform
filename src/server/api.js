@@ -81,8 +81,8 @@ function createApi({ pool, engine, log = () => {}, cookieSecure = false }) {
   const healthOf = () => {
     const h = engine.health; const now = Date.now();
     if (engine.stopped || closing) return 'down';
+    if (h.lastSaveFailures > 0) return 'degraded';   // before 'starting': a platform whose first cycles all fail is not starting
     if (h.lastFullSaveMs == null) return 'starting';
-    if (h.lastSaveFailures > 0) return 'degraded';
     if (now - h.lastFullSaveMs > 2 * h.cycleS * 1000 + 10000) return 'stale';   // also a cycle stuck waiting on an unreachable database
     return 'ok';
   };
@@ -338,8 +338,9 @@ function createApi({ pool, engine, log = () => {}, cookieSecure = false }) {
           id = ins.recordset[0].k;
         }
         // the last active administrator cannot be disabled or demoted: the platform refuses to start without one (S-26).
-        // Checked after the change, inside the transaction, with locks held to the end, so two concurrent changes cannot both pass.
-        if (spec.table === 'app_user' && before && before.role === 'admin' && !before.disabled) {
+        // Checked after every user change (not only when `before` was an administrator: `before` is read outside the
+        // transaction and can be stale), inside the transaction, with locks held to the end, so concurrent changes cannot all pass.
+        if (spec.table === 'app_user' && before) {
           const n = (await txReq().query("SELECT COUNT(*) AS n FROM app_user WITH (UPDLOCK, HOLDLOCK) WHERE role = 'admin' AND disabled = 0")).recordset[0].n;
           if (!n) throw new Invalid(['this is the last active administrator']);
         }

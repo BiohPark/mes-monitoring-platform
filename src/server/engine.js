@@ -160,6 +160,7 @@ function createEngine({ pool, log = () => {}, now = () => new Date(), env = proc
     const started = now();
     const t0 = Date.now();
     const cfg = await loadConfig();
+    if (stopRequested && !force) return { stopped: true };   // a stop came while configuration loaded: read and start nothing more
     if (selfSignalId == null) await ensureSelfSignal();
     const nowMs = started.getTime();
 
@@ -167,7 +168,7 @@ function createEngine({ pool, log = () => {}, now = () => new Date(), env = proc
     const used = new Set(cfg.signals.filter(s => active(s) && s.source_id != null).map(s => s.source_id));
     const due = [...cfg.sources.values()].filter(s => s.enabled && used.has(s.id) && (force || nowMs - (lastRun.get(s.id) ?? -Infinity) >= s.interval_s * 1000));
     const setting = await settings(pool);
-    if (stopRequested && !force) return { stopped: true };   // a stop came while configuration loaded: start nothing new
+    if (stopRequested && !force) return { stopped: true };   // ... or while settings loaded
     const budget = budgetMs ?? Math.max(200, Number(setting.cycle_s || 10) * 500);
     const all = due.map(src => {
       if (!running.has(src.id)) lastRun.set(src.id, nowMs);

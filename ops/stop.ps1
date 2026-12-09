@@ -24,14 +24,23 @@ $ErrorActionPreference = 'Stop'
 if ($Disable) { Disable-ScheduledTask -TaskName $TaskName | Out-Null; Write-Host "task $TaskName disabled" }
 
 $runFile = Join-Path $RunDir 'run.json'
-if (-not (Test-Path $runFile)) { Write-Host 'EMS is not running (no run.json)'; return }
-$run = Get-Content $runFile -Raw | ConvertFrom-Json
-$proc = Get-Process -Id $run.pid -ErrorAction SilentlyContinue
-$started = $null; try { if ($proc) { $started = $proc.StartTime.ToUniversalTime() } } catch { $started = $null }
-# the pid must still be the EMS process that wrote run.json (pids are reused): same start time, give or take a minute
-if (-not $started -or [math]::Abs(($started - ([datetime]$run.started_utc).ToUniversalTime()).TotalMinutes) -gt 1) {
-  Write-Host 'EMS is not running (run.json is from an earlier process)'; return
+# the running EMS process that wrote run.json, or $null (pids are reused: same start time, give or take a minute)
+function Get-EmsRun {
+  if (-not (Test-Path $runFile)) { return $null }
+  try { $r = Get-Content $runFile -Raw | ConvertFrom-Json } catch { return $null }
+  $p = Get-Process -Id $r.pid -ErrorAction SilentlyContinue
+  $t = $null; try { if ($p) { $t = $p.StartTime.ToUniversalTime() } } catch { $t = $null }
+  if (-not $t -or [math]::Abs(($t - ([datetime]$r.started_utc).ToUniversalTime()).TotalMinutes) -gt 1) { return $null }
+  return @{ run = $r; proc = $p }
 }
+$found = Get-EmsRun
+# the task may have just started EMS, before it wrote run.json: give it a few seconds, then stop the task hard
+if (-not $found -and (Get-ScheduledTask -TaskName $TaskName -ErrorAction SilentlyContinue).State -eq 'Running') {
+  for ($i = 0; $i -lt 10 -and -not $found; $i++) { Start-Sleep -Seconds 1; $found = Get-EmsRun }
+  if (-not $found) { Write-Warning "task $TaskName is running but EMS wrote no run.json — stopping the task hard"; Stop-ScheduledTask -TaskName $TaskName; return }
+}
+if (-not $found) { Write-Host 'EMS is not running'; return }
+$run = $found.run; $proc = $found.proc
 New-Item -ItemType File -Force -Path (Join-Path $RunDir "stop.$($run.run_id)") | Out-Null
 Write-Host "stop requested (run $($run.run_id), pid $($run.pid)); waiting up to $TimeoutSec s"
 if ($proc.WaitForExit($TimeoutSec * 1000)) { Write-Host "EMS stopped (exit code $($proc.ExitCode))"; return }

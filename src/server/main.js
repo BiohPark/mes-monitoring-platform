@@ -18,7 +18,7 @@ const { BOARDS } = require('./presets');
 const { inSea } = require('./assets');
 const { createControl } = require('./control');
 
-// exit codes: 0 stopped cleanly or migrated · 1 fatal / shutdown timeout · 3 schema refused · 4 no administrator · 5 login too privileged or missing grants
+// exit codes: 0 stopped cleanly or migrated · 1 fatal / shutdown timeout · 3 schema refused or locked (migration, another instance) · 4 no administrator · 5 login too privileged or missing grants
 const EXIT = { fatal: 1, schema: 3, admin: 4, access: 5 };
 const env = process.env;
 const baseDir = inSea ? path.dirname(process.execPath) : process.cwd();
@@ -58,7 +58,7 @@ async function runMigrations(stopSignal) {
     const admin = pw ? { login: 'admin', pwHash: await hashPassword(pw) } : null;
     const applied = await migrate(pool, { log, admin, lockMs: Number(env.EMS_MIGRATE_LOCK_MS || 10000) }).catch(e => {
       if (e.code === 'schema_refused') throw new Refused(EXIT.schema, 'schema_refused', { problems: e.problems });
-      if (e.code === 'migrate_locked') throw new Refused(EXIT.schema, 'migrate_locked', { hint: 'a platform or another migration is running: ops/stop.ps1 -Disable first' });
+      if (e.code === 'migrate_locked') throw new Refused(EXIT.schema, 'migrate_locked', { reason: e.reason || 'lock_busy', hint: 'a platform or another migration is running: ops/stop.ps1 -Disable first' });
       if (e.code === 'admin_disabled') throw new Refused(EXIT.admin, 'admin_disabled', { hint: 're-enable the admin login (docs/operations.md), the first-install password does not replace it' });
       throw e;
     });
@@ -110,8 +110,11 @@ async function main() {
     // on its tables (only meaningful once the tables exist)
     const powers = await runtimePrivileges(pool);
     if (powers.length) throw new Refused(EXIT.access, 'runtime_privileged', { checks: powers, hint: 'run as a login that is only a member of ems_runtime' });
-    lock = await holdRuntimeLock(dbConfig(env));
-    if (!lock) throw new Refused(EXIT.schema, 'migration_running', { hint: 'a --migrate-only run holds the schema lock' });
+    if (stopping) return;
+    const held = await holdRuntimeLock(dbConfig(env));
+    if (held.busy === 'migration') throw new Refused(EXIT.schema, 'migration_running', { hint: 'a --migrate-only run holds the schema lock' });
+    if (held.busy === 'instance') throw new Refused(EXIT.schema, 'instance_running', { hint: 'another EMS uses this database: stop it first (ops/stop.ps1)' });
+    lock = held;
     if (stopping) return;
     const schemaOk = async () => {
       const schema = await checkSchema(pool, migrationFiles());
@@ -138,7 +141,8 @@ async function main() {
     const watchLock = () => { if (!stopping) lt = setTimeout(async () => {
       const st = await lock.check();
       if (stopping) return;   // a stop closed the lock under the check: not a lost lock
-      const bad = st === 'lost' ? 'schema_lock_lost' : st === 'retaken' ? await schemaOk().then(() => null, e => e.event || 'schema_check_failed') : null;
+      const bad = st === 'lost' ? 'schema_lock_lost' : st === 'lost_instance' ? 'instance_lock_lost' : st === 'retaken' ? await schemaOk().then(() => null, e => e.event || 'schema_check_failed') : null;
+      if (stopping) return;   // a stop came during the schema check: it ends with its own exit code
       if (bad) { log({ event: bad }); process.exitCode = EXIT.schema; shutdown(bad).then(() => { process.exitCode = EXIT.schema; }); } else watchLock();
     }, 30000); };
     watchLock();
