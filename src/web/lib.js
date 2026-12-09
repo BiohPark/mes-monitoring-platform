@@ -19,7 +19,7 @@ export function useInterval(fn, ms, deps = []) {
 export async function api(path, opts = {}) {
   const ctl = new AbortController();
   reg.fetches.add(ctl);
-  const tm = setTimeout(() => ctl.abort(), 10000);   // the time limit holds even when the caller passes its own signal
+  const tm = setTimeout(() => ctl.abort(), opts.timeoutMs || 10000);   // the time limit holds even when the caller passes its own signal
   try {
     if (opts.signal) { if (opts.signal.aborted) ctl.abort(); else opts.signal.addEventListener('abort', () => ctl.abort(), { once: true }); }   // AbortSignal.any is not everywhere yet
     const signal = ctl.signal;

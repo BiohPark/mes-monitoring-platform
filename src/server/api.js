@@ -3,6 +3,7 @@
 const crypto = require('node:crypto');
 const Fastify = require('fastify');
 const { sql } = require('./db');
+const { collect: collectDiagnostics, shareText } = require('./diagnostics');
 const { hashPassword, verifyPassword } = require('./auth');
 const { adapters } = require('./collectors');
 const rag = require('./rag');
@@ -38,7 +39,7 @@ const isInt = (v, lo, hi) => Number.isInteger(v) && v >= lo && v <= hi;
 // numeric route ids are checked before the handler: "abc", "-1", "1.5" or out of range is 400, never a SQL type error (500)
 const idParam = (name, max = 2147483647) => ({ params: { type: 'object', required: [name], properties: { [name]: { type: 'integer', minimum: 1, maximum: max } } } });
 
-function createApi({ pool, engine, log = () => {}, cookieSecure = false }) {
+function createApi({ pool, engine, log = () => {}, cookieSecure = false, diag = {} }) {
   const app = Fastify({ logger: false, bodyLimit: 1048576 });
   const sessions = new Map();
   const fails = new Map();
@@ -362,6 +363,29 @@ function createApi({ pool, engine, log = () => {}, cookieSecure = false }) {
       return save(req, reply, before);
     });
   }
+  // --- diagnostics (D1): the full view for the site's screen; the share text (safe fields only) for a support conversation;
+  // one source collected now with its saved settings, nothing saved (one at a time)
+  const diagnose = () => collectDiagnostics({ pool, engine, log, env: diag.env || process.env, logDir: diag.logDir, runDir: diag.runDir, lock: diag.lock, startedMs: diag.startedMs });
+  app.get('/api/v1/admin/diagnostics', { preHandler: admin }, async (req, reply) => { reply.header('cache-control', 'no-store'); return diagnose(); });
+  app.get('/api/v1/admin/diagnostics/share', { preHandler: admin }, async (req, reply) => reply.header('cache-control', 'no-store').type('text/plain; charset=utf-8').send(shareText(await diagnose())));
+  let probing = false;
+  app.post('/api/v1/admin/diagnostics/sources/:id/probe', { preValidation: admin, schema: idParam('id') }, async (req, reply) => {
+    if (probing) return reply.code(429).send({ error: 'busy', hint: 'one source test at a time' });
+    probing = true;
+    try {
+      const src = (await pool.request().input('id', sql.Int, req.params.id).query('SELECT * FROM source WHERE id = @id')).recordset[0];
+      if (!src) return reply.code(404).send({ error: 'not found' });
+      if (engine.running.has(src.id)) return reply.code(429).send({ error: 'busy', hint: 'the engine is collecting this source now; try again in a moment' });
+      // a request that is not a plain read (POST with a body) may change something on the target: only when asked twice
+      let cfg = {}; try { cfg = JSON.parse(src.config_json || '{}'); } catch { /* the adapter reports it */ }
+      if (src.source_type === 'http_check' && cfg.method && !['GET', 'HEAD'].includes(cfg.method) && !(req.body && req.body.confirm === true)) return reply.code(409).send({ error: 'confirm_required', method: cfg.method });
+      const r = await engine.probe(src);
+      const out = { source_id: src.id, ms: r.ms, timed_out: !!r.timed_out, samples: r.samples.map(x => ({ metric: x.metric, quality: x.quality, reason_code: x.reason_code || null, value: x.value ?? null })) };
+      await audit(req.user.login, 'probe', 'source', src.id, null, { ms: out.ms, reasons: [...new Set(out.samples.map(x => x.reason_code || 'ok'))] });
+      return out;
+    } finally { probing = false; }
+  });
+
   app.get('/api/v1/admin/categories', { preHandler: admin }, async () => (await pool.request().query('SELECT * FROM signal_category ORDER BY sort')).recordset);
   app.get('/api/v1/admin/failure-classes', { preHandler: admin }, async () => (await pool.request().query('SELECT * FROM failure_class_map ORDER BY source_type, reason_code')).recordset);
   app.get('/api/v1/admin/settings', { preHandler: admin }, async () => (await pool.request().query('SELECT * FROM setting')).recordset);

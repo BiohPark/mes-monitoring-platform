@@ -2,6 +2,7 @@
 // EMS entry.
 //   ems                  run: refuse to start unless the schema, the runtime login's permissions and an administrator
 //                        are in order (exit codes below), then preset boards (only if missing), scheduler, HTTP.
+//   ems --diagnose       print the diagnostics share text (safe fields only) and exit 0 — for a site where EMS will not start
 //   ems --migrate-only   with the schema owner's login: apply pending migrations + grants.sql (+ the first administrator)
 //                        in one transaction, then exit. The runtime never runs DDL.
 // Stop: <run dir>/stop.<run_id> (ops/stop.ps1), SIGINT or SIGTERM — the cycle in progress and a running maintenance
@@ -17,6 +18,8 @@ const { hashPassword } = require('./auth');
 const { BOARDS } = require('./presets');
 const { inSea } = require('./assets');
 const { createControl } = require('./control');
+const { collect: collectDiagnostics, shareText, logTail } = require('./diagnostics');
+const { build } = require('./build-info');
 
 // exit codes: 0 stopped cleanly or migrated · 1 fatal / shutdown timeout · 3 schema refused or locked (migration, another instance) · 4 no administrator · 5 login too privileged or missing grants
 const EXIT = { fatal: 1, schema: 3, admin: 4, access: 5 };
@@ -26,6 +29,7 @@ const logDir = path.resolve(baseDir, env.EMS_LOG_DIR || 'logs');
 const runDir = path.resolve(baseDir, env.EMS_RUN_DIR || 'run');
 const log = createLogger({ dir: logDir });
 const migrateOnly = process.argv.includes('--migrate-only');
+const diagnoseOnly = process.argv.includes('--diagnose');
 
 let control = null;   // run folder (S-27); cleared on a clean stop and on a refused start
 let stopDone = null;  // the shutdown in progress, if any: a start-up error during a stop waits for it
@@ -66,8 +70,26 @@ async function runMigrations(stopSignal) {
   } finally { await pool.close().catch(() => {}); }
 }
 
+// ems --diagnose: what support needs when EMS will not start — no web, no engine, no run file, no DDL, nothing written to
+// the database. Prints the share text (safe fields only) and exits 0 even when the database cannot be reached.
+async function diagnose() {
+  let pool = null; let d;
+  try { pool = await connect(dbConfig(env), { retries: 1 }); } catch (e) { d = await collectDiagnostics({ pool: null, env, logDir, runDir }); d.db = { error: e.code || e.name || 'error', number: e.number }; }
+  if (pool) {
+    try {
+      d = await collectDiagnostics({ pool, env, logDir, runDir });
+      // is a platform or a migration running? tested, not taken
+      // a platform holds ems_instance; a migration holds ems_migrate exclusively (a platform holds it shared)
+      const t = (await pool.request().query("SELECT APPLOCK_TEST('public', 'ems_instance', 'Exclusive', 'Session') AS instance_free, APPLOCK_TEST('public', 'ems_migrate', 'Shared', 'Session') AS migrate_shared_free")).recordset[0];
+      if (d.engine) d.engine.lock = { platform_running: t.instance_free === 0, migration_running: t.migrate_shared_free === 0, heartbeat_recent: await platformAlive(() => pool.request(), 120).catch(() => null) };
+    } finally { await pool.close().catch(() => {}); }
+  }
+  d.events = logTail(path.join(logDir, 'ems.log'));   // what the last runs logged (start refusals, connection failures)
+  process.stdout.write(shareText(d));
+}
+
 async function main() {
-  let pool = null, engine = null, app = null, maintenance = null, mt = null, mRun = null, stopping = null, booting = null, lock = null, lt = null;
+  let pool = null, engine = null, app = null, maintenance = null, mt = null, mRun = null, stopping = null, booting = null, lock = null, lt = null, lockState = null;
   const ac = new AbortController();
 
   // shutdown: once, whatever asks for it. A deadline guards against anything that does not finish; it does not keep
@@ -92,6 +114,7 @@ async function main() {
     process.exitCode = 0;
   })());
   const onSignal = s => shutdown(s);
+  if (diagnoseOnly) return diagnose();
   // --migrate-only keeps the default signal handling: an interrupted run dies and its one transaction rolls back
   if (migrateOnly) return runMigrations(ac.signal);
   process.on('SIGINT', onSignal); process.on('SIGTERM', onSignal);
@@ -115,7 +138,7 @@ async function main() {
     const held = await holdRuntimeLock(dbConfig(env));
     if (held.busy === 'migration') throw new Refused(EXIT.schema, 'migration_running', { hint: 'a --migrate-only run holds the schema lock' });
     if (held.busy === 'instance') throw new Refused(EXIT.schema, 'instance_running', { hint: 'another EMS uses this database: stop it first (ops/stop.ps1)' });
-    lock = held;
+    lock = held; lockState = { state: 'held', at_utc: new Date().toISOString() };
     if (stopping) return;
     const schemaOk = async () => {
       const schema = await checkSchema(pool, migrationFiles());
@@ -145,6 +168,7 @@ async function main() {
     // the schema lock must stay ours: lost (a migration got in after a reconnect) or retaken onto a changed schema -> stop, exit 3
     const watchLock = () => { if (!stopping) lt = setTimeout(async () => {
       const st = await lock.check();
+      lockState = { state: st, at_utc: new Date().toISOString() };
       if (stopping) return;   // a stop closed the lock under the check: not a lost lock
       const bad = st === 'lost' ? 'schema_lock_lost' : st === 'lost_instance' ? 'instance_lock_lost' : st === 'retaken' ? await schemaOk().then(() => null, e => e.event || 'schema_check_failed') : null;
       if (stopping) return;   // a stop came during the schema check: it ends with its own exit code
@@ -152,11 +176,11 @@ async function main() {
       if (bad) { log({ event: bad }); process.exitCode = EXIT.schema; shutdown(bad).then(() => { process.exitCode = EXIT.schema; }); } else watchLock();
     }, Number(env.EMS_LOCK_CHECK_MS || 5000)); };   // short: while the lock is gone another platform or a migration could get in
     watchLock();
-    ({ app } = createApi({ pool, engine, log, cookieSecure: env.EMS_COOKIE_SECURE === '1' }));
+    ({ app } = createApi({ pool, engine, log, cookieSecure: env.EMS_COOKIE_SECURE === '1', diag: { env, logDir, runDir, lock: () => lockState, startedMs: Date.now() - Math.round(process.uptime() * 1000) } }));
     const port = Number(env.EMS_PORT || 8480);
     await app.listen({ port, host: env.EMS_HOST || '127.0.0.1' });
     if (stopping) return;
-    log({ event: 'ready', port: app.server.address().port, sea: inSea, run_id: control.runId, startup_ms: Math.round(Number(process.hrtime.bigint() - t0) / 1e6), restart_count: engine.restartCount });
+    log({ event: 'ready', version: build.version, commit: build.commit, port: app.server.address().port, sea: inSea, run_id: control.runId, startup_ms: Math.round(Number(process.hrtime.bigint() - t0) / 1e6), restart_count: engine.restartCount });
   }
 }
 

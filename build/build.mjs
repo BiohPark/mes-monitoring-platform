@@ -10,9 +10,16 @@ const entry = process.argv[2] || 'main';   // main | t0
 fs.rmSync(dist, { recursive: true, force: true });
 fs.mkdirSync(path.join(dist, 'web'), { recursive: true });
 
+// build stamp: which build a site runs is the first question of every remote diagnosis
+const { execFileSync } = await import('node:child_process');
+const gitOut = args => { try { return execFileSync('git', args, { cwd: root, encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] }).trim(); } catch { return ''; } };
+let version = 'unknown'; try { version = JSON.parse(fs.readFileSync(path.join(root, 'package.json'), 'utf8')).version; } catch { /* a bare build folder (license tests) */ }
+const stamp = { version, commit: gitOut(['rev-parse', '--short=12', 'HEAD']) || 'unknown',
+  dirty: gitOut(['status', '--porcelain', '--untracked-files=no']) !== '', built_utc: new Date().toISOString() };
 const server = await esbuild.build({
   entryPoints: [path.join(root, `src/server/${entry}.js`)], bundle: true, platform: 'node', target: 'node24', format: 'cjs',
   outfile: path.join(dist, 'server.cjs'), metafile: true, legalComments: 'none', minify: false, logLevel: 'warning',
+  define: { EMS_BUILD: JSON.stringify(stamp) },
   external: ['node:*'],
   alias: { '@azure/identity': path.join(root, 'build/stubs/azure-identity.cjs') },   // SQL logins only — see stub
 });
@@ -34,4 +41,4 @@ if (!lic.ok) {
   console.error('build failed: license check');
   process.exit(1);
 }
-console.log(JSON.stringify({ event: 'bundled', entry, ...sizes }));
+console.log(JSON.stringify({ event: 'bundled', entry, ...sizes, build: stamp }));

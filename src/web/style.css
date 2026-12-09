@@ -62,6 +62,8 @@ label.block { display: grid; gap: 4px; }
 .filters label { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; max-width: 100%; }
 .filters input, .filters select { max-width: 100%; }
 .scroll { overflow-x: auto; position: relative; }
+.kv th { width: 14em; color: var(--muted); } .kv td { overflow-wrap: anywhere; }
+[data-testid=diagnostics] textarea { width: 100%; min-height: 200px; font-family: ui-monospace, Consolas, monospace; font-size: 12px; }
 .err { color: var(--err); white-space: pre-wrap; } .ok { color: var(--ok); }
 .row { display: flex; gap: 8px; margin-top: 8px; }
 .admin { display: grid; grid-template-columns: minmax(0, 1fr) 420px; gap: 16px; }

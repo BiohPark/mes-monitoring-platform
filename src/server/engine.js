@@ -81,7 +81,25 @@ function createEngine({ pool, log = () => {}, now = () => new Date(), env = proc
 
   // Run one source with a hard deadline. Never throws. A still-running previous call -> overrun skip.
   // At the deadline the adapter is told to stop (ctx.signal): HTTP aborts the request, SQL cancels the query.
+  // per-source collection statistics for diagnostics (memory only, from this process start)
+  const sourceStats = new Map();
+  function noteRun(id, r, ms) {
+    const st = sourceStats.get(id) || { runs: 0, fails: 0, overrun_skips: 0, abandoned: 0, last_utc: null, last_ms: null, last_quality: null, last_reason: null, last_ok_utc: null };
+    const at = new Date().toISOString();
+    if (r.skipped) { st.overrun_skips++; sourceStats.set(id, st); return; }
+    const bad = (r.samples || []).find(x => x.quality !== 'ok');
+    st.runs++; st.last_utc = at; st.last_ms = ms;
+    st.last_quality = bad ? bad.quality : 'ok'; st.last_reason = bad ? bad.reason_code || null : null;
+    if (bad) st.fails++; else st.last_ok_utc = at;
+    if (r.timedOut) st.abandoned++;
+    sourceStats.set(id, st);
+  }
+
   function runSource(src) {
+    const t0 = Date.now();
+    return runSourceRaw(src).then(r => { noteRun(src.id, r, Date.now() - t0); return r; });
+  }
+  function runSourceRaw(src) {
     if (running.has(src.id)) return Promise.resolve({ skipped: true, samples: [{ metric: '*', value: null, quality: 'collector_fail', reason_code: 'plat_skipped_overrun' }] });
     const adapter = adapters.get(src.source_type);
     if (!adapter) return Promise.resolve({ samples: [{ metric: '*', value: null, quality: 'collector_fail', reason_code: 'plat_adapter_error' }] });
@@ -328,7 +346,24 @@ function createEngine({ pool, log = () => {}, now = () => new Date(), env = proc
     return { pending_dropped: pending.length, abandoned: running.size };
   }
 
-  return { startup, start, stop, runCycle, health, get stopped() { return stopped; }, ensureSelfSignal, alerts, get selfSignalId() { return selfSignalId; }, get restartCount() { return restartCount; }, get processStart() { return processStart; }, running };
+  // diagnostics: collect one source now with its saved settings, outside the cycle — nothing is saved. The same adapter,
+  // deadline and cancel as a cycle; not counted in the statistics and not registered as running.
+  async function probe(src, { signal } = {}) {
+    const adapter = adapters.get(src.source_type);
+    if (!adapter) return { ms: 0, samples: [{ metric: '*', value: null, quality: 'collector_fail', reason_code: 'plat_adapter_error' }] };
+    let cfg;
+    try { cfg = JSON.parse(src.config_json || '{}'); } catch { return { ms: 0, samples: [{ metric: '*', value: null, quality: 'collector_fail', reason_code: 'plat_internal' }] }; }
+    const ac = new AbortController();
+    if (signal) signal.addEventListener('abort', () => ac.abort(), { once: true });
+    const t0 = Date.now(); let t;
+    const deadline = new Promise(res => { t = setTimeout(() => { ac.abort(); res(null); }, src.timeout_ms + graceMs); });
+    const got = await Promise.race([Promise.resolve().then(() => adapter.collect(cfg, { env, timeout_ms: src.timeout_ms, max_rows: src.max_rows, max_bytes: src.max_bytes, signal: ac.signal })).catch(() => 'error'), deadline]);
+    clearTimeout(t);
+    const samples = got === null || got === 'error' || !Array.isArray(got) ? [{ metric: '*', value: null, quality: 'collector_fail', reason_code: 'plat_adapter_error' }] : got;
+    return { ms: Date.now() - t0, timed_out: got === null, samples };
+  }
+
+  return { startup, start, stop, runCycle, health, sourceStats, probe, get pendingCount() { return pending.length; }, get stopped() { return stopped; }, ensureSelfSignal, alerts, get selfSignalId() { return selfSignalId; }, get restartCount() { return restartCount; }, get processStart() { return processStart; }, running };
 }
 
 module.exports = { createEngine, settings, DEFAULT_POLICY };

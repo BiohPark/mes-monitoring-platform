@@ -99,11 +99,11 @@ export function Alerts({ query }) {
   </Page>;
 }
 
-export const ADMIN_TABS = ['targets', 'sources', 'signals', 'policies', 'channels', 'boards', 'users'];
+export const ADMIN_TABS = ['targets', 'sources', 'signals', 'policies', 'channels', 'boards', 'users', 'diagnostics'];
 export function Admin({ tab }) {
   return <Page title={t('page.admin', { tab: t(`admin.tab.${tab}`) })}>
     <nav aria-label={t('admin.tabs')} className="tabs">{ADMIN_TABS.map(k => <a key={k} href={href(['admin', k])} aria-current={k === tab ? 'page' : undefined}>{t(`admin.tab.${k}`)}</a>)}</nav>
-    <AdminTab key={tab} tab={tab} />
+    {tab === 'diagnostics' ? <Diagnostics /> : <AdminTab key={tab} tab={tab} />}
   </Page>;
 }
 function AdminTab({ tab }) {
@@ -134,5 +134,60 @@ function AdminTab({ tab }) {
       <div role="status">{msg && !msg.err ? <p className="ok">{msg.text}</p> : null}</div>
       <div role="alert">{msg && msg.err ? <p className="err">{msg.text}</p> : null}</div>
     </section>
+  </div>;
+}
+
+// --- diagnostics (D1): the full view for this screen; 「공유용 복사」 copies the share text (safe fields only) for support
+const num0 = v => (v == null ? t('common.none') : String(v));
+const bytes = v => (v == null ? t('common.none') : `${Math.round(v / 1048576)} MB`);
+function KV({ rows }) {
+  return <table className="kv"><tbody>{rows.filter(Boolean).map(([k, v]) => <tr key={k}><th scope="row">{k}</th><td>{v}</td></tr>)}</tbody></table>;
+}
+function Diagnostics() {
+  const d = useApi('/api/v1/admin/diagnostics', 0);
+  const [msg, setMsg] = useState(null); const [probes, setProbes] = useState({}); const [busy, setBusy] = useState(null);
+  const copy = async () => {
+    try {
+      const r = await fetch('/api/v1/admin/diagnostics/share', { credentials: 'same-origin' });
+      if (!r.ok) throw new Error(`HTTP ${r.status}`);
+      const text = await r.text();
+      try { await navigator.clipboard.writeText(text); setMsg({ err: false, text: t('diag.copied') }); } catch { setMsg({ err: false, text: t('diag.copy_manual') }); setProbes(p => ({ ...p, share: text })); }
+    } catch (e) { setMsg({ err: true, text: e.message }); }
+  };
+  const probe = async id => {
+    setBusy(id);
+    const run = confirm => api(`/api/v1/admin/diagnostics/sources/${id}/probe`, { method: 'POST', body: JSON.stringify({ confirm }), timeoutMs: 130000 });   // a source may take 120 s
+    try { setProbes(p => ({ ...p, [id]: null })); const r = await run(false); setProbes(p => ({ ...p, [id]: r })); }
+    catch (e) {
+      if (e.status === 409 && e.body && e.body.error === 'confirm_required' && window.confirm(t('diag.confirm_post', { method: e.body.method }))) {
+        try { const r = await run(true); setProbes(p => ({ ...p, [id]: r })); } catch (e2) { setProbes(p => ({ ...p, [id]: { error: e2.message } })); }
+      } else setProbes(p => ({ ...p, [id]: { error: e.message } }));
+    } finally { setBusy(null); }
+  };
+  if (d.error && !d.data) return <p className="err" role="alert">{t('common.failed')}</p>;
+  if (!d.data) return <Loading />;
+  const x = d.data; const db = x.db || {}; const e = x.engine || {};
+  return <div data-testid="diagnostics">
+    <div className="row"><button type="button" onClick={copy}>{t('diag.copy')}</button><button type="button" onClick={() => d.reload()}>{t('diag.reload')}</button></div>
+    <p className="muted">{t('diag.copy_hint')}</p>
+    <div role="status">{msg && !msg.err ? <p className="ok">{msg.text}</p> : null}</div><div role="alert">{msg && msg.err ? <p className="err">{msg.text}</p> : null}</div>
+    {probes.share && <label className="block">{t('diag.share_text')}<textarea readOnly value={probes.share} /></label>}
+    <section className="widget"><h2>{t('diag.app')}</h2><KV rows={[[t('diag.version'), `${x.app.version} · ${x.app.commit}${x.app.dirty ? ' (dirty)' : ''}`], [t('diag.built'), full(x.app.built_utc)],
+      ['Node · OS', `${x.app.node} · ${x.app.os}`], [t('diag.uptime'), dur(x.app.uptime_s)], [t('diag.restarts'), num0(x.app.restart_count)],
+      [t('diag.bind'), `${x.config.bind} :${x.config.port}`], [t('diag.log_dir'), x.config.log_dir_state ? `${x.config.log_dir} · ${x.config.log_dir_state.writable ? t('diag.writable') : t('diag.not_writable')} · ${bytes(x.config.log_dir_state.free_bytes)}` : null],
+      [t('diag.env_missing'), Object.entries(x.config.env).filter(([, v]) => !v).map(([k]) => k).join(' ') || t('common.none')]]} /></section>
+    <section className="widget"><h2>{t('diag.db')}</h2>{db.error ? <p className="err">{db.error}</p> : <KV rows={[[t('diag.db_version'), `${db.version} (${db.edition})`],
+      [t('diag.db_rtt'), `${db.rtt_ms} ms`], [t('diag.clock_skew'), `${db.clock_skew_ms} ms`], [t('diag.db_size'), `${bytes(db.data_bytes)}${db.express_used_pct != null ? ` · Express ${db.express_used_pct}%` : ''}`],
+      [t('diag.schema'), JSON.stringify(db.schema)], [t('diag.access'), JSON.stringify({ powers: db.powers, ...db.access })], [t('diag.rows'), JSON.stringify(db.rows)]]} />}</section>
+    {x.engine && <section className="widget"><h2>{t('diag.engine')}</h2><KV rows={[[t('diag.health'), JSON.stringify(e.health)], [t('diag.heartbeat_age'), num0(e.heartbeat_age_s)],
+      [t('diag.queue'), `${num0(e.in_flight)} / ${num0(e.pending)}`], [t('diag.lock'), JSON.stringify(e.lock)], [t('diag.signals'), JSON.stringify(x.signals)], [t('diag.alerts'), JSON.stringify(x.alerts)]]} /></section>}
+    <section className="widget"><h2>{t('diag.sources')}</h2><div className="scroll"><table data-testid="diag-sources"><thead><tr>
+      {['id', 'type', 'name', 'stats', 'probe'].map(c => <th key={c} scope="col">{t(`diag.col.${c}`)}</th>)}</tr></thead><tbody>
+      {(x.sources || []).map(s => { const st = s.stats; const p = probes[s.id]; return <tr key={s.id}><td>{s.id}</td><td>{s.type}{s.enabled ? '' : ` (${t('diag.off')})`}</td><td>{s.name}<br /><span className="muted">{s.host || ''}</span></td>
+        <td>{st ? t('diag.stats', { runs: st.runs, fails: st.fails, last: st.last_reason || st.last_quality || '-', ms: st.last_ms ?? '-' }) : t('common.none')}</td>
+        <td><button type="button" disabled={busy != null} onClick={() => probe(s.id)}>{t('diag.probe')}</button>
+          {p && <div data-testid={`probe-${s.id}`}>{p.error ? <span className="err">{p.error}</span> : p.samples.map((q, i) => <div key={i}><code>{q.metric} {q.quality}{q.reason_code ? ` ${q.reason_code}` : ''}{q.value != null ? ` = ${q.value}` : ''}</code></div>)}{p.ms != null && <span className="muted">{p.ms} ms</span>}</div>}</td></tr>; })}
+    </tbody></table></div></section>
+    <section className="widget"><h2>{t('diag.events')}</h2><div className="scroll"><table><tbody>{(x.events || []).slice(-50).reverse().map((ev, i) => <tr key={i}><td>{full(ev.at)}</td><td><code>{ev.event}</code></td><td><code>{JSON.stringify(Object.fromEntries(Object.entries(ev).filter(([k]) => k !== 'at' && k !== 'event')))}</code></td></tr>)}</tbody></table></div></section>
   </div>;
 }

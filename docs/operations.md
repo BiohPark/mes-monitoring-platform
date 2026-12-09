@@ -18,6 +18,7 @@ One executable (`ems.exe`), one SQL Server database, a Windows scheduled task. T
 7. **Check** — `GET /api/v1/health` (no login) answers `200 {"status":"ok"}` when the last collection cycle saved everything and is recent, otherwise `503` with `starting`, `degraded` (a save failed), `stale` (no complete save for 2 cycles + 10 s, e.g. a cycle waiting on an unreachable database) or `down` (stopping). It says nothing else; limit who can reach it with the firewall. Signed in, `GET /api/v1/summary` shows `platform.health`, `last_full_save_utc`, `save_failures`, `restart_count`; a cycle that could not save every signal turns the platform signal Red (`plat_save_failed`). Logs are in `EMS_LOG_DIR` (`ems.log` rotates at 5 MB × 5, alerts in `alerts.log`).
 
 ### Start refusals (exit codes)
+Every refusal is one log line; `ems.exe --diagnose` shows the same checks and the last events in one text (see Diagnostics).
 EMS checks before it reads or writes anything and logs one line with the reason; Task Scheduler retries every minute, so fix the cause, the next start picks it up.
 | Exit | Event | Meaning · fix |
 |---|---|---|
@@ -27,6 +28,12 @@ EMS checks before it reads or writes anything and logs one line with the reason;
 | 3 | `schema_refused` | `hash_mismatch` (an applied script differs from this exe's), `schema_newer` (the database is ahead of this exe — after putting an older exe back, restore the matching backup), `gap` · stop and report; never edit `schema_version` by hand |
 | 4 | `admin_missing` | no active administrator · re-enable one as the schema owner (`UPDATE app_user SET disabled = 0 WHERE login = 'admin'`), or `migrate.ps1 -FirstInstall` when there is no `admin` login at all (it refuses, `admin_disabled`, when a disabled one exists) |
 | 5 | `runtime_privileged`, `runtime_grants_missing` | wrong runtime login · see Install 1 |
+
+## Diagnostics (remote support)
+- **관리 → 진단** (`#/admin/diagnostics`, administrators): build (version, commit, build time), database (version, edition, round trip, clock difference to this server, size against the Express 10 GB limit, schema, the start checks again), engine health and queue, every source with its collection statistics since start, signal states and Gray reasons, unresolved alerts, the last 300 log events.
+- **공유용 복사** copies a text for a support conversation. It is built from safe fields only: targets, sources and signals become numbers (`source#12`), addresses become `host#1`, and database name, logins, folder paths, URLs and secret values are left out. The screen itself shows names and addresses — do not send screenshots out.
+- **한 번 시험** collects one source now with its saved settings and saves nothing (no sample, state or alert). One at a time; refused while the engine is collecting that source; a source that sends POST asks for confirmation. Each test is audited.
+- **When EMS will not start**: `ems.exe --diagnose` (same environment as the task) prints the same share text without starting the web server or the engine and without writing to the database: database reachability (error code and number), schema, start checks, whether a platform or a migration is running, and the last events of `ems.log`. Exit code 0 even when the database cannot be reached.
 
 ## Credential injection
 - Credentials are **machine environment variables only**. Nothing secret goes into files, the task definition, the database or the API — the admin API rejects secret-looking keys unless they name a variable (`*_env`).

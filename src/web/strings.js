@@ -37,7 +37,18 @@ const ko = {
   'admin.hint': '지우기 대신 enabled: false', 'admin.json': '설정(JSON)', 'admin.save': '저장', 'admin.reset': '새로',
   'admin.saved': '저장했습니다 — 다음 수집 사이클부터 반영', 'admin.bad_json': 'JSON 형식이 아닙니다',
   'admin.tab.targets': '대상', 'admin.tab.sources': '수집 원천', 'admin.tab.signals': '신호', 'admin.tab.policies': '임계 정책',
-  'admin.tab.channels': '알림 채널', 'admin.tab.boards': '보드', 'admin.tab.users': '사용자',
+  'admin.tab.channels': '알림 채널', 'admin.tab.diagnostics': '진단',
+  'diag.copy': '공유용 복사', 'diag.reload': '새로 읽기', 'diag.copied': '복사했습니다 — 대화에 붙여 넣으세요',
+  'diag.copy_manual': '자동 복사가 막혀 있습니다. 아래 글을 직접 복사하세요', 'diag.share_text': '공유용 글',
+  'diag.copy_hint': '공유용 글에는 대상·원천 이름, 주소, 계정, 폴더 경로가 없습니다(번호로 바뀜). 아래 화면에는 모두 보입니다 — 화면 캡처는 밖으로 보내지 마세요.',
+  'diag.app': '프로그램', 'diag.version': '판', 'diag.built': '빌드 시각', 'diag.uptime': '가동 시간', 'diag.restarts': '재기동 수', 'diag.bind': '열린 주소',
+  'diag.log_dir': '로그 폴더', 'diag.writable': '쓰기 가능', 'diag.not_writable': '쓰기 불가', 'diag.env_missing': '설정 안 된 환경 변수',
+  'diag.db': '데이터베이스', 'diag.db_version': '버전', 'diag.db_rtt': '왕복 시간', 'diag.clock_skew': '시계 차이(DB − 서버)', 'diag.db_size': '데이터 크기',
+  'diag.schema': '스키마', 'diag.access': '권한 검사', 'diag.rows': '행 수', 'diag.engine': '수집 엔진', 'diag.health': '건강 상태', 'diag.heartbeat_age': '마지막 심장박동(초 전)',
+  'diag.queue': '진행 중 / 대기', 'diag.lock': '잠금', 'diag.signals': '신호', 'diag.alerts': '알림', 'diag.sources': '수집 원천', 'diag.events': '최근 사건',
+  'diag.col.id': '번호', 'diag.col.type': '종류', 'diag.col.name': '이름·주소', 'diag.col.stats': '이번 기동 후 수집', 'diag.col.probe': '한 번 시험(저장 안 함)',
+  'diag.stats': '{runs}회 · 실패 {fails} · 마지막 {last} · {ms} ms', 'diag.probe': '한 번 시험', 'diag.off': '꺼짐',
+  'diag.confirm_post': '이 원천은 {method} 요청을 보냅니다. 대상에서 무언가 바뀔 수 있습니다. 그래도 한 번 보낼까요?', 'admin.tab.boards': '보드', 'admin.tab.users': '사용자',
 };
 
 export function t(key, vars) {
