@@ -73,17 +73,21 @@ async function runMigrations(stopSignal) {
 // ems --diagnose: what support needs when EMS will not start — no web, no engine, no run file, no DDL, nothing written to
 // the database. Prints the share text (safe fields only) and exits 0 even when the database cannot be reached.
 async function diagnose() {
-  let pool = null; let d;
-  try { pool = await connect(dbConfig(env), { retries: 1 }); } catch (e) { d = await collectDiagnostics({ pool: null, env, logDir, runDir }); d.db = { error: e.code || e.name || 'error', number: e.number }; }
-  if (pool) {
-    try {
-      d = await collectDiagnostics({ pool, env, logDir, runDir });
-      // is a platform or a migration running? tested, not taken
-      // a platform holds ems_instance; a migration holds ems_migrate exclusively (a platform holds it shared)
-      const t = (await pool.request().query("SELECT APPLOCK_TEST('public', 'ems_instance', 'Exclusive', 'Session') AS instance_free, APPLOCK_TEST('public', 'ems_migrate', 'Shared', 'Session') AS migrate_shared_free")).recordset[0];
-      if (d.engine) d.engine.lock = { platform_running: t.instance_free === 0, migration_running: t.migrate_shared_free === 0, heartbeat_recent: await platformAlive(() => pool.request(), 120).catch(() => null) };
-    } finally { await pool.close().catch(() => {}); }
-  }
+  let pool = null; let d = null;
+  try {
+    try { pool = await connect({ ...dbConfig(env), requestTimeout: 5000 }, { retries: 1 }); } catch (e) { d = await collectDiagnostics({ pool: null, env, logDir, runDir }); d.db = { error: e.code || e.name || 'error', number: e.number }; }
+    if (pool) {
+      // first, tested and not taken: is a platform or a migration running? (a platform holds ems_instance and ems_migrate
+      // shared; a migration holds ems_migrate exclusively.) During a migration the tables are not read: they would wait on it
+      const t = await pool.request().query("SELECT APPLOCK_TEST('public', 'ems_instance', 'Exclusive', 'Session') AS instance_free, APPLOCK_TEST('public', 'ems_migrate', 'Shared', 'Session') AS migrate_shared_free")
+        .then(r => r.recordset[0], () => null);
+      const migrating = !!t && t.migrate_shared_free === 0;
+      d = await collectDiagnostics({ pool, env, logDir, runDir, light: migrating });
+      d.engine = { ...(d.engine || {}), lock: { platform_running: t ? t.instance_free === 0 : null, migration_running: t ? migrating : null,
+        heartbeat_recent: migrating ? null : await platformAlive(() => pool.request(), 120).catch(() => null) } };
+    }
+  } catch (e) { d = d || { at_utc: new Date().toISOString(), app: {}, config: { env: {} }, db: {} }; d.db = { ...d.db, error: e.code || e.name || 'error' }; }
+  finally { if (pool) await pool.close().catch(() => {}); }
   d.events = logTail(path.join(logDir, 'ems.log'));   // what the last runs logged (start refusals, connection failures)
   process.stdout.write(shareText(d));
 }

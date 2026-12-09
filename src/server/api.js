@@ -18,7 +18,7 @@ const SETTING_LIMITS = {
   self_stale_s: [6, 86400],   // the browser polls the summary every 5 s: a shorter limit would flash 「데이터가 멈춤」 while the loop runs
   raw_days: [1, 3650], hourly_days: [1, 36500], heartbeat_days: [1, 3650], retention_hour_local: [0, 23], retention_batch: [100, 100000], buffer_max: [0, 1000000],
 };
-const SYSTEM_SETTINGS = ['rollup_hour_utc', 'rollup_mark_utc', 'raw_purged_before_utc', 'last_purge_local_date'];
+const SYSTEM_SETTINGS = ['rollup_hour_utc', 'rollup_mark_utc', 'raw_purged_before_utc', 'last_purge_local_date', 'stopped_utc'];
 const SECRETISH = /(pass(word)?|pwd|secret|token|api[_-]?key|credential)$/i;
 
 class Invalid extends Error { constructor(errors) { super('invalid'); this.errors = errors; } }
@@ -376,10 +376,12 @@ function createApi({ pool, engine, log = () => {}, cookieSecure = false, diag = 
       const src = (await pool.request().input('id', sql.Int, req.params.id).query('SELECT * FROM source WHERE id = @id')).recordset[0];
       if (!src) return reply.code(404).send({ error: 'not found' });
       if (engine.running.has(src.id)) return reply.code(429).send({ error: 'busy', hint: 'the engine is collecting this source now; try again in a moment' });
+      const gone = new AbortController(); req.raw.on('close', () => { if (!reply.sent) gone.abort(); });   // the browser left: stop the call
       // a request that is not a plain read (POST with a body) may change something on the target: only when asked twice
       let cfg = {}; try { cfg = JSON.parse(src.config_json || '{}'); } catch { /* the adapter reports it */ }
       if (src.source_type === 'http_check' && cfg.method && !['GET', 'HEAD'].includes(cfg.method) && !(req.body && req.body.confirm === true)) return reply.code(409).send({ error: 'confirm_required', method: cfg.method });
-      const r = await engine.probe(src);
+      const r = await engine.probe(src, { signal: gone.signal });
+      if (r.busy) return reply.code(429).send({ error: 'busy', hint: 'this source is still being tested or collected' });
       const out = { source_id: src.id, ms: r.ms, timed_out: !!r.timed_out, samples: r.samples.map(x => ({ metric: x.metric, quality: x.quality, reason_code: x.reason_code || null, value: x.value ?? null })) };
       await audit(req.user.login, 'probe', 'source', src.id, null, { ms: out.ms, reasons: [...new Set(out.samples.map(x => x.reason_code || 'ok'))] });
       return out;

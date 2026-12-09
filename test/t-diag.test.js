@@ -33,6 +33,9 @@ test('Diagnostics: full view, share text without site data, one source collected
     const sUp = await mk('up', upPort); const sDown = await mk('down', downPort); const sHang = await mk('hang', hangPort);
     const sPost = await mk('post', upPort, { method: 'POST' });
     await app.engine.runCycle({ force: true });
+    // site data where a share text could pick it up: a site table in the same database (the sa login here is "too
+    // powerful" on it, so it shows in the permission findings), a setting someone typed
+    await pool.request().query(`CREATE TABLE dbo.${CANARY}_orders (id int, ${CANARY}_col int); UPDATE setting SET value = N'${CANARY} plant' WHERE [key] = 'display_tz'`);
 
     const d = await c.get('/api/v1/admin/diagnostics');
     assert.ok(d.app.version && d.db.version && d.db.rtt_ms >= 0 && Number.isFinite(d.db.clock_skew_ms));
@@ -45,6 +48,8 @@ test('Diagnostics: full view, share text without site data, one source collected
     for (const bad of [CANARY, '127.0.0.1', 'ems_t_diag', ...secretsOf(process.env), ADMIN_PW]) assert.ok(!text.includes(bad), `share text must not contain ${bad === CANARY ? 'site names' : 'a secret or address'}`);
     assert.match(text, new RegExp(`source#${sDown.id}: http_check host#1 .* fails=1 last=target_fail/http_5xx`));
     assert.match(text, /^db\.version: /m);
+    assert.match(text, /table#1(\.col)?:/, 'a site table is counted, not named');
+    assert.match(text, /display_tz=\? /, 'a typed value that is not a code becomes ?');
 
     // viewer: no diagnostics
     await c.post('/api/v1/admin/users', { login: 'v1', role: 'viewer', password: 'viewer-pass-1234' });
@@ -66,18 +71,43 @@ test('Diagnostics: full view, share text without site data, one source collected
     await assert.rejects(c.post(`/api/v1/admin/diagnostics/sources/${sUp.id}/probe`, {}), e => e.status === 429);
     const hung = await first;
     assert.ok(hung.samples[0].quality !== 'ok' && hung.ms >= 2500, `ended by the source's deadline (${hung.ms} ms)`);
+    // while a source is being tested the engine leaves it for the next cycle (one call per source; no overrun sample)
+    const again = c.post(`/api/v1/admin/diagnostics/sources/${sHang.id}/probe`, {});
+    await new Promise(r => setTimeout(r, 200));
+    const runsBefore = app.engine.sourceStats.get(sHang.id).runs;
+    await app.engine.runCycle({ force: true });
+    assert.strictEqual(app.engine.sourceStats.get(sHang.id).runs, runsBefore, 'not collected while tested');
+    assert.strictEqual(app.engine.sourceStats.get(sHang.id).overrun_skips, 0);
+    await again;
     // a POST source is sent only when asked twice
     await assert.rejects(c.post(`/api/v1/admin/diagnostics/sources/${sPost.id}/probe`, {}), e => e.status === 409 && e.body.error === 'confirm_required');
     const posted = await c.post(`/api/v1/admin/diagnostics/sources/${sPost.id}/probe`, { confirm: true });
     assert.ok(posted.samples.length >= 1);
     const audits = (await pool.request().query("SELECT COUNT(*) AS n FROM audit_log WHERE action = 'probe'")).recordset[0].n;
-    assert.strictEqual(audits, 4, 'every test that ran is audited, the refused ones are not');
+    assert.strictEqual(audits, 5, 'every test that ran is audited, the refused ones are not');
+    // a stop does not wait for a test of a source that never answers
+    const slow = await c.post('/api/v1/admin/sources', { source_type: 'http_check', name: 'slow', interval_s: 60, timeout_ms: 60000, config_json: { url: `http://127.0.0.1:${hangPort}/health` } });
+    const t0 = Date.now(); const pending = c.post(`/api/v1/admin/diagnostics/sources/${slow.id}/probe`, {});
+    await new Promise(r => setTimeout(r, 300));
+    await app.engine.stop();
+    await pending;
+    assert.ok(Date.now() - t0 < 5000, `the test ended with the stop (${Date.now() - t0} ms)`);
   } finally { await app.close(); await pool.close(); await up.close(); await down.close(); await hang.close(); }
 
   async function cookieOf(base) {
     const r = await fetch(`${base}/api/v1/login`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ login: 'admin', password: ADMIN_PW }) });
     return r.headers.get('set-cookie').split(';')[0];
   }
+});
+
+test('Log tail: a log of one line is read whole; a cut first line is dropped', () => {
+  const { logTail } = require('../src/server/diagnostics');
+  const dir = require('node:fs').mkdtempSync(path.join(require('node:os').tmpdir(), 'ems-tail-'));
+  const f = path.join(dir, 'ems.log');
+  require('node:fs').writeFileSync(f, JSON.stringify({ at: 'x', event: 'admin_missing' }) + '\n');
+  assert.deepStrictEqual(logTail(f).map(e => e.event), ['admin_missing']);
+  require('node:fs').writeFileSync(f, 'x'.repeat(200 * 1024) + '\n' + JSON.stringify({ event: 'last' }) + '\n');
+  assert.deepStrictEqual(logTail(f).map(e => e.event), ['last']);
 });
 
 test('Diagnostics of the real process: build stamp and recent events; `ems --diagnose` with and without a database', { skip: skipNoDb, timeout: 120e3 }, async () => {
@@ -104,6 +134,10 @@ test('Diagnostics of the real process: build stamp and recent events; `ems --dia
   assert.match(good.out, /^engine\.lock: \{"platform_running":false,"migration_running":false,"heartbeat_recent":false\}/m, 'a clean stop: nothing running');
   assert.match(good.out, /^event: .*event=shutdown_complete/m, 'the last run\'s events, from its log file');
   for (const bad of ['ems_t_diag_rt', rt.login, ...secretsOf(rt.env)]) assert.ok(!good.out.includes(bad), 'no database name, login or password');
+  // no active administrator (a start would be refused, exit 4): shown
+  await sa.request().query("UPDATE app_user SET disabled = 1 WHERE login = 'admin'");
+  assert.match((await run(rt.env)).out, /^db\.admins_active: 0$/m);
+  await sa.request().query("UPDATE app_user SET disabled = 0 WHERE login = 'admin'");
   const none = await run({ ...rt.env, EMS_DB_PORT: '9' });
   assert.strictEqual(none.code, 0, 'prints even when the database cannot be reached');
   assert.match(none.out, /^db\.error: /m);

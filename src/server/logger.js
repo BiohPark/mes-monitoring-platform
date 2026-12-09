@@ -6,8 +6,10 @@ const path = require('node:path');
 function createLogger({ dir, file = 'ems.log', maxBytes = 5 * 1048576, keep = 5, stdout = true } = {}) {
   let size = 0; let p = null;
   if (dir) {
-    fs.mkdirSync(dir, { recursive: true });
-    p = path.join(dir, file);
+    // a log folder that cannot be made: stdout only (the start goes on; diagnostics report the folder as not writable)
+    try { fs.mkdirSync(dir, { recursive: true }); p = path.join(dir, file); } catch { p = null; }
+  }
+  if (p) {
     try { size = fs.statSync(p).size; } catch { size = 0; }
   }
   function rotate() {

@@ -184,7 +184,8 @@ function createEngine({ pool, log = () => {}, now = () => new Date(), env = proc
 
     // 1. which sources are due (only for enabled signals on enabled targets)
     const used = new Set(cfg.signals.filter(s => active(s) && s.source_id != null).map(s => s.source_id));
-    const due = [...cfg.sources.values()].filter(s => s.enabled && used.has(s.id) && (force || nowMs - (lastRun.get(s.id) ?? -Infinity) >= s.interval_s * 1000));
+    // a source being tested from diagnostics waits for the next cycle (one call per source at a time; no sample for the wait)
+    const due = [...cfg.sources.values()].filter(s => s.enabled && used.has(s.id) && !probing.has(s.id) && (force || nowMs - (lastRun.get(s.id) ?? -Infinity) >= s.interval_s * 1000));
     const setting = await settings(pool);
     if (stopRequested && !force) return { stopped: true };   // ... or while settings loaded
     const budget = budgetMs ?? Math.max(200, Number(setting.cycle_s || 10) * 500);
@@ -337,6 +338,7 @@ function createEngine({ pool, log = () => {}, now = () => new Date(), env = proc
     if (cutBudget) cutBudget();
     await current;
     for (const ac of aborts.values()) ac.abort();
+    for (const ac of probing.values()) ac.abort();   // a diagnostics test never holds up a stop
     current = null;
     // an adapter that ignores the cancel gets graceMs, then is left behind (counted) — a stop never hangs on it
     let gt;
@@ -348,16 +350,23 @@ function createEngine({ pool, log = () => {}, now = () => new Date(), env = proc
 
   // diagnostics: collect one source now with its saved settings, outside the cycle — nothing is saved. The same adapter,
   // deadline and cancel as a cycle; not counted in the statistics and not registered as running.
+  const probing = new Map();   // source id -> AbortController of a diagnostics test, until its adapter call has settled
   async function probe(src, { signal } = {}) {
+    if (probing.has(src.id) || running.has(src.id)) return { busy: true };
     const adapter = adapters.get(src.source_type);
     if (!adapter) return { ms: 0, samples: [{ metric: '*', value: null, quality: 'collector_fail', reason_code: 'plat_adapter_error' }] };
     let cfg;
     try { cfg = JSON.parse(src.config_json || '{}'); } catch { return { ms: 0, samples: [{ metric: '*', value: null, quality: 'collector_fail', reason_code: 'plat_internal' }] }; }
     const ac = new AbortController();
     if (signal) signal.addEventListener('abort', () => ac.abort(), { once: true });
+    if (stopRequested) ac.abort();   // a stop is under way (not merely a never-started engine)
     const t0 = Date.now(); let t;
     const deadline = new Promise(res => { t = setTimeout(() => { ac.abort(); res(null); }, src.timeout_ms + graceMs); });
-    const got = await Promise.race([Promise.resolve().then(() => adapter.collect(cfg, { env, timeout_ms: src.timeout_ms, max_rows: src.max_rows, max_bytes: src.max_bytes, signal: ac.signal })).catch(() => 'error'), deadline]);
+    const call = Promise.resolve().then(() => adapter.collect(cfg, { env, timeout_ms: src.timeout_ms, max_rows: src.max_rows, max_bytes: src.max_bytes, signal: ac.signal })).catch(() => 'error');
+    probing.set(src.id, ac);
+    call.finally(() => { if (probing.get(src.id) === ac) probing.delete(src.id); });   // held until the call ends, even past the deadline
+    const stopWait = new Promise(res => ac.signal.addEventListener('abort', () => setTimeout(() => res(null), graceMs).unref(), { once: true }));
+    const got = await Promise.race([call, deadline, stopWait]);
     clearTimeout(t);
     const samples = got === null || got === 'error' || !Array.isArray(got) ? [{ metric: '*', value: null, quality: 'collector_fail', reason_code: 'plat_adapter_error' }] : got;
     return { ms: Date.now() - t0, timed_out: got === null, samples };
