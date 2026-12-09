@@ -70,9 +70,19 @@ foreach ($k in 'EMS_DB_PASSWORD') {
     [Environment]::SetEnvironmentVariable($k, $plain, 'Machine'); $plain = $null
   }
 }
-New-Item -ItemType Directory -Force -Path $LogDir, $RunDir | Out-Null
-# run folder: no inherited rights; full control for SYSTEM, Administrators and the task account only
-icacls $RunDir /inheritance:r /grant:r '*S-1-5-18:(OI)(CI)F' '*S-1-5-32-544:(OI)(CI)F' "$($RunAs):(OI)(CI)M" | Out-Null
+# log and run folders: the ACL is replaced, not merged — no inherited or earlier entries; full control for SYSTEM and
+# Administrators, modify for the task account. Anyone else can neither read the logs nor ask EMS to stop.
+foreach ($dir in $LogDir, $RunDir) {
+  New-Item -ItemType Directory -Force -Path $dir | Out-Null
+  $acl = New-Object System.Security.AccessControl.DirectorySecurity
+  $acl.SetAccessRuleProtection($true, $false)
+  $inherit = 'ContainerInherit, ObjectInherit'
+  foreach ($who in 'S-1-5-18', 'S-1-5-32-544') {
+    $acl.AddAccessRule((New-Object System.Security.AccessControl.FileSystemAccessRule((New-Object System.Security.Principal.SecurityIdentifier $who), 'FullControl', $inherit, 'None', 'Allow')))
+  }
+  $acl.AddAccessRule((New-Object System.Security.AccessControl.FileSystemAccessRule($RunAs, 'Modify', $inherit, 'None', 'Allow')))
+  Set-Acl -Path $dir -AclObject $acl
+}
 
 $cred = Get-Credential -UserName $RunAs -Message "Password for $RunAs (stored by Task Scheduler)"
 Register-ScheduledTask -TaskName $TaskName -InputObject $task -User $cred.UserName -Password $cred.GetNetworkCredential().Password -Force | Out-Null

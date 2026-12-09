@@ -282,11 +282,6 @@ function createApi({ pool, engine, log = () => {}, cookieSecure = false }) {
       async check(o, errs, before) {
         if (!/^[A-Za-z0-9_.-]{1,64}$/.test(o.login || '')) errs.push('login must be 1..64 letters, digits, _ . -');
         if (!['admin', 'viewer', 'wall'].includes(o.role)) errs.push('role must be admin, viewer or wall');
-        // the last active administrator cannot be disabled or demoted: the platform refuses to start without one (S-26)
-        if (before && before.role === 'admin' && !before.disabled && (o.role !== 'admin' || o.disabled)) {
-          const others = (await pool.request().input('id', sql.Int, before.id).query("SELECT COUNT(*) AS n FROM app_user WHERE role = 'admin' AND disabled = 0 AND id <> @id")).recordset[0].n;
-          if (!others) errs.push('this is the last active administrator');
-        }
         if (o.password != null) {
           if (typeof o.password !== 'string' || o.password.length < 12) errs.push('password must be at least 12 characters');
           else o.pw_hash = await hashPassword(o.password);
@@ -341,6 +336,12 @@ function createApi({ pool, engine, log = () => {}, cookieSecure = false }) {
             throw e;
           });
           id = ins.recordset[0].k;
+        }
+        // the last active administrator cannot be disabled or demoted: the platform refuses to start without one (S-26).
+        // Checked after the change, inside the transaction, with locks held to the end, so two concurrent changes cannot both pass.
+        if (spec.table === 'app_user' && before && before.role === 'admin' && !before.disabled) {
+          const n = (await txReq().query("SELECT COUNT(*) AS n FROM app_user WITH (UPDLOCK, HOLDLOCK) WHERE role = 'admin' AND disabled = 0")).recordset[0].n;
+          if (!n) throw new Invalid(['this is the last active administrator']);
         }
         after = await getOne(id, txReq);
         await audit(req.user.login, before ? 'update' : 'create', spec.table, id, before ? fromRow(spec, before) : null, fromRow(spec, after), txReq);

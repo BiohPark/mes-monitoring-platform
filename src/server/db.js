@@ -66,26 +66,42 @@ function grantRules(text = grantsText()) {
   return out;
 }
 
-// S-25: the runtime login must not be able to change the schema or rewrite history, and must hold every grant it needs.
-// privileged: names of the checks that failed (sysadmin, db_owner, db_ddladmin, control, alter, create_table, and any
-// DENY in grants.sql that is effectively allowed); missing: "table:PERM" the login lacks.
-async function checkRuntimeAccess(pool, rules = grantRules()) {
-  const p = (await pool.request().query(`SELECT IS_SRVROLEMEMBER('sysadmin') AS sysadmin, IS_ROLEMEMBER('db_owner') AS db_owner,
-      IS_ROLEMEMBER('db_ddladmin') AS db_ddladmin, HAS_PERMS_BY_NAME(DB_NAME(), 'DATABASE', 'CONTROL') AS control,
-      HAS_PERMS_BY_NAME(DB_NAME(), 'DATABASE', 'ALTER') AS alter_db, HAS_PERMS_BY_NAME(DB_NAME(), 'DATABASE', 'CREATE TABLE') AS create_table,
-      HAS_PERMS_BY_NAME('dbo', 'SCHEMA', 'SELECT') AS read_all`)).recordset[0];
-  const privileged = ['sysadmin', 'db_owner', 'db_ddladmin', 'control', 'alter_db', 'create_table'].filter(k => p[k] === 1);
-  const missing = p.read_all === 1 ? [] : ['dbo:SELECT'];
+// S-25: the runtime login must not be able to change the schema, its own permissions or history, and must hold every
+// grant it needs. Two steps, so a database that is merely behind is reported as such (schema_behind), not as privileged:
+//   runtimePrivileges(pool) -> names of role/database/schema-level powers the login has (must be none)
+//   runtimeObjectAccess(pool) -> { missing: ["table:PERM"], denied: ["table:PERM" a DENY line does not hold] }
+const POWERS = {
+  sysadmin: "IS_SRVROLEMEMBER('sysadmin')", securityadmin: "IS_SRVROLEMEMBER('securityadmin')",
+  db_owner: "IS_ROLEMEMBER('db_owner')", db_ddladmin: "IS_ROLEMEMBER('db_ddladmin')", db_securityadmin: "IS_ROLEMEMBER('db_securityadmin')",
+  db_accessadmin: "IS_ROLEMEMBER('db_accessadmin')", db_datawriter: "IS_ROLEMEMBER('db_datawriter')",
+  db_control: "HAS_PERMS_BY_NAME(DB_NAME(), 'DATABASE', 'CONTROL')", db_alter: "HAS_PERMS_BY_NAME(DB_NAME(), 'DATABASE', 'ALTER')",
+  db_create_table: "HAS_PERMS_BY_NAME(DB_NAME(), 'DATABASE', 'CREATE TABLE')", db_alter_any_role: "HAS_PERMS_BY_NAME(DB_NAME(), 'DATABASE', 'ALTER ANY ROLE')",
+  schema_alter: "HAS_PERMS_BY_NAME('dbo', 'SCHEMA', 'ALTER')", schema_control: "HAS_PERMS_BY_NAME('dbo', 'SCHEMA', 'CONTROL')",
+  schema_delete: "HAS_PERMS_BY_NAME('dbo', 'SCHEMA', 'DELETE')", schema_update: "HAS_PERMS_BY_NAME('dbo', 'SCHEMA', 'UPDATE')",
+};
+async function runtimePrivileges(pool) {
+  const p = (await pool.request().query(`SELECT ${Object.entries(POWERS).map(([k, v]) => `${v} AS ${k}`).join(', ')}`)).recordset[0];
+  return Object.keys(POWERS).filter(k => p[k] === 1);
+}
+async function runtimeObjectAccess(pool, rules = grantRules()) {
+  const missing = []; const denied = [];
+  if ((await pool.request().query("SELECT HAS_PERMS_BY_NAME('dbo', 'SCHEMA', 'SELECT') AS ok")).recordset[0].ok !== 1) missing.push('dbo:SELECT');
   if (rules.length) {
     const req = pool.request();
     const rows = rules.map((r, i) => { req.input(`t${i}`, sql.NVarChar(200), `dbo.${r.table}`).input(`p${i}`, sql.NVarChar(32), r.perm); return `SELECT ${i} AS i, HAS_PERMS_BY_NAME(@t${i}, 'OBJECT', @p${i}) AS ok`; });
     for (const row of (await req.query(rows.join(' UNION ALL '))).recordset) {
       const r = rules[row.i];
       if (r.want && row.ok !== 1) missing.push(`${r.table}:${r.perm}`);
-      if (!r.want && row.ok !== 0) privileged.push(`${r.table}:${r.perm}`);   // NULL (object not visible) is not proof of a deny
+      if (!r.want && row.ok !== 0) denied.push(`${r.table}:${r.perm}`);   // NULL (object not visible) is not proof of a deny
+    }
+    // a column-level GRANT beats a table-level DENY: every column of a table whose UPDATE is denied must be denied too
+    for (const r of rules.filter(x => !x.want && x.perm === 'UPDATE')) {
+      const cols = (await pool.request().input('t', sql.NVarChar(200), `dbo.${r.table}`)
+        .query("SELECT c.name FROM sys.columns c WHERE c.object_id = OBJECT_ID(@t) AND HAS_PERMS_BY_NAME(@t, 'OBJECT', 'UPDATE', c.name, 'COLUMN') <> 0")).recordset;
+      for (const c of cols) denied.push(`${r.table}.${c.name}:UPDATE`);
     }
   }
-  return { privileged, missing };
+  return { missing, denied };
 }
 
 const batches = text => text.split(/^\s*GO\s*$/im).map(b => b.trim()).filter(b => b && !/^(--[^\n]*\n?\s*)+$/.test(b + '\n'));
@@ -111,9 +127,9 @@ async function checkSchema(pool, files) {
 
 // --migrate-only: one transaction holds the app lock, checks the history, applies the pending files, re-runs grants.sql
 // and (first install) creates the first administrator with its audit row — all of it lands or none of it does.
-// Refuses without any DDL when checkSchema finds a problem, when another migrator holds the lock (waits lockMs), or when
-// a platform wrote a heartbeat within aliveS seconds (stop it first: an old executable must not run on a new schema).
-async function migrate(pool, { dir, files, log = () => {}, grants = true, admin = null, aliveS = 0, lockMs = 10000 } = {}) {
+// Refuses without any DDL when checkSchema finds a problem, or when it cannot get the lock exclusively within lockMs:
+// another migrator, or a running platform (each holds it shared for its whole life — see holdRuntimeLock).
+async function migrate(pool, { dir, files, log = () => {}, grants = true, admin = null, lockMs = 10000 } = {}) {
   const tx = new sql.Transaction(pool);
   await tx.begin();
   const r = () => new sql.Request(tx);
@@ -121,11 +137,7 @@ async function migrate(pool, { dir, files, log = () => {}, grants = true, admin 
   let adminCreated = false;
   try {
     const lock = await r().input('ms', sql.Int, lockMs).query("DECLARE @rc int; EXEC @rc = sp_getapplock @Resource = 'ems_migrate', @LockMode = 'Exclusive', @LockOwner = 'Transaction', @LockTimeout = @ms; SELECT @rc AS rc");
-    if (lock.recordset[0].rc < 0) throw Object.assign(new Error('another migration is running'), { code: 'migrate_locked' });
-    if (aliveS > 0) {
-      const hb = await r().input('s', sql.Int, aliveS).query("IF OBJECT_ID('heartbeat') IS NOT NULL SELECT COUNT(*) AS n FROM heartbeat WHERE at_utc > DATEADD(second, -@s, SYSUTCDATETIME()) ELSE SELECT 0 AS n");
-      if (hb.recordset[0].n > 0) throw Object.assign(new Error('the platform is running'), { code: 'runtime_alive' });
-    }
+    if (lock.recordset[0].rc < 0) throw Object.assign(new Error('a platform or another migration is running'), { code: 'migrate_locked' });
     const check = await checkSchema({ request: r }, files || migrationFiles(dir));
     if (check.problems.length) throw Object.assign(new Error('schema check failed'), { code: 'schema_refused', problems: check.problems });
     for (const f of check.pending) {
@@ -134,8 +146,10 @@ async function migrate(pool, { dir, files, log = () => {}, grants = true, admin 
       applied.push(f);
     }
     if (grants) for (const b of batches(grantsText())) await r().batch(b);
-    if (admin) {   // { login, pwHash }: only when there is no administrator yet
-      const n = (await r().query("SELECT COUNT(*) AS n FROM app_user WHERE role = 'admin'")).recordset[0].n;
+    if (admin) {   // { login, pwHash }: only when there is no active administrator; a disabled one is never replaced silently
+      const n = (await r().query("SELECT COUNT(*) AS n FROM app_user WHERE role = 'admin' AND disabled = 0")).recordset[0].n;
+      const taken = (await r().input('l', sql.NVarChar(64), admin.login).query('SELECT COUNT(*) AS n FROM app_user WHERE login = @l')).recordset[0].n;
+      if (!n && taken) throw Object.assign(new Error('the admin login exists but is disabled'), { code: 'admin_disabled' });
       if (!n) {
         await r().input('l', sql.NVarChar(64), admin.login).input('h', sql.NVarChar(256), admin.pwHash).query("INSERT app_user (login, pw_hash, role) VALUES (@l, @h, 'admin')");
         await r().input('l', sql.NVarChar(64), admin.login).query("INSERT audit_log (actor, action, entity, entity_id) VALUES ('system', 'create', 'app_user', @l)");
@@ -150,4 +164,23 @@ async function migrate(pool, { dir, files, log = () => {}, grants = true, admin 
   return applied.map(f => f.version);
 }
 
-module.exports = { sql, dbConfig, connect, migrate, checkSchema, checkRuntimeAccess, grantRules, grantsText, migrationFiles, batches, fileHash };
+// S-24: a running platform holds the 'ems_migrate' app lock shared on its own connection, from before its schema check
+// until it stops, so --migrate-only (exclusive) cannot change the schema under it, and it cannot start during a migration.
+// check() -> 'held' | 'retaken' (the connection was lost and the lock taken again: check the schema again) | 'lost'.
+async function holdRuntimeLock(cfg) {
+  const pool = new sql.ConnectionPool({ ...cfg, pool: { max: 1, min: 1, idleTimeoutMillis: 2147483647 } });
+  pool.on('error', () => {});
+  await pool.connect();
+  const take = async () => (await pool.request().query("DECLARE @rc int; EXEC @rc = sp_getapplock @Resource = 'ems_migrate', @LockMode = 'Shared', @LockOwner = 'Session', @LockTimeout = 0; SELECT @rc AS rc")).recordset[0].rc >= 0;
+  if (!(await take().catch(() => false))) { await pool.close().catch(() => {}); return null; }
+  return {
+    async check() {
+      const m = await pool.request().query("SELECT APPLOCK_MODE('public', 'ems_migrate', 'Session') AS m").then(r => r.recordset[0].m, () => null);
+      if (m === 'Shared') return 'held';
+      return (await take().catch(() => false)) ? 'retaken' : 'lost';   // after a reconnect: the schema may have changed meanwhile
+    },
+    close: () => pool.close().catch(() => {}),
+  };
+}
+
+module.exports = { sql, dbConfig, connect, migrate, holdRuntimeLock, checkSchema, runtimePrivileges, runtimeObjectAccess, grantRules, grantsText, migrationFiles, batches, fileHash };

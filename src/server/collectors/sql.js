@@ -114,6 +114,7 @@ async function collect(cfg, ctx) {
   if (ctx.signal) ctx.signal.addEventListener('abort', onAbort, { once: true });
   try {
     await pool.connect();
+    if (ctx.signal && ctx.signal.aborted) throw Object.assign(new Error('aborted'), { ems_reason: 'plat_adapter_error' });   // cancelled during the login: no query
     const textsize = textSizeFor(ctx.max_bytes);
     let columns = null;   // the first result set's column types
     const rows = await new Promise((resolve, reject) => {

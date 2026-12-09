@@ -8,7 +8,7 @@
 // finish their writes, collections still in flight are cancelled, then the process ends on its own (exit 0).
 const path = require('node:path');
 const t0 = process.hrtime.bigint();
-const { sql, dbConfig, connect, migrate, checkSchema, checkRuntimeAccess, migrationFiles } = require('./db');
+const { sql, dbConfig, connect, migrate, holdRuntimeLock, checkSchema, runtimePrivileges, runtimeObjectAccess, migrationFiles } = require('./db');
 const { createEngine, settings } = require('./engine');
 const { createApi } = require('./api');
 const { createLogger } = require('./logger');
@@ -26,6 +26,8 @@ const logDir = path.resolve(baseDir, env.EMS_LOG_DIR || 'logs');
 const runDir = path.resolve(baseDir, env.EMS_RUN_DIR || 'run');
 const log = createLogger({ dir: logDir });
 const migrateOnly = process.argv.includes('--migrate-only');
+
+let control = null;   // run folder (S-27); cleared on a clean stop and on a refused start
 
 class Refused extends Error { constructor(exit, event, detail) { super(event); this.exit = exit; this.event = event; this.detail = detail; } }
 
@@ -53,10 +55,10 @@ async function runMigrations(stopSignal) {
     const pw = env.EMS_ADMIN_PASSWORD;
     if (pw != null && pw.length < 12) throw new Refused(EXIT.admin, 'admin_password_short', { hint: '12+ characters' });
     const admin = pw ? { login: 'admin', pwHash: await hashPassword(pw) } : null;
-    const alive = Number(env.EMS_MIGRATE_ALIVE_S || 120);   // a heartbeat this recent means a platform is still running
-    const applied = await migrate(pool, { log, admin, aliveS: alive }).catch(e => {
+    const applied = await migrate(pool, { log, admin, lockMs: Number(env.EMS_MIGRATE_LOCK_MS || 10000) }).catch(e => {
       if (e.code === 'schema_refused') throw new Refused(EXIT.schema, 'schema_refused', { problems: e.problems });
-      if (e.code === 'runtime_alive') throw new Refused(EXIT.schema, 'runtime_alive', { hint: 'stop the task first (ops/stop.ps1 -Disable)' });
+      if (e.code === 'migrate_locked') throw new Refused(EXIT.schema, 'migrate_locked', { hint: 'a platform or another migration is running: ops/stop.ps1 -Disable first' });
+      if (e.code === 'admin_disabled') throw new Refused(EXIT.admin, 'admin_disabled', { hint: 're-enable the admin login (docs/operations.md), the first-install password does not replace it' });
       throw e;
     });
     log({ event: 'migrate_done', applied });
@@ -64,7 +66,7 @@ async function runMigrations(stopSignal) {
 }
 
 async function main() {
-  let pool = null, engine = null, app = null, maintenance = null, mt = null, mRun = null, stopping = null, control = null;
+  let pool = null, engine = null, app = null, maintenance = null, mt = null, mRun = null, stopping = null, booting = null, lock = null, lt = null;
   const ac = new AbortController();
 
   // shutdown: once, whatever asks for it. A deadline guards against anything that does not finish; it does not keep
@@ -74,55 +76,79 @@ async function main() {
     const limit = Number(env.EMS_SHUTDOWN_MS || 30000);
     setTimeout(() => { log({ event: 'shutdown_timeout', ms: limit }); process.exit(EXIT.fatal); }, limit).unref();
     ac.abort();
-    clearTimeout(mt); mt = null;
+    await booting?.catch(() => {});   // start-up stops at its next step (it checks `stopping`); nothing is closed under it
+    clearTimeout(mt); mt = null; clearTimeout(lt); lt = null;
     const closing = app ? app.close().catch(() => {}) : null;
     const dropped = engine ? await engine.stop() : null;
     await mRun;   // a maintenance run in progress finishes its batch
     await closing;
     if (pool) await pool.close().catch(() => {});
+    if (lock) await lock.close();
     if (control) control.clear();
     process.off('SIGINT', onSignal); process.off('SIGTERM', onSignal);
     log({ event: 'shutdown_complete', reason, pending_dropped: dropped ? dropped.pending_dropped : 0, abandoned: dropped ? dropped.abandoned : 0 });
     process.exitCode = 0;
   })());
   const onSignal = s => shutdown(s);
+  // --migrate-only keeps the default signal handling: an interrupted run dies and its one transaction rolls back
+  if (migrateOnly) return runMigrations(ac.signal);
   process.on('SIGINT', onSignal); process.on('SIGTERM', onSignal);
 
-  if (migrateOnly) return runMigrations(ac.signal);
-
   control = createControl({ dir: runDir, log, onStop: shutdown });
-  try {
-    pool = await connect(dbConfig(env), { log, signal: ac.signal });
-  } catch (e) { if (e.code === 'stopped') return; throw e; }
-  if (stopping) return;
+  booting = boot();
+  await booting;
 
-  // S-24 / S-25: refuse before touching anything
-  const access = await checkRuntimeAccess(pool);
-  if (access.privileged.length) throw new Refused(EXIT.access, 'runtime_privileged', { checks: access.privileged, hint: 'run as a login that is only a member of ems_runtime' });
-  if (access.missing.length) throw new Refused(EXIT.access, 'runtime_grants_missing', { missing: access.missing, hint: 'run --migrate-only (re-applies grants.sql) and add the login to ems_runtime' });
-  const schema = await checkSchema(pool, migrationFiles());
-  if (schema.problems.length) throw new Refused(EXIT.schema, 'schema_refused', { problems: schema.problems });
-  if (schema.pending.length) throw new Refused(EXIT.schema, 'schema_behind', { pending: schema.pending.map(f => f.version), hint: 'run --migrate-only' });
-  await checkAdmin(pool);
-  await ensurePresets(pool);
+  async function boot() {
+    try {
+      pool = await connect(dbConfig(env), { log, signal: ac.signal });
+    } catch (e) { if (e.code === 'stopped') return; throw e; }
+    if (stopping) return;
 
-  engine = createEngine({ pool, log, env, logDir });
-  await engine.startup();
-  if (stopping) return;
-  engine.start();
-  maintenance = createMaintenance({ pool, log });
-  // the next run is scheduled when the previous one has finished, so two never overlap; none is scheduled once stopping
-  const loop = () => { if (!stopping) mt = setTimeout(() => { mRun = settings(pool).then(maintenance).catch(e => log({ event: 'maintenance_failed', code: e.code || e.name })).finally(loop); }, 60000); };
-  loop();
-  ({ app } = createApi({ pool, engine, log, cookieSecure: env.EMS_COOKIE_SECURE === '1' }));
-  const port = Number(env.EMS_PORT || 8480);
-  await app.listen({ port, host: env.EMS_HOST || '127.0.0.1' });
-  log({ event: 'ready', port, sea: inSea, run_id: control.runId, startup_ms: Math.round(Number(process.hrtime.bigint() - t0) / 1e6), restart_count: engine.restartCount });
-  if (stopping) await app.close().catch(() => {});
+    // S-24 / S-25: refuse before touching anything
+    // order: powers first (a privileged login is refused even on an empty database), then the schema, then the grants
+    // on its tables (only meaningful once the tables exist)
+    const powers = await runtimePrivileges(pool);
+    if (powers.length) throw new Refused(EXIT.access, 'runtime_privileged', { checks: powers, hint: 'run as a login that is only a member of ems_runtime' });
+    lock = await holdRuntimeLock(dbConfig(env));
+    if (!lock) throw new Refused(EXIT.schema, 'migration_running', { hint: 'a --migrate-only run holds the schema lock' });
+    const schemaOk = async () => {
+      const schema = await checkSchema(pool, migrationFiles());
+      if (schema.problems.length) throw new Refused(EXIT.schema, 'schema_refused', { problems: schema.problems });
+      if (schema.pending.length) throw new Refused(EXIT.schema, 'schema_behind', { pending: schema.pending.map(f => f.version), hint: 'run --migrate-only' });
+    };
+    await schemaOk();
+    const access = await runtimeObjectAccess(pool);
+    if (access.denied.length) throw new Refused(EXIT.access, 'runtime_privileged', { checks: access.denied, hint: 'a permission grants.sql denies is in effect (a direct grant or role membership)' });
+    if (access.missing.length) throw new Refused(EXIT.access, 'runtime_grants_missing', { missing: access.missing, hint: 'run --migrate-only (re-applies grants.sql) and add the login to ems_runtime' });
+    await checkAdmin(pool);
+    if (stopping) return;
+    await ensurePresets(pool);
+
+    engine = createEngine({ pool, log, env, logDir });
+    await engine.startup();
+    if (stopping) return;
+    engine.start();
+    maintenance = createMaintenance({ pool, log });
+    // the next run is scheduled when the previous one has finished, so two never overlap; none is scheduled once stopping
+    const loop = () => { if (!stopping) mt = setTimeout(() => { mRun = settings(pool).then(maintenance).catch(e => log({ event: 'maintenance_failed', code: e.code || e.name })).finally(loop); }, 60000); };
+    loop();
+    // the schema lock must stay ours: lost (a migration got in after a reconnect) or retaken onto a changed schema -> stop, exit 3
+    const watchLock = () => { if (!stopping) lt = setTimeout(async () => {
+      const st = await lock.check();
+      const bad = st === 'lost' ? 'schema_lock_lost' : st === 'retaken' ? await schemaOk().then(() => null, e => e.event || 'schema_check_failed') : null;
+      if (bad) { log({ event: bad }); process.exitCode = EXIT.schema; shutdown(bad).then(() => { process.exitCode = EXIT.schema; }); } else watchLock();
+    }, 30000); };
+    watchLock();
+    ({ app } = createApi({ pool, engine, log, cookieSecure: env.EMS_COOKIE_SECURE === '1' }));
+    const port = Number(env.EMS_PORT || 8480);
+    await app.listen({ port, host: env.EMS_HOST || '127.0.0.1' });
+    log({ event: 'ready', port: app.server.address().port, sea: inSea, run_id: control.runId, startup_ms: Math.round(Number(process.hrtime.bigint() - t0) / 1e6), restart_count: engine.restartCount });
+  }
 }
 
 process.on('unhandledRejection', e => log({ event: 'unhandled_rejection', code: (e && (e.code || e.name)) || 'unknown' }));
 main().catch(e => {
+  if (control) control.clear();
   if (e instanceof Refused) log({ event: e.event, ...e.detail });
   else log({ event: 'fatal', code: e.code || e.name, number: e.number });
   process.exit(e instanceof Refused ? e.exit : EXIT.fatal);

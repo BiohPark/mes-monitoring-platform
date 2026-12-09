@@ -43,6 +43,7 @@ test('Stop file: in-flight collection cancelled, clean exit 0, stale stop files 
     // work in progress: the hanging request is open and the good signal has been saved at least twice
     for (let i = 0; i < 100 && !(hang.hits > 0 && (await sa.request().input('s', sql.Int, okSig).query('SELECT COUNT(*) AS n FROM sample_raw WHERE signal_id = @s')).recordset[0].n >= 2); i++) await sleep(100);
     assert.ok(hang.hits > 0, 'the hanging collection is in flight');
+    assert.ok((await sa.request().input('s', sql.Int, okSig).query('SELECT COUNT(*) AS n FROM sample_raw WHERE signal_id = @s')).recordset[0].n >= 2, 'collection is running');
     await sleep(1200);   // let the next cycles start, so the stop can land while one is running
 
     const asked = Date.now();
@@ -55,13 +56,22 @@ test('Stop file: in-flight collection cancelled, clean exit 0, stale stop files 
     assert.ok(done && done.reason === 'stop_file');
     assert.ok(!p.events.some(e => e.event === 'shutdown_timeout' || e.event === 'cycle_failed' || e.event === 'signal_eval_failed'));
     assert.deepStrictEqual(fs.readdirSync(p.runDir), [], 'run.json and the stop file are removed');
-    // the cancelled collection is not recorded as a failure (its timeout is 20 s, the stop came long before)
-    const failed = (await sa.request().input('s', sql.Int, hangSig).query("SELECT COUNT(*) AS n FROM sample_raw WHERE signal_id = @s AND reason_code = 'plat_adapter_error'")).recordset[0].n;
+    // the cancelled collection is not recorded as a failure (its timeout is 20 s, the stop came long before): a cancelled
+    // HTTP call would read as http_timeout, a dropped adapter as plat_adapter_error (overrun skips are expected)
+    const failed = (await sa.request().input('s', sql.Int, hangSig).query("SELECT COUNT(*) AS n FROM sample_raw WHERE signal_id = @s AND reason_code IN ('http_timeout', 'plat_adapter_error')")).recordset[0].n;
     assert.strictEqual(failed, 0);
     // nothing half-written: every state change of the good signal has its transition
     const st = (await sa.request().input('s', sql.Int, okSig).query('SELECT state FROM signal_state WHERE signal_id = @s')).recordset[0];
     const last = (await sa.request().input('s', sql.Int, okSig).query('SELECT TOP (1) to_state FROM state_transition WHERE signal_id = @s ORDER BY id DESC')).recordset[0];
     assert.strictEqual(last && last.to_state, st.state);
+
+    // a stop while the database is still unreachable (connect keeps retrying) ends at once, exit 0
+    const u = spawnEms({ ...rt.env, EMS_DB_PORT: '9', EMS_PORT: '0' }); children.push(u);
+    await u.wait('db_connect_failed', 30000);
+    const urun = JSON.parse(fs.readFileSync(path.join(u.runDir, 'run.json'), 'utf8'));
+    fs.writeFileSync(path.join(u.runDir, `stop.${urun.run_id}`), '');
+    assert.strictEqual(await u.exited, 0);
+    assert.ok(u.events.some(e => e.event === 'shutdown_complete'));
 
     // SIGTERM (console, tests, non-Windows) takes the same path
     const q = spawnEms({ ...rt.env, EMS_PORT: '0' }); children.push(q);

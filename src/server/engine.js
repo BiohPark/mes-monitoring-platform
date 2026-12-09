@@ -25,6 +25,7 @@ function createEngine({ pool, log = () => {}, now = () => new Date(), env = proc
   const alerts = createAlerts({ pool, logDir, log });
   const running = new Map();   // source_id -> promise still in flight
   const aborts = new Map();    // source_id -> AbortController of that call (stop() cancels them)
+  const deadlines = new Map(); // source_id -> its deadline timer (stop() clears those of calls it leaves behind)
   const lastRun = new Map();   // source_id -> ms
   const pending = [];          // finished results in completion order, not yet evaluated (never overwritten)
   const health = { lastFullSaveMs: null, lastCycleMs: null, lastSaveFailures: 0, cycleS: 10 };   // in memory: answers even when the DB does not
@@ -91,9 +92,10 @@ function createEngine({ pool, log = () => {}, now = () => new Date(), env = proc
     const ctx = { env, timeout_ms: src.timeout_ms, max_rows: src.max_rows, max_bytes: src.max_bytes, signal: ac.signal };
     const p = Promise.resolve().then(() => adapter.collect(cfg, ctx));
     running.set(src.id, p);
-    p.catch(() => {}).finally(() => { running.delete(src.id); aborts.delete(src.id); });
+    p.catch(() => {}).finally(() => { running.delete(src.id); aborts.delete(src.id); deadlines.delete(src.id); });
     let t;
     const deadline = new Promise(res => { t = setTimeout(() => { ac.abort(); res({ timedOut: true }); }, src.timeout_ms + graceMs); });
+    deadlines.set(src.id, t);
     return Promise.race([p.then(samples => ({ samples }), () => ({ samples: [{ metric: '*', value: null, quality: 'collector_fail', reason_code: 'plat_adapter_error' }] })), deadline])
       .then(r => (r.timedOut ? { samples: [{ metric: '*', value: null, quality: 'collector_fail', reason_code: 'plat_adapter_error' }], timedOut: true } : r))
       .then(r => {
@@ -145,7 +147,16 @@ function createEngine({ pool, log = () => {}, now = () => new Date(), env = proc
       .query('INSERT sample_raw (signal_id, ts_utc, value, quality, reason_code, source_id) VALUES (@s, @ts, @v, @q, @r, @src)');
   }
 
-  async function runCycle({ force = false } = {}) {   // force: run every source now (tests)
+  // A cycle that throws (database gone, configuration unreadable) is a failed save for health, not "nothing happened".
+  async function runCycle(opts) {
+    try { return await cycle(opts); } catch (e) {
+      health.lastCycleMs = Date.now(); health.lastSaveFailures = Math.max(1, health.lastSaveFailures);
+      throw e;
+    }
+  }
+
+  let cutBudget = null; let stopRequested = false;   // stop() ends the budget wait at once: the cycle evaluates what has finished and saves it
+  async function cycle({ force = false } = {}) {   // force: run every source now (tests)
     const started = now();
     const t0 = Date.now();
     const cfg = await loadConfig();
@@ -162,8 +173,8 @@ function createEngine({ pool, log = () => {}, now = () => new Date(), env = proc
       return runSource(src).then(r => { pending.push({ ...r, source_id: src.id, ts_utc: now() }); });
     });
     let bt;
-    await Promise.race([Promise.all(all), new Promise(r => { bt = setTimeout(r, budget); })]);
-    clearTimeout(bt);
+    if (!stopRequested) await Promise.race([Promise.all(all), new Promise(r => { bt = setTimeout(r, budget); cutBudget = r; })]);
+    clearTimeout(bt); cutBudget = null;
     const batch = pending.splice(0);   // everything finished so far, in completion order (late ones from earlier cycles first)
     const bySource = new Map();
     for (const r of batch) { if (!bySource.has(r.source_id)) bySource.set(r.source_id, []); bySource.get(r.source_id).push(r); }
@@ -237,7 +248,15 @@ function createEngine({ pool, log = () => {}, now = () => new Date(), env = proc
       }
     }
 
-    // 3. platform self signal: unknown Gray older than gray_escalate_s -> Red (monitoring failure)
+    // 3. heartbeat (before the self signal, so a heartbeat that cannot be written also turns the platform Red)
+    const cycleMs = Date.now() - t0;
+    const ran = batch.filter(r => !r.skipped).length;
+    await pool.request().input('at', sql.DateTime2(3), now()).input('ms', sql.Int, cycleMs).input('n', sql.Int, ran).input('tf', sql.Int, targetFail).input('cf', sql.Int, collectorFail)
+      .input('sk', sql.Int, skipped).input('ps', sql.DateTime2(3), processStart).input('rc', sql.Int, restartCount)
+      .query('INSERT heartbeat (at_utc, cycle_ms, sources_run, target_fail, collector_fail, skipped, process_start_utc, restart_count) VALUES (@at, @ms, @n, @tf, @cf, @sk, @ps, @rc)')
+      .catch(e => { saveFailed++; log({ event: 'heartbeat_save_failed', code: e.code || e.name }); });
+
+    // 4. platform self signal: unknown Gray older than gray_escalate_s -> Red (monitoring failure)
     const escalated = evalStates.filter(x => x.state.state === 'gray' && x.state.gray_kind === 'unknown' && x.policy.gray_escalate_s > 0
       && ts.getTime() - new Date(x.state.since_utc).getTime() >= x.policy.gray_escalate_s * 1000).length;
     const selfSig = cfg.signals.find(s => s.id === selfSignalId) || { id: selfSignalId, target_id: null, metric: SELF.metric, name: SELF.name, target_name: SELF.target };
@@ -246,14 +265,6 @@ function createEngine({ pool, log = () => {}, now = () => new Date(), env = proc
     const selfSample = saveFailed ? { ts_utc: ts, value: saveFailed, quality: 'ok', reason_code: 'plat_save_failed' }
       : { ts_utc: ts, value: escalated, quality: 'ok', reason_code: escalated ? 'gray_escalated' : null };
     try { await inTx((req, notes) => apply(req, notes, selfSig, selfPrev, rag.evaluate(SELF_POLICY, selfPrev, selfSample, ts))); } catch (e) { saveFailed++; log({ event: 'self_save_failed', code: e.code || e.name }); }
-
-    // 4. heartbeat
-    const cycleMs = Date.now() - t0;
-    const ran = batch.filter(r => !r.skipped).length;
-    await pool.request().input('at', sql.DateTime2(3), now()).input('ms', sql.Int, cycleMs).input('n', sql.Int, ran).input('tf', sql.Int, targetFail).input('cf', sql.Int, collectorFail)
-      .input('sk', sql.Int, skipped).input('ps', sql.DateTime2(3), processStart).input('rc', sql.Int, restartCount)
-      .query('INSERT heartbeat (at_utc, cycle_ms, sources_run, target_fail, collector_fail, skipped, process_start_utc, restart_count) VALUES (@at, @ms, @n, @tf, @cf, @sk, @ps, @rc)')
-      .catch(e => { saveFailed++; log({ event: 'heartbeat_save_failed', code: e.code || e.name }); });
     // health: a cycle counts as saved only when every signal, the self signal and the heartbeat were written
     health.lastCycleMs = Date.now(); health.lastSaveFailures = saveFailed;
     if (!saveFailed) health.lastFullSaveMs = health.lastCycleMs;
@@ -286,20 +297,21 @@ function createEngine({ pool, log = () => {}, now = () => new Date(), env = proc
 
   let current = null;   // the cycle in progress, so stop() can wait for its writes to finish
   function start() {
-    stopped = false;
+    stopped = false; stopRequested = false;
     const loop = async () => {
       if (stopped) return;
       let cycleS = 10;
-      try { cycleS = Math.max(1, Number((await settings(pool)).cycle_s) || 10); health.cycleS = cycleS; await runCycle(); } catch (e) { log({ event: 'cycle_failed', code: e.code || e.name }); }
+      try { cycleS = Math.max(1, Number((await settings(pool)).cycle_s) || 10); health.cycleS = cycleS; if (!stopped) await runCycle(); } catch (e) { log({ event: 'cycle_failed', code: e.code || e.name }); }
       if (!stopped) timer = setTimeout(() => { current = loop(); }, cycleS * 1000);
     };
     current = loop();
   }
-  // Stops scheduling, lets the cycle in progress finish its writes (it waits at most its budget), then cancels collections
+  // Stops scheduling, lets the cycle in progress finish its writes (its budget wait ends at once), then cancels collections
   // still in flight (HTTP aborts, SQL cancels) and waits for them to return (at most graceMs). Cancelling only after the cycle keeps a stop
   // from being recorded as collection failures. Results not yet evaluated are dropped and counted.
   async function stop() {
-    stopped = true; clearTimeout(timer);
+    stopped = true; stopRequested = true; clearTimeout(timer);
+    if (cutBudget) cutBudget();
     await current;
     for (const ac of aborts.values()) ac.abort();
     current = null;
@@ -307,6 +319,7 @@ function createEngine({ pool, log = () => {}, now = () => new Date(), env = proc
     let gt;
     await Promise.race([Promise.allSettled([...running.values()]), new Promise(r => { gt = setTimeout(r, graceMs); })]);
     clearTimeout(gt);
+    for (const id of running.keys()) clearTimeout(deadlines.get(id));   // nothing waits for an abandoned call: its timer must not keep the process up
     return { pending_dropped: pending.length, abandoned: running.size };
   }
 

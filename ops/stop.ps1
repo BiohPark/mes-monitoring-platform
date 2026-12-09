@@ -16,7 +16,7 @@
 [CmdletBinding()]
 param(
   [string]$TaskName = 'EMS',
-  [string]$RunDir = 'C:\ProgramData\EMS\run',
+  [string]$RunDir = $(if ($d = [Environment]::GetEnvironmentVariable('EMS_RUN_DIR', 'Machine')) { $d } else { 'C:\ProgramData\EMS\run' }),
   [int]$TimeoutSec = 60,
   [switch]$Disable
 )
@@ -27,7 +27,9 @@ $runFile = Join-Path $RunDir 'run.json'
 if (-not (Test-Path $runFile)) { Write-Host 'EMS is not running (no run.json)'; return }
 $run = Get-Content $runFile -Raw | ConvertFrom-Json
 $proc = Get-Process -Id $run.pid -ErrorAction SilentlyContinue
-if (-not $proc -or $proc.StartTime.ToUniversalTime() -gt ([datetime]$run.started_utc).ToUniversalTime().AddMinutes(1)) {
+$started = $null; try { if ($proc) { $started = $proc.StartTime.ToUniversalTime() } } catch { $started = $null }
+# the pid must still be the EMS process that wrote run.json (pids are reused): same start time, give or take a minute
+if (-not $started -or [math]::Abs(($started - ([datetime]$run.started_utc).ToUniversalTime()).TotalMinutes) -gt 1) {
   Write-Host 'EMS is not running (run.json is from an earlier process)'; return
 }
 New-Item -ItemType File -Force -Path (Join-Path $RunDir "stop.$($run.run_id)") | Out-Null
