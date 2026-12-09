@@ -3,33 +3,51 @@
 One executable (`ems.exe`), one SQL Server database, a Windows scheduled task. Times are stored in UTC and shown in Asia/Seoul.
 
 ## Install
-1. **Database** — create an empty database (e.g. `ems`) and a SQL login `ems_app` that is `db_owner` of it (the first start creates the 18 tables; later starts apply only new migrations).
+1. **Database and logins** — three logins, none shared:
+   - **schema owner** (e.g. `ems_schema`, `db_owner` of the database): used only by `migrate.ps1` to create and upgrade the schema;
+   - **runtime** (`ems_app`): a database user that is a member of the role `ems_runtime` and of nothing else. The role and its grants come from `db/grants.sql`, which every migrate run re-applies: read everything, change configuration and live state, delete only old samples and heartbeats, and only add to the history (`state_transition`, `audit_log` — `UPDATE`, `DELETE` and `ALTER` are denied). EMS **refuses to start** (exit code 5, `runtime_privileged`) as `sysadmin`, `db_owner`, `db_ddladmin`, with database `CONTROL`/`ALTER`/`CREATE TABLE`, or when a denied permission is in effect; and (`runtime_grants_missing`, naming the table) when a grant is missing.
+     `CREATE USER ems_app FOR LOGIN ems_app; ALTER ROLE ems_runtime ADD MEMBER ems_app;` (after the first migrate run, which creates the role)
+   - **readers** for SQL collectors (below).
 2. **Reader for SQL collectors** — a separate read-only login per monitored server. DB-server OS numbers come from DMVs: `GRANT VIEW SERVER STATE` (and `VIEW ANY DEFINITION` for `db_health`). Collectors only run `SELECT`/`WITH`, one statement, with a row/byte cap; long text values are cut on the server, and a measured column that was cut is reported as 모름 (`sql_value_truncated`), never as a number. A long non-ASCII `varchar(max)` value is measured in its column's code page, which the collector asks the server for (`sys.dm_exec_describe_first_result_set`, no extra permission); if the server cannot describe the query, the value is counted at 4 bytes a character.
-3. **Files** — copy `ems.exe` and `THIRD_PARTY_LICENSES` to e.g. `D:\ems\`. Check the SHA-256 against the release note.
-4. **Task** — in an elevated PowerShell:
+3. **Files** — copy `ems.exe`, `THIRD_PARTY_LICENSES` and `ops\*.ps1` to e.g. `D:\ems\`. Check the SHA-256 against the release note.
+4. **Schema and first administrator** — `.\ops\migrate.ps1 -ExePath D:\ems\ems.exe -MigrateUser ems_schema -FirstInstall` (passwords typed, passed to that one process only). Migrations, `grants.sql` and the `admin` account with its audit row are one transaction.
+5. **Task** — in an elevated PowerShell:
    `.\ops\install-task.ps1 -ExePath D:\ems\ems.exe -RunAs 'SVR\ems-svc' -DbServer <host>` (add `-DryRun` to print the task XML first).
-   The task starts at boot and checks every minute, so a killed process is back within about a minute.
-5. **First login** — open `http://<host>:8480/` and sign in as `admin` with the `EMS_ADMIN_PASSWORD` you typed. Register targets → sources → signals → policies under 관리 (every change is audited). Boards `t1-summary` and wall `wall-rotate` are created on first start.
-6. **Check** — `GET /api/v1/summary` shows `platform.state`, `last_heartbeat_utc`, `restart_count`; logs are in `EMS_LOG_DIR` (`ems.log` rotates at 5 MB × 5, alerts in `alerts.log`).
+   The task starts at boot and checks every minute, so a killed process is back within about a minute. The run folder (`C:\ProgramData\EMS\run`) is writable only by the task account, Administrators and SYSTEM.
+6. **First login** — open `http://<host>:8480/` and sign in as `admin`. Register targets → sources → signals → policies under 관리 (every change is audited). Boards `t1-summary` and wall `wall-rotate` are created on first start. The last active administrator cannot be disabled or demoted.
+7. **Check** — `GET /api/v1/health` (no login) answers `200 {"status":"ok"}` when the last collection cycle saved everything and is recent, otherwise `503` with `starting`, `degraded` (a save failed), `stale` (no complete save for 3 cycles) or `down` (stopping). It says nothing else; limit who can reach it with the firewall. Signed in, `GET /api/v1/summary` shows `platform.health`, `last_full_save_utc`, `save_failures`, `restart_count`; a cycle that could not save every signal turns the platform signal Red (`plat_save_failed`). Logs are in `EMS_LOG_DIR` (`ems.log` rotates at 5 MB × 5, alerts in `alerts.log`).
+
+### Start refusals (exit codes)
+EMS checks before it reads or writes anything and logs one line with the reason; Task Scheduler retries every minute, so fix the cause, the next start picks it up.
+| Exit | Event | Meaning · fix |
+|---|---|---|
+| 3 | `schema_behind` | migrations not applied · `migrate.ps1` |
+| 3 | `schema_refused` | `hash_mismatch` (an applied script differs from this exe's), `schema_newer` (the database is ahead of this exe — after putting an older exe back, restore the matching backup), `gap` · stop and report; never edit `schema_version` by hand |
+| 4 | `admin_missing` | no active administrator · re-enable one as the schema owner (`UPDATE app_user SET disabled = 0 WHERE login = 'admin'`) or run `migrate.ps1 -FirstInstall` on an empty user table |
+| 5 | `runtime_privileged`, `runtime_grants_missing` | wrong runtime login · see Install 1 |
 
 ## Credential injection
 - Credentials are **machine environment variables only**. Nothing secret goes into files, the task definition, the database or the API — the admin API rejects secret-looking keys unless they name a variable (`*_env`).
-- Platform: `EMS_DB_SERVER`, `EMS_DB_PORT`, `EMS_DB_NAME`, `EMS_DB_USER`, `EMS_DB_PASSWORD`, `EMS_ADMIN_PASSWORD` (first start only, 12+ characters), `EMS_PORT`, `EMS_HOST`, `EMS_LOG_DIR`. `EMS_DB_TRUST_CERT=1` only for a self-signed DB certificate; `EMS_COOKIE_SECURE=1` behind HTTPS.
+- Platform: `EMS_DB_SERVER`, `EMS_DB_PORT`, `EMS_DB_NAME`, `EMS_DB_USER`, `EMS_DB_PASSWORD` (runtime login), `EMS_PORT`, `EMS_HOST`, `EMS_LOG_DIR`, `EMS_RUN_DIR`, `EMS_SHUTDOWN_MS` (30000). `migrate.ps1` sets `EMS_MIGRATE_USER`, `EMS_MIGRATE_PASSWORD` and (first install) `EMS_ADMIN_PASSWORD` for its one process; a start that still sees `EMS_ADMIN_PASSWORD` logs `admin_password_env_left`. `EMS_DB_TRUST_CERT=1` only for a self-signed DB certificate; `EMS_COOKIE_SECURE=1` behind HTTPS.
 - Collectors: a source names its variables, and the names **must start with `EMS_SRC_`** (e.g. `"user_env": "EMS_SRC_READER_USER", "password_env": "EMS_SRC_READER_PASSWORD"` for SQL, `"auth": {"type": "bearer", "token_env": "EMS_SRC_APP_TOKEN"}` or `basic` with `user_env`+`password_env` for HTTP). Any other name is refused by the admin API and, if written into the database by hand, never read (the signal goes 모름 with `secret_env_forbidden`) — so a source can never reach `EMS_DB_*` or `EMS_ADMIN_PASSWORD`. HTTP headers other than credentials are limited to `accept`, `accept-language`, `cache-control`, `user-agent`, `x-request-id` (200 characters). Set them as Machine variables with typed (not pasted-into-a-file) input, the same way `install-task.ps1` does for `EMS_DB_PASSWORD`:
   `$s = Read-Host EMS_SRC_READER_PASSWORD -AsSecureString; [Environment]::SetEnvironmentVariable('EMS_SRC_READER_PASSWORD', [Runtime.InteropServices.Marshal]::PtrToStringAuto([Runtime.InteropServices.Marshal]::SecureStringToBSTR($s)), 'Machine')`
-  then `Stop-ScheduledTask EMS; Start-ScheduledTask EMS` (a running process does not see new variables).
+  then `.\ops\stop.ps1; Start-ScheduledTask EMS` (a running process does not see new variables).
 - A missing variable shows the signal as 모름 (Gray) with reason `secret_env_missing` — never Red.
 - Rotation: set the new value, restart the task, confirm the signal returns to 정상.
 
+## Stop
+`.\ops\stop.ps1` asks the running process to stop (it writes `stop.<run_id>` into the run folder): the collection cycle in progress and a running retention batch finish their writes, collections still in flight are cancelled (not recorded as failures), and EMS exits with code 0, normally within seconds (`shutdown_complete` in the log; after `EMS_SHUTDOWN_MS` it gives up with `shutdown_timeout`, exit 1). Add `-Disable` so the watchdog trigger does not start it again. `Stop-ScheduledTask` kills the process instead — safe (every signal's writes are one transaction, the next start records the gap) but abrupt.
+
 ## Upgrade
-1. Back up the database (`BACKUP DATABASE ems TO DISK = …`). Migrations are forward-only: a released script is never edited, every change ships as a new numbered file (a test pins the released hashes).
-2. `Stop-ScheduledTask EMS`; keep the old exe as `ems.prev.exe`; copy the new `ems.exe` in place.
-3. `Start-ScheduledTask EMS`; check `ems.log` for `migration_applied` / `engine_start` and the summary for `restart_count` + 1 and `platform.state`.
-   A `migration_changed_after_apply` line means a shipped script differs from what ran — stop and report; it is never re-run.
+1. `.\ops\stop.ps1 -Disable` — wait for `EMS stopped`.
+2. Back up the database (`BACKUP DATABASE ems TO DISK = …`). Migrations are forward-only: a released script is never edited, every change ships as a new numbered file (a test pins the released hashes).
+3. Keep the old exe as `ems.prev.exe`; copy the new `ems.exe` in place.
+4. `.\ops\migrate.ps1 -ExePath D:\ems\ems.exe -MigrateUser ems_schema` — all pending migrations and `grants.sql` in one transaction; it refuses (nothing changed) while a heartbeat is younger than two minutes, while another migrate run holds the lock, or on `schema_refused`.
+5. `Enable-ScheduledTask EMS; Start-ScheduledTask EMS`; check `ems.log` for `ready` and the summary for `restart_count` + 1 and `platform.health`.
 
 ## Rollback
-- **No new migration in the release** (release note says so): stop the task, put `ems.prev.exe` back as `ems.exe`, start the task.
-- **With a new migration**: stop the task, restore the database backup from the upgrade step, put the old exe back, start. Samples collected since the upgrade are lost; transitions and alerts before it are kept in the backup.
+- **No new migration in the release** (release note says so): `stop.ps1 -Disable`, put `ems.prev.exe` back as `ems.exe`, enable and start.
+- **With a new migration**: `stop.ps1 -Disable`, restore the database backup from the upgrade step, put the old exe back, enable and start. An old exe on the new schema refuses to start (`schema_newer`). Samples collected since the upgrade are lost; transitions and alerts before it are kept in the backup.
 - Uninstall: `.\ops\install-task.ps1 -Uninstall` (removes the task; environment variables stay — remove them by hand).
 
 ## Retention (automatic)

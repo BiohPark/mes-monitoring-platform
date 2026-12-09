@@ -53,6 +53,7 @@ const migs = (fs.existsSync(migDir) ? fs.readdirSync(migDir) : []).filter(f => /
 for (const f of migs) assets[`migrations/${f}`] = path.join(root, 'db/migrations', f);
 fs.writeFileSync(path.join(dist, 'migrations-index.json'), JSON.stringify(migs));
 assets['migrations/index.json'] = path.join(dist, 'migrations-index.json');
+assets['grants.sql'] = path.join(root, 'db/grants.sql');   // runtime permissions, re-run by --migrate-only
 const cfg = { main: path.join(dist, 'server.cjs'), output: path.join(dist, 'sea-prep.blob'), disableExperimentalSEAWarning: true, useSnapshot: false, useCodeCache: false, assets };
 fs.writeFileSync(path.join(dist, 'sea-config.json'), JSON.stringify(cfg, null, 2));
 execFileSync(process.execPath, ['--experimental-sea-config', path.join(dist, 'sea-config.json')], { stdio: 'inherit' });

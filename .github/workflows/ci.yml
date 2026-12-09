@@ -49,23 +49,36 @@ jobs:
             test/*.test.js
           grep -qx '# fail 0' test-results.tap
           grep -qx '# skipped 0' test-results.tap || { echo '::error::tests were skipped (DB or browser missing)'; exit 1; }
-      - name: Bundle starts against the database
+      - name: Natural exit tests (no --test-force-exit, so a leaked timer or socket hangs and fails the job)
+        timeout-minutes: 5
+        run: |
+          node --test \
+            --test-reporter=spec --test-reporter-destination=stdout \
+            --test-reporter=tap --test-reporter-destination=test-exit.tap \
+            test/exit/*.test.js
+          grep -qx '# fail 0' test-exit.tap
+          grep -qx '# skipped 0' test-exit.tap || { echo '::error::natural exit test was skipped'; exit 1; }
+      - name: Bundle migrates as the schema owner, then starts as the runtime login (a privileged login is refused)
         env:
           EMS_DB_SERVER: 127.0.0.1
           EMS_DB_PORT: ${{ env.EMS_TEST_DB_PORT }}
           EMS_DB_NAME: ems_ci_smoke
-          EMS_DB_USER: sa
           EMS_DB_TRUST_CERT: '1'
           EMS_PORT: '18480'
           EMS_LOG_DIR: ${{ runner.temp }}/ems-logs
+          EMS_RUN_DIR: ${{ runner.temp }}/ems-run
         run: |
           npm run build
-          EMS_DB_PASSWORD="$EMS_SA_PASSWORD" node .github/scripts/smoke.js ready 90000 --get http://127.0.0.1:18480/ -- node dist/server.cjs
+          EMS_DB_USER=sa EMS_DB_PASSWORD="$EMS_SA_PASSWORD" node .github/scripts/smoke.js runtime_privileged 60000 -- node dist/server.cjs
+          EMS_MIGRATE_USER=sa EMS_MIGRATE_PASSWORD="$EMS_SA_PASSWORD" EMS_ADMIN_PASSWORD="ci-admin-$(openssl rand -hex 12)" node dist/server.cjs --migrate-only
+          node .github/scripts/smoke-runtime.js ems_ci_smoke ready 90000 --get http://127.0.0.1:18480/ -- node dist/server.cjs
       - if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: test-results
-          path: test-results.tap
+          path: |
+            test-results.tap
+            test-exit.tap
           if-no-files-found: ignore
           retention-days: 14
 
@@ -144,6 +157,8 @@ jobs:
         run: command -v unzip || { echo '::error::unzip not found on the runner'; exit 1; }
       - name: Build + SEA (license gate runs in both)
         run: npm run build && npm run sea:win
+      - name: Runtime grants script is inside the executable
+        run: node -e "if (!require('./dist/sea-config.json').assets['grants.sql']) { console.error('grants.sql missing from SEA assets'); process.exit(1) }"
       - name: Executable starts (no database here — waits for the first connection attempt)
         env:
           EMS_DB_SERVER: 127.0.0.1

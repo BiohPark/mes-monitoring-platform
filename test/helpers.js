@@ -41,7 +41,7 @@ async function startApp(pool, { env = process.env, budgetMs = 4000, graceMs = 50
   const { app } = createApi({ pool, engine, log });
   await app.listen({ port: 0, host: '127.0.0.1' });
   const base = `http://127.0.0.1:${app.server.address().port}`;
-  return { engine, app, base, logDir, logLines, close: async () => { engine.stop(); await app.close(); } };
+  return { engine, app, base, logDir, logLines, close: async () => { await engine.stop(); await app.close(); } };
 }
 
 async function client(base, login = 'admin', password = ADMIN_PW) {
@@ -104,4 +104,53 @@ function dbProxy(targetPort = Number(process.env.EMS_TEST_DB_PORT || 14330)) {
 
 const sleep = ms => new Promise(r => setTimeout(r, ms));
 
-module.exports = { ensureReader, readerPassword, dbProxy, hasDb, skipNoDb, freshDb, startApp, client, catIds, stateOf, transitionsOf, sleep, dbEnv, ADMIN_PW, sql };
+// A runtime login for database `db` that is only a member of ems_runtime (S-25), as docs/operations.md sets it up.
+// One per test file (ems_t_rt_<name>), fresh random password. Returns { login, password, env, pool() }.
+async function runtimeLogin(name, db) {
+  const login = `ems_t_rt_${String(name).replace(/[^a-z0-9_]/gi, '')}`;
+  const password = 'Rt-' + require('node:crypto').randomBytes(18).toString('base64url') + '9a';
+  const m = await connect(dbConfig({ ...dbEnv(), EMS_DB_NAME: 'master' }), { retries: 1 });
+  await m.request().input('p', sql.NVarChar(128), password).batch(`
+    DECLARE @s nvarchar(max) = CASE WHEN SUSER_ID('${login}') IS NULL
+      THEN N'CREATE LOGIN ${login} WITH PASSWORD = ' + QUOTENAME(@p, '''') + N', CHECK_POLICY = OFF'
+      ELSE N'ALTER LOGIN ${login} WITH PASSWORD = ' + QUOTENAME(@p, '''') + N', CHECK_POLICY = OFF; ALTER LOGIN ${login} ENABLE' END;
+    EXEC (@s);`);
+  await m.close();
+  const d = await connect(dbConfig({ ...dbEnv(), EMS_DB_NAME: db }), { retries: 1 });
+  await d.request().batch(`IF DATABASE_PRINCIPAL_ID('${login}') IS NULL CREATE USER ${login} FOR LOGIN ${login}; ALTER ROLE ems_runtime ADD MEMBER ${login};`);
+  await d.close();
+  const env = { ...dbEnv(), EMS_DB_NAME: db, EMS_DB_USER: login, EMS_DB_PASSWORD: password };
+  return { login, password, env, pool: () => connect(dbConfig(env), { retries: 1 }) };
+}
+
+// Run the built server (dist/server.cjs) as a child: JSON log events are collected; wait(event) resolves on the first
+// matching event, exited resolves with the exit code. EMS_LOG_DIR / EMS_RUN_DIR go to a fresh temp folder.
+function spawnEms(env, args = []) {
+  const { spawn } = require('node:child_process');
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'ems-run-'));
+  const child = spawn(process.execPath, [path.join(__dirname, '../dist/server.cjs'), ...args],
+    { env: { EMS_LOG_DIR: path.join(dir, 'logs'), EMS_RUN_DIR: path.join(dir, 'run'), ...env }, stdio: ['ignore', 'pipe', 'pipe'] });
+  const events = []; const waiters = [];
+  let buf = '';
+  child.stdout.on('data', d => {
+    buf += d; let i;
+    while ((i = buf.indexOf('\n')) >= 0) {
+      const line = buf.slice(0, i); buf = buf.slice(i + 1);
+      let o = null; try { o = JSON.parse(line); } catch { continue; }
+      events.push(o);
+      for (const w of waiters.splice(0)) if (!w(o)) waiters.push(w);
+    }
+  });
+  child.stderr.on('data', () => {});
+  const exited = new Promise(r => child.once('exit', code => r(code)));
+  const wait = (event, ms = 30000) => new Promise((res, rej) => {
+    const hit = events.find(e => e.event === event); if (hit) return res(hit);
+    const t = setTimeout(() => rej(new Error(`timeout waiting for ${event}; saw ${events.map(e => e.event).join(',')}`)), ms);
+    waiters.push(o => { if (o.event !== event) return false; clearTimeout(t); res(o); return true; });
+    exited.then(code => { clearTimeout(t); rej(new Error(`exited ${code} before ${event}; saw ${events.map(e => e.event).join(',')}`)); });
+  });
+  const kill = async () => { if (child.exitCode == null && child.signalCode == null) { child.kill('SIGKILL'); await exited; } };
+  return { child, events, wait, exited, kill, dir, runDir: path.join(dir, 'run') };
+}
+
+module.exports = { runtimeLogin, spawnEms, ensureReader, readerPassword, dbProxy, hasDb, skipNoDb, freshDb, startApp, client, catIds, stateOf, transitionsOf, sleep, dbEnv, ADMIN_PW, sql };

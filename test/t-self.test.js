@@ -9,7 +9,7 @@ const os = require('node:os');
 const path = require('node:path');
 const net = require('node:net');
 const { spawn } = require('node:child_process');
-const { sql, skipNoDb, freshDb, startApp, client, sleep, dbEnv, ADMIN_PW } = require('./helpers');
+const { sql, skipNoDb, freshDb, startApp, client, sleep, runtimeLogin, ADMIN_PW } = require('./helpers');
 const { skipNoBrowser, ensureBuilt, launch, loggedInPage, ROOT } = require('./browser');
 
 const freePort = () => new Promise(r => { const s = net.createServer().listen(0, '127.0.0.1', () => { const p = s.address().port; s.close(() => r(p)); }); });
@@ -47,7 +47,8 @@ test('T-SELF: stale band, restart count and heartbeat gap', { skip: skipNoDb || 
     // (2) kill and respawn the built server
     const lastRc = (await pool.request().query('SELECT TOP (1) restart_count FROM heartbeat ORDER BY id DESC')).recordset[0].restart_count;
     const logDir = fs.mkdtempSync(path.join(os.tmpdir(), 'ems-self-'));
-    const env = { PATH: process.env.PATH, ...dbEnv(), EMS_DB_NAME: 'ems_t_self', EMS_LOG_DIR: logDir };
+    const rt = await runtimeLogin('self', 'ems_t_self');   // the server refuses a privileged login (S-25)
+    const env = { PATH: process.env.PATH, ...rt.env, EMS_LOG_DIR: logDir, EMS_RUN_DIR: path.join(logDir, 'run') };
     const run = async () => {
       const port = await freePort();
       const t = new Date();

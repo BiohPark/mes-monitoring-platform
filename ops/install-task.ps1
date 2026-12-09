@@ -8,8 +8,11 @@
     restarts it within a minute if the process died (Task Scheduler's own "restart on failure" only covers
     a failed *start*, not a process that exits later — both are set).
   - Runs as a dedicated local/domain account (not SYSTEM) with "run whether user is logged on or not".
-  - Credentials are machine environment variables (EMS_DB_PASSWORD etc.), entered here as secure input,
-    never written to files or the task definition.
+  - Credentials are machine environment variables (EMS_DB_PASSWORD of the runtime login), entered here as secure
+    input, never written to files or the task definition. The first administrator is created by migrate.ps1, so its
+    password never stays in the machine environment.
+  - The run folder (EMS_RUN_DIR) holds run.json and stop requests (stop.ps1): only the task account, Administrators
+    and SYSTEM may write there.
 
 .EXAMPLE
   .\install-task.ps1 -ExePath D:\ems\ems.exe -RunAs 'SVR\ems-svc' -DbServer 'db.example.local'
@@ -27,6 +30,7 @@ param(
   [string]$DbUser = 'ems_app',
   [int]$Port = 8480,
   [string]$LogDir = 'C:\ProgramData\EMS\logs',
+  [string]$RunDir = 'C:\ProgramData\EMS\run',
   [switch]$Uninstall,
   [switch]$DryRun
 )
@@ -57,16 +61,18 @@ $task = New-ScheduledTask -Action $action -Trigger $boot, $watchdog -Settings $s
 if ($DryRun) { $task | Export-ScheduledTask -ErrorAction SilentlyContinue; Write-Host '(dry run — nothing registered)'; return }
 
 # machine environment: names only in this script, values typed by the operator
-$vars = @{ EMS_DB_SERVER = $DbServer; EMS_DB_PORT = "$DbPort"; EMS_DB_NAME = $DbName; EMS_DB_USER = $DbUser; EMS_PORT = "$Port"; EMS_HOST = '0.0.0.0'; EMS_LOG_DIR = $LogDir }
+$vars = @{ EMS_DB_SERVER = $DbServer; EMS_DB_PORT = "$DbPort"; EMS_DB_NAME = $DbName; EMS_DB_USER = $DbUser; EMS_PORT = "$Port"; EMS_HOST = '0.0.0.0'; EMS_LOG_DIR = $LogDir; EMS_RUN_DIR = $RunDir }
 foreach ($k in $vars.Keys) { [Environment]::SetEnvironmentVariable($k, $vars[$k], 'Machine') }
-foreach ($k in 'EMS_DB_PASSWORD', 'EMS_ADMIN_PASSWORD') {
+foreach ($k in 'EMS_DB_PASSWORD') {
   if (-not [Environment]::GetEnvironmentVariable($k, 'Machine')) {
     $s = Read-Host "$k" -AsSecureString
     $plain = [Runtime.InteropServices.Marshal]::PtrToStringAuto([Runtime.InteropServices.Marshal]::SecureStringToBSTR($s))
     [Environment]::SetEnvironmentVariable($k, $plain, 'Machine'); $plain = $null
   }
 }
-New-Item -ItemType Directory -Force -Path $LogDir | Out-Null
+New-Item -ItemType Directory -Force -Path $LogDir, $RunDir | Out-Null
+# run folder: no inherited rights; full control for SYSTEM, Administrators and the task account only
+icacls $RunDir /inheritance:r /grant:r '*S-1-5-18:(OI)(CI)F' '*S-1-5-32-544:(OI)(CI)F' "$($RunAs):(OI)(CI)M" | Out-Null
 
 $cred = Get-Credential -UserName $RunAs -Message "Password for $RunAs (stored by Task Scheduler)"
 Register-ScheduledTask -TaskName $TaskName -InputObject $task -User $cred.UserName -Password $cred.GetNetworkCredential().Password -Force | Out-Null

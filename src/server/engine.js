@@ -24,8 +24,10 @@ async function settings(pool) {
 function createEngine({ pool, log = () => {}, now = () => new Date(), env = process.env, logDir, graceMs = 2000, budgetMs = null }) {
   const alerts = createAlerts({ pool, logDir, log });
   const running = new Map();   // source_id -> promise still in flight
+  const aborts = new Map();    // source_id -> AbortController of that call (stop() cancels them)
   const lastRun = new Map();   // source_id -> ms
   const pending = [];          // finished results in completion order, not yet evaluated (never overwritten)
+  const health = { lastFullSaveMs: null, lastCycleMs: null, lastSaveFailures: 0, cycleS: 10 };   // in memory: answers even when the DB does not
   let timer = null; let stopped = true; let processStart = now(); let restartCount = 0; let selfSignalId = null;
 
   async function ensureSelfSignal() {
@@ -85,10 +87,11 @@ function createEngine({ pool, log = () => {}, now = () => new Date(), env = proc
     let cfg;
     try { cfg = JSON.parse(src.config_json || '{}'); } catch { return Promise.resolve({ samples: [{ metric: '*', value: null, quality: 'collector_fail', reason_code: 'plat_internal' }] }); }
     const ac = new AbortController();
+    aborts.set(src.id, ac);
     const ctx = { env, timeout_ms: src.timeout_ms, max_rows: src.max_rows, max_bytes: src.max_bytes, signal: ac.signal };
     const p = Promise.resolve().then(() => adapter.collect(cfg, ctx));
     running.set(src.id, p);
-    p.catch(() => {}).finally(() => running.delete(src.id));
+    p.catch(() => {}).finally(() => { running.delete(src.id); aborts.delete(src.id); });
     let t;
     const deadline = new Promise(res => { t = setTimeout(() => { ac.abort(); res({ timedOut: true }); }, src.timeout_ms + graceMs); });
     return Promise.race([p.then(samples => ({ samples }), () => ({ samples: [{ metric: '*', value: null, quality: 'collector_fail', reason_code: 'plat_adapter_error' }] })), deadline])
@@ -165,7 +168,7 @@ function createEngine({ pool, log = () => {}, now = () => new Date(), env = proc
     const bySource = new Map();
     for (const r of batch) { if (!bySource.has(r.source_id)) bySource.set(r.source_id, []); bySource.get(r.source_id).push(r); }
     const ts = now();
-    let targetFail = 0, collectorFail = 0;
+    let targetFail = 0, collectorFail = 0, saveFailed = 0;
     const skipped = batch.filter(r => r.skipped).length;
     const openKeys = await alerts.openKeys();
 
@@ -183,7 +186,7 @@ function createEngine({ pool, log = () => {}, now = () => new Date(), env = proc
             if (toGray) await apply(req, notes, s, prev, rag.forceGray(prev, 'unknown', why, ts));
             await alerts.closeFor(req, s, why, ts, notes);
           });
-        } catch (e) { log({ event: 'signal_eval_failed', signal_id: s.id, code: e.code || e.name }); }
+        } catch (e) { saveFailed++; log({ event: 'signal_eval_failed', signal_id: s.id, code: e.code || e.name }); }
         continue;
       }
       const policy = policyOf(s);
@@ -229,6 +232,7 @@ function createEngine({ pool, log = () => {}, now = () => new Date(), env = proc
         });
         if (next) evalStates.push({ signal: s, policy, state: next });
       } catch (e) {
+        saveFailed++;
         log({ event: 'signal_eval_failed', signal_id: s.id, code: e.code || e.name });
       }
     }
@@ -238,16 +242,23 @@ function createEngine({ pool, log = () => {}, now = () => new Date(), env = proc
       && ts.getTime() - new Date(x.state.since_utc).getTime() >= x.policy.gray_escalate_s * 1000).length;
     const selfSig = cfg.signals.find(s => s.id === selfSignalId) || { id: selfSignalId, target_id: null, metric: SELF.metric, name: SELF.name, target_name: SELF.target };
     const selfPrev = cfg.states.get(selfSignalId) || null;
-    await inTx((req, notes) => apply(req, notes, selfSig, selfPrev, rag.evaluate(SELF_POLICY, selfPrev, { ts_utc: ts, value: escalated, quality: 'ok', reason_code: escalated ? 'gray_escalated' : null }, ts)));
+    // a cycle that could not save every signal is a platform failure too (S-28): Red with the number of failed saves
+    const selfSample = saveFailed ? { ts_utc: ts, value: saveFailed, quality: 'ok', reason_code: 'plat_save_failed' }
+      : { ts_utc: ts, value: escalated, quality: 'ok', reason_code: escalated ? 'gray_escalated' : null };
+    try { await inTx((req, notes) => apply(req, notes, selfSig, selfPrev, rag.evaluate(SELF_POLICY, selfPrev, selfSample, ts))); } catch (e) { saveFailed++; log({ event: 'self_save_failed', code: e.code || e.name }); }
 
     // 4. heartbeat
     const cycleMs = Date.now() - t0;
     const ran = batch.filter(r => !r.skipped).length;
     await pool.request().input('at', sql.DateTime2(3), now()).input('ms', sql.Int, cycleMs).input('n', sql.Int, ran).input('tf', sql.Int, targetFail).input('cf', sql.Int, collectorFail)
       .input('sk', sql.Int, skipped).input('ps', sql.DateTime2(3), processStart).input('rc', sql.Int, restartCount)
-      .query('INSERT heartbeat (at_utc, cycle_ms, sources_run, target_fail, collector_fail, skipped, process_start_utc, restart_count) VALUES (@at, @ms, @n, @tf, @cf, @sk, @ps, @rc)');
+      .query('INSERT heartbeat (at_utc, cycle_ms, sources_run, target_fail, collector_fail, skipped, process_start_utc, restart_count) VALUES (@at, @ms, @n, @tf, @cf, @sk, @ps, @rc)')
+      .catch(e => { saveFailed++; log({ event: 'heartbeat_save_failed', code: e.code || e.name }); });
+    // health: a cycle counts as saved only when every signal, the self signal and the heartbeat were written
+    health.lastCycleMs = Date.now(); health.lastSaveFailures = saveFailed;
+    if (!saveFailed) health.lastFullSaveMs = health.lastCycleMs;
     if (skipped) log({ event: 'sources_skipped_overrun', count: skipped });
-    return { cycle_ms: cycleMs, due: due.length, sources_run: ran, target_fail: targetFail, collector_fail: collectorFail, skipped, escalated };
+    return { cycle_ms: cycleMs, save_failed: saveFailed, due: due.length, sources_run: ran, target_fail: targetFail, collector_fail: collectorFail, skipped, escalated };
   }
 
   // On start: count restarts and, if the heartbeat stopped longer than self_stale_s, record it on the platform signal.
@@ -273,19 +284,33 @@ function createEngine({ pool, log = () => {}, now = () => new Date(), env = proc
     return { restart_count: restartCount };
   }
 
+  let current = null;   // the cycle in progress, so stop() can wait for its writes to finish
   function start() {
     stopped = false;
     const loop = async () => {
       if (stopped) return;
       let cycleS = 10;
-      try { cycleS = Math.max(1, Number((await settings(pool)).cycle_s) || 10); await runCycle(); } catch (e) { log({ event: 'cycle_failed', code: e.code || e.name }); }
-      if (!stopped) timer = setTimeout(loop, cycleS * 1000);
+      try { cycleS = Math.max(1, Number((await settings(pool)).cycle_s) || 10); health.cycleS = cycleS; await runCycle(); } catch (e) { log({ event: 'cycle_failed', code: e.code || e.name }); }
+      if (!stopped) timer = setTimeout(() => { current = loop(); }, cycleS * 1000);
     };
-    loop();
+    current = loop();
   }
-  function stop() { stopped = true; clearTimeout(timer); }
+  // Stops scheduling, lets the cycle in progress finish its writes (it waits at most its budget), then cancels collections
+  // still in flight (HTTP aborts, SQL cancels) and waits for them to return (at most graceMs). Cancelling only after the cycle keeps a stop
+  // from being recorded as collection failures. Results not yet evaluated are dropped and counted.
+  async function stop() {
+    stopped = true; clearTimeout(timer);
+    await current;
+    for (const ac of aborts.values()) ac.abort();
+    current = null;
+    // an adapter that ignores the cancel gets graceMs, then is left behind (counted) — a stop never hangs on it
+    let gt;
+    await Promise.race([Promise.allSettled([...running.values()]), new Promise(r => { gt = setTimeout(r, graceMs); })]);
+    clearTimeout(gt);
+    return { pending_dropped: pending.length, abandoned: running.size };
+  }
 
-  return { startup, start, stop, runCycle, ensureSelfSignal, alerts, get selfSignalId() { return selfSignalId; }, get restartCount() { return restartCount; }, get processStart() { return processStart; }, running };
+  return { startup, start, stop, runCycle, health, get stopped() { return stopped; }, ensureSelfSignal, alerts, get selfSignalId() { return selfSignalId; }, get restartCount() { return restartCount; }, get processStart() { return processStart; }, running };
 }
 
 module.exports = { createEngine, settings, DEFAULT_POLICY };

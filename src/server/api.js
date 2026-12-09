@@ -35,6 +35,8 @@ function noSecretValues(obj, where, errs) {
 }
 const envNamesOf = cfg => [...new Set(JSON.stringify(cfg).match(/"[a-z_]*_env":"([A-Za-z_][A-Za-z0-9_]*)"/g)?.map(m => m.split(':')[1].replace(/"/g, '')) || [])].join(',');
 const isInt = (v, lo, hi) => Number.isInteger(v) && v >= lo && v <= hi;
+// numeric route ids are checked before the handler: "abc", "-1", "1.5" or out of range is 400, never a SQL type error (500)
+const idParam = (name, max = 2147483647) => ({ params: { type: 'object', required: [name], properties: { [name]: { type: 'integer', minimum: 1, maximum: max } } } });
 
 function createApi({ pool, engine, log = () => {}, cookieSecure = false }) {
   const app = Fastify({ logger: false, bodyLimit: 1048576 });
@@ -72,6 +74,24 @@ function createApi({ pool, engine, log = () => {}, cookieSecure = false }) {
     if (e.statusCode && e.statusCode < 500) return reply.code(e.statusCode).send({ error: e.code || 'bad request' });
     log({ event: 'api_error', route: req.routeOptions && req.routeOptions.url, code: e.code || e.name, number: e.number });
     return reply.code(500).send({ error: 'internal' });
+  });
+
+  // --- health (S-28): no login, no database query, nothing but one word, so an outside watcher can poll it and learn
+  // nothing else. 200 only when the last cycle saved everything and is recent; details are in the signed-in summary.
+  const healthOf = () => {
+    const h = engine.health; const now = Date.now();
+    if (engine.stopped || closing) return 'down';
+    if (h.lastFullSaveMs == null) return 'starting';
+    if (h.lastSaveFailures > 0) return 'degraded';
+    if (now - h.lastFullSaveMs > 3 * h.cycleS * 1000 + 10000) return 'stale';
+    return 'ok';
+  };
+  let closing = false;
+  app.addHook('preClose', async () => { closing = true; });
+  app.get('/api/v1/health', async (req, reply) => {
+    const status = healthOf();
+    reply.header('cache-control', 'no-store');
+    return reply.code(status === 'ok' ? 200 : 503).send({ status });
   });
 
   // --- auth
@@ -142,22 +162,23 @@ function createApi({ pool, engine, log = () => {}, cookieSecure = false }) {
         state: self ? self.state : 'gray', reason_code: self ? self.last_reason_code : null,
         last_heartbeat_utc: h ? h.at_utc : null, cycle_ms: h ? h.cycle_ms : null, process_start_utc: h ? h.process_start_utc : null, restart_count: h ? h.restart_count : null,
         self_stale_s: Number(set.self_stale_s || 30), display_tz: set.display_tz || 'Asia/Seoul',
+        health: healthOf(), last_full_save_utc: engine.health.lastFullSaveMs ? new Date(engine.health.lastFullSaveMs).toISOString() : null, save_failures: engine.health.lastSaveFailures,
       },
     };
   }
   app.get('/api/v1/summary', { preHandler: anyRole }, summary);
   app.get('/api/v1/signals', { preHandler: anyRole }, signalRows);
-  app.get('/api/v1/signals/:id/transitions', { preHandler: anyRole }, async req =>
-    (await pool.request().input('s', sql.Int, Number(req.params.id)).query('SELECT TOP (200) id, from_state, to_state, gray_kind, at_utc, value, quality, reason_code FROM state_transition WHERE signal_id = @s ORDER BY id DESC')).recordset);
-  app.get('/api/v1/signals/:id/daily', { preHandler: anyRole }, async req => daily(pool, Number(req.params.id)));
+  app.get('/api/v1/signals/:id/transitions', { preValidation: anyRole, schema: idParam('id') }, async req =>
+    (await pool.request().input('s', sql.Int, req.params.id).query('SELECT TOP (200) id, from_state, to_state, gray_kind, at_utc, value, quality, reason_code FROM state_transition WHERE signal_id = @s ORDER BY id DESC')).recordset);
+  app.get('/api/v1/signals/:id/daily', { preValidation: anyRole, schema: idParam('id') }, async req => daily(pool, req.params.id));
   app.get('/api/v1/alerts', { preHandler: anyRole }, async () =>
     (await pool.request().query('SELECT TOP (200) id, dedup_key, signal_id, status, reason_code, opened_utc, ack_utc, ack_by, resolved_utc, notify_count, repeat_count, last_channel_result FROM alert ORDER BY id DESC')).recordset);
-  app.post('/api/v1/alerts/:id/ack', { preHandler: admin }, async (req, reply) => {
+  app.post('/api/v1/alerts/:id/ack', { preValidation: admin, schema: idParam('id', Number.MAX_SAFE_INTEGER) }, async (req, reply) => {
     const tx = new sql.Transaction(pool);
     await tx.begin();
     try {
       const txReq = () => new sql.Request(tx);
-      const ok = await engine.alerts.ack(Number(req.params.id), req.user.login, new Date(), txReq);
+      const ok = await engine.alerts.ack(req.params.id, req.user.login, new Date(), txReq);
       if (!ok) { await tx.rollback(); return reply.code(409).send({ error: 'alert is not open' }); }
       await audit(req.user.login, 'ack', 'alert', req.params.id, null, { status: 'ack' }, txReq);
       await tx.commit();
@@ -261,6 +282,11 @@ function createApi({ pool, engine, log = () => {}, cookieSecure = false }) {
       async check(o, errs, before) {
         if (!/^[A-Za-z0-9_.-]{1,64}$/.test(o.login || '')) errs.push('login must be 1..64 letters, digits, _ . -');
         if (!['admin', 'viewer', 'wall'].includes(o.role)) errs.push('role must be admin, viewer or wall');
+        // the last active administrator cannot be disabled or demoted: the platform refuses to start without one (S-26)
+        if (before && before.role === 'admin' && !before.disabled && (o.role !== 'admin' || o.disabled)) {
+          const others = (await pool.request().input('id', sql.Int, before.id).query("SELECT COUNT(*) AS n FROM app_user WHERE role = 'admin' AND disabled = 0 AND id <> @id")).recordset[0].n;
+          if (!others) errs.push('this is the last active administrator');
+        }
         if (o.password != null) {
           if (typeof o.password !== 'string' || o.password.length < 12) errs.push('password must be at least 12 characters');
           else o.pw_hash = await hashPassword(o.password);
@@ -325,7 +351,7 @@ function createApi({ pool, engine, log = () => {}, cookieSecure = false }) {
       return reply.code(before ? 200 : 201).send(fromRow(spec, after));
     }
     app.post(`/api/v1/admin/${name}`, { preHandler: admin }, (req, reply) => save(req, reply, null));
-    app.put(`/api/v1/admin/${name}/:k`, { preHandler: admin }, async (req, reply) => {
+    app.put(`/api/v1/admin/${name}/:k`, { preValidation: admin, schema: key === 'id' ? idParam('k') : undefined }, async (req, reply) => {
       const before = await getOne(req.params.k);
       if (!before) return reply.code(404).send({ error: 'not found' });
       return save(req, reply, before);
