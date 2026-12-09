@@ -31,14 +31,17 @@ test('T-TIMER: no timer, fetch, DOM node, listener or memory left behind by any 
     const heap = async () => { await gc(); return (await cdp.send('Runtime.getHeapUsage')).usedSize; };
     const dom = async () => { await gc(); const d = await cdp.send('Memory.getDOMCounters'); return { nodes: d.nodes, listeners: d.jsEventListeners }; };
     const counts = () => page.evaluate(() => ({ timers: window.__ems.timers.size, fetches: window.__ems.fetches.size }));
+    // the summary polls every 5 s: sample when no request is running (a leaked one never ends, so it still shows)
+    const settled = async () => { let x; for (let i = 0; i < 40; i++) { x = await counts(); if (!x.fetches) break; await sleep(50); } return x; };
     // locator waits hold no element handle (page.waitForSelector returns one, which keeps its nodes alive)
     const seen = (sel, timeout = 10000) => page.locator(sel).first().waitFor({ timeout });
     const visit = async (hash, ready) => { await page.evaluate(h => { location.hash = h; }, hash); await seen(ready); };
     const round = async () => {
       await visit('#/summary', '[data-testid=board-t1-summary] .tiles');
       await visit('#/signals?state=gray', '[data-testid=signals-count]');
-      await visit(`#/signals/${sig.id}`, '[data-testid=signal-head]');
-      await visit('#/alerts?status=all', 'main h1');
+      // each screen has its data (every request it started has answered) before the next one opens
+      await visit(`#/signals/${sig.id}`, '[data-testid=signal-head]'); await seen('[data-testid=periods]'); await seen('[data-testid=daily], main p:text-is("일별 집계가 아직 없습니다(한 시간이 끝난 뒤 생깁니다).")');
+      await visit('#/alerts?status=all', '[data-testid=alerts], main p:text-is("알림이 없습니다.")');
       await visit('#/wall/t-rot', '[data-testid=wall] .tiles');
       await visit('#/admin/users', '[data-testid=admin-users] table');
     };
@@ -52,17 +55,17 @@ test('T-TIMER: no timer, fetch, DOM node, listener or memory left behind by any 
     await visit('#/admin/users', '[data-testid=admin-users] table');
     for (let i = 0; i < 2; i++) await round();   // warm-up (code paths, caches)
     await sleep(500);
-    const base = await counts(); const dom0 = await dom(); const heap0 = await heap();
+    const base = await settled(); const dom0 = await dom(); const heap0 = await heap();
     assert.ok(wallTimers > base.timers, `the wall adds its own timers while open (${wallTimers} > ${base.timers})`);
 
     for (let i = 0; i < N; i++) await round();
     await sleep(500);
-    const after = await counts(); const dom1 = await dom(); const growth = (await heap()) - heap0;
+    const after = await settled(); const dom1 = await dom(); const growth = (await heap()) - heap0;
     t.diagnostic(`rounds ${N} · timers ${base.timers}->${after.timers} (wall ${wallTimers}) · fetches ${base.fetches}->${after.fetches} · nodes ${dom0.nodes}->${dom1.nodes} · listeners ${dom0.listeners}->${dom1.listeners} · heap +${Math.round(growth / 1024)} KiB`);
     assert.strictEqual(after.timers, base.timers, 'timers back to baseline');
-    assert.ok(after.fetches <= base.fetches, `no fetch left in flight (${after.fetches})`);
+    assert.strictEqual(base.fetches, 0, 'nothing in flight at the baseline'); assert.strictEqual(after.fetches, 0, 'no fetch left in flight');
     assert.ok(dom1.listeners <= dom0.listeners, `event listeners back to baseline (${dom0.listeners} -> ${dom1.listeners})`);
-    assert.ok(dom1.nodes <= dom0.nodes * 1.1 + 50, `DOM nodes back to baseline (${dom0.nodes} -> ${dom1.nodes})`);
+    assert.ok(dom1.nodes <= dom0.nodes + 10, `DOM nodes back to baseline (${dom0.nodes} -> ${dom1.nodes})`);
     assert.ok(growth < HEAP_LIMIT, `heap growth ${Math.round(growth / 1024)} KiB < ${HEAP_LIMIT / 1024} KiB`);
   } finally { await browser.close(); await app.close(); await pool.close(); }
 });

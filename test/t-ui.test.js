@@ -51,6 +51,8 @@ test('U1a: URL state, keyboard, contrast, reflow, roles, late answers, daily tab
         (@s, @a, 0, 5, 2.5, 4, 0, 0), (@s, @b, NULL, NULL, NULL, 2, 2, 0)`);
     await c.post('/api/v1/admin/users', { login: 'ui-wall', role: 'wall', password: 'wall-password-123' });
     await c.post('/api/v1/admin/users', { login: 'ui-view', role: 'viewer', password: 'view-password-123' });
+    const LONG = 'W'.repeat(64);
+    await c.post('/api/v1/admin/users', { login: LONG, role: 'viewer', password: 'long-password-123' });
 
     const page = await loggedInPage(browser, app.base, 'admin', ADMIN_PW);
     const seen = (sel, timeout = 10000) => page.locator(sel).first().waitFor({ timeout });
@@ -115,41 +117,67 @@ test('U1a: URL state, keyboard, contrast, reflow, roles, late answers, daily tab
     assert.strictEqual((await active()).tag, 'H1');
     assert.match(await page.title(), /ui-green/);
 
-    // --- 3. rendered contrast: every state as pill and tile, form edges, text; then print
-    await fresh('#/summary'); await seen('[data-testid=board-t1-summary] .tiles');
-    await page.evaluate(() => {   // one of each state, with the real stylesheet
+    // --- 3. rendered contrast on three screens (states, text, links, form fields and edges, error text), then on paper.
+    // Colours are read from the rendered page; any faded element or ancestor, or a see-through background, fails.
+    const measure = () => page.evaluate(() => [...document.querySelectorAll('#probe .pill, #probe .tile .name, #probe .band, .tile .label, .tile .counts, .widget h2, .muted, .err, .ok, caption, a, input, select, textarea, button, td, th')]
+      .filter(e => e.getClientRects().length && e.textContent.trim() !== '' || /^(INPUT|SELECT|TEXTAREA)$/.test(e.tagName) && e.getClientRects().length).map(e => {
+        const s = getComputedStyle(e);
+        let op = 1; for (let x = e; x; x = x.parentElement) op *= Number(getComputedStyle(x).opacity);
+        let bgEl = e; let bg = 'rgba(0, 0, 0, 0)';
+        while (bgEl && (bg = getComputedStyle(bgEl).backgroundColor) === 'rgba(0, 0, 0, 0)') bgEl = bgEl.parentElement;
+        let under = bgEl && bgEl.parentElement; let ubg = 'rgba(0, 0, 0, 0)';
+        while (under && (ubg = getComputedStyle(under).backgroundColor) === 'rgba(0, 0, 0, 0)') under = under.parentElement;
+        return { what: `${e.tagName}.${e.className}`, color: s.color, bg: bgEl ? bg : getComputedStyle(document.documentElement).backgroundColor, op, edge: s.borderTopColor, edgeW: parseFloat(s.borderTopWidth), under: under ? ubg : 'rgb(15, 20, 25)' };
+      }));
+    const probe = () => page.evaluate(() => {   // one of each state, and the band, with the real stylesheet
       const box = document.createElement('div'); box.id = 'probe'; box.className = 'widget';
-      box.innerHTML = ['green', 'amber', 'red', 'gray', 'hold'].map(s => `<span class="pill s-${s}">x</span><div class="tile s-${s}"><div class="name">x</div></div>`).join('');
+      box.innerHTML = ['green', 'amber', 'red', 'gray', 'hold'].map(s => `<span class="pill s-${s}">x</span><div class="tile s-${s}"><div class="name">x</div></div>`).join('') + '<div class="band">x</div>';
       document.querySelector('main').append(box);
     });
-    const pairs = await page.evaluate(() => [...document.querySelectorAll('#probe .pill, #probe .tile .name, .tile .label, .tile .counts, .widget h2, .muted, a, input, select, button')].map(e => {
-      const s = getComputedStyle(e);
-      let bgEl = e; let bg = 'rgba(0, 0, 0, 0)';
-      while (bgEl && (bg = getComputedStyle(bgEl).backgroundColor) === 'rgba(0, 0, 0, 0)') bgEl = bgEl.parentElement;
-      return { what: e.className || e.tagName, color: s.color, bg: bg === 'rgba(0, 0, 0, 0)' ? getComputedStyle(document.body).backgroundColor : bg, opacity: s.opacity, edge: s.borderTopColor, edgeW: parseFloat(s.borderTopWidth) };
-    }));
-    assert.ok(pairs.length > 20);
-    const panel = await page.evaluate(() => getComputedStyle(document.querySelector('.widget')).backgroundColor);
-    for (const p of pairs) {
-      assert.strictEqual(p.opacity, '1', `${p.what} is not faded`);
-      assert.ok(ratio(p.color, p.bg) >= 4.5, `${p.what} text ${p.color} on ${p.bg}: ${ratio(p.color, p.bg).toFixed(2)}`);
-      if (/^(INPUT|SELECT|BUTTON)$/.test(p.what)) assert.ok(ratio(p.edge, panel) >= 3, `${p.what} edge ${ratio(p.edge, panel).toFixed(2)}`);
-    }
+    const check = (pairs, where) => {
+      assert.ok(pairs.length > 10, `${where}: ${pairs.length} elements`);
+      for (const p of pairs) {
+        assert.strictEqual(p.op, 1, `${where} ${p.what} is not faded`);
+        assert.ok(!/rgba/.test(p.bg), `${where} ${p.what} background ${p.bg} is opaque`);
+        assert.ok(ratio(p.color, p.bg) >= 4.5, `${where} ${p.what} text ${p.color} on ${p.bg}: ${ratio(p.color, p.bg).toFixed(2)}`);
+        if (/^(INPUT|SELECT|TEXTAREA|BUTTON)\./.test(p.what)) assert.ok(ratio(p.edge, p.under) >= 3 || ratio(p.bg, p.under) >= 3, `${where} ${p.what} edge ${ratio(p.edge, p.under).toFixed(2)}`);
+      }
+    };
+    await fresh('#/summary'); await seen('[data-testid=board-t1-summary] .tiles'); await probe();
+    check(await measure(), 'summary');
     // state never rests on colour alone: every real tile and badge carries its shape
     assert.strictEqual(await page.evaluate(() => [...document.querySelectorAll('.tile, .pill')].filter(e => !e.closest('#probe') && !e.querySelector('svg.shape[data-shape]')).length), 0);
     await page.emulateMedia({ media: 'print' });
-    const pr = await page.evaluate(() => ({ nav: getComputedStyle(document.querySelector('nav')).display, bg: getComputedStyle(document.body).backgroundColor, fg: getComputedStyle(document.body).color, pill: getComputedStyle(document.querySelector('#probe .s-red')).borderTopStyle }));
-    assert.deepStrictEqual(pr, { nav: 'none', bg: 'rgb(255, 255, 255)', fg: 'rgb(0, 0, 0)', pill: 'solid' });
+    check(await measure(), 'summary on paper');
+    const pr = await page.evaluate(() => ({ nav: getComputedStyle(document.querySelector('nav')).display, red: getComputedStyle(document.querySelector('#probe .pill.s-red')).borderTopWidth, amber: getComputedStyle(document.querySelector('#probe .pill.s-amber')).borderTopStyle }));
+    assert.deepStrictEqual(pr, { nav: 'none', red: '3px', amber: 'dashed' }, 'on paper states differ by edge too');
+    await page.emulateMedia({ media: 'screen' });
+    await page.evaluate(() => { location.hash = '#/signals'; }); await seen('[data-testid=signals-count]');
+    check(await measure(), 'signals');
+    await page.evaluate(() => { location.hash = '#/admin/users'; }); await seen('[data-testid=admin-users] table');
+    await page.fill('textarea', '{ not json'); await page.click('button:text-is("저장")'); await seen('.err');
+    check(await measure(), 'admin with an error');
+    await page.emulateMedia({ media: 'print' });
+    check(await measure(), 'admin on paper');
     await page.emulateMedia({ media: 'screen' });
 
-    // --- 4. reflow: 320 CSS px wide, no page-wide horizontal scroll
+    // --- 4. reflow: 320 CSS px wide, no page-wide horizontal scroll (admin screens, and a 64-character login in the menu)
     await page.setViewportSize({ width: 320, height: 800 });
-    for (const [h, sel] of [['#/signals', '[data-testid=signals-count]'], ['#/admin/users', '[data-testid=admin-users] table'], [`#/signals/${red.id}`, '[data-testid=daily]']]) {
-      await page.evaluate(x => { location.hash = x; }, h); await seen(sel);
-      const w = await page.evaluate(() => ({ sw: document.documentElement.scrollWidth, cw: document.documentElement.clientWidth }));
-      assert.ok(w.sw <= w.cw, `${h}: ${w.sw} > ${w.cw}`);
-    }
+    const narrow = async (pg, list) => {
+      for (const [h, sel] of list) {
+        await pg.evaluate(x => { location.hash = x; }, h); await pg.locator(sel).first().waitFor({ timeout: 10000 });
+        const w = await pg.evaluate(() => ({ sw: document.documentElement.scrollWidth, cw: document.documentElement.clientWidth }));
+        assert.ok(w.sw <= w.cw, `${h}: ${w.sw} > ${w.cw}`);
+      }
+    };
+    await narrow(page, [['#/admin/users', '[data-testid=admin-users] table'], [`#/signals/${red.id}`, '[data-testid=daily]']]);
     await page.setViewportSize({ width: 1280, height: 800 });
+    const longPage = await loggedInPage(browser, app.base, LONG, 'long-password-123');
+    await longPage.setViewportSize({ width: 320, height: 800 });
+    await longPage.goto(`${app.base}/#/summary`);
+    await narrow(longPage, [['#/summary', '[data-testid=board-t1-summary] .tiles'], ['#/signals', '[data-testid=signals-count]'], ['#/alerts?status=all', '[data-testid=alerts]'], [`#/signals/${red.id}`, '[data-testid=daily]']]);
+    await longPage.context().close();
+    await page.evaluate(x => { location.hash = x; }, `#/signals/${red.id}`); await seen('[data-testid=daily]');
 
     // --- 5. signal detail: daily table keeps 0, marks a failures-only day and the missing day between
     const daily = await page.locator('[data-testid=daily] tbody tr').evaluateAll(rs => rs.map(r => [r.querySelector('th').textContent, r.dataset.missing || '', [...r.querySelectorAll('td')].map(td => td.textContent).join('|')]));
@@ -157,8 +185,10 @@ test('U1a: URL state, keyboard, contrast, reflow, roles, late answers, daily tab
     assert.ok(await page.locator('[data-testid=periods] tbody tr').count() >= 1);
 
     // --- 6. a late answer for the tab you left never shows on the tab you are on
-    await page.route('**/api/v1/admin/targets', async r => { await sleep(1500); await r.continue(); });
+    await page.route('**/api/v1/admin/targets', async r => { await sleep(1500); await r.continue().catch(() => {}); });
+    const sent = page.waitForRequest('**/api/v1/admin/targets');
     await page.evaluate(() => { location.hash = '#/admin/targets'; });
+    await sent;   // the slow request is really in flight before the tab changes
     await page.evaluate(() => { location.hash = '#/admin/users'; });
     await seen('[data-testid=admin-users] td:text-is("ui-view")');
     await sleep(2000);

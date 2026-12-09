@@ -1,5 +1,5 @@
 // Screens behind the routes: signal list (filters in the URL), signal detail, alerts (read-only), administration.
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { t } from './strings';
 import { api, useApi, go, href, full, dur, displayTz } from './lib';
 import { Page, StateBadge, stateKey, Loading } from './ui';
@@ -58,12 +58,12 @@ export function Signal({ id }) {
   const nowIso = new Date().toISOString();
   return <Page title={t('page.signal', { name: r ? r.name : id })}>
     <p><a href={href(['signals'])}>{t('signal.back')}</a></p>
-    {sig.data && !r ? <p className="err" role="alert">{t('signal.notfound', { id })}</p> : !r ? <Loading /> : <section className="widget" data-testid="signal-head">
+    {sig.error && !sig.data ? <p className="err" role="alert">{t('common.failed')}</p> : sig.data && !r ? <p className="err" role="alert">{t('signal.notfound', { id })}</p> : !r ? <Loading /> : <section className="widget" data-testid="signal-head">
       <p><StateBadge state={r.state} grayKind={r.gray_kind} /> <b>{r.name}</b> · {t('signal.meta', { category: r.category, target: r.target })}</p>
       <p>{t('col.value')} {r.last_value ?? t('common.none')} · {t('col.reason')} <code>{r.last_reason_code || t('common.none')}</code> · {t('col.last_sample')} {full(r.last_sample_utc)}</p>
     </section>}
     <section className="widget"><h2>{t('signal.periods')}</h2>
-      {!tr.data ? <Loading /> : <table data-testid="periods"><caption>{t('signal.periods_caption')}</caption>
+      {tr.error && !tr.data ? <p className="err" role="alert">{t('common.failed')}</p> : !tr.data ? <Loading /> : <table data-testid="periods"><caption>{t('signal.periods_caption')}</caption>
         <thead><tr><th scope="col">{t('col.state')}</th><th scope="col">{t('col.from')}</th><th scope="col">{t('col.to')}</th><th scope="col">{t('col.duration')}</th><th scope="col">{t('col.reason')}</th></tr></thead>
         <tbody>{periods(tr.data).map(p => <tr key={p.key} data-cut={p.cut ? 'true' : undefined}>
           <td>{p.cut ? t('signal.history_cut') : <StateBadge state={p.state} grayKind={p.grayKind} />}</td>
@@ -72,7 +72,7 @@ export function Signal({ id }) {
     </section>
     <section className="widget"><h2>{t('signal.daily')}</h2>
       {displayTz() !== 'Asia/Seoul' && <p className="muted">{t('signal.tz_note', { tz: displayTz() })}</p>}
-      {!daily.data ? <Loading /> : !daily.data.length ? <p>{t('signal.daily_none')}</p> : (() => { const rows = dailyRows(daily.data); return <table data-testid="daily">
+      {daily.error && !daily.data ? <p className="err" role="alert">{t('common.failed')}</p> : !daily.data ? <Loading /> : !daily.data.length ? <p>{t('signal.daily_none')}</p> : (() => { const rows = dailyRows(daily.data); return <table data-testid="daily">
         <caption>{t('signal.daily_caption', { n: rows.length })}</caption>
         <thead><tr>{['date', 'min', 'avg', 'max', 'count', 'target_fail', 'collector_fail'].map(c => <th key={c} scope="col">{t(`col.${c}`)}</th>)}</tr></thead>
         <tbody>{rows.map(d => <tr key={d.local_date} data-missing={d.missing ? 'true' : undefined}><th scope="row">{d.local_date}</th>
@@ -109,6 +109,8 @@ export function Admin({ tab }) {
 function AdminTab({ tab }) {
   const r = useApi(`/api/v1/admin/${tab}`, 0);
   const [text, setText] = useState('{}'); const [editKey, setEditKey] = useState(null); const [msg, setMsg] = useState(null);
+  const mounted = useRef(true);
+  useEffect(() => () => { mounted.current = false; }, []);
   useEffect(() => { if (r.error) setMsg({ err: true, text: r.error.message }); }, [r.error]);
   const rows = r.data || [];
   const keyOf = x => (tab === 'boards' ? x.uid : x.id);
@@ -117,13 +119,13 @@ function AdminTab({ tab }) {
     try { body = JSON.parse(text); } catch { setMsg({ err: true, text: t('admin.bad_json') }); return; }
     try {
       await api(editKey == null ? `/api/v1/admin/${tab}` : `/api/v1/admin/${tab}/${encodeURIComponent(editKey)}`, { method: editKey == null ? 'POST' : 'PUT', body: JSON.stringify(body) });
-      setMsg({ err: false, text: t('admin.saved') }); r.reload();
-    } catch (e) { setMsg({ err: true, text: e.message }); }
+      if (mounted.current) { setMsg({ err: false, text: t('admin.saved') }); r.reload(); }   // left the tab while saving: nothing more to do
+    } catch (e) { if (mounted.current) setMsg({ err: true, text: e.message }); }
   };
   const cols = rows[0] ? Object.keys(rows[0]).filter(k => !/json$/.test(k)).slice(0, 8) : [];
   return <div className="admin" data-testid={`admin-${tab}`}>
     <section className="widget">{!r.data ? <Loading /> : <table><thead><tr>{cols.map(c => <th key={c} scope="col">{c}</th>)}<th scope="col"><span className="sr-only">{t('admin.edit')}</span></th></tr></thead><tbody>
-      {rows.map(x => <tr key={keyOf(x)}>{cols.map(c => <td key={c}>{String(x[c] ?? '')}</td>)}<td><button type="button" onClick={() => { setEditKey(keyOf(x)); const { id, uid, ...rest } = x; setText(JSON.stringify(tab === 'boards' ? x : rest, null, 2)); setMsg(null); }}>{t('admin.edit')}</button></td></tr>)}
+      {rows.map(x => <tr key={keyOf(x)}>{cols.map(c => <td key={c}>{String(x[c] ?? '')}</td>)}<td><button type="button" aria-label={t('admin.editing', { k: x.login || x.name || x.uid || x.id })} onClick={() => { setEditKey(keyOf(x)); const { id, uid, ...rest } = x; setText(JSON.stringify(tab === 'boards' ? x : rest, null, 2)); setMsg(null); }}>{t('admin.edit')}</button></td></tr>)}
     </tbody></table>}</section>
     <section className="widget">
       <h2>{editKey == null ? t('admin.new') : t('admin.editing', { k: editKey })} — {t('admin.hint')}</h2>

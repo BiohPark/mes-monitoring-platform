@@ -1,7 +1,7 @@
 // Boards: the summary shared by widgets, the "data stopped" band (decided in the browser, FR-SELF-3), widgets, the wall.
 import { Component, createContext, useContext, useEffect, useMemo, useRef, useState } from 'react';
 import { t } from './strings';
-import { useApi, useInterval, setDisplayTz, hhmm, full, dur, href } from './lib';
+import { reg, useApi, useInterval, setDisplayTz, hhmm, full, dur, href } from './lib';
 import { StateBadge, Shape, stateCls, stateLabel, Loading } from './ui';
 
 const SummaryCtx = createContext({ data: null, error: null });
@@ -24,11 +24,17 @@ function StaleBand() {
   return stopped ? <div className="band" role="alert" data-testid="stale-band">{t('band.stopped', { at: hb ? hhmm(hb) : t('band.never') })}</div> : null;
 }
 
-// --- widgets (registry). Each one is isolated: its error shows only in its own box (FR-BRD-5).
+// --- widgets (registry). Each one is isolated: its error shows only in its own box (FR-BRD-5), and it tries again after
+// 15 s, so a wall that started while the server was down recovers by itself.
 class Boundary extends Component {
   constructor(p) { super(p); this.state = { failed: false }; }
   static getDerivedStateFromError() { return { failed: true }; }
-  componentDidCatch() { /* contained */ }
+  componentDidCatch() {
+    clearTimeout(this.retry); reg.timers.delete(this.retry);
+    this.retry = setTimeout(() => { reg.timers.delete(this.retry); this.setState({ failed: false }); }, 15000);
+    reg.timers.add(this.retry);
+  }
+  componentWillUnmount() { clearTimeout(this.retry); reg.timers.delete(this.retry); }
   render() { return this.state.failed ? <section className="widget failed" style={this.props.style}><h2>{this.props.title}</h2>{t('common.failed')}</section> : this.props.children; }
 }
 function needSummary() {
@@ -104,14 +110,16 @@ export function Board({ uid, onTitle }) {
 }
 
 // the wall: a rotation shows its boards in turn, a plain board stays; while the definition cannot be read it tries again
+// (every 15 s); a definition changed under 관리 reaches the wall within a minute
 export function Wall({ uid, exit }) {
   const [failing, setFailing] = useState(false);
-  const r = useApi(`/api/v1/boards/${encodeURIComponent(uid)}`, failing ? 15000 : 0);
-  if (!!r.error !== failing && (r.error || r.data)) setFailing(!!r.error);
+  const r = useApi(`/api/v1/boards/${encodeURIComponent(uid)}`, failing ? 15000 : 60000);
+  useEffect(() => { setFailing(!!r.error && !r.data); }, [r.error, r.data]);
   const [i, setI] = useState(0);
   const def = r.data && r.data.definition;
   const list = r.data ? (r.data.kind === 'rotation' ? (def.boards || []) : [r.data.uid]) : [];
-  useInterval(() => setI(x => x + 1), list.length > 1 ? Math.max(5, def.interval_s || 30) * 1000 : 0, [list.length]);
+  const everyMs = list.length > 1 ? Math.max(5, def.interval_s || 30) * 1000 : 0;
+  useInterval(() => setI(x => x + 1), everyMs, [list.join(',')]);
   return <div className="wall" data-testid="wall" data-board={list.length ? list[i % list.length] : ''}>
     {exit && <a className="wall-exit" href={href(['summary'])}>{t('wall.exit')}</a>}
     {r.error && !r.data ? <p className="err" role="alert">{t('wall.cannot', { uid })} — {t('common.retrying')}</p>

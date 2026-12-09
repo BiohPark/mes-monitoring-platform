@@ -21,7 +21,8 @@ export async function api(path, opts = {}) {
   reg.fetches.add(ctl);
   const tm = setTimeout(() => ctl.abort(), 10000);   // the time limit holds even when the caller passes its own signal
   try {
-    const signal = opts.signal ? AbortSignal.any([opts.signal, ctl.signal]) : ctl.signal;
+    if (opts.signal) { if (opts.signal.aborted) ctl.abort(); else opts.signal.addEventListener('abort', () => ctl.abort(), { once: true }); }   // AbortSignal.any is not everywhere yet
+    const signal = ctl.signal;
     const r = await fetch(path, { credentials: 'same-origin', headers: opts.body ? { 'content-type': 'application/json' } : {}, ...opts, signal });
     const body = r.headers.get('content-type')?.includes('json') ? await r.json() : null;
     if (r.status === 401 && path !== '/api/v1/me' && path !== '/api/v1/login') window.dispatchEvent(new Event('ems-logout'));
@@ -32,20 +33,23 @@ export async function api(path, opts = {}) {
 }
 
 // data tied to a component's life and to its path: a new path (or unmount) cancels the request in flight, and an answer
-// that arrives for an earlier path is dropped, so a slow reply can never overwrite the screen that replaced it
+// that arrives for an earlier path is dropped, so a slow reply can never overwrite the screen that replaced it. A refresh
+// while the previous request is still running waits for it (it ends by itself within the 10 s limit, as data or as an error).
 export function useApi(path, refreshMs) {
   const [st, setSt] = useState({ data: null, error: null, path: null });
-  const ctlRef = useRef(null); const seq = useRef(0);
-  const load = useCallback(() => {
+  const ctlRef = useRef(null); const seq = useRef(0); const busy = useRef(false);
+  const load = useCallback((refresh = false) => {
+    if (refresh === true && busy.current) return;
     if (ctlRef.current) ctlRef.current.abort();
     if (!path) return;
     const ctl = (ctlRef.current = new AbortController()); const n = ++seq.current;
+    busy.current = true;
     api(path, { signal: ctl.signal }).then(
-      data => { if (n === seq.current) setSt({ data, error: null, path }); },
-      e => { if (n === seq.current && !ctl.signal.aborted) setSt(s => ({ data: s.path === path ? s.data : null, error: e, path })); });
+      data => { if (n === seq.current) { busy.current = false; setSt({ data, error: null, path }); } },
+      e => { if (n === seq.current) { busy.current = false; if (!ctl.signal.aborted) setSt(s => ({ data: s.path === path ? s.data : null, error: e, path })); } });
   }, [path]);
-  useEffect(() => { load(); return () => { seq.current++; if (ctlRef.current) ctlRef.current.abort(); }; }, [load]);
-  useInterval(load, refreshMs, [load]);
+  useEffect(() => { load(); return () => { seq.current++; busy.current = false; if (ctlRef.current) ctlRef.current.abort(); }; }, [load]);
+  useInterval(() => load(true), refreshMs, [load]);
   return st.path === path ? { ...st, reload: load } : { data: null, error: null, reload: load };
 }
 

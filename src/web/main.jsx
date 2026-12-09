@@ -2,19 +2,20 @@
 import { createRoot } from 'react-dom/client';
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { t } from './strings';
-import { api, go, href, useRoute } from './lib';
+import { api, go, href, useRoute, useInterval } from './lib';
 import { Page } from './ui';
 import { SummaryProvider, Board, Wall } from './board';
 import { Signals, Signal, Alerts, Admin, ADMIN_TABS } from './pages';
 
 function Login({ onDone, expired }) {
   const [login, setLogin] = useState(''); const [password, setPassword] = useState(''); const [err, setErr] = useState('');
-  useEffect(() => { document.title = t('login.title'); }, []);
+  const head = useRef(null);
+  useEffect(() => { document.title = t('login.title'); if (expired && head.current) head.current.focus(); }, [expired]);
   const submit = async e => {
     e.preventDefault();
     try { onDone(await api('/api/v1/login', { method: 'POST', body: JSON.stringify({ login, password }) })); } catch (x) { setErr(x.message); }
   };
-  return <main id="main"><form className="login" onSubmit={submit}><h1>{t('login.title')}</h1>
+  return <main id="main"><form className="login" onSubmit={submit}><h1 ref={head} tabIndex={-1}>{t('login.title')}</h1>
     {expired && <p className="band-info" role="alert">{t('login.expired')}</p>}
     <label className="block">{t('login.login')}<input value={login} onChange={e => setLogin(e.target.value)} autoComplete="username" /></label>
     <label className="block">{t('login.password')}<input type="password" value={password} onChange={e => setPassword(e.target.value)} autoComplete="current-password" /></label>
@@ -39,9 +40,9 @@ function resolve({ parts, query }, me) {
   if (a === 'wall' && b && !rest.length) return { wall: b };
   if (a === 'summary' && !b) return { key: 'summary', page: <SummaryPage /> };
   if (a === 'board' && b === 't1-summary' && !rest.length) return { redirect: href(['summary']) };
-  if (a === 'board' && b && !rest.length) return { key: `board/${b}`, page: <BoardPage uid={b} /> };
+  if (a === 'board' && b && !rest.length) return { key: `board/${b}`, page: <BoardPage key={b} uid={b} /> };
   if (a === 'signals' && !b) return { key: 'signals', page: <Signals query={query} /> };
-  if (a === 'signals' && /^[1-9]\d{0,9}$/.test(b || '') && !rest.length) return { key: `signal/${b}`, page: <Signal id={b} /> };
+  if (a === 'signals' && /^[1-9]\d{0,9}$/.test(b || '') && Number(b) <= 2147483647 && !rest.length) return { key: `signal/${b}`, page: <Signal id={b} /> };
   if (a === 'alerts' && !b) return { key: 'alerts', page: <Alerts query={query} /> };
   if (a === 'admin') {
     if (me.role !== 'admin') return { key: 'forbidden', page: <NotFound text={t('common.forbidden')} /> };
@@ -52,15 +53,22 @@ function resolve({ parts, query }, me) {
 }
 
 function App() {
-  const [me, setMe] = useState(undefined); const [expired, setExpired] = useState(false);
+  const [me, setMeRaw] = useState(undefined); const [expired, setExpired] = useState(false);
   const route = useRoute();
-  const recheck = useCallback(() => api('/api/v1/me').then(setMe, () => setMe(null)), []);
+  // who is signed in: every change gets a number, and a /me answer that started before a later change is dropped
+  const meSeq = useRef(0);
+  const setMe = useCallback(v => { meSeq.current++; setMeRaw(v); }, []);
+  const recheck = useCallback(() => {
+    const n = ++meSeq.current;
+    api('/api/v1/me').then(v => { if (n === meSeq.current) setMeRaw(v); }, e => { if (n === meSeq.current) setMeRaw(m => (e.status === 401 || m === undefined ? null : m)); });   // a network blip keeps the session
+  }, []);
+  useInterval(recheck, me ? 60000 : 0, [recheck]);   // a role changed under 관리 (viewer -> wall) applies within a minute
   useEffect(() => {
     recheck();
     const out = () => { setExpired(true); setMe(null); };
     window.addEventListener('ems-logout', out); window.addEventListener('ems-recheck', recheck);
     return () => { window.removeEventListener('ems-logout', out); window.removeEventListener('ems-recheck', recheck); };
-  }, [recheck]);
+  }, [recheck, setMe]);
   const r = me ? resolve(route, me) : null;
   useEffect(() => { if (r && r.redirect) go(r.redirect, { replace: true }); });
   // the page changed (not a filter, not the first load): focus its heading so a screen reader starts there
@@ -69,14 +77,16 @@ function App() {
   useEffect(() => {
     if (pageKey && prevKey.current && prevKey.current !== pageKey) { const h = document.querySelector('main h1'); if (h) h.focus(); }
     if (pageKey) prevKey.current = pageKey;
-  }, [pageKey]);
+    else if (me === null) prevKey.current = 'login';   // back from the login: the page heading gets the focus again
+  }, [pageKey, me]);
   if (me === undefined) return null;
   if (!me) return <Login expired={expired} onDone={u => { setExpired(false); setMe(u); }} />;
   if (!r || r.redirect) return null;
   const logout = () => api('/api/v1/logout', { method: 'POST' }).finally(() => { setExpired(false); setMe(null); });
   if (r.wall) return <SummaryProvider><main id="main" className="wall-main" tabIndex={-1}><Page title={t('page.wall')}><Wall key={r.wall} uid={r.wall} exit={me.role !== 'wall'} /></Page></main></SummaryProvider>;
   const cur = route.parts[0] || 'summary';
-  const link = (to, label) => <a href={href([to])} aria-current={cur === to ? 'page' : undefined}>{label}</a>;
+  // the current admin tab stays when 관리 is clicked again (an alias would remount the form and lose an edit)
+  const link = (to, label) => <a href={to === 'admin' && cur === 'admin' ? href(route.parts) : href([to])} aria-current={cur === to ? 'page' : undefined}>{label}</a>;
   return <SummaryProvider>
     <a className="skip" href="#main" onClick={e => { e.preventDefault(); document.getElementById('main').focus(); }}>{t('nav.skip')}</a>
     <nav aria-label={t('nav.main')}><b>{t('app.name')}</b>
