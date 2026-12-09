@@ -30,7 +30,7 @@ async function connect(cfg, { retries = Infinity, waitMs = 5000, log = () => {},
       await new Promise(r => {
         const t = setTimeout(done, waitMs);
         function done() { clearTimeout(t); if (signal) signal.removeEventListener('abort', done); r(); }
-        if (signal) signal.addEventListener('abort', done, { once: true });
+        if (signal) { if (signal.aborted) return done(); signal.addEventListener('abort', done, { once: true }); }
       });
     }
   }
@@ -99,7 +99,7 @@ async function runtimeObjectAccess(pool, rules = grantRules()) {
   // nothing beyond grants.sql: on every table, any write or ownership permission it does not grant (a direct grant to the
   // login, another role, a grant left by someone else) refuses the start; so does a column UPDATE on a table whose UPDATE
   // it does not grant (a column-level GRANT beats a table-level DENY on the same principal)
-  const given = new Set(rules.filter(r => r.want).map(r => `${r.table}:${r.perm}`));
+  const given = new Set(rules.filter(r => r.want).map(r => `${r.table}:${r.perm}`.toLowerCase()));   // object names are not case-sensitive here
   const held = (await pool.request().query(`SELECT t.name AS t, p.perm, c.name AS col
     FROM sys.tables t CROSS JOIN (VALUES ('INSERT'), ('UPDATE'), ('DELETE'), ('ALTER'), ('CONTROL'), ('TAKE OWNERSHIP')) p(perm)
     LEFT JOIN sys.columns c ON p.perm = 'UPDATE' AND c.object_id = t.object_id
@@ -107,10 +107,14 @@ async function runtimeObjectAccess(pool, rules = grantRules()) {
       AND (c.name IS NULL AND HAS_PERMS_BY_NAME(QUOTENAME(SCHEMA_NAME(t.schema_id)) + '.' + QUOTENAME(t.name), 'OBJECT', p.perm) = 1
         OR c.name IS NOT NULL AND HAS_PERMS_BY_NAME(QUOTENAME(SCHEMA_NAME(t.schema_id)) + '.' + QUOTENAME(t.name), 'OBJECT', 'UPDATE', c.name, 'COLUMN') = 1)`)).recordset;
   for (const h of held) {
-    if (given.has(`${h.t}:${h.perm}`)) continue;
+    if (given.has(`${h.t}:${h.perm}`.toLowerCase())) continue;
     const name = h.col ? `${h.t}.${h.col}:UPDATE` : `${h.t}:${h.perm}`;
     if (!denied.includes(name)) denied.push(name);
   }
+  // a permission the login may pass on (WITH GRANT OPTION), to itself or to a role it is in, is a power of its own
+  const wgo = (await pool.request().query(`SELECT DISTINCT OBJECT_NAME(p.major_id) AS t, p.permission_name AS perm FROM sys.database_permissions p
+    WHERE p.state = 'W' AND (p.grantee_principal_id = DATABASE_PRINCIPAL_ID() OR IS_ROLEMEMBER(USER_NAME(p.grantee_principal_id)) = 1)`)).recordset;
+  for (const w of wgo) denied.push(`${w.t || 'database'}:${w.perm}:GRANT_OPTION`);
   return { missing, denied };
 }
 
@@ -135,6 +139,23 @@ async function checkSchema(pool, files) {
   return { applied: [...done.keys()].sort((a, b) => a - b), pending, problems };
 }
 
+// A platform is alive, as far as the database can tell, when its last heartbeat is newer than two cycles + 10 s (at most
+// capS) and no clean stop was recorded after it (markStopped). The schema and instance locks are the real guards; this
+// one covers a platform whose lock connection dropped for a moment while it kept working.
+async function platformAlive(request, capS = 86400) {
+  return (await request().input('cap', sql.Int, capS).query(`IF OBJECT_ID('dbo.heartbeat') IS NULL OR OBJECT_ID('dbo.setting') IS NULL SELECT 0 AS busy ELSE
+    SELECT CASE WHEN h.at > DATEADD(second, -w.s, SYSUTCDATETIME()) AND (st.v IS NULL OR st.v < h.at) THEN 1 ELSE 0 END AS busy
+    FROM (SELECT MAX(at_utc) AS at FROM heartbeat) h
+    CROSS JOIN (SELECT CASE WHEN q.x > @cap THEN @cap ELSE q.x END AS s FROM (SELECT 2 * ISNULL((SELECT TRY_CAST(value AS int) FROM setting WHERE [key] = 'cycle_s'), 10) + 10 AS x) q) w
+    OUTER APPLY (SELECT TRY_CAST(value AS datetime2(3)) AS v FROM setting WHERE [key] = 'stopped_utc') st`)).recordset[0].busy === 1;
+}
+// a clean stop records itself, so an upgrade right after it is not mistaken for a running platform
+async function markStopped(pool) {
+  await pool.request().query(`DECLARE @v nvarchar(30) = CONVERT(nvarchar(30), SYSUTCDATETIME(), 126);
+    UPDATE setting SET value = @v, updated_utc = SYSUTCDATETIME(), updated_by = 'system' WHERE [key] = 'stopped_utc';
+    IF @@ROWCOUNT = 0 INSERT setting ([key], value, updated_by) VALUES ('stopped_utc', @v, 'system')`);
+}
+
 // --migrate-only: one transaction holds the app lock, checks the history, applies the pending files, re-runs grants.sql
 // and (first install) creates the first administrator with its audit row — all of it lands or none of it does.
 // Refuses without any DDL when checkSchema finds a problem, or when it cannot get the lock exclusively within lockMs:
@@ -152,9 +173,7 @@ async function migrate(pool, { dir, files, log = () => {}, grants = true, admin 
     if (check.problems.length) throw Object.assign(new Error('schema check failed'), { code: 'schema_refused', problems: check.problems });
     // a second guard for schema changes: a platform whose lock connection dropped for a moment no longer holds the lock,
     // but it still writes its heartbeat every cycle. A heartbeat newer than two cycles + 10 s means one is running.
-    if (check.pending.length && (await r().query(`IF OBJECT_ID('dbo.heartbeat') IS NOT NULL AND OBJECT_ID('dbo.setting') IS NOT NULL
-        SELECT CASE WHEN MAX(at_utc) > DATEADD(second, -(2 * ISNULL((SELECT TRY_CAST(value AS int) FROM setting WHERE [key] = 'cycle_s'), 10) + 10), SYSUTCDATETIME()) THEN 1 ELSE 0 END AS busy FROM heartbeat
-      ELSE SELECT 0 AS busy`)).recordset[0].busy === 1)
+    if (check.pending.length && await platformAlive(r))
       throw Object.assign(new Error('a platform wrote its heartbeat moments ago'), { code: 'migrate_locked', reason: 'heartbeat_recent' });
     for (const f of check.pending) {
       for (const b of batches(f.text)) await r().batch(b);
@@ -217,4 +236,4 @@ async function holdRuntimeLock(cfg) {
   };
 }
 
-module.exports = { sql, dbConfig, connect, migrate, holdRuntimeLock, checkSchema, runtimePrivileges, runtimeObjectAccess, grantRules, grantsText, migrationFiles, batches, fileHash };
+module.exports = { sql, dbConfig, connect, migrate, holdRuntimeLock, platformAlive, markStopped, checkSchema, runtimePrivileges, runtimeObjectAccess, grantRules, grantsText, migrationFiles, batches, fileHash };

@@ -318,6 +318,9 @@ function createApi({ pool, engine, log = () => {}, cookieSecure = false }) {
       const txReq = () => new sql.Request(tx);
       let after, id;
       try {
+        // user changes one at a time: the last-administrator check below reads every row with locks held, and two changes
+        // to different users would otherwise each hold a row the other one's check waits for (deadlock)
+        if (spec.table === 'app_user') await txReq().query("EXEC sp_getapplock @Resource = 'ems_app_user', @LockMode = 'Exclusive', @LockOwner = 'Transaction', @LockTimeout = 10000");
         const r = txReq();
         for (const c of cols) {
           let v = o[c];

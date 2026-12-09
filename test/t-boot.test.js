@@ -54,9 +54,23 @@ test('Start refusals and --migrate-only', { skip: skipNoDb, timeout: 180e3 }, as
       await refused({ ...rt.env, EMS_PORT: '0' }, 'instance_running', 3);
       assert.strictEqual(ok.child.exitCode, null, 'the first platform is still running');
     } finally { await ok.kill(); }
-    // the instance lock goes with the process: a killed platform does not block the next one
-    const next = spawnEms({ ...rt.env, EMS_PORT: '0' });
-    try { await next.wait('ready', 30000); } finally { await next.kill(); }
+    // a killed platform (its locks went with it) still has a fresh heartbeat: the next start waits until it is two cycles
+    // + 10 s old — a platform whose lock connection merely dropped is caught the same way
+    const crashed = await refused({ ...rt.env, EMS_PORT: '0' }, 'instance_running', 3);
+    assert.strictEqual(crashed.events.find(e => e.event === 'instance_running').reason, 'heartbeat_recent');
+    await pool.request().query("UPDATE setting SET value = '1' WHERE [key] = 'cycle_s'");   // window 12 s
+    let next = null;
+    for (let i = 0; i < 12 && !next; i++) {
+      const p = spawnEms({ ...rt.env, EMS_PORT: '0' });
+      const ev = await Promise.race([p.wait('ready', 30000).then(() => 'ready'), p.wait('instance_running', 30000).then(() => 'busy')]).catch(() => 'other');
+      if (ev === 'ready') next = p; else { await p.kill(); await sleep(2000); }
+    }
+    assert.ok(next, 'starts once the heartbeat is old');
+    // a clean stop records itself: the next start (and a migration) need not wait
+    next.child.kill('SIGTERM'); assert.strictEqual(await next.exited, 0);
+    const after = spawnEms({ ...rt.env, EMS_PORT: '0' });
+    try { await after.wait('ready', 30000); } finally { await after.kill(); }
+    await pool.request().query("UPDATE setting SET value = '10' WHERE [key] = 'cycle_s'; DELETE FROM heartbeat");
     // and a migration in progress (lock held exclusively) keeps the platform from starting
     const holder = new sql.Transaction(pool); await holder.begin();
     try {
@@ -107,6 +121,7 @@ test('Start refusals and --migrate-only', { skip: skipNoDb, timeout: 180e3 }, as
       [`ALTER ROLE db_securityadmin ADD MEMBER ${rt.login}`, `ALTER ROLE db_securityadmin DROP MEMBER ${rt.login}`, 'db_securityadmin'],
       [`GRANT ALTER ON SCHEMA::dbo TO ${rt.login}`, `REVOKE ALTER ON SCHEMA::dbo FROM ${rt.login}`, 'schema_alter'],
       [`GRANT UPDATE (actor) ON dbo.audit_log TO ems_runtime`, `REVOKE UPDATE (actor) ON dbo.audit_log FROM ems_runtime`, 'audit_log.actor:UPDATE'],   // on the same principal a column grant beats the table DENY
+      [`GRANT INSERT ON dbo.heartbeat TO ${rt.login} WITH GRANT OPTION`, `REVOKE INSERT ON dbo.heartbeat FROM ${rt.login} CASCADE`, 'heartbeat:INSERT:GRANT_OPTION'],   // may pass it on
       [`GRANT DELETE ON dbo.app_user TO ${rt.login}`, `REVOKE DELETE ON dbo.app_user FROM ${rt.login}`, 'app_user:DELETE'],   // anything grants.sql does not give
       [`GRANT UPDATE (name) ON dbo.signal_category TO ${rt.login}`, `REVOKE UPDATE (name) ON dbo.signal_category FROM ${rt.login}`, 'signal_category.name:UPDATE'],   // a column, on a table with no UPDATE
       [`GRANT DELETE ON dbo.audit_log TO ${rt.login}`, `REVOKE DELETE ON dbo.audit_log FROM ${rt.login}`, null],   // the role's DENY wins: still starts, and still cannot delete
@@ -203,7 +218,14 @@ test('Route ids, last administrator, health', { skip: skipNoDb, timeout: 90e3 },
     // health: one word, no login; 503 until a cycle saved everything, 200 after, 503 while the DB is gone, 200 again after
     const health = async () => { const r = await fetch(`${app.base}/api/v1/health`); return { code: r.status, body: await r.json(), cache: r.headers.get('cache-control') }; };
     assert.deepStrictEqual(await health(), { code: 503, body: { status: 'down' }, cache: 'no-store' }, 'collection loop not running');
+    // the very first cycles fail (settings unreadable): degraded, not "starting" — nothing has ever been saved
+    await sa.request().query("UPDATE setting SET value = '1' WHERE [key] = 'cycle_s'");
+    await sa.request().query('DENY SELECT ON dbo.setting TO ems_runtime');
     app.engine.start();
+    let d0 = null;
+    for (let i = 0; i < 40 && !(d0 && d0.body.status === 'degraded'); i++) { await sleep(250); d0 = await health(); }
+    assert.deepStrictEqual(d0, { code: 503, body: { status: 'degraded' }, cache: 'no-store' });
+    await sa.request().query('REVOKE SELECT ON dbo.setting FROM ems_runtime');
     for (let i = 0; i < 50 && (await health()).code !== 200; i++) await sleep(200);
     assert.deepStrictEqual(await health(), { code: 200, body: { status: 'ok' }, cache: 'no-store' });
 

@@ -11,6 +11,7 @@ const net = require('node:net');
 const { spawn } = require('node:child_process');
 const { sql, skipNoDb, freshDb, startApp, client, sleep, runtimeLogin, ADMIN_PW } = require('./helpers');
 const { skipNoBrowser, ensureBuilt, launch, loggedInPage, ROOT } = require('./browser');
+const { markStopped } = require('../src/server/db');
 
 const freePort = () => new Promise(r => { const s = net.createServer().listen(0, '127.0.0.1', () => { const p = s.address().port; s.close(() => r(p)); }); });
 const until = async (fn, ms, what) => { const end = Date.now() + ms; for (;;) { const v = await fn(); if (v) return v; if (Date.now() > end) throw new Error(`timeout: ${what}`); await sleep(200); } };
@@ -43,6 +44,7 @@ test('T-SELF: stale band, restart count and heartbeat gap', { skip: skipNoDb || 
     app.engine.stop();
     await page.context().close();
     await app.close(); app = null;
+    await markStopped(pool);   // as the real shutdown does: otherwise its fresh heartbeat refuses the next start (instance_running)
 
     // (2) kill and respawn the built server
     const lastRc = (await pool.request().query('SELECT TOP (1) restart_count FROM heartbeat ORDER BY id DESC')).recordset[0].restart_count;
@@ -60,7 +62,7 @@ test('T-SELF: stale band, restart count and heartbeat gap', { skip: skipNoDb || 
     assert.strictEqual(first.rc, lastRc + 1);
     child.kill('SIGKILL');
     await new Promise(r => child.once('exit', r));
-    await sleep(9000);                           // longer than self_stale_s
+    await sleep(13000);                          // longer than self_stale_s and than the crash window (2 cycles + 10 s)
     const second = await run();
     assert.strictEqual(second.rc, first.rc + 1, 'restart_count increments');
     const self = (await pool.request().query("SELECT s.id FROM signal s JOIN signal_category c ON c.id = s.category_id WHERE c.code = 'platform'")).recordset[0].id;

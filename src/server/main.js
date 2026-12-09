@@ -8,7 +8,7 @@
 // finish their writes, collections still in flight are cancelled, then the process ends on its own (exit 0).
 const path = require('node:path');
 const t0 = process.hrtime.bigint();
-const { sql, dbConfig, connect, migrate, holdRuntimeLock, checkSchema, runtimePrivileges, runtimeObjectAccess, migrationFiles } = require('./db');
+const { sql, dbConfig, connect, migrate, holdRuntimeLock, platformAlive, markStopped, checkSchema, runtimePrivileges, runtimeObjectAccess, migrationFiles } = require('./db');
 const { createEngine, settings } = require('./engine');
 const { createApi } = require('./api');
 const { createLogger } = require('./logger');
@@ -81,6 +81,7 @@ async function main() {
     clearTimeout(mt); mt = null; clearTimeout(lt); lt = null;
     const closing = app ? app.close().catch(() => {}) : null;
     const dropped = engine ? await engine.stop() : null;
+    if (engine && pool && !/lock_lost/.test(reason)) await markStopped(pool).catch(e => log({ event: 'stop_mark_failed', code: e.code || e.name }));   // an upgrade right after this is not blocked (not after a lost lock: another platform may be running)
     await mRun;   // a maintenance run in progress finishes its batch
     await closing;
     if (pool) await pool.close().catch(() => {});
@@ -122,12 +123,16 @@ async function main() {
       if (schema.pending.length) throw new Refused(EXIT.schema, 'schema_behind', { pending: schema.pending.map(f => f.version), hint: 'run --migrate-only' });
     };
     await schemaOk();
+    // the lock connection of a running platform may have dropped for a moment (it takes the locks back within seconds):
+    // its heartbeat still says it is alive. After a crash this clears within two cycles + 10 s (at most 2 minutes).
+    if (await platformAlive(() => pool.request(), 120)) throw new Refused(EXIT.schema, 'instance_running', { reason: 'heartbeat_recent', hint: 'another EMS wrote its heartbeat moments ago; after a crash, wait two cycles' });
     const access = await runtimeObjectAccess(pool);
     if (access.denied.length) throw new Refused(EXIT.access, 'runtime_privileged', { checks: access.denied, hint: 'a permission grants.sql denies is in effect (a direct grant or role membership)' });
     if (access.missing.length) throw new Refused(EXIT.access, 'runtime_grants_missing', { missing: access.missing, hint: 'run --migrate-only (re-applies grants.sql) and add the login to ems_runtime' });
     await checkAdmin(pool);
     if (stopping) return;
     await ensurePresets(pool);
+    if (stopping) return;
 
     engine = createEngine({ pool, log, env, logDir });
     await engine.startup();
@@ -143,8 +148,9 @@ async function main() {
       if (stopping) return;   // a stop closed the lock under the check: not a lost lock
       const bad = st === 'lost' ? 'schema_lock_lost' : st === 'lost_instance' ? 'instance_lock_lost' : st === 'retaken' ? await schemaOk().then(() => null, e => e.event || 'schema_check_failed') : null;
       if (stopping) return;   // a stop came during the schema check: it ends with its own exit code
+      if (st === 'retaken' && !bad) log({ event: 'lock_retaken' });
       if (bad) { log({ event: bad }); process.exitCode = EXIT.schema; shutdown(bad).then(() => { process.exitCode = EXIT.schema; }); } else watchLock();
-    }, 30000); };
+    }, Number(env.EMS_LOCK_CHECK_MS || 5000)); };   // short: while the lock is gone another platform or a migration could get in
     watchLock();
     ({ app } = createApi({ pool, engine, log, cookieSecure: env.EMS_COOKIE_SECURE === '1' }));
     const port = Number(env.EMS_PORT || 8480);

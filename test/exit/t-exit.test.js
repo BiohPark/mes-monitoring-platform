@@ -9,6 +9,7 @@ const fs = require('node:fs');
 const path = require('node:path');
 const { sql, skipNoDb, freshDb, runtimeLogin, spawnEms, sleep } = require('../helpers');
 const { ensureBuilt } = require('../browser');
+const runOf = dir => { const f = fs.readdirSync(dir).filter(x => /^run\.[0-9a-f]{32}\.json$/.test(x)); assert.strictEqual(f.length, 1, f.join(',')); return JSON.parse(fs.readFileSync(path.join(dir, f[0]), 'utf8')); };
 const { createFakeTarget } = require('../../tools/fake-target');
 
 test('Stop file: in-flight collection cancelled, clean exit 0, stale stop files ignored; SIGTERM the same', { skip: skipNoDb, timeout: 120e3 }, async () => {
@@ -37,8 +38,13 @@ test('Stop file: in-flight collection cancelled, clean exit 0, stale stop files 
     fs.writeFileSync(path.join(p.runDir, 'stop.0123456789abcdef0123456789abcdef'), '');
     const ready = await p.wait('ready', 30000);
     assert.ok(p.events.some(e => e.event === 'stop_ignored_stale'));
-    const run = JSON.parse(fs.readFileSync(path.join(p.runDir, 'run.json'), 'utf8'));
+    const run = runOf(p.runDir);
     assert.strictEqual(run.run_id, ready.run_id);
+    // a second start in the same run folder is refused by the database and leaves the running one's file alone
+    const twin = spawnEms({ ...rt.env, EMS_PORT: '0', EMS_RUN_DIR: p.runDir }); children.push(twin);
+    await twin.wait('instance_running', 30000);
+    assert.strictEqual(await twin.exited, 3);
+    assert.strictEqual(runOf(p.runDir).run_id, run.run_id, 'the running platform keeps its run file');
 
     // work in progress: the hanging request is open and the good signal has been saved at least twice
     for (let i = 0; i < 100 && !(hang.hits > 0 && (await sa.request().input('s', sql.Int, okSig).query('SELECT COUNT(*) AS n FROM sample_raw WHERE signal_id = @s')).recordset[0].n >= 2); i++) await sleep(100);
@@ -55,7 +61,7 @@ test('Stop file: in-flight collection cancelled, clean exit 0, stale stop files 
     const done = p.events.find(e => e.event === 'shutdown_complete');
     assert.ok(done && done.reason === 'stop_file');
     assert.ok(!p.events.some(e => e.event === 'shutdown_timeout' || e.event === 'cycle_failed' || e.event === 'signal_eval_failed'));
-    assert.deepStrictEqual(fs.readdirSync(p.runDir), [], 'run.json and the stop file are removed');
+    assert.deepStrictEqual(fs.readdirSync(p.runDir), [], 'the run file and the stop file are removed');
     // the cancelled collection is not recorded as a failure (its timeout is 20 s, the stop came long before): a cancelled
     // HTTP call would read as http_timeout, a dropped adapter as plat_adapter_error (overrun skips are expected)
     const failed = (await sa.request().input('s', sql.Int, hangSig).query("SELECT COUNT(*) AS n FROM sample_raw WHERE signal_id = @s AND reason_code IN ('http_timeout', 'plat_adapter_error')")).recordset[0].n;
@@ -68,7 +74,7 @@ test('Stop file: in-flight collection cancelled, clean exit 0, stale stop files 
     // a stop while the database is still unreachable (connect keeps retrying) ends at once, exit 0
     const u = spawnEms({ ...rt.env, EMS_DB_PORT: '9', EMS_PORT: '0' }); children.push(u);
     await u.wait('db_connect_failed', 30000);
-    const urun = JSON.parse(fs.readFileSync(path.join(u.runDir, 'run.json'), 'utf8'));
+    const urun = runOf(u.runDir);
     fs.writeFileSync(path.join(u.runDir, `stop.${urun.run_id}`), '');
     assert.strictEqual(await u.exited, 0);
     assert.ok(u.events.some(e => e.event === 'shutdown_complete'));
