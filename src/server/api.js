@@ -83,7 +83,7 @@ function createApi({ pool, engine, log = () => {}, cookieSecure = false }) {
     if (engine.stopped || closing) return 'down';
     if (h.lastFullSaveMs == null) return 'starting';
     if (h.lastSaveFailures > 0) return 'degraded';
-    if (now - h.lastFullSaveMs > 3 * h.cycleS * 1000 + 10000) return 'stale';
+    if (now - h.lastFullSaveMs > 2 * h.cycleS * 1000 + 10000) return 'stale';   // also a cycle stuck waiting on an unreachable database
     return 'ok';
   };
   let closing = false;

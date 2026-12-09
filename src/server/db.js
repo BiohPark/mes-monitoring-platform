@@ -166,7 +166,8 @@ async function migrate(pool, { dir, files, log = () => {}, grants = true, admin 
 
 // S-24: a running platform holds the 'ems_migrate' app lock shared on its own connection, from before its schema check
 // until it stops, so --migrate-only (exclusive) cannot change the schema under it, and it cannot start during a migration.
-// check() -> 'held' | 'retaken' (the connection was lost and the lock taken again: check the schema again) | 'lost'.
+// check() -> 'held' | 'unreachable' | 'retaken' (the connection was lost and the lock taken again: check the schema
+// again) | 'lost' (reachable, but a migration holds it).
 async function holdRuntimeLock(cfg) {
   const pool = new sql.ConnectionPool({ ...cfg, pool: { max: 1, min: 1, idleTimeoutMillis: 2147483647 } });
   pool.on('error', () => {});
@@ -175,9 +176,11 @@ async function holdRuntimeLock(cfg) {
   if (!(await take().catch(() => false))) { await pool.close().catch(() => {}); return null; }
   return {
     async check() {
-      const m = await pool.request().query("SELECT APPLOCK_MODE('public', 'ems_migrate', 'Session') AS m").then(r => r.recordset[0].m, () => null);
+      const m = await pool.request().query("SELECT APPLOCK_MODE('public', 'ems_migrate', 'Session') AS m").then(r => r.recordset[0].m, () => undefined);
       if (m === 'Shared') return 'held';
-      return (await take().catch(() => false)) ? 'retaken' : 'lost';   // after a reconnect: the schema may have changed meanwhile
+      if (m === undefined) return 'unreachable';   // database gone: health already says so; try again next time
+      const got = await take().catch(() => undefined);
+      return got === undefined ? 'unreachable' : got ? 'retaken' : 'lost';   // retaken after a reconnect: the schema may have changed meanwhile
     },
     close: () => pool.close().catch(() => {}),
   };

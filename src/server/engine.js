@@ -167,6 +167,7 @@ function createEngine({ pool, log = () => {}, now = () => new Date(), env = proc
     const used = new Set(cfg.signals.filter(s => active(s) && s.source_id != null).map(s => s.source_id));
     const due = [...cfg.sources.values()].filter(s => s.enabled && used.has(s.id) && (force || nowMs - (lastRun.get(s.id) ?? -Infinity) >= s.interval_s * 1000));
     const setting = await settings(pool);
+    if (stopRequested && !force) return { stopped: true };   // a stop came while configuration loaded: start nothing new
     const budget = budgetMs ?? Math.max(200, Number(setting.cycle_s || 10) * 500);
     const all = due.map(src => {
       if (!running.has(src.id)) lastRun.set(src.id, nowMs);
@@ -301,7 +302,10 @@ function createEngine({ pool, log = () => {}, now = () => new Date(), env = proc
     const loop = async () => {
       if (stopped) return;
       let cycleS = 10;
-      try { cycleS = Math.max(1, Number((await settings(pool)).cycle_s) || 10); health.cycleS = cycleS; if (!stopped) await runCycle(); } catch (e) { log({ event: 'cycle_failed', code: e.code || e.name }); }
+      try { cycleS = Math.max(1, Number((await settings(pool)).cycle_s) || 10); health.cycleS = cycleS; if (!stopped) await runCycle(); } catch (e) {
+        health.lastCycleMs = Date.now(); health.lastSaveFailures = Math.max(1, health.lastSaveFailures);   // settings unreadable: a failed cycle too
+        log({ event: 'cycle_failed', code: e.code || e.name });
+      }
       if (!stopped) timer = setTimeout(() => { current = loop(); }, cycleS * 1000);
     };
     current = loop();

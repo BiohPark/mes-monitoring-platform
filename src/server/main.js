@@ -28,6 +28,7 @@ const log = createLogger({ dir: logDir });
 const migrateOnly = process.argv.includes('--migrate-only');
 
 let control = null;   // run folder (S-27); cleared on a clean stop and on a refused start
+let stopDone = null;  // the shutdown in progress, if any: a start-up error during a stop waits for it
 
 class Refused extends Error { constructor(exit, event, detail) { super(event); this.exit = exit; this.event = event; this.detail = detail; } }
 
@@ -71,7 +72,7 @@ async function main() {
 
   // shutdown: once, whatever asks for it. A deadline guards against anything that does not finish; it does not keep
   // the process alive by itself (unref), so a clean stop ends with an empty event loop, not process.exit.
-  const shutdown = reason => stopping || (stopping = (async () => {
+  const shutdown = reason => stopping || (stopDone = stopping = (async () => {
     log({ event: 'shutdown_start', reason });
     const limit = Number(env.EMS_SHUTDOWN_MS || 30000);
     setTimeout(() => { log({ event: 'shutdown_timeout', ms: limit }); process.exit(EXIT.fatal); }, limit).unref();
@@ -111,6 +112,7 @@ async function main() {
     if (powers.length) throw new Refused(EXIT.access, 'runtime_privileged', { checks: powers, hint: 'run as a login that is only a member of ems_runtime' });
     lock = await holdRuntimeLock(dbConfig(env));
     if (!lock) throw new Refused(EXIT.schema, 'migration_running', { hint: 'a --migrate-only run holds the schema lock' });
+    if (stopping) return;
     const schemaOk = async () => {
       const schema = await checkSchema(pool, migrationFiles());
       if (schema.problems.length) throw new Refused(EXIT.schema, 'schema_refused', { problems: schema.problems });
@@ -135,6 +137,7 @@ async function main() {
     // the schema lock must stay ours: lost (a migration got in after a reconnect) or retaken onto a changed schema -> stop, exit 3
     const watchLock = () => { if (!stopping) lt = setTimeout(async () => {
       const st = await lock.check();
+      if (stopping) return;   // a stop closed the lock under the check: not a lost lock
       const bad = st === 'lost' ? 'schema_lock_lost' : st === 'retaken' ? await schemaOk().then(() => null, e => e.event || 'schema_check_failed') : null;
       if (bad) { log({ event: bad }); process.exitCode = EXIT.schema; shutdown(bad).then(() => { process.exitCode = EXIT.schema; }); } else watchLock();
     }, 30000); };
@@ -142,12 +145,14 @@ async function main() {
     ({ app } = createApi({ pool, engine, log, cookieSecure: env.EMS_COOKIE_SECURE === '1' }));
     const port = Number(env.EMS_PORT || 8480);
     await app.listen({ port, host: env.EMS_HOST || '127.0.0.1' });
+    if (stopping) return;
     log({ event: 'ready', port: app.server.address().port, sea: inSea, run_id: control.runId, startup_ms: Math.round(Number(process.hrtime.bigint() - t0) / 1e6), restart_count: engine.restartCount });
   }
 }
 
 process.on('unhandledRejection', e => log({ event: 'unhandled_rejection', code: (e && (e.code || e.name)) || 'unknown' }));
-main().catch(e => {
+main().catch(async e => {
+  if (stopDone) { await stopDone.catch(() => {}); return; }   // asked to stop: a start-up step failing under it is not a refusal
   if (control) control.clear();
   if (e instanceof Refused) log({ event: e.event, ...e.detail });
   else log({ event: 'fatal', code: e.code || e.name, number: e.number });

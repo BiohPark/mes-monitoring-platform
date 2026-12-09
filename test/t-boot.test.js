@@ -211,9 +211,15 @@ test('Route ids, last administrator, health', { skip: skipNoDb, timeout: 90e3 },
       assert.strictEqual((await health()).code, 200);
     } finally { await f.close(); }
     // the database goes away: the very next cycle fails, and health says so at once (not after 3 cycles)
+    // (the running loop, not a forced cycle: its first read is the settings, which must count as a failure too)
+    await sa.request().query("UPDATE setting SET value = '1' WHERE [key] = 'cycle_s'");
+    await sleep(1500);
     await proxy.down();
-    await assert.rejects(app.engine.runCycle({ force: true }));
-    assert.deepStrictEqual(await health(), { code: 503, body: { status: 'degraded' }, cache: 'no-store' });
+    // a query to a vanished server can wait for the driver's timeout: then the missing complete save says it (stale)
+    let h = null;
+    for (let i = 0; i < 80 && !(h && h.code === 503); i++) { await sleep(250); h = await health(); }
+    assert.strictEqual(h.code, 503, 'within 20 s of the database going away (2 cycles + 10 s)');
+    assert.ok(['degraded', 'stale'].includes(h.body.status), h.body.status);
     await proxy.up();
     let back = null;
     for (let i = 0; i < 20 && !(back && back.code === 200); i++) { await app.engine.runCycle({ force: true }).catch(() => {}); back = await health(); if (back.code !== 200) await sleep(500); }
