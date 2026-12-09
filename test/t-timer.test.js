@@ -1,54 +1,68 @@
 'use strict';
-// T-TIMER: open and close the wall display N times. Timers and in-flight fetches go back to the baseline and
-// the JS heap growth stays under a bound (after forced GC).
+// T-TIMER: go round every screen (summary, signal list with a filter, signal detail, alerts, administration, a wall that
+// really rotates between two boards) N times. Timers, in-flight fetches, DOM nodes and event listeners go back to the
+// baseline, and the JS heap growth stays under a bound (after forced GC).
 const test = require('node:test');
 const assert = require('node:assert');
-const { skipNoDb, freshDb, startApp, ADMIN_PW, sleep } = require('./helpers');
+const { skipNoDb, freshDb, startApp, client, catIds, ADMIN_PW, sleep } = require('./helpers');
 const { skipNoBrowser, ensureBuilt, launch, loggedInPage } = require('./browser');
 
-const N = 25;
+const N = 12;
 const HEAP_LIMIT = 3 * 1024 * 1024;
 
-test('T-TIMER: no timer, fetch or memory left behind by the wall display', { skip: skipNoDb || skipNoBrowser, timeout: 180e3 }, async t => {
+test('T-TIMER: no timer, fetch, DOM node, listener or memory left behind by any screen', { skip: skipNoDb || skipNoBrowser, timeout: 240e3 }, async t => {
   ensureBuilt();
   const pool = await freshDb('timer');
   const app = await startApp(pool);
   const browser = await launch();
   t.diagnostic(`browser ${browser.version()}`);
   try {
+    const c = await client(app.base);
+    const cats = await catIds(c);
+    const tg = await c.post('/api/v1/admin/targets', { name: 't-timer' });
+    const src = await c.post('/api/v1/admin/sources', { source_type: 'http_check', name: 'timer-http', interval_s: 5, timeout_ms: 500, config_json: { url: 'http://127.0.0.1:9/x' } });
+    const sig = await c.post('/api/v1/admin/signals', { name: 'timer-sig', category_id: cats.app, target_id: tg.id, metric: 'up', source_id: src.id });
+    await c.post('/api/v1/admin/boards', { uid: 't-b2', kind: 'board', title: 'B2', definition_json: { widgets: [{ id: 'p', kind: 'platform_status' }] } });
+    await c.post('/api/v1/admin/boards', { uid: 't-rot', kind: 'rotation', title: 'Rot', definition_json: { boards: ['t1-summary', 't-b2'], interval_s: 5 } });
     app.engine.start();
     const page = await loggedInPage(browser, app.base, 'admin', ADMIN_PW);
     const cdp = await page.context().newCDPSession(page);
-    const heap = async () => { await cdp.send('HeapProfiler.collectGarbage'); await cdp.send('HeapProfiler.collectGarbage'); return (await cdp.send('Runtime.getHeapUsage')).usedSize; };
+    const gc = async () => { await cdp.send('HeapProfiler.collectGarbage'); await cdp.send('HeapProfiler.collectGarbage'); };
+    const heap = async () => { await gc(); return (await cdp.send('Runtime.getHeapUsage')).usedSize; };
+    const dom = async () => { await gc(); const d = await cdp.send('Memory.getDOMCounters'); return { nodes: d.nodes, listeners: d.jsEventListeners }; };
     const counts = () => page.evaluate(() => ({ timers: window.__ems.timers.size, fetches: window.__ems.fetches.size }));
-    const toAdmin = async () => {
-      await page.evaluate(() => { location.hash = '#/admin'; });
-      await page.waitForFunction(() => !document.querySelector('[data-testid=wall]') && document.querySelector('nav'));
+    // locator waits hold no element handle (page.waitForSelector returns one, which keeps its nodes alive)
+    const seen = (sel, timeout = 10000) => page.locator(sel).first().waitFor({ timeout });
+    const visit = async (hash, ready) => { await page.evaluate(h => { location.hash = h; }, hash); await seen(ready); };
+    const round = async () => {
+      await visit('#/summary', '[data-testid=board-t1-summary] .tiles');
+      await visit('#/signals?state=gray', '[data-testid=signals-count]');
+      await visit(`#/signals/${sig.id}`, '[data-testid=signal-head]');
+      await visit('#/alerts?status=all', 'main h1');
+      await visit('#/wall/t-rot', '[data-testid=wall] .tiles');
+      await visit('#/admin/users', '[data-testid=admin-users] table');
     };
-    const toWall = async () => {
-      await page.evaluate(() => { location.hash = '#/wall/wall-rotate'; });
-      await page.waitForSelector('[data-testid=wall] .tiles, [data-testid=wall] table, [data-testid=wall] section', { timeout: 10000 });
-    };
-    await page.goto(`${app.base}/#/admin`);
-    await page.waitForSelector('nav');
-    for (let i = 0; i < 3; i++) { await toWall(); await toAdmin(); }   // warm-up (code paths, caches)
-    await sleep(500);
-    const base = await counts();
-    const heap0 = await heap();
 
-    let wallTimers = 0;
-    for (let i = 0; i < N; i++) {
-      await toWall();
-      wallTimers = Math.max(wallTimers, (await counts()).timers);
-      await toAdmin();
-    }
-    assert.ok(wallTimers > base.timers, `the wall adds its own timers while open (${wallTimers} > ${base.timers})`);
+    await page.goto(`${app.base}/#/admin/users`);
+    await seen('[data-testid=admin-users] table');
+    // the rotation really turns: the wall shows the second board within one interval (+ margin)
+    await visit('#/wall/t-rot', '[data-testid=wall][data-board=t1-summary]');
+    await seen('[data-testid=wall][data-board=t-b2] [data-testid=board-t-b2]', 9000);
+    const wallTimers = (await counts()).timers;
+    await visit('#/admin/users', '[data-testid=admin-users] table');
+    for (let i = 0; i < 2; i++) await round();   // warm-up (code paths, caches)
     await sleep(500);
-    const after = await counts();
-    assert.strictEqual(after.timers, base.timers, `timers back to baseline after ${N} open/close`);
+    const base = await counts(); const dom0 = await dom(); const heap0 = await heap();
+    assert.ok(wallTimers > base.timers, `the wall adds its own timers while open (${wallTimers} > ${base.timers})`);
+
+    for (let i = 0; i < N; i++) await round();
+    await sleep(500);
+    const after = await counts(); const dom1 = await dom(); const growth = (await heap()) - heap0;
+    t.diagnostic(`rounds ${N} · timers ${base.timers}->${after.timers} (wall ${wallTimers}) · fetches ${base.fetches}->${after.fetches} · nodes ${dom0.nodes}->${dom1.nodes} · listeners ${dom0.listeners}->${dom1.listeners} · heap +${Math.round(growth / 1024)} KiB`);
+    assert.strictEqual(after.timers, base.timers, 'timers back to baseline');
     assert.ok(after.fetches <= base.fetches, `no fetch left in flight (${after.fetches})`);
-    const growth = (await heap()) - heap0;
-    t.diagnostic(`open/close ${N}x · timers base ${base.timers} / wall max ${wallTimers} / after ${after.timers} · fetches base ${base.fetches} / after ${after.fetches} · heap growth ${Math.round(growth / 1024)} KiB (limit ${HEAP_LIMIT / 1024})`);
+    assert.ok(dom1.listeners <= dom0.listeners, `event listeners back to baseline (${dom0.listeners} -> ${dom1.listeners})`);
+    assert.ok(dom1.nodes <= dom0.nodes * 1.1 + 50, `DOM nodes back to baseline (${dom0.nodes} -> ${dom1.nodes})`);
     assert.ok(growth < HEAP_LIMIT, `heap growth ${Math.round(growth / 1024)} KiB < ${HEAP_LIMIT / 1024} KiB`);
   } finally { await browser.close(); await app.close(); await pool.close(); }
 });

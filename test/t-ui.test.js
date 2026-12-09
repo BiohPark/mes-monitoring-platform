@@ -1,0 +1,189 @@
+'use strict';
+// U1a screen shell: URL state survives back/forward (checked on the rows and tabs shown, not only the address), keyboard
+// path and focus, rendered contrast (screen and print), reflow at 320 px, role routing, late answers, the daily table,
+// and every text coming from src/web/strings.js.
+const test = require('node:test');
+const assert = require('node:assert');
+const fs = require('node:fs');
+const path = require('node:path');
+const { sql, skipNoDb, freshDb, startApp, client, catIds, ADMIN_PW, sleep } = require('./helpers');
+const { skipNoBrowser, ensureBuilt, launch, loggedInPage, ROOT } = require('./browser');
+const { createFakeTarget } = require('../tools/fake-target');
+
+test('Strings: no Hangul outside strings.js, every t() key exists', () => {
+  const dir = path.join(ROOT, 'src/web');
+  const dict = fs.readFileSync(path.join(dir, 'strings.js'), 'utf8');
+  const keys = new Set([...dict.matchAll(/'([\w.]+)':/g)].map(m => m[1]));
+  for (const f of fs.readdirSync(dir).filter(x => /\.(js|jsx|html)$/.test(x) && x !== 'strings.js')) {
+    const src = fs.readFileSync(path.join(dir, f), 'utf8');
+    const hangul = src.split('\n').map((l, i) => [i + 1, l]).filter(([, l]) => /[가-힣]/.test(l.replace(/\/\/.*$/, '')));
+    assert.deepStrictEqual(hangul.map(([n]) => `${f}:${n}`), [], 'text belongs in strings.js');
+    for (const m of src.matchAll(/\bt\('([\w.]+)'/g)) assert.ok(keys.has(m[1]), `${f}: missing key ${m[1]}`);
+  }
+});
+
+const L = c => { const [r, g, b] = c.match(/\d+(\.\d+)?/g).slice(0, 3).map(Number).map(v => v / 255).map(v => (v <= 0.03928 ? v / 12.92 : ((v + 0.055) / 1.055) ** 2.4)); return 0.2126 * r + 0.7152 * g + 0.0722 * b; };
+const ratio = (a, b) => { const x = L(a); const y = L(b); return (Math.max(x, y) + 0.05) / (Math.min(x, y) + 0.05); };
+
+test('U1a: URL state, keyboard, contrast, reflow, roles, late answers, daily table', { skip: skipNoDb || skipNoBrowser, timeout: 240e3 }, async t => {
+  ensureBuilt();
+  const pool = await freshDb('ui');
+  const app = await startApp(pool);
+  const bad = createFakeTarget(); bad.setMode('down500'); const bp = await bad.listen();
+  const good = createFakeTarget(); const gp = await good.listen();
+  const browser = await launch();
+  try {
+    const c = await client(app.base);
+    const cats = await catIds(c);
+    const mk = async (name, port) => {
+      const tg = await c.post('/api/v1/admin/targets', { name: `tg-${name}` });
+      const src = await c.post('/api/v1/admin/sources', { source_type: 'http_check', name: `src-${name}`, interval_s: 1, timeout_ms: 1000, config_json: { url: `http://127.0.0.1:${port}/health` } });
+      const s = await c.post('/api/v1/admin/signals', { name, category_id: cats.app, target_id: tg.id, metric: 'up', source_id: src.id });
+      await c.post('/api/v1/admin/policies', { signal_id: s.id, direction: 'low', red_on: 0, enter_n: 1, exit_n: 1 });
+      return s;
+    };
+    const red = await mk('ui-red', bp); const green = await mk('ui-green', gp);
+    await app.engine.runCycle({ force: true }); await app.engine.runCycle({ force: true });
+    // daily rows: 10 days ago with a 0 minimum, 8 days ago failures only, 9 days ago nothing
+    const day = n => new Date(Date.now() - n * 864e5).toISOString().slice(0, 10);
+    await pool.request().input('s', sql.Int, red.id).input('a', sql.NVarChar(30), `${day(10)}T03:00:00`).input('b', sql.NVarChar(30), `${day(8)}T03:00:00`)
+      .query(`INSERT sample_hourly (signal_id, hour_utc, min_value, max_value, avg_value, [count], target_fail_count, collector_fail_count) VALUES
+        (@s, @a, 0, 5, 2.5, 4, 0, 0), (@s, @b, NULL, NULL, NULL, 2, 2, 0)`);
+    await c.post('/api/v1/admin/users', { login: 'ui-wall', role: 'wall', password: 'wall-password-123' });
+    await c.post('/api/v1/admin/users', { login: 'ui-view', role: 'viewer', password: 'view-password-123' });
+
+    const page = await loggedInPage(browser, app.base, 'admin', ADMIN_PW);
+    const seen = (sel, timeout = 10000) => page.locator(sel).first().waitFor({ timeout });
+    const hash = () => page.evaluate(() => location.hash);
+    const active = () => page.evaluate(() => { const e = document.activeElement; return { tag: e.tagName, id: e.id, text: e.textContent.trim().slice(0, 60), cls: e.className }; });
+    const fresh = async h => { await page.goto('about:blank'); await page.goto(`${app.base}/${h}`); };   // a real load (a hash-only goto keeps focus)
+    const rowsShown = () => page.locator('main tbody tr td:nth-child(2) a').allInnerTexts();
+
+    // --- 1. back / forward restore what is shown, not only the address
+    await page.goto(`${app.base}/#/alerts`); await seen('main h1');
+    await page.evaluate(() => { location.hash = '#/'; });   // empty route: replaced by the summary, no back-button trap
+    await seen('[data-testid=board-t1-summary] .tiles');
+    assert.strictEqual(await hash(), '#/summary');
+    await page.goBack(); await seen('main h1:text-is("알림")');
+    assert.strictEqual(await hash(), '#/alerts');
+    await page.goForward(); await seen('[data-testid=board-t1-summary]');
+    await page.click('nav a:text-is("신호")'); await seen('[data-testid=signals-count]');
+    await page.selectOption('select >> nth=0', 'red');
+    await page.waitForFunction(() => location.hash === '#/signals?state=red');
+    assert.deepStrictEqual(await rowsShown(), ['ui-red']);
+    await page.click('main tbody a:text-is("ui-red")'); await seen('[data-testid=signal-head]');
+    await page.click('nav a:text-is("관리")'); await seen('[data-testid=admin-signals] table');
+    assert.strictEqual(await hash(), '#/admin/signals', '#/admin is an alias, replaced');
+    await page.click('nav[aria-label="관리 항목"] a:text-is("사용자")'); await seen('[data-testid=admin-users] td:text-is("ui-wall")');
+    await page.goBack(); await seen('[data-testid=admin-signals] td:text-is("ui-red")');
+    assert.strictEqual(await page.getAttribute('nav[aria-label="관리 항목"] a[aria-current=page]', 'href'), '#/admin/signals');
+    await page.goBack(); await seen('[data-testid=signal-head]:has-text("ui-red")');
+    assert.strictEqual(await hash(), `#/signals/${red.id}`);
+    await page.goBack(); await seen('[data-testid=signals-count]');
+    assert.strictEqual(await hash(), '#/signals?state=red');
+    assert.strictEqual(await page.inputValue('select >> nth=0'), 'red');
+    assert.deepStrictEqual(await rowsShown(), ['ui-red']);
+    await page.goBack(); await seen('[data-testid=board-t1-summary]');
+    await page.goForward(); await seen('[data-testid=signals-count]');
+    assert.deepStrictEqual(await rowsShown(), ['ui-red']);
+    // typing in the search box keeps focus and replaces (does not stack) history entries
+    const len0 = await page.evaluate(() => history.length);
+    await page.focus('input[type=search]'); await page.keyboard.type('gre');
+    await page.waitForFunction(() => location.hash === '#/signals?state=red&q=gre');
+    assert.strictEqual((await active()).tag, 'INPUT', 'focus stays in the search box');
+    assert.strictEqual(await page.evaluate(() => history.length), len0);
+
+    // --- 2. keyboard: skip link, nav, focus ring, page change focuses the heading, Enter opens a signal
+    await fresh('#/summary'); await seen('[data-testid=board-t1-summary] .tiles');
+    await page.keyboard.press('Tab');
+    assert.match((await active()).cls, /skip/);
+    await page.keyboard.press('Enter');
+    assert.strictEqual((await active()).id, 'main');
+    assert.strictEqual(await hash(), '#/summary', 'the skip link does not change the route');
+    await fresh('#/summary'); await seen('[data-testid=board-t1-summary] .tiles');
+    for (const _ of [1, 2, 3]) await page.keyboard.press('Tab');   // skip link, 요약, 신호
+    assert.strictEqual((await active()).text, '신호');
+    const ring = await page.evaluate(() => { const s = getComputedStyle(document.activeElement); return { style: s.outlineStyle, width: parseFloat(s.outlineWidth), color: s.outlineColor, bg: getComputedStyle(document.querySelector('nav')).backgroundColor }; });
+    assert.strictEqual(ring.style, 'solid'); assert.ok(ring.width >= 2, `ring ${ring.width}px`);
+    assert.ok(ratio(ring.color, ring.bg) >= 3, `focus ring contrast ${ratio(ring.color, ring.bg).toFixed(2)}`);
+    await page.keyboard.press('Enter'); await seen('[data-testid=signals-count]');
+    assert.deepStrictEqual(await active(), { tag: 'H1', id: '', text: '신호', cls: 'page-title' });
+    let found = false;
+    for (let i = 0; i < 40 && !found; i++) { await page.keyboard.press('Tab'); found = (await active()).text === 'ui-green'; }
+    assert.ok(found, 'a signal link is reachable by Tab');
+    await page.keyboard.press('Enter'); await seen('[data-testid=signal-head]');
+    assert.strictEqual((await active()).tag, 'H1');
+    assert.match(await page.title(), /ui-green/);
+
+    // --- 3. rendered contrast: every state as pill and tile, form edges, text; then print
+    await fresh('#/summary'); await seen('[data-testid=board-t1-summary] .tiles');
+    await page.evaluate(() => {   // one of each state, with the real stylesheet
+      const box = document.createElement('div'); box.id = 'probe'; box.className = 'widget';
+      box.innerHTML = ['green', 'amber', 'red', 'gray', 'hold'].map(s => `<span class="pill s-${s}">x</span><div class="tile s-${s}"><div class="name">x</div></div>`).join('');
+      document.querySelector('main').append(box);
+    });
+    const pairs = await page.evaluate(() => [...document.querySelectorAll('#probe .pill, #probe .tile .name, .tile .label, .tile .counts, .widget h2, .muted, a, input, select, button')].map(e => {
+      const s = getComputedStyle(e);
+      let bgEl = e; let bg = 'rgba(0, 0, 0, 0)';
+      while (bgEl && (bg = getComputedStyle(bgEl).backgroundColor) === 'rgba(0, 0, 0, 0)') bgEl = bgEl.parentElement;
+      return { what: e.className || e.tagName, color: s.color, bg: bg === 'rgba(0, 0, 0, 0)' ? getComputedStyle(document.body).backgroundColor : bg, opacity: s.opacity, edge: s.borderTopColor, edgeW: parseFloat(s.borderTopWidth) };
+    }));
+    assert.ok(pairs.length > 20);
+    const panel = await page.evaluate(() => getComputedStyle(document.querySelector('.widget')).backgroundColor);
+    for (const p of pairs) {
+      assert.strictEqual(p.opacity, '1', `${p.what} is not faded`);
+      assert.ok(ratio(p.color, p.bg) >= 4.5, `${p.what} text ${p.color} on ${p.bg}: ${ratio(p.color, p.bg).toFixed(2)}`);
+      if (/^(INPUT|SELECT|BUTTON)$/.test(p.what)) assert.ok(ratio(p.edge, panel) >= 3, `${p.what} edge ${ratio(p.edge, panel).toFixed(2)}`);
+    }
+    // state never rests on colour alone: every real tile and badge carries its shape
+    assert.strictEqual(await page.evaluate(() => [...document.querySelectorAll('.tile, .pill')].filter(e => !e.closest('#probe') && !e.querySelector('svg.shape[data-shape]')).length), 0);
+    await page.emulateMedia({ media: 'print' });
+    const pr = await page.evaluate(() => ({ nav: getComputedStyle(document.querySelector('nav')).display, bg: getComputedStyle(document.body).backgroundColor, fg: getComputedStyle(document.body).color, pill: getComputedStyle(document.querySelector('#probe .s-red')).borderTopStyle }));
+    assert.deepStrictEqual(pr, { nav: 'none', bg: 'rgb(255, 255, 255)', fg: 'rgb(0, 0, 0)', pill: 'solid' });
+    await page.emulateMedia({ media: 'screen' });
+
+    // --- 4. reflow: 320 CSS px wide, no page-wide horizontal scroll
+    await page.setViewportSize({ width: 320, height: 800 });
+    for (const [h, sel] of [['#/signals', '[data-testid=signals-count]'], ['#/admin/users', '[data-testid=admin-users] table'], [`#/signals/${red.id}`, '[data-testid=daily]']]) {
+      await page.evaluate(x => { location.hash = x; }, h); await seen(sel);
+      const w = await page.evaluate(() => ({ sw: document.documentElement.scrollWidth, cw: document.documentElement.clientWidth }));
+      assert.ok(w.sw <= w.cw, `${h}: ${w.sw} > ${w.cw}`);
+    }
+    await page.setViewportSize({ width: 1280, height: 800 });
+
+    // --- 5. signal detail: daily table keeps 0, marks a failures-only day and the missing day between
+    const daily = await page.locator('[data-testid=daily] tbody tr').evaluateAll(rs => rs.map(r => [r.querySelector('th').textContent, r.dataset.missing || '', [...r.querySelectorAll('td')].map(td => td.textContent).join('|')]));
+    assert.deepStrictEqual(daily, [[day(8), '', '—|실패만|—|2|2|0'], [day(9), 'true', '자료 없음'], [day(10), '', '0|2.5|5|4|0|0']]);
+    assert.ok(await page.locator('[data-testid=periods] tbody tr').count() >= 1);
+
+    // --- 6. a late answer for the tab you left never shows on the tab you are on
+    await page.route('**/api/v1/admin/targets', async r => { await sleep(1500); await r.continue(); });
+    await page.evaluate(() => { location.hash = '#/admin/targets'; });
+    await page.evaluate(() => { location.hash = '#/admin/users'; });
+    await seen('[data-testid=admin-users] td:text-is("ui-view")');
+    await sleep(2000);
+    assert.strictEqual(await page.locator('[data-testid=admin-targets]').count(), 0);
+    assert.strictEqual(await page.locator('[data-testid=admin-users] td:text-is("tg-ui-red")').count(), 0);
+    await page.unroute('**/api/v1/admin/targets');
+    await page.context().close();
+
+    // --- 7. roles: a wall account always lands on a wall; a viewer gets a refusal, not the admin screen
+    const wall = await loggedInPage(browser, app.base, 'ui-wall', 'wall-password-123');
+    await wall.goto(`${app.base}/#/admin/users`); await wall.locator('[data-testid=wall] .tiles').first().waitFor({ timeout: 10000 });
+    assert.strictEqual(await wall.evaluate(() => location.hash), '#/wall/wall-rotate');
+    assert.strictEqual(await wall.locator('nav, .wall-exit').count(), 0);
+    await wall.context().close();
+    const view = await loggedInPage(browser, app.base, 'ui-view', 'view-password-123');
+    await view.goto(`${app.base}/#/admin/users`); await view.locator('main p:text-is("이 화면을 볼 권한이 없습니다.")').waitFor({ timeout: 10000 });
+    assert.strictEqual(await view.locator('nav a:text-is("관리")').count(), 0);
+    await view.context().close();
+    // the session ends (expired, restarted server): the login says so and returns to the same address
+    const p2 = await loggedInPage(browser, app.base, 'admin', ADMIN_PW);
+    await p2.goto(`${app.base}/#/signals?state=red`); await p2.locator('[data-testid=signals-count]').waitFor();
+    app.sessions.clear();
+    await p2.locator('[role=alert]:has-text("로그인이 끝났습니다")').waitFor({ timeout: 15000 });
+    await p2.fill('input[autocomplete=username]', 'admin'); await p2.fill('input[type=password]', ADMIN_PW); await p2.click('button[type=submit]');
+    await p2.locator('[data-testid=signals-count]').waitFor();
+    assert.strictEqual(await p2.evaluate(() => location.hash), '#/signals?state=red');
+  } finally { await browser.close(); await app.close(); await pool.close(); await bad.close(); await good.close(); }
+});
