@@ -27,9 +27,10 @@ const env = process.env;
 const baseDir = inSea ? path.dirname(process.execPath) : process.cwd();
 const logDir = path.resolve(baseDir, env.EMS_LOG_DIR || 'logs');
 const runDir = path.resolve(baseDir, env.EMS_RUN_DIR || 'run');
-const log = createLogger({ dir: logDir });
 const migrateOnly = process.argv.includes('--migrate-only');
 const diagnoseOnly = process.argv.includes('--diagnose');
+// --diagnose writes nothing (no log folder, no log line): its standard output is the share text
+const log = diagnoseOnly ? Object.assign(() => {}, { recent: () => [] }) : createLogger({ dir: logDir });
 
 let control = null;   // run folder (S-27); cleared on a clean stop and on a refused start
 let stopDone = null;  // the shutdown in progress, if any: a start-up error during a stop waits for it
@@ -72,9 +73,26 @@ async function runMigrations(stopSignal) {
 
 // ems --diagnose: what support needs when EMS will not start — no web, no engine, no run file, no DDL, nothing written to
 // the database. Prints the share text (safe fields only) and exits 0 even when the database cannot be reached.
+const DIAGNOSE_MS = 60000;
 async function diagnose() {
+  // one deadline for the whole run: what is known by then is printed, and the process ends (a connection left open by a
+  // hung server must not keep it up). Exit 0 always: the output is the result
+  const finish = text => new Promise(() => process.stdout.write(text, () => process.exit(0)));
+  const safeText = d => { try { return shareText(d); } catch (e) { return `EMS diagnostics ${new Date().toISOString()}\ndiagnose_error: ${e && /^[A-Za-z0-9_]{1,64}$/.test(e.code || e.name) ? e.code || e.name : 'error'}\n`; } };
+  let partial = null;
+  const timer = setTimeout(() => {
+    const d = partial || { at_utc: new Date().toISOString(), app: {}, config: { env: {} }, db: {} };
+    d.db = { ...(d.db || {}), error: 'diagnose_timeout' }; d.events = logTail(path.join(logDir, 'ems.log'));
+    finish(safeText(d));
+  }, DIAGNOSE_MS);
+  const d = await diagnoseRun(x => { partial = x; });
+  clearTimeout(timer);
+  return finish(safeText(d));
+}
+async function diagnoseRun(progress) {
   let pool = null; let d = null;
   try {
+    progress(await collectDiagnostics({ pool: null, env, logDir, runDir }));
     try { pool = await connect({ ...dbConfig(env), requestTimeout: 5000 }, { retries: 1 }); } catch (e) { d = await collectDiagnostics({ pool: null, env, logDir, runDir }); d.db = { error: e.code || e.name || 'error', number: e.number }; }
     if (pool) {
       // first, tested and not taken: is a platform or a migration running? (a platform holds ems_instance and ems_migrate
@@ -89,7 +107,7 @@ async function diagnose() {
   } catch (e) { d = d || { at_utc: new Date().toISOString(), app: {}, config: { env: {} }, db: {} }; d.db = { ...d.db, error: e.code || e.name || 'error' }; }
   finally { if (pool) await pool.close().catch(() => {}); }
   d.events = logTail(path.join(logDir, 'ems.log'));   // what the last runs logged (start refusals, connection failures)
-  process.stdout.write(shareText(d));
+  return d;
 }
 
 async function main() {
@@ -101,7 +119,7 @@ async function main() {
   const shutdown = reason => stopping || (stopDone = stopping = (async () => {
     log({ event: 'shutdown_start', reason });
     const limit = Number(env.EMS_SHUTDOWN_MS || 30000);
-    setTimeout(() => { log({ event: 'shutdown_timeout', ms: limit }); process.exit(EXIT.fatal); }, limit).unref();
+    const kill = setTimeout(() => { log({ event: 'shutdown_timeout', ms: limit }); process.exit(EXIT.fatal); }, limit).unref();
     ac.abort();
     await booting?.catch(() => {});   // start-up stops at its next step (it checks `stopping`); nothing is closed under it
     clearTimeout(mt); mt = null; clearTimeout(lt); lt = null;
@@ -116,6 +134,10 @@ async function main() {
     process.off('SIGINT', onSignal); process.off('SIGTERM', onSignal);
     log({ event: 'shutdown_complete', reason, pending_dropped: dropped ? dropped.pending_dropped : 0, abandoned: dropped ? dropped.abandoned : 0 });
     process.exitCode = 0;
+    // done: a call left behind (a database driver still connecting to a server that never answers, from a collection or
+    // a diagnostics test) may keep the event loop up until its own timeout — the stop was clean, so exit shortly
+    clearTimeout(kill);
+    setTimeout(() => process.exit(), 2000).unref();   // keeps an exit code set after this (lock lost: 3)
   })());
   const onSignal = s => shutdown(s);
   if (diagnoseOnly) return diagnose();

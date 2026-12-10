@@ -104,32 +104,53 @@ const SAFE_EVENT_KEYS = new Set(['at', 'event', 'code', 'number', 'attempt', 'co
 const SAFE_SETTINGS = new Set(['cycle_s', 'self_stale_s', 'raw_days', 'hourly_days', 'heartbeat_days', 'retention_hour_local', 'retention_batch', 'display_tz', 'buffer_max',
   'rollup_hour_utc', 'rollup_mark_utc', 'raw_purged_before_utc', 'last_purge_local_date', 'stopped_utc']);
 const val = v => (v == null ? '-' : typeof v === 'object' ? JSON.stringify(v) : String(v));
-// values: the share text keeps a value only when it looks like what we produce (a code, a number, a time); a value someone
-// could have typed (a setting, a code written into the database by hand) that does not, becomes "?"
-const TOKEN = /^[A-Za-z0-9_.:\/+#-]{0,64}$/;
-const TIME = /^\d{4}-\d\d-\d\d([T ][\d:.]+Z?)?$/;
-const tok = v => (v == null ? '-' : typeof v === 'number' || typeof v === 'boolean' ? String(v) : TOKEN.test(String(v)) ? String(v) : '?');
-const deep = v => {
+// values: the share text keeps a value only when it has the form of what we produce — a code (letters, digits, "_"; no
+// dot, slash, colon or "@", so never a URL, address, path, account or host name), a number, a time. Anything else,
+// whoever wrote it (a setting, a code written into the database by hand, a log line), becomes "?". Fields with a
+// known source and form (our version, SQL Server's own properties, the time zone) have their own rule.
+const CODE = /^[A-Za-z0-9][A-Za-z0-9_]{0,63}$/;
+const TIME = /^\d{4}-\d\d-\d\d([T ]\d\d:\d\d(:\d\d(\.\d{1,7})?)?Z?)?$/;
+const NUM = /^-?\d{1,15}(\.\d{1,6})?$/;
+const VERSION = /^\d{1,4}(\.\d{1,6}){1,3}([-+][0-9A-Za-z.]{1,24})?$/;   // ours (package.json), SQL Server's product version
+const ROUTE = /^\/api\/v1(\/(:?[a-z_]{1,32}))*$/;                        // our route patterns (":id"), never a requested URL
+const code = v => (v == null ? '-' : typeof v === 'number' || typeof v === 'boolean' ? String(v) : CODE.test(String(v)) ? String(v) : '?');
+const timeOr = v => (v instanceof Date ? v.toISOString() : typeof v === 'string' && TIME.test(v) ? v : code(v));
+let ZONES = null;
+const zone = v => { if (!ZONES) { try { ZONES = new Set(Intl.supportedValuesOf('timeZone')); } catch { ZONES = new Set(); } ZONES.add('UTC'); } return ZONES.has(v) ? v : '?'; };
+// a key "a:b" built by us (alert status:reason) is kept part by part
+const key = k => String(k).split(':').map(x => (CODE.test(x) ? x : '?')).join(':');
+const deep = (v, depth = 0) => {
   if (v == null || typeof v === 'number' || typeof v === 'boolean') return v;
   if (v instanceof Date) return v.toISOString();
-  if (typeof v === 'string') return TIME.test(v) ? v : tok(v);
-  if (Array.isArray(v)) return v.map(deep);
-  return Object.fromEntries(Object.entries(v).map(([k, x]) => [tok(k), deep(x)]));
+  if (typeof v === 'string') return timeOr(v);
+  if (depth >= 6) return '?';   // a log line can hold anything; nothing we write nests this deep
+  if (Array.isArray(v)) return v.slice(0, 200).map(x => deep(x, depth + 1));
+  return Object.fromEntries(Object.entries(v).slice(0, 200).map(([k, x]) => [key(k), deep(x, depth + 1)]));
 };
-// our own tables (from the migrations): any other table or column name in a permission finding is the site's -> table#n
-let OURS = null;
-function ourTables() {
-  if (!OURS) { OURS = new Set(); try { for (const f of migrationFiles()) for (const m of f.text.matchAll(/CREATE TABLE (?:dbo\.)?(\w+)/gi)) OURS.add(m[1].toLowerCase()); } catch { /* none */ } }
+const settingValue = (k, v) => (k === 'display_tz' ? zone(v) : NUM.test(String(v)) ? String(v) : TIME.test(String(v)) ? String(v) : '?');
+// our own tables and words (from the migrations): any other table or column name in a permission finding is the site's.
+// A finding is "<table>[.<column>]:<PERMISSION>[:GRANT_OPTION]", read from the right: a name may itself hold "." or ":"
+let OURS = null; let WORDS = null;
+function ourNames() {
+  if (!OURS) {
+    OURS = new Set(); WORDS = new Set();
+    try { for (const f of migrationFiles()) { for (const m of f.text.matchAll(/CREATE TABLE (?:dbo\.)?(\w+)/gi)) OURS.add(m[1].toLowerCase()); for (const m of f.text.matchAll(/\w+/g)) WORDS.add(m[0].toLowerCase()); } } catch { /* none */ }
+  }
   return OURS;
 }
 function siteSafePerm(list, ids) {
   if (!Array.isArray(list)) return list;
   return list.map(x => {
-    const m = /^([^.:]+)(\.[^:]+)?(:.*)$/.exec(String(x));
-    if (!m) return tok(x);
-    if (ourTables().has(m[1].toLowerCase()) || m[1] === 'database' || m[1] === 'dbo') return `${m[1]}${m[2] || ''}${m[3]}`;
-    if (!ids.has(m[1])) ids.set(m[1], `table#${ids.size + 1}`);
-    return `${ids.get(m[1])}${m[2] ? '.col' : ''}${m[3]}`;
+    let rest = String(x); let grant = '';
+    if (rest.endsWith(':GRANT_OPTION')) { grant = ':GRANT_OPTION'; rest = rest.slice(0, -':GRANT_OPTION'.length); }
+    const i = rest.lastIndexOf(':'); const perm = i >= 0 ? rest.slice(i + 1) : '';
+    if (i < 0 || !/^[A-Z][A-Z ]{0,40}$/.test(perm)) return '?';
+    const name = rest.slice(0, i); const ours = ourNames();
+    if (ours.has(name.toLowerCase()) || name === 'database' || name === 'dbo') return `${name}:${perm}${grant}`;
+    const dot = name.indexOf('.'); const t = dot > 0 ? name.slice(0, dot) : null;
+    if (t && ours.has(t.toLowerCase())) return `${t}.${WORDS.has(name.slice(dot + 1).toLowerCase()) ? name.slice(dot + 1) : 'col'}:${perm}${grant}`;
+    if (!ids.has(name)) ids.set(name, `table#${ids.size + 1}`);
+    return `${ids.get(name)}:${perm}${grant}`;
   });
 }
 function shareText(d) {
@@ -137,7 +158,8 @@ function shareText(d) {
   if (d.db && d.db.access && !d.db.access.error) d = { ...d, db: { ...d.db, access: { missing: siteSafePerm(d.db.access.missing, tableIds), denied: siteSafePerm(d.db.access.denied, tableIds) } } };
   const L = [`EMS diagnostics ${d.at_utc}`];
   const kv = (prefix, o, keys) => { for (const k of keys || Object.keys(o || {})) if (o && k in o) L.push(`${prefix}.${k}: ${val(deep(o[k]))}`); };
-  kv('app', d.app, ['version', 'commit', 'dirty', 'built_utc', 'sea', 'node', 'uptime_s', 'started_utc', 'restart_count']);
+  kv('app', d.app, ['commit', 'dirty', 'built_utc', 'sea', 'uptime_s', 'started_utc', 'restart_count']);
+  L.push(`app.version: ${VERSION.test(String(d.app.version)) ? d.app.version : '?'}`); L.push(`app.node: ${VERSION.test(String(d.app.node).replace(/^v/, '')) ? d.app.node : '?'}`);
   if (d.app.os) L.push(`app.os: ${d.app.os}`);   // os.type() release arch: no host name
   kv('config', d.config, ['port', 'bind', 'cookie_secure', 'trust_cert']);
   L.push(`config.env_set: ${Object.entries(d.config.env).filter(([, v]) => v).map(([k]) => k).join(' ') || '-'}`);
@@ -147,9 +169,11 @@ function shareText(d) {
   else {
     // the server's own version line and edition are not tokens; they are SQL Server's text, kept as they are
     L.push(`db.version: ${d.db.version}`); L.push(`db.edition: ${d.db.edition}`);
-    kv('db', d.db, ['product_version', 'collation', 'recovery', 'compat', 'rtt_ms', 'clock_skew_ms', 'data_bytes', 'log_bytes', 'express_used_pct', 'schema', 'admins_active', 'powers', 'access', 'rows']);
+    L.push(`db.product_version: ${VERSION.test(String(d.db.product_version)) ? d.db.product_version : '?'}`);
+    kv('db', d.db, ['collation', 'recovery', 'compat', 'rtt_ms', 'clock_skew_ms', 'data_bytes', 'log_bytes', 'express_used_pct', 'schema', 'admins_active', 'powers', 'rows']);
+    if (d.db.access) L.push(`db.access: ${d.db.access.error ? val(deep(d.db.access)) : JSON.stringify(d.db.access)}`);   // made by siteSafePerm above
   }
-  if (d.settings) L.push(`settings: ${Object.entries(d.settings).filter(([k]) => SAFE_SETTINGS.has(k)).map(([k, v]) => `${k}=${TIME.test(v) ? v : tok(v)}`).join(' ')}`);
+  if (d.settings) L.push(`settings: ${Object.entries(d.settings).filter(([k]) => SAFE_SETTINGS.has(k)).map(([k, v]) => `${k}=${settingValue(k, v)}`).join(' ')}`);
   if (d.engine) {
     kv('engine', d.engine, ['running', 'pending', 'in_flight', 'heartbeat_age_s', 'lock']);
     if (d.engine.health) kv('engine.health', d.engine.health);
@@ -158,14 +182,16 @@ function shareText(d) {
   const hosts = new Map(); const hostId = h => { if (!h) return '-'; if (!hosts.has(h)) hosts.set(h, `host#${hosts.size + 1}`); return hosts.get(h); };
   for (const s of d.sources || []) {
     const st = s.stats;
-    L.push(`source#${s.id}: ${tok(s.type)} ${hostId(s.host)} enabled=${s.enabled} every=${s.interval_s}s timeout=${s.timeout_ms}ms secrets=${s.secrets.filter(x => x.set).length}/${s.secrets.length}`
-      + (st ? ` runs=${st.runs} fails=${st.fails} last=${tok(st.last_quality)}/${tok(st.last_reason)} ${st.last_ms ?? '-'}ms at=${st.last_utc || '-'} last_ok=${st.last_ok_utc || '-'} overrun=${st.overrun_skips} abandoned=${st.abandoned}` : ''));
+    L.push(`source#${s.id}: ${code(s.type)} ${hostId(s.host)} enabled=${s.enabled} every=${s.interval_s}s timeout=${s.timeout_ms}ms secrets=${s.secrets.filter(x => x.set).length}/${s.secrets.length}`
+      + (st ? ` runs=${st.runs} fails=${st.fails} last=${code(st.last_quality)}/${code(st.last_reason)} ${st.last_ms ?? '-'}ms at=${timeOr(st.last_utc)} last_ok=${timeOr(st.last_ok_utc)} overrun=${st.overrun_skips} abandoned=${st.abandoned}` : ''));
   }
   if (d.signals) kv('signals', d.signals);
   if (d.alerts) kv('alerts', d.alerts);
   for (const e of (d.events || []).slice(-100)) {
-    const ev = { ...e }; for (const k of ['checks', 'missing']) if (Array.isArray(ev[k])) ev[k] = siteSafePerm(ev[k], tableIds);
-    L.push(`event: ${Object.entries(ev).filter(([k]) => SAFE_EVENT_KEYS.has(k)).map(([k, v]) => `${k}=${val(k === 'at' ? v : deep(v))}`).join(' ')}`);
+    if (!e || typeof e !== 'object') continue;
+    const perms = {}; for (const k of ['checks', 'missing']) if (Array.isArray(e[k])) perms[k] = JSON.stringify(siteSafePerm(e[k], tableIds));
+    const one = (k, v) => (perms[k] ? perms[k] : k === 'route' ? (ROUTE.test(String(v)) ? v : '?') : k === 'version' ? (VERSION.test(String(v)) ? v : '?') : val(deep(v)));
+    L.push(`event: ${Object.entries(e).filter(([k]) => SAFE_EVENT_KEYS.has(k)).map(([k, v]) => `${k}=${one(k, v)}`).join(' ')}`);
   }
   return L.join('\n') + '\n';
 }

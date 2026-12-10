@@ -89,6 +89,9 @@ function createApi({ pool, engine, log = () => {}, cookieSecure = false, diag = 
   };
   let closing = false;
   app.addHook('preClose', async () => { closing = true; });
+  // a request still running when the stop began (a source test waits up to its grace) answers on a connection that would
+  // then stay open, idle, and hold up the close until its keep-alive ends: answer and close it
+  app.addHook('onSend', async (req, reply) => { if (closing) reply.header('connection', 'close'); });
   app.get('/api/v1/health', async (req, reply) => {
     const status = healthOf();
     reply.header('cache-control', 'no-store');
@@ -368,22 +371,29 @@ function createApi({ pool, engine, log = () => {}, cookieSecure = false, diag = 
   const diagnose = () => collectDiagnostics({ pool, engine, log, env: diag.env || process.env, logDir: diag.logDir, runDir: diag.runDir, lock: diag.lock, startedMs: diag.startedMs });
   app.get('/api/v1/admin/diagnostics', { preHandler: admin }, async (req, reply) => { reply.header('cache-control', 'no-store'); return diagnose(); });
   app.get('/api/v1/admin/diagnostics/share', { preHandler: admin }, async (req, reply) => reply.header('cache-control', 'no-store').type('text/plain; charset=utf-8').send(shareText(await diagnose())));
-  let probing = false;
+  let probing = false;   // this route between its checks and the engine's test; the engine holds a source until its call ends
   app.post('/api/v1/admin/diagnostics/sources/:id/probe', { preValidation: admin, schema: idParam('id') }, async (req, reply) => {
-    if (probing) return reply.code(429).send({ error: 'busy', hint: 'one source test at a time' });
+    // a JSON body is required: a page of another origin cannot send one without a preflight this server never answers,
+    // and a form or a bodiless request has none (SameSite does not cover a different port of the same host)
+    if (!req.body || typeof req.body !== 'object' || Array.isArray(req.body)) return reply.code(415).send({ error: 'json_body_required' });
+    if (probing || engine.probingCount > 0) return reply.code(429).send({ error: 'busy', hint: 'one source test at a time' });
     probing = true;
     try {
       const src = (await pool.request().input('id', sql.Int, req.params.id).query('SELECT * FROM source WHERE id = @id')).recordset[0];
       if (!src) return reply.code(404).send({ error: 'not found' });
       if (engine.running.has(src.id)) return reply.code(429).send({ error: 'busy', hint: 'the engine is collecting this source now; try again in a moment' });
-      const gone = new AbortController(); req.raw.on('close', () => { if (!reply.sent) gone.abort(); });   // the browser left: stop the call
       // a request that is not a plain read (POST with a body) may change something on the target: only when asked twice
       let cfg = {}; try { cfg = JSON.parse(src.config_json || '{}'); } catch { /* the adapter reports it */ }
-      if (src.source_type === 'http_check' && cfg.method && !['GET', 'HEAD'].includes(cfg.method) && !(req.body && req.body.confirm === true)) return reply.code(409).send({ error: 'confirm_required', method: cfg.method });
+      if (src.source_type === 'http_check' && cfg.method && !['GET', 'HEAD'].includes(cfg.method) && !(req.body.confirm === true)) return reply.code(409).send({ error: 'confirm_required', method: cfg.method });
+      // audited before the target is touched: a test that ran always has its row, and a failed write stops it here
+      await audit(req.user.login, 'probe', 'source', src.id, null, { method: cfg.method || null });
+      // the browser left: stop the call. The request's own "close" has already fired once its body was read; the
+      // response's "close" before it finished is the client going away
+      const gone = new AbortController(); reply.raw.on('close', () => { if (!reply.raw.writableFinished) gone.abort(); });
       const r = await engine.probe(src, { signal: gone.signal });
       if (r.busy) return reply.code(429).send({ error: 'busy', hint: 'this source is still being tested or collected' });
       const out = { source_id: src.id, ms: r.ms, timed_out: !!r.timed_out, samples: r.samples.map(x => ({ metric: x.metric, quality: x.quality, reason_code: x.reason_code || null, value: x.value ?? null })) };
-      await audit(req.user.login, 'probe', 'source', src.id, null, { ms: out.ms, reasons: [...new Set(out.samples.map(x => x.reason_code || 'ok'))] });
+      log({ event: 'probe_done', ms: out.ms, count: out.samples.length, reason: (out.samples.find(x => x.quality !== 'ok') || {}).reason_code || null });
       return out;
     } finally { probing = false; }
   });

@@ -184,11 +184,12 @@ function createEngine({ pool, log = () => {}, now = () => new Date(), env = proc
 
     // 1. which sources are due (only for enabled signals on enabled targets)
     const used = new Set(cfg.signals.filter(s => active(s) && s.source_id != null).map(s => s.source_id));
-    // a source being tested from diagnostics waits for the next cycle (one call per source at a time; no sample for the wait)
-    const due = [...cfg.sources.values()].filter(s => s.enabled && used.has(s.id) && !probing.has(s.id) && (force || nowMs - (lastRun.get(s.id) ?? -Infinity) >= s.interval_s * 1000));
     const setting = await settings(pool);
     if (stopRequested && !force) return { stopped: true };   // ... or while settings loaded
     const budget = budgetMs ?? Math.max(200, Number(setting.cycle_s || 10) * 500);
+    // a source being tested from diagnostics waits for the next cycle (one call per source at a time; no sample for the
+    // wait). Decided here, with no await between this check and runSource: a test cannot start in between
+    const due = [...cfg.sources.values()].filter(s => s.enabled && used.has(s.id) && !probing.has(s.id) && (force || nowMs - (lastRun.get(s.id) ?? -Infinity) >= s.interval_s * 1000));
     const all = due.map(src => {
       if (!running.has(src.id)) lastRun.set(src.id, nowMs);
       return runSource(src).then(r => { pending.push({ ...r, source_id: src.id, ts_utc: now() }); });
@@ -372,7 +373,7 @@ function createEngine({ pool, log = () => {}, now = () => new Date(), env = proc
     return { ms: Date.now() - t0, timed_out: got === null, samples };
   }
 
-  return { startup, start, stop, runCycle, health, sourceStats, probe, get pendingCount() { return pending.length; }, get stopped() { return stopped; }, ensureSelfSignal, alerts, get selfSignalId() { return selfSignalId; }, get restartCount() { return restartCount; }, get processStart() { return processStart; }, running };
+  return { startup, start, stop, runCycle, health, sourceStats, probe, get probingCount() { return probing.size; }, get pendingCount() { return pending.length; }, get stopped() { return stopped; }, ensureSelfSignal, alerts, get selfSignalId() { return selfSignalId; }, get restartCount() { return restartCount; }, get processStart() { return processStart; }, running };
 }
 
 module.exports = { createEngine, settings, DEFAULT_POLICY };

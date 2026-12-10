@@ -12,7 +12,9 @@ const { createFakeTarget } = require('../tools/fake-target');
 
 const CANARY = 'CNRY7q';
 const secretsOf = env => Object.entries(env).filter(([k, v]) => /PASSWORD|SECRET|_PW$/.test(k) && v && v.length >= 6).map(([, v]) => v);
-const counts = async pool => (await pool.request().query('SELECT (SELECT COUNT(*) FROM sample_raw) AS raw, (SELECT COUNT(*) FROM state_transition) AS tr, (SELECT COUNT(*) FROM alert) AS al, (SELECT COUNT(*) FROM signal_state) AS st')).recordset[0];
+// rows and their contents: an UPDATE of an existing state or alert row counts too
+const counts = async pool => (await pool.request().query(`SELECT (SELECT COUNT(*) FROM sample_raw) AS raw, (SELECT COUNT(*) FROM state_transition) AS tr, (SELECT COUNT(*) FROM alert) AS al,
+  (SELECT COUNT(*) FROM signal_state) AS st, (SELECT CHECKSUM_AGG(BINARY_CHECKSUM(*)) FROM signal_state) AS st_sum, (SELECT CHECKSUM_AGG(BINARY_CHECKSUM(*)) FROM alert) AS al_sum`)).recordset[0];
 
 test('Diagnostics: full view, share text without site data, one source collected without saving', { skip: skipNoDb, timeout: 120e3 }, async () => {
   const pool = await freshDb('diag');
@@ -27,15 +29,19 @@ test('Diagnostics: full view, share text without site data, one source collected
       const src = await c.post('/api/v1/admin/sources', { source_type: 'http_check', name: `${CANARY}-src-${name}`, interval_s: 1, timeout_ms: 3000,
         config_json: { url: `http://127.0.0.1:${port}/health?tenant=${CANARY}-q`, ...extra } });
       const tg = await c.post('/api/v1/admin/targets', { name: `${CANARY}-tgt-${name}` });
-      await c.post('/api/v1/admin/signals', { name: `${CANARY}-sig-${name}`, category_id: cats.app, target_id: tg.id, metric: 'up', source_id: src.id, hold_reason: name === 'up' ? `${CANARY} hold` : null });
+      const sig = await c.post('/api/v1/admin/signals', { name: `${CANARY}-sig-${name}`, category_id: cats.app, target_id: tg.id, metric: 'up', source_id: src.id, hold_reason: name === 'up' ? `${CANARY} hold` : null });
+      if (name === 'up') sigUp = sig;
       return src;
     };
-    const sUp = await mk('up', upPort); const sDown = await mk('down', downPort); const sHang = await mk('hang', hangPort);
+    let sigUp = null; const sUp = await mk('up', upPort); const sDown = await mk('down', downPort); const sHang = await mk('hang', hangPort);
     const sPost = await mk('post', upPort, { method: 'POST' });
     await app.engine.runCycle({ force: true });
-    // site data where a share text could pick it up: a site table in the same database (the sa login here is "too
-    // powerful" on it, so it shows in the permission findings), a setting someone typed
-    await pool.request().query(`CREATE TABLE dbo.${CANARY}_orders (id int, ${CANARY}_col int); UPDATE setting SET value = N'${CANARY} plant' WHERE [key] = 'display_tz'`);
+    // site data where a share text could pick it up: site tables in the same database (the sa login here is "too
+    // powerful" on them, so they show in the permission findings) — one with ":" in its name — a site column added to
+    // one of our tables, a setting someone typed in the form of a URL, a reason code written into the database by hand
+    await pool.request().query(`CREATE TABLE dbo.${CANARY}_orders (id int, ${CANARY}_col int); CREATE TABLE dbo.[x:${CANARY}:y] (id int);
+      ALTER TABLE dbo.heartbeat ADD ${CANARY}_note int NULL; UPDATE setting SET value = N'http://${CANARY}.example/a' WHERE [key] = 'display_tz';
+      UPDATE signal_state SET state = 'gray', gray_kind = 'unknown', last_reason_code = '${CANARY}.lan' WHERE signal_id = ${sigUp.id}`);
 
     const d = await c.get('/api/v1/admin/diagnostics');
     assert.ok(d.app.version && d.db.version && d.db.rtt_ms >= 0 && Number.isFinite(d.db.clock_skew_ms));
@@ -49,7 +55,10 @@ test('Diagnostics: full view, share text without site data, one source collected
     assert.match(text, new RegExp(`source#${sDown.id}: http_check host#1 .* fails=1 last=target_fail/http_5xx`));
     assert.match(text, /^db\.version: /m);
     assert.match(text, /table#1(\.col)?:/, 'a site table is counted, not named');
-    assert.match(text, /display_tz=\? /, 'a typed value that is not a code becomes ?');
+    assert.match(text, /display_tz=\? /, 'a typed value that is not a time zone becomes ?');
+    assert.match(text, /^signals\.gray_reasons: .*"\?":1/m, 'a hand-written reason code that is not a code becomes ?');
+    assert.match(text, /heartbeat\.col:UPDATE/, 'a site column on our table is not named');
+    assert.ok(!/table#\d+:[a-z]/.test(text), 'nothing of a site table name is left after its number');
 
     // viewer: no diagnostics
     await c.post('/api/v1/admin/users', { login: 'v1', role: 'viewer', password: 'viewer-pass-1234' });
@@ -79,12 +88,25 @@ test('Diagnostics: full view, share text without site data, one source collected
     assert.strictEqual(app.engine.sourceStats.get(sHang.id).runs, runsBefore, 'not collected while tested');
     assert.strictEqual(app.engine.sourceStats.get(sHang.id).overrun_skips, 0);
     await again;
+    // ... also when the test starts while the cycle is loading its settings (after it has read the configuration)
+    const hangRow = (await pool.request().query(`SELECT * FROM source WHERE id = ${sHang.id}`)).recordset[0];
+    const realRequest = pool.request.bind(pool); let raced = null;
+    pool.request = () => { const r = realRequest(); const q = r.query.bind(r);
+      r.query = (text, ...a) => { if (!raced && /FROM setting$/.test(text)) raced = app.engine.probe(hangRow); return q(text, ...a); }; return r; };
+    const hitsBefore = hang.hits;
+    try { await app.engine.runCycle({ force: true }); } finally { pool.request = realRequest; }
+    assert.ok(raced, 'the test started during the cycle');
+    await raced; await new Promise(r => setTimeout(r, 300));
+    assert.strictEqual(hang.hits - hitsBefore, 1, 'one call to the source: the test\'s, not the cycle\'s too');
     // a POST source is sent only when asked twice
     await assert.rejects(c.post(`/api/v1/admin/diagnostics/sources/${sPost.id}/probe`, {}), e => e.status === 409 && e.body.error === 'confirm_required');
     const posted = await c.post(`/api/v1/admin/diagnostics/sources/${sPost.id}/probe`, { confirm: true });
-    assert.ok(posted.samples.length >= 1);
+    assert.deepStrictEqual(posted.samples.find(x => x.metric === 'up'), { metric: 'up', quality: 'ok', reason_code: null, value: 1 }, 'the POST was sent and answered');
+    // a test needs a JSON body: a form or a bodiless request from another page on the same host is refused
+    const bare = await fetch(`${app.base}/api/v1/admin/diagnostics/sources/${sUp.id}/probe`, { method: 'POST', headers: { cookie: await cookieOf(app.base) } });
+    assert.strictEqual(bare.status, 415);
     const audits = (await pool.request().query("SELECT COUNT(*) AS n FROM audit_log WHERE action = 'probe'")).recordset[0].n;
-    assert.strictEqual(audits, 5, 'every test that ran is audited, the refused ones are not');
+    assert.strictEqual(audits, 5, 'every test that ran through the API is audited, the refused ones are not');
     // a stop does not wait for a test of a source that never answers
     const slow = await c.post('/api/v1/admin/sources', { source_type: 'http_check', name: 'slow', interval_s: 60, timeout_ms: 60000, config_json: { url: `http://127.0.0.1:${hangPort}/health` } });
     const t0 = Date.now(); const pending = c.post(`/api/v1/admin/diagnostics/sources/${slow.id}/probe`, {});
@@ -114,7 +136,10 @@ test('Diagnostics of the real process: build stamp and recent events; `ems --dia
   ensureBuilt();
   const sa = await freshDb('diag_rt');
   const rt = await runtimeLogin('diag_rt', 'ems_t_diag_rt');
-  const p = spawnEms({ ...rt.env, EMS_PORT: '0' });
+  const p = spawnEms({ ...rt.env, EMS_PORT: '0', EMS_SHUTDOWN_MS: '8000', EMS_SRC_READER_USER: 'reader', EMS_SRC_READER_PASSWORD: 'reader-pass-1' });
+  // a SQL server that accepts the connection and never answers: the driver keeps connecting until its own timeout
+  const silent = require('node:net').createServer(() => {}); await new Promise(r => silent.listen(0, '127.0.0.1', r));
+  let code = null; let t0 = null;
   try {
     const ready = await p.wait('ready', 30000);
     assert.ok(ready.version && ready.commit && ready.commit !== 'dev', 'the built server carries its build stamp');
@@ -124,7 +149,16 @@ test('Diagnostics of the real process: build stamp and recent events; `ems --dia
     assert.ok(d.events.some(e => e.event === 'ready'), 'recent events come from the real logger');
     assert.deepStrictEqual(d.db.powers, [], 'the start checks again: nothing too powerful');
     assert.strictEqual(d.engine.lock.state, 'held');
-  } finally { p.child.kill('SIGTERM'); await p.exited; }
+    // a stop while a test of that SQL source is connecting: a clean exit 0 soon after, not the shutdown deadline (exit 1)
+    const src = await c.post('/api/v1/admin/sources', { source_type: 'sql_scan', name: 'silent-db', timeout_ms: 60000,
+      config_json: { server: '127.0.0.1', port: silent.address().port, database: 'master', user_env: 'EMS_SRC_READER_USER', password_env: 'EMS_SRC_READER_PASSWORD', trust_cert: true, query: 'SELECT 1 AS v' } });
+    c.post(`/api/v1/admin/diagnostics/sources/${src.id}/probe`, {}).catch(() => {});
+    await new Promise(r => setTimeout(r, 700));
+    t0 = Date.now(); p.child.kill('SIGTERM'); code = await p.exited;
+  } finally { if (code == null) { p.child.kill('SIGTERM'); await p.exited; } silent.close(); }
+  assert.strictEqual(code, 0, `exit ${code}: ${JSON.stringify(p.events.slice(-5))}`);
+  assert.ok(Date.now() - t0 < 6000, `exited ${Date.now() - t0} ms after the stop`);
+  assert.ok(!p.events.some(e => e.event === 'shutdown_timeout'));
 
   const run = env => new Promise(res => execFile(process.execPath, [path.join(ROOT, 'dist/server.cjs'), '--diagnose'], { env: { PATH: process.env.PATH, EMS_LOG_DIR: path.join(p.dir, 'logs'), EMS_RUN_DIR: path.join(p.dir, 'run'), ...env }, timeout: 60000 },
     (err, stdout) => res({ code: err ? err.code : 0, out: stdout })));
@@ -138,6 +172,15 @@ test('Diagnostics of the real process: build stamp and recent events; `ems --dia
   await sa.request().query("UPDATE app_user SET disabled = 1 WHERE login = 'admin'");
   assert.match((await run(rt.env)).out, /^db\.admins_active: 0$/m);
   await sa.request().query("UPDATE app_user SET disabled = 0 WHERE login = 'admin'");
+  // a log line nested very deep (anything can be in a log file): still printed, still exit 0
+  const logFile = path.join(p.dir, 'logs', 'ems.log');
+  require('node:fs').appendFileSync(logFile, `{"event":"deep","code":${'{"a":'.repeat(20000)}1${'}'.repeat(20000)}}\n`);
+  const deep = await run(rt.env);
+  assert.strictEqual(deep.code, 0); assert.match(deep.out, /^event: event=deep code=/m);
+  // --diagnose writes nothing: a missing log folder is reported, not made
+  const noDir = path.join(p.dir, 'no-logs');
+  assert.match((await run({ ...rt.env, EMS_LOG_DIR: noDir })).out, /^config\.log_dir_state: exists=false/m);
+  assert.ok(!require('node:fs').existsSync(noDir), 'no log folder made by --diagnose');
   const none = await run({ ...rt.env, EMS_DB_PORT: '9' });
   assert.strictEqual(none.code, 0, 'prints even when the database cannot be reached');
   assert.match(none.out, /^db\.error: /m);

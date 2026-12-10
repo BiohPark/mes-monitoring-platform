@@ -188,6 +188,6 @@ function Diagnostics() {
         <td><button type="button" disabled={busy != null} onClick={() => probe(s.id)}>{t('diag.probe')}</button>
           {p && <div data-testid={`probe-${s.id}`}>{p.error ? <span className="err">{p.error}</span> : p.samples.map((q, i) => <div key={i}><code>{q.metric} {q.quality}{q.reason_code ? ` ${q.reason_code}` : ''}{q.value != null ? ` = ${q.value}` : ''}</code></div>)}{p.ms != null && <span className="muted">{p.ms} ms</span>}</div>}</td></tr>; })}
     </tbody></table></div></section>
-    <section className="widget"><h2>{t('diag.events')}</h2><div className="scroll"><table><tbody>{(x.events || []).slice(-50).reverse().map((ev, i) => <tr key={i}><td>{full(ev.at)}</td><td><code>{ev.event}</code></td><td><code>{JSON.stringify(Object.fromEntries(Object.entries(ev).filter(([k]) => k !== 'at' && k !== 'event')))}</code></td></tr>)}</tbody></table></div></section>
+    <section className="widget"><h2>{t('diag.events')}</h2><div className="scroll"><table><tbody>{(x.events || []).slice().reverse().map((ev, i) => <tr key={i}><td>{full(ev.at)}</td><td><code>{ev.event}</code></td><td><code>{JSON.stringify(Object.fromEntries(Object.entries(ev).filter(([k]) => k !== 'at' && k !== 'event')))}</code></td></tr>)}</tbody></table></div></section>
   </div>;
 }
