@@ -9,6 +9,7 @@ const { adapters } = require('./collectors');
 const rag = require('./rag');
 const { readAsset, typeOf } = require('./assets');
 const { daily, writerLock } = require('./retention');
+const reads = require('./reads');
 
 const SESSION_MS = 12 * 3600 * 1000;
 const WIDGETS = ['category_tiles', 'red_list', 'unknown_gray_list', 'platform_status', 'signal_table'];
@@ -157,7 +158,8 @@ function createApi({ pool, engine, log = () => {}, cookieSecure = false, diag = 
       return { code: c.code, name: c.name, state: agg.state, gray_kind: agg.gray_kind, counts, total: mine.length, empty: mine.length === 0 };
     });
     const live = sigs.filter(s => s.category !== 'platform');
-    const self = sigs.find(s => s.category === 'platform');
+    const self = sigs.find(s => s.category === 'platform' && s.metric === 'self');
+    const cap = sigs.find(s => s.category === 'platform' && s.metric === 'capacity_pct');
     const h = hb.recordset[0];
     return {
       generated_utc: new Date(nowMs).toISOString(),
@@ -169,6 +171,8 @@ function createApi({ pool, engine, log = () => {}, cookieSecure = false, diag = 
       open_alerts: al.recordset[0].n,
       platform: {
         state: self ? self.state : 'gray', reason_code: self ? self.last_reason_code : null,
+        // A7: data used against the Express limit (Amber at 70 %); not part of the platform's state or health
+        capacity: cap ? { state: cap.state, pct: cap.last_value == null ? null : Math.round(cap.last_value * 10) / 10, reason_code: cap.last_reason_code, at_utc: cap.last_sample_utc } : null,
         last_heartbeat_utc: h ? h.at_utc : null, cycle_ms: h ? h.cycle_ms : null, process_start_utc: h ? h.process_start_utc : null, restart_count: h ? h.restart_count : null,
         self_stale_s: Number(set.self_stale_s || 30), display_tz: set.display_tz || 'Asia/Seoul',
         health: healthOf(), last_full_save_utc: engine.health.lastFullSaveMs ? new Date(engine.health.lastFullSaveMs).toISOString() : null, save_failures: engine.health.lastSaveFailures,
@@ -177,11 +181,14 @@ function createApi({ pool, engine, log = () => {}, cookieSecure = false, diag = 
   }
   app.get('/api/v1/summary', { preHandler: anyRole }, summary);
   app.get('/api/v1/signals', { preHandler: anyRole }, signalRows);
-  app.get('/api/v1/signals/:id/transitions', { preValidation: anyRole, schema: idParam('id') }, async req =>
-    (await pool.request().input('s', sql.Int, req.params.id).query("SELECT TOP (200) id, from_state, to_state, gray_kind, at_utc, value, quality, reason_code FROM state_transition WHERE signal_id = @s AND kind = 'shown' ORDER BY id DESC")).recordset);
+  // query contract v0.1 (reads.js): paged lists keep their array body, paging is in headers (X-Has-More, X-Next-Before-Id)
+  const readsRoute = fn => async (req, reply) => { try { return await fn(req, reply); } catch (e) { if (e instanceof reads.Bad) return reply.code(e.status).send(e.body); throw e; } };
+  const reader = need(['admin', 'operator', 'viewer']);   // series and reports: not the wall account (it shows its board)
+  app.get('/api/v1/signals/:id/transitions', { preValidation: anyRole, schema: idParam('id') }, readsRoute((req, reply) => reads.transitions(pool, reply, req.params.id, req.query)));
+  app.get('/api/v1/signals/:id/series', { preValidation: reader, schema: idParam('id') }, readsRoute(req => reads.series(pool, req.params.id, req.query)));
+  app.get('/api/v1/reports/monthly', { preHandler: reader }, readsRoute(req => reads.monthly(pool, req.query.month)));
   app.get('/api/v1/signals/:id/daily', { preValidation: anyRole, schema: idParam('id') }, async req => daily(pool, req.params.id));
-  app.get('/api/v1/alerts', { preHandler: anyRole }, async () =>
-    (await pool.request().query('SELECT TOP (200) id, dedup_key, signal_id, status, reason_code, opened_utc, ack_utc, ack_by, resolved_utc, notify_count, repeat_count, last_channel_result FROM alert ORDER BY id DESC')).recordset);
+  app.get('/api/v1/alerts', { preHandler: anyRole }, readsRoute((req, reply) => reads.alertList(pool, reply, req.query)));
   app.post('/api/v1/alerts/:id/ack', { preValidation: admin, schema: idParam('id', Number.MAX_SAFE_INTEGER) }, async (req, reply) => {
     const tx = new sql.Transaction(pool);
     await tx.begin();

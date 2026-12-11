@@ -37,6 +37,12 @@ EMS checks before it reads or writes anything and logs one line with the reason;
 - Changing a signal's target, metric, source or unit, or its source's configuration, starts a new meaning
   (`config_version`): its state starts over, and value statistics of different meanings are not averaged together.
 - Raw samples are deleted after `raw_days` only once their hour is closed; hourly rows after `hourly_days`.
+- Database size: the platform signal `capacity_pct` measures the data files against the Express 10 GB limit once an
+  hour and turns Amber at 70 % (never Red: history tables are not deleted; plan more disk or a larger edition). On
+  other editions it stays Gray (`not_express`).
+- Monthly report (`/api/v1/reports/monthly?month=YYYY-MM`): a month in the display time zone; an hour counts in the
+  month it starts in. Availability leaves out unknown, held and switched-off time; a month with none of it observed
+  shows no figure. The current month, and a month whose last hours are not closed yet, are marked provisional.
 - One writer at a time (`ems_storage_writer`): the engine, the rollup job and such admin changes wait for each other
   briefly. Re-measure on the target server before release (`docs/storage-gate.md`, "Before release").
 

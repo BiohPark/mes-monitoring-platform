@@ -65,7 +65,7 @@ test('T-SELF: stale band, restart count and heartbeat gap', { skip: skipNoDb || 
     await sleep(13000);                          // longer than self_stale_s and than the crash window (2 cycles + 10 s)
     const second = await run();
     assert.strictEqual(second.rc, first.rc + 1, 'restart_count increments');
-    const self = (await pool.request().query("SELECT s.id FROM signal s JOIN signal_category c ON c.id = s.category_id WHERE c.code = 'platform'")).recordset[0].id;
+    const self = (await pool.request().query("SELECT s.id FROM signal s JOIN signal_category c ON c.id = s.category_id WHERE c.code = 'platform' AND s.metric = 'self'")).recordset[0].id;
     const gap = (await pool.request().input('s', self).input('t', sql.DateTime2(3), second.t)
       .query("SELECT to_state, value FROM state_transition WHERE signal_id = @s AND reason_code = 'plat_heartbeat_gap' AND at_utc >= @t")).recordset;
     assert.strictEqual(gap.length, 1, 'heartbeat gap recorded on the self signal');

@@ -14,6 +14,12 @@ const { writerLock } = require('./retention');
 const DEFAULT_POLICY = { direction: 'high', amber_on: null, red_on: null, inclusive: true, enter_n: 3, exit_n: 2, target_fail_state: 'red', gray_escalate_s: 900 };
 const SELF = { category: 'platform', target: 'platform', metric: 'self', name: 'Platform' };
 const SELF_POLICY = { direction: 'high', amber_on: null, red_on: 1, inclusive: true, enter_n: 1, exit_n: 1, target_fail_state: 'red', gray_escalate_s: 0 };
+// A7: history tables are never deleted; the database's size is watched instead. Amber at 70 % of the Express data
+// limit, never Red (an alarm, not an outage). Fixed here: not editable like a site signal's policy.
+const CAP = { category: 'platform', target: 'platform', metric: 'capacity_pct', name: 'Database capacity' };
+const CAP_POLICY = { direction: 'high', amber_on: 70, red_on: null, inclusive: true, enter_n: 1, exit_n: 1, target_fail_state: 'amber', gray_escalate_s: 0 };
+const EXPRESS_DATA_BYTES = 10 * 1024 ** 3;   // SQL Server Express (2016+): 10 GB of data per database
+const CAP_EVERY_MS = 3600e3;
 
 async function settings(pool) {
   const out = {};
@@ -34,21 +40,41 @@ function createEngine({ pool, log = () => {}, now = () => new Date(), env = proc
   const sourceOff = new Set(); const sourceOnAt = new Map();
   const pending = [];          // finished results in completion order, not yet evaluated (never overwritten)
   const health = { lastFullSaveMs: null, lastCycleMs: null, lastSaveFailures: 0, cycleS: 10 };   // in memory: answers even when the DB does not
-  let timer = null; let stopped = true; let processStart = now(); let restartCount = 0; let selfSignalId = null;
+  let timer = null; let stopped = true; let processStart = now(); let restartCount = 0; let selfSignalId = null; let capSignalId = null; let lastCapMs = null;
   let generation = 0; let resultSeq = 0;   // S-29: every result is (generation, seq); generation rises on every start
 
   async function ensureSelfSignal() {
-    const r = await pool.request().input('t', sql.NVarChar(128), SELF.target).input('c', sql.NVarChar(32), SELF.category).input('m', sql.NVarChar(64), SELF.metric).input('n', sql.NVarChar(128), SELF.name).batch(`
+    selfSignalId = await ensurePlatformSignal(SELF, 1);
+    capSignalId = await ensurePlatformSignal(CAP, null);
+    return selfSignalId;
+  }
+  // the platform's own signals (created at start, not by the migration: a new one needs no new 001)
+  async function ensurePlatformSignal(SIG, redOn) {
+    const r = await pool.request().input('t', sql.NVarChar(128), SIG.target).input('c', sql.NVarChar(32), SIG.category).input('m', sql.NVarChar(64), SIG.metric).input('n', sql.NVarChar(128), SIG.name).input('ro', sql.Float, redOn).batch(`
       IF NOT EXISTS (SELECT 1 FROM target WHERE name = @t) INSERT target (name, kind) VALUES (@t, 'platform');
       DECLARE @tid int = (SELECT id FROM target WHERE name = @t), @cid int = (SELECT id FROM signal_category WHERE code = @c);
       IF NOT EXISTS (SELECT 1 FROM signal WHERE category_id = @cid AND target_id = @tid AND metric = @m)
         INSERT signal (name, category_id, target_id, metric, source_id, stale_after_s) VALUES (@n, @cid, @tid, @m, NULL, 0);
       DECLARE @sid int = (SELECT id FROM signal WHERE category_id = @cid AND target_id = @tid AND metric = @m);
       IF NOT EXISTS (SELECT 1 FROM rag_policy WHERE signal_id = @sid)
-        INSERT rag_policy (signal_id, direction, red_on, inclusive, enter_n, exit_n, gray_escalate_s) VALUES (@sid, 'high', 1, 1, 1, 1, 0);
+        INSERT rag_policy (signal_id, direction, red_on, inclusive, enter_n, exit_n, gray_escalate_s) VALUES (@sid, 'high', @ro, 1, 1, 1, 0);
       SELECT @sid AS id;`);
-    selfSignalId = r.recordset[0].id;
-    return selfSignalId;
+    return r.recordset[0].id;
+  }
+
+  // data files of this database against the Express limit (the same figure diagnostics shows); not Express or not
+  // readable: Gray with its own reason, and the last figure is not kept
+  async function measureCapacity(at) {
+    try {
+      const r = (await pool.request().query(`SELECT CAST(SERVERPROPERTY('EngineEdition') AS int) AS ed,
+        (SELECT SUM(CAST(size AS bigint)) * 8192 FROM sys.database_files WHERE type_desc = 'ROWS') AS bytes`)).recordset[0];
+      if (r.ed !== 4) return { ts_utc: at, value: null, quality: 'collector_fail', reason_code: 'not_express' };
+      if (!(Number(r.bytes) > 0)) return { ts_utc: at, value: null, quality: 'collector_fail', reason_code: 'capacity_query_failed' };
+      return { ts_utc: at, value: Number(r.bytes) / EXPRESS_DATA_BYTES * 100, quality: 'ok', reason_code: null };
+    } catch (e) {
+      log({ event: 'capacity_query_failed', code: e.code || e.name, number: e.number });
+      return { ts_utc: at, value: null, quality: 'collector_fail', reason_code: 'capacity_query_failed' };
+    }
   }
 
   async function loadConfig() {
@@ -276,7 +302,7 @@ function createEngine({ pool, log = () => {}, now = () => new Date(), env = proc
     // 2. every signal: disabled / key changed / hold / not collectable / samples / stale
     const evalStates = [];
     for (const s of cfg.signals) {
-      if (s.id === selfSignalId) continue;
+      if (s.id === selfSignalId || s.id === capSignalId) continue;   // the platform's own signals: evaluated below, never held
       const prev = cfg.states.get(s.id) || null;
       // S-30: held by its hold_reason, else by a maintenance window active at the cycle time (the earliest-started one,
       // then the lowest id, is recorded)
@@ -441,6 +467,20 @@ function createEngine({ pool, log = () => {}, now = () => new Date(), env = proc
     const selfSample = saveFailed ? { ts_utc: ts, value: saveFailed, quality: 'ok', reason_code: 'plat_save_failed' }
       : { ts_utc: ts, value: escalated, quality: 'ok', reason_code: escalated ? 'gray_escalated' : null };
     try { await inTx(async (req, notes) => { const sp = (await req().input('id', sql.Int, selfSignalId).query('SELECT * FROM signal_state WITH (UPDLOCK, ROWLOCK) WHERE signal_id = @id')).recordset[0] || null; return apply(req, notes, selfSig, sp, rag.evaluate(SELF_POLICY, sp, selfSample, ts)); }); } catch (e) { saveFailed++; log({ event: 'self_save_failed', code: e.code || e.name }); }
+    // capacity: at the first cycle, then once an hour. Not part of the platform's health (it is an alarm, not a failure)
+    if (capSignalId != null && (lastCapMs == null || ts.getTime() - lastCapMs >= CAP_EVERY_MS)) {
+      const capSig = cfg.signals.find(x => x.id === capSignalId) || { id: capSignalId, target_id: null, metric: CAP.metric, name: CAP.name, target_name: CAP.target };
+      const sample = await measureCapacity(ts);
+      try {
+        await inTx(async (req, notes) => {
+          const cp = (await req().input('id', sql.Int, capSignalId).query('SELECT * FROM signal_state WITH (UPDLOCK, ROWLOCK) WHERE signal_id = @id')).recordset[0] || null;
+          const r = rag.evaluate(CAP_POLICY, cp, sample, ts);
+          if (sample.quality !== 'ok') r.next = { ...r.next, last_value: null };
+          return apply(req, notes, capSig, cp, r);
+        });
+        lastCapMs = ts.getTime();
+      } catch (e) { log({ event: 'capacity_save_failed', code: e.code || e.name }); }
+    }
     // health: a cycle counts as saved only when every signal, the self signal and the heartbeat were written
     health.lastCycleMs = Date.now(); health.lastSaveFailures = saveFailed;
     if (!saveFailed) health.lastFullSaveMs = health.lastCycleMs;
@@ -531,7 +571,7 @@ function createEngine({ pool, log = () => {}, now = () => new Date(), env = proc
     return { ms: Date.now() - t0, timed_out: got === null, samples };
   }
 
-  return { startup, start, stop, runCycle, health, sourceStats, probe, get generation() { return generation; }, get probingCount() { return probing.size; }, get pendingCount() { return pending.length; }, get stopped() { return stopped; }, ensureSelfSignal, alerts, get selfSignalId() { return selfSignalId; }, get restartCount() { return restartCount; }, get processStart() { return processStart; }, running };
+  return { startup, start, stop, runCycle, health, sourceStats, probe, get generation() { return generation; }, get probingCount() { return probing.size; }, get pendingCount() { return pending.length; }, get stopped() { return stopped; }, ensureSelfSignal, alerts, get selfSignalId() { return selfSignalId; }, get capSignalId() { return capSignalId; }, get restartCount() { return restartCount; }, get processStart() { return processStart; }, running };
 }
 
 module.exports = { createEngine, settings, DEFAULT_POLICY };

@@ -1,0 +1,192 @@
+'use strict';
+// Query contract v0.1 (S-33, T-CONTRACT) and the monthly report (A4, T-REPORT).
+// Times in and out are UTC ISO; a range is [from, to). The database only sees UTC ranges; days and months are assigned
+// here, by the local start of each UTC hour in the validated display_tz (any offset, also 30/45 minutes and DST): an
+// hour belongs to the day/month in which it starts locally, and seconds are never split at local midnight.
+const { sql } = require('./db');
+const { stateSeconds, keyOf, localParts, HOUR } = require('./retention');
+const { localToUtc } = require('./maintenance');
+
+const DAY = 24 * HOUR;
+const CAP = 2000;                 // points per answer, every step
+const SPAN_MAX = 400 * DAY;
+const KEYS = ['green', 'amber', 'red', 'unknown', 'hold', 'disabled'];
+class Bad extends Error { constructor(status, body) { super(body.error); this.status = status; this.body = body; } }
+
+const UTC = /^\d{4}-\d\d-\d\dT\d\d:\d\d(:\d\d(\.\d{1,3})?)?Z$/;
+function utcParam(v, name) {
+  if (typeof v !== 'string' || !UTC.test(v) || !Number.isFinite(Date.parse(v))) throw new Bad(400, { error: 'bad_time', hint: `${name} must be a UTC time like 2026-12-01T00:00:00Z` });
+  return new Date(v);
+}
+const ceilHour = d => new Date(Math.ceil(d.getTime() / HOUR) * HOUR);
+
+async function displayTz(pool) {
+  const v = (await pool.request().query("SELECT value FROM setting WHERE [key] = 'display_tz'")).recordset.map(r => r.value)[0];
+  try { new Intl.DateTimeFormat('en', { timeZone: v }); return v; } catch { return 'Asia/Seoul'; }
+}
+async function closedBefore(pool) {
+  const v = (await pool.request().query("SELECT value FROM setting WHERE [key] = 'finalized_before_utc'")).recordset.map(r => r.value)[0];
+  return v ? new Date(v) : null;
+}
+
+// --- series: raw / hour / day of the signal's current meaning (config_version read once for values and meta)
+async function series(pool, id, q) {
+  const from = utcParam(q.from, 'from'); const to = utcParam(q.to, 'to');
+  if (!(from < to)) throw new Bad(400, { error: 'bad_range', hint: 'from must be before to' });
+  if (to - from > SPAN_MAX) throw new Bad(400, { error: 'bad_range', hint: 'at most 400 days' });
+  if (q.step != null && !['raw', 'hour', 'day'].includes(q.step)) throw new Bad(400, { error: 'bad_step', hint: 'step is raw, hour or day' });
+  const sig = (await pool.request().input('s', sql.Int, id).query('SELECT config_version FROM signal WHERE id = @s')).recordset[0];
+  if (!sig) throw new Bad(404, { error: 'not found' });
+  const v = sig.config_version; const tz = await displayTz(pool); const bnd = await closedBefore(pool);
+  const bind = r => r.input('s', sql.Int, id).input('v', sql.Int, v).input('f', sql.DateTime2(3), from).input('t', sql.DateTime2(3), to);
+  const hours = Math.ceil((to - from) / HOUR);
+  let step = q.step;
+  const rawCount = async () => (await bind(pool.request()).query('SELECT COUNT(*) AS n FROM sample_raw WHERE signal_id = @s AND config_version = @v AND observed_utc >= @f AND observed_utc < @t')).recordset[0].n;
+  if (!step) step = to - from <= 2 * DAY && (await rawCount()) <= CAP ? 'raw' : hours <= CAP ? 'hour' : 'day';
+  else if (step === 'raw' && (await rawCount()) > CAP) throw new Bad(400, { error: 'too_many_points', use: 'hour' });
+  else if (step === 'hour' && hours > CAP) throw new Bad(400, { error: 'too_many_points', use: 'day' });
+  let points;
+  if (step === 'raw') {
+    const Q = ['ok', 'target_fail', 'collector_fail'];
+    points = (await bind(pool.request()).query(`SELECT observed_utc, value, quality FROM sample_raw WHERE signal_id = @s AND config_version = @v
+      AND observed_utc >= @f AND observed_utc < @t ORDER BY observed_utc, ingest_seq`)).recordset.map(r => ({ t: r.observed_utc, v: r.value, q: Q[r.quality] }));
+  } else {
+    // an hour is in the range when its UTC start is
+    const rows = (await bind(pool.request()).query(`SELECT hour_utc, value_min, value_max, value_sum, ok_count, target_fail_count, collector_fail_count, is_final
+      FROM sample_hourly WHERE signal_id = @s AND config_version = @v AND hour_utc >= @f AND hour_utc < @t ORDER BY hour_utc`)).recordset;
+    const pt = (t, a) => ({ t, min: a.ok ? a.min : null, max: a.ok ? a.max : null, avg: a.ok ? a.sum / a.ok : null, ok: a.ok, tf: a.tf, cf: a.cf, provisional: a.prov });
+    const acc = r => ({ min: r.value_min, max: r.value_max, sum: r.value_sum || 0, ok: r.ok_count, tf: r.target_fail_count, cf: r.collector_fail_count, prov: !r.is_final });
+    if (step === 'hour') points = rows.map(r => pt(r.hour_utc, acc(r)));
+    else {
+      const days = new Map();
+      for (const r of rows) {
+        const d = localParts(new Date(r.hour_utc), tz).date; const a = acc(r); const o = days.get(d);
+        if (!o) { days.set(d, a); continue; }
+        o.min = o.min == null ? a.min : a.min == null ? o.min : Math.min(o.min, a.min); o.max = o.max == null ? a.max : a.max == null ? o.max : Math.max(o.max, a.max);
+        o.sum += a.sum; o.ok += a.ok; o.tf += a.tf; o.cf += a.cf; o.prov = o.prov || a.prov;
+      }
+      // a day is closed only when every hour of it is before the closed boundary
+      const openFrom = bnd ? localParts(bnd, tz).date : '';
+      points = [...days].map(([d, a]) => ({ ...pt(d, a), provisional: a.prov || !bnd || d >= openFrom }));
+    }
+  }
+  return { meta: { step, from: from.toISOString(), to: to.toISOString(), display_tz: tz, config_version: v, closed_before_utc: bnd ? bnd.toISOString() : null, points: points.length }, points };
+}
+
+// --- keyset paging: id DESC, before_id a positive integer (bigint as decimal text), limit 1..500 (default 200)
+function pageArgs(q) {
+  const limit = q.limit == null ? 200 : Number(q.limit);
+  if (!Number.isInteger(limit) || limit < 1 || limit > 500) throw new Bad(400, { error: 'bad_limit', hint: 'limit is 1..500' });
+  if (q.before_id != null && !/^[1-9]\d{0,17}$/.test(String(q.before_id))) throw new Bad(400, { error: 'bad_before_id' });
+  return { limit, before: q.before_id != null ? String(q.before_id) : null };
+}
+function paged(reply, rows, limit) {
+  const more = rows.length > limit; const out = more ? rows.slice(0, limit) : rows;
+  reply.header('x-has-more', String(more));
+  if (more) reply.header('x-next-before-id', String(out[out.length - 1].id));
+  return out;
+}
+
+async function transitions(pool, reply, id, q) {
+  const { limit, before } = pageArgs(q);
+  const rows = (await pool.request().input('s', sql.Int, id).input('n', sql.Int, limit + 1).input('b', sql.BigInt, before)
+    .query(`SELECT TOP (@n) id, from_state, to_state, gray_kind, at_utc, value, quality, reason_code FROM state_transition
+      WHERE signal_id = @s AND kind = 'shown' AND (@b IS NULL OR id < @b) ORDER BY id DESC`)).recordset;
+  return paged(reply, rows, limit);
+}
+
+// alerts: the active ones (open, ack) are always listed in full, however old — the queue a shift hands over. Resolved
+// ones are paged. status=all: every active alert, then the first page of resolved ones; with before_id, resolved only
+// (the next pages). A list is read again from its first page to see changes.
+const ALERT_COLS = `a.id, a.dedup_key, a.signal_id, a.status, a.reason_code, a.opened_utc, a.ack_utc, a.ack_by, a.ack_expires_utc, a.assignee, a.note_count,
+  a.resolved_utc, a.resolved_reason, a.notify_count, a.repeat_count, a.last_channel_result, s.name AS signal_name, t.name AS target_name`;
+const ALERT_FROM = 'FROM alert a JOIN signal s ON s.id = a.signal_id JOIN target t ON t.id = s.target_id';
+async function alertList(pool, reply, q) {
+  const status = q.status || 'all';
+  if (!['all', 'active', 'open', 'ack', 'resolved'].includes(status)) throw new Bad(400, { error: 'bad_status', hint: 'status is all, active, open, ack or resolved' });
+  const { limit, before } = pageArgs(q);
+  const active = async () => (await pool.request().query(`SELECT ${ALERT_COLS} ${ALERT_FROM} WHERE a.status ${status === 'open' ? "= 'open'" : status === 'ack' ? "= 'ack'" : "<> 'resolved'"} ORDER BY a.id DESC`)).recordset;
+  const resolved = async () => paged(reply, (await pool.request().input('n', sql.Int, limit + 1).input('b', sql.BigInt, before)
+    .query(`SELECT TOP (@n) ${ALERT_COLS} ${ALERT_FROM} WHERE a.status = 'resolved' AND (@b IS NULL OR a.id < @b) ORDER BY a.id DESC`)).recordset, limit);
+  if (status === 'resolved' || (status === 'all' && before)) return resolved();
+  if (status !== 'all') { reply.header('x-has-more', 'false'); return active(); }
+  return [...(await active()), ...(await resolved())];
+}
+
+// --- monthly report
+// availability = (green + amber) / (green + amber + red): unknown, hold and off are outside it; no observed time -> null.
+// unknown_share = unknown / (green + amber + red + unknown). Seconds: final hours from the hourly rows, hours not
+// closed yet computed now from the shown history (no no-sample rule for those: provisional). Alerts by the local month
+// in which they opened; mean time to recover over those resolved as "recovered" (it can still change while alerts
+// opened in the month are open). Names, categories and service groups are today's.
+const ratio = (a, b) => (b > 0 ? a / b : null);
+function measures(sec, al = {}) {
+  const obs = sec.green + sec.amber + sec.red;
+  return { seconds: sec, availability: ratio(sec.green + sec.amber, obs), unknown_share: ratio(sec.unknown, obs + sec.unknown),
+    new_alerts: al.n || 0, recovered_alerts: al.rec || 0, mttr_s: al.rec ? Math.round(al.ms / al.rec / 1000) : null };
+}
+const zero = () => Object.fromEntries(KEYS.map(k => [k, 0]));
+const addSec = (a, b) => { for (const k of KEYS) a[k] += b[k] || 0; return a; };
+
+async function monthly(pool, month) {
+  const m = /^(\d{4})-(0[1-9]|1[0-2])$/.exec(month || '');
+  if (!m) throw new Bad(400, { error: 'bad_month', hint: 'month is YYYY-MM' });
+  const tz = await displayTz(pool);
+  const y = Number(m[1]); const mo = Number(m[2]);
+  const start = new Date(localToUtc(y, mo, 1, 0, 0, tz)); const next = new Date(localToUtc(mo === 12 ? y + 1 : y, mo === 12 ? 1 : mo + 1, 1, 0, 0, tz));
+  const req = () => pool.request();
+  const dbNow = new Date((await req().query('SELECT SYSUTCDATETIME() AS n')).recordset[0].n);
+  if (start > dbNow) throw new Bad(400, { error: 'future_month' });
+  // the hours that start locally in the month
+  const h0 = ceilHour(start); const h1 = ceilHour(next);
+  const bnd = await closedBefore(pool);
+  const sigs = (await req().query(`SELECT s.id, s.name, s.unit, c.code AS category, c.name AS category_name, t.name AS target, s.service_group_id, g.name AS service_group
+    FROM signal s JOIN signal_category c ON c.id = s.category_id JOIN target t ON t.id = s.target_id LEFT JOIN service_group g ON g.id = s.service_group_id
+    WHERE c.code <> 'platform'`)).recordset;
+  const sec = new Map(sigs.map(s => [s.id, zero()]));
+  const finalTo = bnd ? new Date(Math.min(h1.getTime(), bnd.getTime())) : h0;
+  if (finalTo > h0) {
+    for (const r of (await req().input('a', sql.DateTime2(0), h0).input('b', sql.DateTime2(0), finalTo).query(`SELECT h.signal_id, SUM(green_s) AS green, SUM(amber_s) AS amber, SUM(red_s) AS red,
+        SUM(unknown_s) AS unknown, SUM(hold_s) AS hold, SUM(disabled_s) AS disabled FROM sample_hourly h WHERE hour_utc >= @a AND hour_utc < @b AND is_final = 1 GROUP BY h.signal_id`)).recordset) {
+      if (sec.has(r.signal_id)) addSec(sec.get(r.signal_id), r);
+    }
+  }
+  // hours not closed yet: from the shown history, up to now
+  const liveFrom = new Date(Math.max(finalTo.getTime(), h0.getTime())); const liveTo = new Date(Math.min(h1.getTime(), dbNow.getTime()));
+  if (liveTo > liveFrom) {
+    const bind = r => r.input('f', sql.DateTime2(3), liveFrom).input('t', sql.DateTime2(3), liveTo);
+    const starts = new Map((await bind(req()).query(`SELECT t.signal_id, t.to_state, t.gray_kind, t.reason_code FROM state_transition t
+      JOIN (SELECT signal_id, MAX(id) AS mid FROM state_transition WHERE kind = 'shown' AND at_utc < @f GROUP BY signal_id) x ON t.id = x.mid`)).recordset.map(r => [r.signal_id, keyOf(r.to_state, r.gray_kind, r.reason_code)]));
+    const within = new Map();
+    for (const r of (await bind(req()).query("SELECT signal_id, to_state, gray_kind, reason_code, at_utc FROM state_transition WHERE kind = 'shown' AND at_utc >= @f AND at_utc < @t ORDER BY signal_id, at_utc, id")).recordset) {
+      if (!within.has(r.signal_id)) within.set(r.signal_id, []);
+      within.get(r.signal_id).push({ at_utc: r.at_utc, key: keyOf(r.to_state, r.gray_kind, r.reason_code) });
+    }
+    for (const s of sigs) {
+      const w = within.get(s.id) || []; const k = starts.get(s.id);
+      if (!k && !w.length) continue;   // no state yet in this time
+      addSec(sec.get(s.id), stateSeconds(k || w[0].key, w, k ? liveFrom : new Date(w[0].at_utc), liveTo));
+    }
+  }
+  const al = new Map((await req().input('a', sql.DateTime2(3), start).input('b', sql.DateTime2(3), next).query(`SELECT signal_id, COUNT(*) AS n,
+      SUM(CASE WHEN status = 'resolved' AND resolved_reason = 'recovered' THEN 1 ELSE 0 END) AS rec,
+      SUM(CASE WHEN status = 'resolved' AND resolved_reason = 'recovered' THEN CAST(DATEDIFF_BIG(millisecond, opened_utc, resolved_utc) AS float) ELSE 0 END) AS ms
+    FROM alert WHERE opened_utc >= @a AND opened_utc < @b GROUP BY signal_id`)).recordset.map(r => [r.signal_id, r]));
+  const rows = []; const byCat = new Map(); const byGroup = new Map(); const total = { sec: zero(), al: { n: 0, rec: 0, ms: 0 } };
+  const fold = (map, key, label, s, a) => { if (!map.has(key)) map.set(key, { key, label, sec: zero(), al: { n: 0, rec: 0, ms: 0 } }); const o = map.get(key); addSec(o.sec, s); o.al.n += a.n || 0; o.al.rec += a.rec || 0; o.al.ms += a.ms || 0; };
+  for (const s of sigs) {
+    const sc = sec.get(s.id); const a = al.get(s.id) || {};
+    if (!KEYS.some(k => sc[k]) && !a.n) continue;
+    rows.push({ signal_id: s.id, name: s.name, category: s.category, target: s.target, service_group: s.service_group, unit: s.unit, ...measures(sc, a) });
+    fold(byCat, s.category, s.category_name, sc, a); fold(byGroup, s.service_group_id, s.service_group, sc, a);
+    addSec(total.sec, sc); total.al.n += a.n || 0; total.al.rec += a.rec || 0; total.al.ms += a.ms || 0;
+  }
+  const group = map => [...map.values()].map(o => ({ key: o.key, name: o.label, ...measures(o.sec, o.al) }));
+  return {
+    month, display_tz: tz, from_utc: start.toISOString(), to_utc: next.toISOString(), as_of_utc: dbNow.toISOString(),
+    closed_before_utc: bnd ? bnd.toISOString() : null, provisional: !bnd || bnd < h1 || dbNow < next,
+    signals: rows, categories: group(byCat), service_groups: group(byGroup), total: measures(total.sec, total.al),
+  };
+}
+
+module.exports = { series, transitions, alertList, monthly, Bad };

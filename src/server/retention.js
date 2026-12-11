@@ -123,9 +123,10 @@ async function finalizeOne(req, sig, h) {
 
 async function finalizeHour(pool, b, selfId) {
   const he = new Date(b.getTime() + HOUR);
-  // the signals that had a shown state by the end of the hour, or samples in it (not the platform signal)
+  // the signals that had a shown state by the end of the hour, or samples in it (not the platform's own signals)
   const sigs = (await pool.request().input('h', sql.DateTime2(0), b).input('e', sql.DateTime2(3), he).input('self', sql.Int, selfId ?? -1).query(`SELECT s.id, s.config_version FROM signal s
-    WHERE s.id <> @self AND (EXISTS (SELECT 1 FROM state_transition t WHERE t.signal_id = s.id AND t.kind = 'shown' AND t.at_utc < @e)
+    JOIN signal_category c ON c.id = s.category_id
+    WHERE s.id <> @self AND c.code <> 'platform' AND (EXISTS (SELECT 1 FROM state_transition t WHERE t.signal_id = s.id AND t.kind = 'shown' AND t.at_utc < @e)
       OR EXISTS (SELECT 1 FROM bucket_state k WHERE k.signal_id = s.id AND k.hour_utc = @h))`)).recordset;
   for (const sig of sigs) await inTx(pool, tx => finalizeOne(tx, sig, b));
   await inTx(pool, tx => setSetting(tx, 'finalize_pending_utc', ''));
