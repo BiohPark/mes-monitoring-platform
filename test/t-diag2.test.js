@@ -110,13 +110,18 @@ test('host check: PowerShell results in our words; failures of the child are res
   assert.strictEqual(r.code, 'ok');
   const call = sp.calls[0];
   assert.strictEqual(call.file, 'C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe', 'by its full path, never through Path');
-  assert.deepStrictEqual(call.args, ['-NoLogo', '-NoProfile', '-NonInteractive', '-Command', '-'], 'the script goes in on stdin');
+  assert.deepStrictEqual(call.args.slice(0, 4), ['-NoLogo', '-NoProfile', '-NonInteractive', '-Command']);
+  assert.strictEqual(call.args.length, 5, 'the script is one argument (no stdin: it stopped after one line on Windows)');
+  assert.strictEqual(call.opts.stdio[0], 'ignore');
   assert.ok(!('EMS_DB_PASSWORD' in call.opts.env), 'no secret of ours reaches the child');
   assert.strictEqual(call.opts.env.Path.split(';')[0], 'C:\\Windows\\System32');
   assert.strictEqual(call.opts.env.EMS_PROBE_EXE, 'D:\\ems\\ems.exe');
   assert.ok(!call.opts.shell, 'no shell');
-  assert.match(call.script(), /ProtectedData\]::Unprotect/);
-  for (const line of call.script().trim().split('\n')) assert.ok(!/^\s*$/.test(line), 'one statement per line');
+  const script = call.args[4];
+  assert.match(script, /ProtectedData\]::Unprotect/);
+  assert.ok(!script.includes('"') && !script.includes('\n'), 'no double quote for Windows argument quoting to escape, one line');
+  assert.ok(script.length < 8000, 'well inside the Windows command line limit');
+  assert.ok(script.endsWith("'EMS_DONE=1'; exit 0"));
   assert.deepStrictEqual(interpret(parse(r.stdout), r), { run: 'ok', exit: 0, ms: r.ms, complete: true, ps_language: 'FullLanguage', integrity: 'standard', session_id: 0, dpapi_load: 'ok',
     dpapi_current_user: 'ok', dpapi_local_machine: 'ok', users_can_write_exe: false, users_can_write_dir: true });
 
