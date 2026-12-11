@@ -21,7 +21,11 @@ const OUT_MAX = 64 * 1024;
 const SCRIPT = [
   "$ErrorActionPreference = 'Stop'",
   "'EMS_LANG=' + $ExecutionContext.SessionState.LanguageMode",
-  "try { $id = [Security.Principal.WindowsIdentity]::GetCurrent(); 'EMS_SYSTEM=' + [int]$id.IsSystem; 'EMS_ADMIN=' + [int](New-Object Security.Principal.WindowsPrincipal($id)).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator) } catch { 'EMS_ADMIN=error' }",
+  // elevation from the token's own SIDs (no name lookup: IsInRole stopped the run on the Windows CI runner):
+  // SYSTEM S-1-5-18; elevated = the High (or System) mandatory level S-1-16-12288 / S-1-16-16384 in the token
+  "try { $id = [Security.Principal.WindowsIdentity]::GetCurrent() } catch { $id = $null }",
+  "try { 'EMS_SYSTEM=' + [int]($id.User.Value -eq 'S-1-5-18') } catch { 'EMS_SYSTEM=error' }",
+  "try { $g = @($id.Groups | ForEach-Object { $_.Value }); 'EMS_ADMIN=' + [int](($g -contains 'S-1-16-12288') -or ($g -contains 'S-1-16-16384')) } catch { 'EMS_ADMIN=error' }",
   "try { 'EMS_SESSION=' + [Diagnostics.Process]::GetCurrentProcess().SessionId } catch { 'EMS_SESSION=error' }",
   "try { Add-Type -AssemblyName System.Security; 'EMS_DPAPI_LOAD=ok' } catch { 'EMS_DPAPI_LOAD=fail' }",
   "foreach ($s in 'CurrentUser', 'LocalMachine') { try { $b = New-Object byte[] 16; (New-Object Security.Cryptography.RNGCryptoServiceProvider).GetBytes($b); $e = [Security.Cryptography.ProtectedData]::Protect($b, $null, $s); $d = [Security.Cryptography.ProtectedData]::Unprotect($e, $null, $s); if ([Convert]::ToBase64String($d) -eq [Convert]::ToBase64String($b)) { 'EMS_DPAPI_' + $s + '=ok' } else { 'EMS_DPAPI_' + $s + '=mismatch' } } catch { $h = $_.Exception.HResult; if ($_.Exception.InnerException) { $h = $_.Exception.InnerException.HResult }; 'EMS_DPAPI_' + $s + '=fail_' + ('{0:X8}' -f $h) } }",
