@@ -3,22 +3,22 @@
 // (per-source concurrency 1, hard timeout, overrun skipped and recorded), turns results into samples,
 // evaluates RAG, writes states/transitions/alerts, a heartbeat row and the platform's own signal.
 // Every finished result is evaluated exactly once, in completion order; a signal's writes for a cycle share one transaction.
-const { sql } = require('./db');
+const { sql, expressLimitBytes } = require('./db');
 const rag = require('./rag');
 const { adapters } = require('./collectors');
 const { makeClassifier } = require('./classify');
 const { createAlerts } = require('./alerts');
 const { activeFor, startOf } = require('./maintenance');
 const { writerLock } = require('./retention');
+const { createPerf } = require('./perf');
 
 const DEFAULT_POLICY = { direction: 'high', amber_on: null, red_on: null, inclusive: true, enter_n: 3, exit_n: 2, target_fail_state: 'red', gray_escalate_s: 900 };
 const SELF = { category: 'platform', target: 'platform', metric: 'self', name: 'Platform' };
 const SELF_POLICY = { direction: 'high', amber_on: null, red_on: 1, inclusive: true, enter_n: 1, exit_n: 1, target_fail_state: 'red', gray_escalate_s: 0 };
 // A7: history tables are never deleted; the database's size is watched instead. Amber at 70 % of the Express data
-// limit, never Red (an alarm, not an outage). Fixed here: not editable like a site signal's policy.
+// limit of its version (db.js expressLimitBytes), never Red (an alarm, not an outage). Fixed here: not editable like a site signal's policy.
 const CAP = { category: 'platform', target: 'platform', metric: 'capacity_pct', name: 'Database capacity' };
 const CAP_POLICY = { direction: 'high', amber_on: 70, red_on: null, inclusive: true, enter_n: 1, exit_n: 1, target_fail_state: 'amber', gray_escalate_s: 0 };
-const EXPRESS_DATA_BYTES = 10 * 1024 ** 3;   // SQL Server Express (2016+): 10 GB of data per database
 const CAP_EVERY_MS = 3600e3;
 
 async function settings(pool) {
@@ -66,11 +66,11 @@ function createEngine({ pool, log = () => {}, now = () => new Date(), env = proc
   // readable: Gray with its own reason, and the last figure is not kept
   async function measureCapacity(at) {
     try {
-      const r = (await pool.request().query(`SELECT CAST(SERVERPROPERTY('EngineEdition') AS int) AS ed,
+      const r = (await pool.request().query(`SELECT CAST(SERVERPROPERTY('EngineEdition') AS int) AS ed, CAST(SERVERPROPERTY('ProductVersion') AS nvarchar(32)) AS pv,
         (SELECT SUM(CAST(size AS bigint)) * 8192 FROM sys.database_files WHERE type_desc = 'ROWS') AS bytes`)).recordset[0];
       if (r.ed !== 4) return { ts_utc: at, value: null, quality: 'collector_fail', reason_code: 'not_express' };
       if (!(Number(r.bytes) > 0)) return { ts_utc: at, value: null, quality: 'collector_fail', reason_code: 'capacity_query_failed' };
-      return { ts_utc: at, value: Number(r.bytes) / EXPRESS_DATA_BYTES * 100, quality: 'ok', reason_code: null };
+      return { ts_utc: at, value: Number(r.bytes) / expressLimitBytes(r.pv) * 100, quality: 'ok', reason_code: null };
     } catch (e) {
       log({ event: 'capacity_query_failed', code: e.code || e.name, number: e.number });
       return { ts_utc: at, value: null, quality: 'collector_fail', reason_code: 'capacity_query_failed' };
@@ -106,21 +106,29 @@ function createEngine({ pool, log = () => {}, now = () => new Date(), env = proc
   // One transaction for writes that belong together (state, transition, alert, sample); notifications after commit.
   // Every transaction here writes storage or state: it takes the storage writer lock first (retention.js). Retried at
   // most twice on a lock or connection error; a commit whose acknowledgement was lost is caught by the retry cursor.
+  // write-path timings for diagnostics (D2): lock wait and begin -> commit per attempt, notifications and back-off excluded
+  const perf = createPerf();
   const RETRY = new Set([1205, 1222]); const RETRY_CODES = new Set(['ETIMEOUT', 'ESOCKET', 'ECONNRESET', 'EWRITER_BUSY']);
   async function inTx(fn) {
     for (let attempt = 0; ; attempt++) {
       const tx = new sql.Transaction(pool);
       const notes = [];
       let out;
+      const t0 = performance.now(); let tLock = null;
       try {
         await tx.begin();
         const req = () => new sql.Request(tx);
+        const tl = performance.now();
         await writerLock(req);
+        tLock = performance.now() - tl;
         out = await fn(req, notes);
         await tx.commit();
+        perf.add({ lock_ms: tLock, tx_ms: performance.now() - t0 });
       } catch (e) {
         await tx.rollback().catch(() => {});
-        if (attempt >= 2 || !(RETRY.has(e.number) || RETRY_CODES.has(e.code))) throw e;
+        const retry = attempt < 2 && (RETRY.has(e.number) || RETRY_CODES.has(e.code));
+        perf.add({ lock_ms: tLock, tx_ms: null, failed: e.number || e.code || e.name || 'error', gave_up: !retry });
+        if (!retry) throw e;
         await new Promise(r => setTimeout(r, 100 + Math.random() * 200));
         continue;
       }
@@ -574,7 +582,7 @@ function createEngine({ pool, log = () => {}, now = () => new Date(), env = proc
     return { ms: Date.now() - t0, timed_out: got === null, samples };
   }
 
-  return { startup, start, stop, runCycle, health, sourceStats, probe, get generation() { return generation; }, get probingCount() { return probing.size; }, get pendingCount() { return pending.length; }, get stopped() { return stopped; }, ensureSelfSignal, alerts, get selfSignalId() { return selfSignalId; }, get capSignalId() { return capSignalId; }, get restartCount() { return restartCount; }, get processStart() { return processStart; }, running };
+  return { startup, start, stop, runCycle, health, sourceStats, perf, probe, get generation() { return generation; }, get probingCount() { return probing.size; }, get pendingCount() { return pending.length; }, get stopped() { return stopped; }, ensureSelfSignal, alerts, get selfSignalId() { return selfSignalId; }, get capSignalId() { return capSignalId; }, get restartCount() { return restartCount; }, get processStart() { return processStart; }, running };
 }
 
 module.exports = { createEngine, settings, DEFAULT_POLICY };

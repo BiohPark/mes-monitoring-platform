@@ -166,14 +166,37 @@ function Diagnostics() {
       } else setProbes(p => ({ ...p, [id]: { error: e.message } }));
     } finally { setBusy(null); }
   };
+  // D2: the PowerShell host check runs only when asked (a security product may watch it); its result stays on the server
+  const hostCheck = async () => {
+    setBusy('host');
+    try { await api('/api/v1/admin/diagnostics/host-check', { method: 'POST', body: '{}', timeoutMs: 60000 }); d.reload(); setMsg(null); }
+    catch (err) { setMsg({ err: true, text: err.message }); } finally { setBusy(null); }
+  };
   if (d.error && !d.data) return <p className="err" role="alert">{t('common.failed')}</p>;
   if (!d.data) return <Loading />;
-  const x = d.data; const db = x.db || {}; const e = x.engine || {};
+  const x = d.data; const db = x.db || {}; const e = x.engine || {}; const h = x.host || null;
   return <div data-testid="diagnostics">
     <div className="row"><button type="button" onClick={copy}>{t('diag.copy')}</button><button type="button" onClick={() => d.reload()}>{t('diag.reload')}</button></div>
     <p className="muted">{t('diag.copy_hint')}</p>
     <div role="status">{msg && !msg.err ? <p className="ok">{msg.text}</p> : null}</div><div role="alert">{msg && msg.err ? <p className="err">{msg.text}</p> : null}</div>
     {probes.share && <label className="block">{t('diag.share_text')}<textarea readOnly value={probes.share} /></label>}
+    <section className="widget" data-testid="site-check"><h2>{t('diag.site_check')}</h2>
+      <p className="muted">{t('diag.site_check_hint')}</p>
+      {h && h.platform === 'windows' && <div className="row"><button type="button" disabled={busy != null} onClick={hostCheck}>{busy === 'host' ? t('diag.host_checking') : t('diag.host_check')}</button>
+        <span className="muted">{h.ps ? t('diag.host_checked_at', { at: full(h.checked_utc) }) : t('diag.host_never')}</span></div>}
+      {(x.verdict || []).length === 0 ? <p className="ok">{t('diag.verdict_none')}</p> : <ul className="verdict">{x.verdict.map(v => <li key={v.code} data-level={v.level}>
+        <strong className={v.level === 'fail' ? 'err' : v.level === 'warn' ? 'warn' : 'muted'}>{t(`diag.level.${v.level}`)}</strong> <code>{v.code}</code> — {t(`verdict.${v.code}`)}</li>)}</ul>}
+      <KV rows={[
+        h && [t('diag.host'), `${h.platform} · ${h.os_tz || '-'} · ${t('diag.session')} ${h.ps && h.ps.session_id != null ? h.ps.session_id : h.session}${h.motw_zone != null ? ` · MOTW ${h.motw_zone}` : ''}`],
+        h && h.ps && ['PowerShell', `${h.ps.run} · ${h.ps.ps_language || '-'} · ${h.ps.integrity} · ${h.ps.ms} ms`],
+        h && h.ps && ['DPAPI', `CurrentUser ${h.ps.dpapi_current_user} · LocalMachine ${h.ps.dpapi_local_machine}`],
+        h && h.exe_sha256 && ['SHA-256', <code key="h">{h.exe_sha256}</code>],
+        db.ops && [t('diag.db_ops'), JSON.stringify(db.ops)],
+        e.perf && [t('diag.write_path'), JSON.stringify(e.perf)],
+        x.perf_db && [t('diag.cycle_24h'), JSON.stringify(x.perf_db)],
+        x.finalize && [t('diag.finalize'), JSON.stringify({ ...x.finalize, ...(x.maintenance || {}) })],
+      ]} />
+    </section>
     <section className="widget"><h2>{t('diag.app')}</h2><KV rows={[[t('diag.version'), `${x.app.version} · ${x.app.commit}${x.app.dirty ? ' (dirty)' : ''}`], [t('diag.built'), full(x.app.built_utc)],
       ['Node · OS', `${x.app.node} · ${x.app.os}`], [t('diag.uptime'), dur(x.app.uptime_s)], [t('diag.restarts'), num0(x.app.restart_count)],
       [t('diag.bind'), `${x.config.bind} :${x.config.port}`], [t('diag.log_dir'), x.config.log_dir_state ? `${x.config.log_dir} · ${x.config.log_dir_state.writable ? t('diag.writable') : t('diag.not_writable')} · ${bytes(x.config.log_dir_state.free_bytes)}` : null],

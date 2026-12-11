@@ -6,13 +6,14 @@
 const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
-const { sql, checkSchema, migrationFiles, runtimePrivileges, runtimeObjectAccess } = require('./db');
+const { sql, expressLimitBytes, checkSchema, migrationFiles, runtimePrivileges, runtimeObjectAccess } = require('./db');
 const { build } = require('./build-info');
 const { inSea } = require('./assets');
+const { verdict, finalizeLag } = require('./diag-rules');
+const { REASONS } = require('./reasons');
 
 const ENV_NAMES = ['EMS_DB_SERVER', 'EMS_DB_PORT', 'EMS_DB_NAME', 'EMS_DB_USER', 'EMS_DB_PASSWORD', 'EMS_DB_TRUST_CERT', 'EMS_PORT', 'EMS_HOST', 'EMS_LOG_DIR', 'EMS_RUN_DIR',
   'EMS_COOKIE_SECURE', 'EMS_SHUTDOWN_MS', 'EMS_LOCK_CHECK_MS', 'EMS_ADMIN_PASSWORD', 'EMS_MIGRATE_USER', 'EMS_MIGRATE_PASSWORD', 'HTTP_PROXY', 'HTTPS_PROXY', 'NO_PROXY'];
-const EXPRESS_DATA_LIMIT = 10 * 1024 ** 3;   // SQL Server Express: 10 GB of data per database
 
 const step = async (fn, fallback = null) => { try { return await fn(); } catch (e) { return fallback === null ? { error: e.code || e.name || 'error', number: e.number } : fallback; } };
 // read only: a missing folder is reported, not made
@@ -38,7 +39,8 @@ async function dbFacts(pool, { light = false } = {}) {
   const express = /express/i.test(info.edition || '');
   const base = { version: info.version, edition: info.edition, product_version: info.product_version, collation: info.collation, recovery: info.recovery, compat: info.compat,
     db_name: info.db_name, login: info.login, rtt_ms: rtt, clock_skew_ms: Math.round(skew), data_bytes: dataBytes, log_bytes: logf ? Number(logf.bytes) : null,
-    express_used_pct: express && dataBytes != null ? Math.round(dataBytes / EXPRESS_DATA_LIMIT * 1000) / 10 : null };
+    express_used_pct: express && dataBytes != null ? Math.round(dataBytes / expressLimitBytes(info.product_version) * 1000) / 10 : null,
+    now_utc: new Date(info.now_utc).toISOString(), ops: await opsFacts(pool) };
   if (light) return base;   // a migration holds the schema: table reads would wait on its locks
   const schema = await step(async () => { const c = await checkSchema(pool, migrationFiles()); return { applied: c.applied, pending: c.pending.map(f => f.version), problems: c.problems }; });
   const admins_active = await step(async () => (await pool.request().query("SELECT COUNT(*) AS n FROM app_user WHERE role = 'admin' AND disabled = 0")).recordset[0].n);
@@ -49,8 +51,60 @@ async function dbFacts(pool, { light = false } = {}) {
   return { ...base, schema, admins_active, powers, access, rows };
 }
 
+// operating facts of the database (Q19, D2): each read on its own; a missing permission is a result, not a failure.
+// System views only — nothing of ours, so this also runs while a migration holds the schema
+const NO_PERMISSION = new Set([229, 297, 300, 916, 262]);
+const denied = r => (r && r.error ? (NO_PERMISSION.has(r.number) ? 'no_permission' : r) : r);
+const fileGrowth = f => (f.growth === 0 ? 'none' : f.is_percent_growth ? `pct${f.growth}` : `mb${Math.round(f.growth * 8 / 1024)}`);
+async function opsFacts(pool) {
+  const q = async text => (await pool.request().query(text)).recordset;
+  const one = (v, keep) => (v === null || v === undefined ? null : keep(v));
+  const out = {};
+  out.view_server_state = denied(await step(async () => one((await q("SELECT HAS_PERMS_BY_NAME(NULL, NULL, 'VIEW SERVER STATE') AS v"))[0].v, Number)));
+  out.view_server_performance_state = denied(await step(async () => one((await q("SELECT HAS_PERMS_BY_NAME(NULL, NULL, 'VIEW SERVER PERFORMANCE STATE') AS v"))[0].v, Number)));
+  out.encrypted = denied(await step(async () => { const r = (await q('SELECT encrypt_option AS e FROM sys.dm_exec_connections WHERE session_id = @@SPID'))[0]; return r ? String(r.e).toUpperCase() : 'unknown'; }));
+  out.options = await step(async () => { const r = (await q('SELECT recovery_model_desc AS recovery, log_reuse_wait_desc AS log_reuse_wait, is_auto_close_on AS auto_close, is_auto_shrink_on AS auto_shrink FROM sys.databases WHERE database_id = DB_ID()'))[0];
+    return r ? { recovery: r.recovery, log_reuse_wait: r.log_reuse_wait, auto_close: !!r.auto_close, auto_shrink: !!r.auto_shrink } : null; });
+  out.files = await step(async () => {
+    const rows = await q("SELECT type_desc AS kind, size, max_size, growth, is_percent_growth FROM sys.database_files WHERE type_desc IN ('ROWS', 'LOG')");
+    const by = {};
+    for (const kind of ['ROWS', 'LOG']) {
+      const fs2 = rows.filter(r => r.kind === kind); if (!fs2.length) continue;
+      const growth = [...new Set(fs2.map(fileGrowth))];
+      by[kind === 'ROWS' ? 'data' : 'log'] = { files: fs2.length, size_mb: Math.round(fs2.reduce((a, r) => a + Number(r.size), 0) * 8 / 1024),
+        max_mb: fs2.some(r => Number(r.max_size) === -1) ? 'unlimited' : Math.round(fs2.reduce((a, r) => a + Number(r.max_size), 0) * 8 / 1024), growth: growth.length === 1 ? growth[0] : 'mixed' };
+    }
+    return by;
+  });
+  const vol = denied(await step(async () => (await q('SELECT MIN(v.available_bytes * 100.0 / NULLIF(v.total_bytes, 0)) AS pct FROM sys.database_files f CROSS APPLY sys.dm_os_volume_stats(DB_ID(), f.file_id) v'))[0].pct));
+  out.volume_free_pct = vol != null && typeof vol !== 'object' && typeof vol !== 'string' ? Math.round(Number(vol) * 10) / 10 : vol;
+  // backups of THIS database (a database of the same name made earlier has another creation date); the server's local
+  // clock on both sides. Seen only with read access to msdb; a restore test is not something the history can show
+  out.backup = denied(await step(async () => {
+    const rows = await q(`SELECT b.type, DATEDIFF(hour, MAX(b.backup_finish_date), SYSDATETIME()) AS age_h FROM msdb.dbo.backupset b
+      WHERE b.database_name = DB_NAME() AND b.database_creation_date = (SELECT create_date FROM sys.databases WHERE database_id = DB_ID()) GROUP BY b.type`);
+    const age = t => { const r = rows.find(x => x.type === t); return r ? Number(r.age_h) : 'none'; };
+    return { full: age('D'), diff: age('I'), log: age('L') };
+  }));
+  return out;
+}
+
+// timings the database keeps (D2): the cycle's length over 24 hours, late samples, how far finalize is
+async function perfFacts(pool) {
+  const out = {};
+  out.cycle = await step(async () => {
+    const r = (await pool.request().query(`SELECT COUNT(*) AS n, MAX(cycle_ms) AS mx,
+        (SELECT TOP (1) PERCENTILE_CONT(0.5) WITHIN GROUP (ORDER BY cycle_ms) OVER () FROM heartbeat WHERE at_utc >= DATEADD(hour, -24, SYSUTCDATETIME())) AS p50,
+        (SELECT TOP (1) PERCENTILE_CONT(0.95) WITHIN GROUP (ORDER BY cycle_ms) OVER () FROM heartbeat WHERE at_utc >= DATEADD(hour, -24, SYSUTCDATETIME())) AS p95
+      FROM heartbeat WHERE at_utc >= DATEADD(hour, -24, SYSUTCDATETIME())`)).recordset[0];
+    return { n: r.n, p50: r.p50 == null ? null : Math.round(r.p50), p95: r.p95 == null ? null : Math.round(r.p95), max: r.mx };
+  });
+  out.late_24h = await step(async () => (await pool.request().query('SELECT COUNT(*) AS n FROM late_samples WHERE received_utc >= DATEADD(hour, -24, SYSUTCDATETIME())')).recordset[0].n);
+  return out;
+}
+
 // the full picture (site screen). lock: () => { state, at } from the running platform; engine, log: may be absent (--diagnose)
-async function collect({ pool, engine = null, log = null, env = process.env, logDir = null, runDir = null, lock = null, startedMs = null, light = false }) {
+async function collect({ pool, engine = null, log = null, env = process.env, logDir = null, runDir = null, lock = null, startedMs = null, light = false, host = null, maintenance = null }) {
   const out = {
     at_utc: new Date().toISOString(),
     app: { ...build, sea: inSea, node: process.version, os: `${os.type()} ${os.release()} ${os.arch()}`, pid: process.pid,
@@ -62,8 +116,10 @@ async function collect({ pool, engine = null, log = null, env = process.env, log
       log_dir: logDir, log_dir_state: logDir ? dirState(logDir) : null, run_dir: runDir, run_dir_state: runDir ? dirState(runDir) : null,
     },
     db: pool ? await step(() => dbFacts(pool, { light })) : { error: 'no_connection' },
+    host,
   };
-  if (!pool || out.db.error || light) return out;
+  const done = () => { out.finalize = finalizeLag(out); out.verdict = verdict(out); return out; };
+  if (!pool || out.db.error || light) return done();
   const set = await step(async () => Object.fromEntries((await pool.request().query('SELECT [key], value FROM setting')).recordset.map(r => [r.key, r.value])), {});
   out.settings = set;
   const hb = await step(async () => (await pool.request().query('SELECT TOP (1) at_utc, cycle_ms, sources_run, target_fail, collector_fail, skipped, restart_count FROM heartbeat ORDER BY id DESC')).recordset[0] || null);
@@ -71,7 +127,12 @@ async function collect({ pool, engine = null, log = null, env = process.env, log
     running: engine ? !engine.stopped : null, health: engine ? { ...engine.health } : null, pending: engine ? engine.pendingCount : null, in_flight: engine ? engine.running.size : null,
     last_heartbeat: hb, heartbeat_age_s: hb && hb.at_utc ? Math.round((Date.now() - new Date(hb.at_utc).getTime()) / 1000) : null,
     lock: lock ? lock() : null,
+    perf: engine && engine.perf ? engine.perf.summary() : null,
   };
+  out.maintenance = maintenance ? maintenance() : null;
+  out.perf_db = await perfFacts(pool);
+  // reason codes the share text may repeat: ours (reasons.js) and the failure map's (written by migrations only)
+  out.reasons_known = await step(async () => (await pool.request().query('SELECT DISTINCT reason_code FROM failure_class_map')).recordset.map(r => r.reason_code), []);
   const srcs = await step(async () => (await pool.request().query('SELECT id, source_type, name, enabled, interval_s, timeout_ms, config_json, secret_env_names FROM source ORDER BY id')).recordset, []);
   out.sources = srcs.map(s => {
     let cfg = {}; try { cfg = JSON.parse(s.config_json || '{}'); } catch { /* shown as is */ }
@@ -96,14 +157,14 @@ async function collect({ pool, engine = null, log = null, env = process.env, log
     return { unresolved: r.reduce((a, x) => a + x.n, 0), by_reason: Object.fromEntries(r.map(x => [`${x.status}:${x.reason_code || 'none'}`, x.n])) };
   });
   out.events = log && log.recent ? log.recent() : [];
-  return out;
+  return done();
 }
 
 // --- share text: only safe fields; names become numbers
 const SAFE_EVENT_KEYS = new Set(['at', 'event', 'code', 'number', 'attempt', 'count', 'ms', 'reason', 'exit', 'version', 'signal_id', 'alert_id', 'restart_count', 'startup_ms', 'sea',
   'pending_dropped', 'abandoned', 'route', 'applied', 'pending', 'checks', 'missing', 'problems', 'hours', 'rows', 'deleted', 'local_date', 'port']);
 const SAFE_SETTINGS = new Set(['cycle_s', 'self_stale_s', 'raw_days', 'hourly_days', 'heartbeat_days', 'retention_hour_local', 'retention_batch', 'display_tz', 'buffer_max',
-  'accept_hours', 'finalized_before_utc', 'engine_generation', 'last_purge_local_date', 'stopped_utc']);
+  'accept_hours', 'finalized_before_utc', 'finalize_pending_utc', 'engine_generation', 'last_purge_local_date', 'stopped_utc']);
 const val = v => (v == null ? '-' : typeof v === 'object' ? JSON.stringify(v) : String(v));
 // values: the share text keeps a value only when it has the form of what we produce — a code (letters, digits, "_"; no
 // dot, slash, colon or "@", so never a URL, address, path, account or host name), a number, a time. Anything else,
@@ -159,6 +220,12 @@ function shareText(d) {
   if (d.db && d.db.access && !d.db.access.error) d = { ...d, db: { ...d.db, access: { missing: siteSafePerm(d.db.access.missing, tableIds), denied: siteSafePerm(d.db.access.denied, tableIds) } } };
   const L = [`EMS diagnostics ${d.at_utc}`];
   const kv = (prefix, o, keys) => { for (const k of keys || Object.keys(o || {})) if (o && k in o) L.push(`${prefix}.${k}: ${val(deep(o[k]))}`); };
+  // stored reason codes: only ours or the failure map's (reasons.js says why a shape test is not enough here)
+  const known = new Set([...REASONS, ...(Array.isArray(d.reasons_known) ? d.reasons_known : [])]);
+  // counts under a key that became "?" add up instead of overwriting each other
+  const tally = (o, keyOf) => { const t = {}; for (const [k, n] of Object.entries(o || {})) { const kk = keyOf(k); t[kk] = (t[kk] || 0) + (Number(n) || 0); } return t; };
+  const reason = v => (v == null ? '-' : known.has(String(v)) ? String(v) : '?');
+  if (Array.isArray(d.verdict)) for (const lv of ['fail', 'warn', 'info']) L.push(`verdict.${lv}: ${d.verdict.filter(x => x.level === lv).map(x => code(x.code)).join(' ') || '-'}`);
   kv('app', d.app, ['commit', 'dirty', 'built_utc', 'sea', 'uptime_s', 'started_utc', 'restart_count']);
   L.push(`app.version: ${VERSION.test(String(d.app.version)) ? d.app.version : '?'}`); L.push(`app.node: ${VERSION.test(String(d.app.node).replace(/^v/, '')) ? d.app.node : '?'}`);
   if (d.app.os) L.push(`app.os: ${d.app.os}`);   // os.type() release arch: no host name
@@ -166,28 +233,46 @@ function shareText(d) {
   L.push(`config.env_set: ${Object.entries(d.config.env).filter(([, v]) => v).map(([k]) => k).join(' ') || '-'}`);
   L.push(`config.env_missing: ${Object.entries(d.config.env).filter(([, v]) => !v).map(([k]) => k).join(' ') || '-'}`);
   for (const k of ['log_dir_state', 'run_dir_state']) if (d.config[k]) L.push(`config.${k}: exists=${d.config[k].exists} writable=${d.config[k].writable} free_bytes=${val(d.config[k].free_bytes)}`);
-  if (d.db.error) L.push(`db.error: ${d.db.error}${d.db.number ? ` (${d.db.number})` : ''}`);
+  if (d.host) {
+    const h = d.host;
+    L.push(`host.platform: ${code(h.platform)}`); L.push(`host.checked_utc: ${timeOr(h.checked_utc)}`); L.push(`host.active: ${!!h.active}`);
+    L.push(`host.os_tz: ${h.os_tz ? zone(h.os_tz) : '-'}`); L.push(`host.session: ${code(h.session)}`);
+    L.push(`host.exe_sha256: ${/^[0-9a-f]{64}$/.test(String(h.exe_sha256)) ? h.exe_sha256 : '-'}`); L.push(`host.motw_zone: ${code(h.motw_zone)}`);
+    if (h.ps) kv('host.ps', h.ps, ['run', 'exit', 'ms', 'complete', 'ps_language', 'integrity', 'session_id', 'dpapi_load', 'dpapi_current_user', 'dpapi_local_machine', 'users_can_write_exe', 'users_can_write_dir']);
+  }
+  if (d.db.error) L.push(`db.error: ${code(d.db.error)}${d.db.number ? ` (${code(d.db.number)})` : ''}`);
   else {
     // the server's own version line and edition are not tokens; they are SQL Server's text, kept as they are
     L.push(`db.version: ${d.db.version}`); L.push(`db.edition: ${d.db.edition}`);
     L.push(`db.product_version: ${VERSION.test(String(d.db.product_version)) ? d.db.product_version : '?'}`);
-    kv('db', d.db, ['collation', 'recovery', 'compat', 'rtt_ms', 'clock_skew_ms', 'data_bytes', 'log_bytes', 'express_used_pct', 'schema', 'admins_active', 'powers', 'rows']);
+    kv('db', d.db, ['collation', 'recovery', 'compat', 'rtt_ms', 'clock_skew_ms', 'data_bytes', 'log_bytes', 'express_used_pct', 'now_utc', 'schema', 'admins_active', 'powers', 'rows']);
+    if (d.db.ops) kv('db.ops', d.db.ops);
     if (d.db.access) L.push(`db.access: ${d.db.access.error ? val(deep(d.db.access)) : JSON.stringify(d.db.access)}`);   // made by siteSafePerm above
   }
   if (d.settings) L.push(`settings: ${Object.entries(d.settings).filter(([k]) => SAFE_SETTINGS.has(k)).map(([k, v]) => `${k}=${settingValue(k, v)}`).join(' ')}`);
   if (d.engine) {
     kv('engine', d.engine, ['running', 'pending', 'in_flight', 'heartbeat_age_s', 'lock']);
     if (d.engine.health) kv('engine.health', d.engine.health);
+    if (d.engine.perf) kv('engine.perf', d.engine.perf);
     if (d.engine.last_heartbeat) kv('engine.heartbeat', d.engine.last_heartbeat, ['at_utc', 'cycle_ms', 'sources_run', 'target_fail', 'collector_fail', 'skipped', 'restart_count']);
   }
   const hosts = new Map(); const hostId = h => { if (!h) return '-'; if (!hosts.has(h)) hosts.set(h, `host#${hosts.size + 1}`); return hosts.get(h); };
   for (const s of d.sources || []) {
     const st = s.stats;
     L.push(`source#${s.id}: ${code(s.type)} ${hostId(s.host)} enabled=${s.enabled} every=${s.interval_s}s timeout=${s.timeout_ms}ms secrets=${s.secrets.filter(x => x.set).length}/${s.secrets.length}`
-      + (st ? ` runs=${st.runs} fails=${st.fails} last=${code(st.last_quality)}/${code(st.last_reason)} ${st.last_ms ?? '-'}ms at=${timeOr(st.last_utc)} last_ok=${timeOr(st.last_ok_utc)} overrun=${st.overrun_skips} abandoned=${st.abandoned}` : ''));
+      + (st ? ` runs=${st.runs} fails=${st.fails} last=${code(st.last_quality)}/${reason(st.last_reason)} ${st.last_ms ?? '-'}ms at=${timeOr(st.last_utc)} last_ok=${timeOr(st.last_ok_utc)} overrun=${st.overrun_skips} abandoned=${st.abandoned}` : ''));
   }
-  if (d.signals) kv('signals', d.signals);
-  if (d.alerts) kv('alerts', d.alerts);
+  if (d.perf_db) kv('perf', d.perf_db);
+  if (d.finalize) kv('finalize', d.finalize);
+  if (d.maintenance) kv('maintenance', d.maintenance);
+  if (d.signals && !d.signals.error) {
+    L.push(`signals.by_state: ${val(deep(d.signals.by_state))}`);
+    L.push(`signals.gray_reasons: ${JSON.stringify(tally(d.signals.gray_reasons, k => (k === 'none' ? 'none' : reason(k))))}`);
+  } else if (d.signals) kv('signals', d.signals);
+  if (d.alerts && !d.alerts.error) {
+    L.push(`alerts.unresolved: ${val(d.alerts.unresolved)}`);
+    L.push(`alerts.by_reason: ${JSON.stringify(tally(d.alerts.by_reason, k => { const i = k.indexOf(':'); const r = k.slice(i + 1); return `${code(k.slice(0, i))}:${r === 'none' ? 'none' : reason(r)}`; }))}`);
+  } else if (d.alerts) kv('alerts', d.alerts);
   for (const e of (d.events || []).slice(-100)) {
     if (!e || typeof e !== 'object') continue;
     const perms = {}; for (const k of ['checks', 'missing']) if (Array.isArray(e[k])) perms[k] = JSON.stringify(siteSafePerm(e[k], tableIds));

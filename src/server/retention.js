@@ -229,23 +229,31 @@ async function purge(pool, s, now = new Date()) {
 function createMaintenance({ pool, log = () => {}, now = () => new Date(), selfId = () => null, everyMs = 60000 }) {
   let lastRoll = -Infinity;
   let busy = false;
-  return async function tick(s) {
+  // the last run of each step, for diagnostics (D2): when, how long, how much
+  const last = { finalize: null, purge: null };
+  const tick = async function tick(s) {
     if (busy) return { skipped: 'busy' };
     busy = true;
     try { return await run(s); } finally { busy = false; }
   };
+  tick.last = last;
+  return tick;
   async function run(s) {
     const n = now();
     if (n.getTime() - lastRoll >= everyMs) {
+      const t0 = Date.now();
       const rolled = await roll(pool);
       const f = await finalize(pool, { selfId: selfId() });
+      last.finalize = { at_utc: new Date().toISOString(), ms: Date.now() - t0, rows: rolled, hours: f.hours };
       lastRoll = n.getTime();
       if (rolled || f.hours) log({ event: 'rollup', rows: rolled, hours: f.hours });
     }
     const tz = s.display_tz || 'Asia/Seoul';
     const lp = localParts(n, tz);
     if (lp.hour === Number(s.retention_hour_local ?? 3) && s.last_purge_local_date !== lp.date) {
+      const t0 = Date.now();
       const r = await purge(pool, s, n);
+      last.purge = { at_utc: new Date().toISOString(), ms: Date.now() - t0, rows: Object.values(r).reduce((a, x) => a + (Number(x) || 0), 0) };
       await pool.request().input('v', sql.NVarChar(400), lp.date).query(`MERGE setting AS d USING (SELECT 'last_purge_local_date' AS [key]) AS x ON d.[key] = x.[key]
         WHEN MATCHED THEN UPDATE SET value = @v, updated_utc = SYSUTCDATETIME(), updated_by = 'system' WHEN NOT MATCHED THEN INSERT ([key], value, updated_by) VALUES ('last_purge_local_date', @v, 'system');`);
       log({ event: 'purge', local_date: lp.date, ...r });

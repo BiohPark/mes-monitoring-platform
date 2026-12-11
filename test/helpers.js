@@ -32,13 +32,13 @@ async function freshDb(name) {
   return pool;
 }
 
-async function startApp(pool, { env = process.env, budgetMs = 4000, graceMs = 500, now } = {}) {
+async function startApp(pool, { env = process.env, budgetMs = 4000, graceMs = 500, now, diag } = {}) {
   const logDir = fs.mkdtempSync(path.join(os.tmpdir(), 'ems-log-'));
   const logLines = [];
   const log = o => logLines.push(JSON.stringify(o));
   const engine = createEngine({ pool, log, env, logDir, budgetMs, graceMs, now });
   await engine.startup();
-  const { app, sessions } = createApi({ pool, engine, log });
+  const { app, sessions } = createApi({ pool, engine, log, diag });
   await app.listen({ port: 0, host: '127.0.0.1' });
   const base = `http://127.0.0.1:${app.server.address().port}`;
   return { engine, app, sessions, base, logDir, logLines, close: async () => { await engine.stop(); await app.close(); } };

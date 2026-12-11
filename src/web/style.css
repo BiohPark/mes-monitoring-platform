@@ -2,7 +2,7 @@
    ring and state edges 3:1 or more (checked by test/t-ui.test.js on the rendered page). */
 :root {
   --bg: #0f1419; --panel: #1a2029; --line: #3a4452; --edge: #7d8a9a; --text: #e6e8eb; --muted: #a3acb6; --link: #8ab4f8; --focus: #ffd166;
-  --err: #ff9b8f; --ok: #8fe3a8; --band: #b42323;
+  --err: #ff9b8f; --ok: #8fe3a8; --warn: #f2c14e; --band: #b42323;
   --st-green-bg: #17733f; --st-green-fg: #ffffff; --st-amber-bg: #f2b233; --st-amber-fg: #111111; --st-red-bg: #b42323; --st-red-fg: #ffffff;
   --st-gray-bg: #5b6472; --st-gray-fg: #ffffff; --st-hold-bg: #c3c8cf; --st-hold-fg: #111111;
 }
@@ -64,7 +64,8 @@ label.block { display: grid; gap: 4px; }
 .scroll { overflow-x: auto; position: relative; }
 .kv th { width: 14em; color: var(--muted); } .kv td { overflow-wrap: anywhere; }
 [data-testid=diagnostics] textarea { width: 100%; min-height: 200px; font-family: ui-monospace, Consolas, monospace; font-size: 12px; }
-.err { color: var(--err); white-space: pre-wrap; } .ok { color: var(--ok); }
+.err { color: var(--err); white-space: pre-wrap; } .ok { color: var(--ok); } .warn { color: var(--warn); }
+.verdict { list-style: none; padding: 0; margin: .5em 0; } .verdict li { padding: .2em 0; border-bottom: 1px solid var(--line); }
 .row { display: flex; gap: 8px; margin-top: 8px; }
 .admin { display: grid; grid-template-columns: minmax(0, 1fr) 420px; gap: 16px; }
 .admin textarea { width: 100%; min-height: 360px; font-family: ui-monospace, Consolas, monospace; font-size: 13px; }
@@ -75,7 +76,7 @@ label.block { display: grid; gap: 4px; }
 @media (forced-colors: active) { .pill, .tile { border: 2px solid CanvasText; } .shape { fill: CanvasText; } }
 @media print {
   /* paper: background graphics are usually off, so every state is black on white and told apart by word, shape and edge */
-  :root { --bg: #fff; --panel: #fff; --line: #888; --edge: #555; --text: #000; --muted: #333; --link: #000; --err: #8a1c12; --ok: #0d5c2c; --band: #fff;
+  :root { --bg: #fff; --panel: #fff; --line: #888; --edge: #555; --text: #000; --muted: #333; --link: #000; --err: #8a1c12; --ok: #0d5c2c; --warn: #6b4a00; --band: #fff;
     --st-green-bg: #fff; --st-green-fg: #000; --st-amber-bg: #fff; --st-amber-fg: #000; --st-red-bg: #fff; --st-red-fg: #000;
     --st-gray-bg: #fff; --st-gray-fg: #000; --st-hold-bg: #fff; --st-hold-fg: #000; }
   .band { color: #000; border: 3px solid #000; }

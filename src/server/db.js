@@ -243,4 +243,7 @@ async function holdRuntimeLock(cfg) {
   };
 }
 
-module.exports = { sql, dbConfig, connect, migrate, holdRuntimeLock, platformAlive, markStopped, checkSchema, runtimePrivileges, runtimeObjectAccess, grantRules, grantsText, migrationFiles, batches, fileHash };
+// SQL Server Express data limit per database: 10 GB up to 2022 (major 16), 50 GB from 2025 (major 17)
+const expressLimitBytes = productVersion => (Number(String(productVersion || '').split('.')[0]) >= 17 ? 50 : 10) * 1024 ** 3;
+
+module.exports = { sql, expressLimitBytes, dbConfig, connect, migrate, holdRuntimeLock, platformAlive, markStopped, checkSchema, runtimePrivileges, runtimeObjectAccess, grantRules, grantsText, migrationFiles, batches, fileHash };

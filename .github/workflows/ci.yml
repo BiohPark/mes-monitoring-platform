@@ -172,6 +172,21 @@ jobs:
           got="$(sha256sum dist/ems.exe | cut -d' ' -f1)"
           echo "ems.exe sha256 $got"
           test "$want" = "$got"
+      - name: Site check on real Windows (--diagnose --probe-host; DPAPI round trip both scopes, PowerShell full language)
+        env:
+          EMS_DB_SERVER: 127.0.0.1
+          EMS_DB_PORT: '9'
+          EMS_DB_USER: ci
+          EMS_DB_PASSWORD: not-a-secret-ci-placeholder
+          EMS_LOG_DIR: ${{ runner.temp }}/ems-logs
+        run: |
+          out="$(dist/ems.exe --diagnose --probe-host)"
+          echo "$out" | grep -E '^(verdict|host)\.'
+          for want in 'host.platform: windows' 'host.ps.complete: true' 'host.ps.ps_language: FullLanguage' 'host.ps.dpapi_current_user: ok' 'host.ps.dpapi_local_machine: ok' 'host.motw_zone: none' \
+                      "host.exe_sha256: $(node -p "require('./dist/build-info-win-x64.json').sha256")"; do
+            echo "$out" | grep -qxF "$want" || { echo "::error::missing: $want"; exit 1; }
+          done
+          if echo "$out" | grep -qF 'not-a-secret-ci-placeholder'; then echo '::error::secret in share text'; exit 1; fi
       # Only the build record is kept. The executable itself is not uploaded: publishing a binary is a release decision.
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:

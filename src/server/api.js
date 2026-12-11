@@ -7,7 +7,8 @@ const { collect: collectDiagnostics, shareText } = require('./diagnostics');
 const { hashPassword, verifyPassword } = require('./auth');
 const { adapters } = require('./collectors');
 const rag = require('./rag');
-const { readAsset, typeOf } = require('./assets');
+const { readAsset, typeOf, inSea } = require('./assets');
+const { probeHost } = require('./hostcheck');
 const { daily, writerLock, SYSTEM_SIGNAL } = require('./retention');
 const reads = require('./reads');
 
@@ -485,9 +486,28 @@ function createApi({ pool, engine, log = () => {}, cookieSecure = false, diag = 
   }
   // --- diagnostics (D1): the full view for the site's screen; the share text (safe fields only) for a support conversation;
   // one source collected now with its saved settings, nothing saved (one at a time)
-  const diagnose = () => collectDiagnostics({ pool, engine, log, env: diag.env || process.env, logDir: diag.logDir, runDir: diag.runDir, lock: diag.lock, startedMs: diag.startedMs });
+  // the host: the files-and-process facts once per process (the executable's hash), the PowerShell check only when asked
+  let hostPassive = null; let hostChecked = null; let hostChecking = false;
+  const hostFacts = async () => hostChecked || await (hostPassive ||= probeHost({ active: false, env: diag.env || process.env, sea: inSea }).catch(() => null));
+  const diagnose = async () => collectDiagnostics({ pool, engine, log, env: diag.env || process.env, logDir: diag.logDir, runDir: diag.runDir, lock: diag.lock, startedMs: diag.startedMs,
+    host: await hostFacts(), maintenance: diag.maintenance });
   app.get('/api/v1/admin/diagnostics', { preHandler: admin }, async (req, reply) => { reply.header('cache-control', 'no-store'); return diagnose(); });
   app.get('/api/v1/admin/diagnostics/share', { preHandler: admin }, async (req, reply) => reply.header('cache-control', 'no-store').type('text/plain; charset=utf-8').send(shareText(await diagnose())));
+  // D2: the site environment check (one Windows PowerShell: DPAPI, language mode, elevation, executable ACL). It starts a
+  // process a security product may watch, so only on an explicit request — a JSON body (as the source test), audited first
+  app.post('/api/v1/admin/diagnostics/host-check', { preValidation: admin }, async (req, reply) => {
+    if (!req.body || typeof req.body !== 'object' || Array.isArray(req.body)) return reply.code(415).send({ error: 'json_body_required' });
+    if (hostChecking) return reply.code(429).send({ error: 'busy', hint: 'one check at a time' });
+    hostChecking = true;
+    try {
+      await audit(req.user.login, 'host_check', 'diagnostics', null, null, null);
+      const h = await (diag.probeHost || probeHost)({ active: true, env: diag.env || process.env, sea: inSea });
+      hostChecked = h;
+      log({ event: 'host_check_done', ms: h.ps ? h.ps.ms : 0, code: h.ps ? h.ps.run : h.platform });
+      reply.header('cache-control', 'no-store');
+      return diagnose();
+    } finally { hostChecking = false; }
+  });
   let probing = false;   // this route between its checks and the engine's test; the engine holds a source until its call ends
   app.post('/api/v1/admin/diagnostics/sources/:id/probe', { preValidation: admin, schema: idParam('id') }, async (req, reply) => {
     // a JSON body is required: a page of another origin cannot send one without a preflight this server never answers,

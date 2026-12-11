@@ -20,6 +20,8 @@ const { inSea } = require('./assets');
 const { createControl } = require('./control');
 const { collect: collectDiagnostics, shareText, logTail } = require('./diagnostics');
 const { build } = require('./build-info');
+const { probeHost } = require('./hostcheck');
+const { verdict } = require('./diag-rules');
 
 // exit codes: 0 stopped cleanly or migrated · 1 fatal / shutdown timeout · 3 schema refused or locked (migration, another instance) · 4 no administrator · 5 login too privileged or missing grants
 const EXIT = { fatal: 1, schema: 3, admin: 4, access: 5 };
@@ -90,23 +92,27 @@ async function diagnose() {
   return finish(safeText(d));
 }
 async function diagnoseRun(progress) {
-  let pool = null; let d = null;
+  let pool = null; let d = null; let host = null;
   try {
-    progress(await collectDiagnostics({ pool: null, env, logDir, runDir }));
-    try { pool = await connect({ ...dbConfig(env), requestTimeout: 5000 }, { retries: 1 }); } catch (e) { d = await collectDiagnostics({ pool: null, env, logDir, runDir }); d.db = { error: e.code || e.name || 'error', number: e.number }; }
+    // the host first, without the database: what Windows says is known even when the database is not (D2).
+    // --probe-host also starts the PowerShell check (DPAPI, language mode, elevation, ACL)
+    host = await probeHost({ active: process.argv.includes('--probe-host'), env, sea: inSea }).catch(() => null);
+    progress(await collectDiagnostics({ pool: null, env, logDir, runDir, host }));
+    try { pool = await connect({ ...dbConfig(env), requestTimeout: 5000 }, { retries: 1 }); } catch (e) { d = await collectDiagnostics({ pool: null, env, logDir, runDir, host }); d.db = { error: e.code || e.name || 'error', number: e.number }; }
     if (pool) {
       // first, tested and not taken: is a platform or a migration running? (a platform holds ems_instance and ems_migrate
       // shared; a migration holds ems_migrate exclusively.) During a migration the tables are not read: they would wait on it
       const t = await pool.request().query("SELECT APPLOCK_TEST('public', 'ems_instance', 'Exclusive', 'Session') AS instance_free, APPLOCK_TEST('public', 'ems_migrate', 'Shared', 'Session') AS migrate_shared_free")
         .then(r => r.recordset[0], () => null);
       const migrating = !!t && t.migrate_shared_free === 0;
-      d = await collectDiagnostics({ pool, env, logDir, runDir, light: migrating });
+      d = await collectDiagnostics({ pool, env, logDir, runDir, light: migrating, host });
       d.engine = { ...(d.engine || {}), lock: { platform_running: t ? t.instance_free === 0 : null, migration_running: t ? migrating : null,
         heartbeat_recent: migrating ? null : await platformAlive(() => pool.request(), 120).catch(() => null) } };
     }
   } catch (e) { d = d || { at_utc: new Date().toISOString(), app: {}, config: { env: {} }, db: {} }; d.db = { ...d.db, error: e.code || e.name || 'error' }; }
   finally { if (pool) await pool.close().catch(() => {}); }
   d.events = logTail(path.join(logDir, 'ems.log'));   // what the last runs logged (start refusals, connection failures)
+  d.host = d.host || host; d.verdict = verdict(d);   // after the database error and the lock test above
   return d;
 }
 
@@ -203,7 +209,7 @@ async function main() {
       if (bad) { log({ event: bad }); process.exitCode = EXIT.schema; shutdown(bad).then(() => { process.exitCode = EXIT.schema; }); } else watchLock();
     }, Number(env.EMS_LOCK_CHECK_MS || 5000)); };   // short: while the lock is gone another platform or a migration could get in
     watchLock();
-    ({ app } = createApi({ pool, engine, log, cookieSecure: env.EMS_COOKIE_SECURE === '1', diag: { env, logDir, runDir, lock: () => lockState, startedMs: Date.now() - Math.round(process.uptime() * 1000) } }));
+    ({ app } = createApi({ pool, engine, log, cookieSecure: env.EMS_COOKIE_SECURE === '1', diag: { env, logDir, runDir, lock: () => lockState, maintenance: () => (maintenance ? maintenance.last : null), startedMs: Date.now() - Math.round(process.uptime() * 1000) } }));
     const port = Number(env.EMS_PORT || 8480);
     await app.listen({ port, host: env.EMS_HOST || '127.0.0.1' });
     if (stopping) return;

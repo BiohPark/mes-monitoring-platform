@@ -1,0 +1,95 @@
+'use strict';
+// Site check verdict (D2): facts from diagnostics -> codes with a level. fail: EMS cannot run as designed here;
+// warn: works now, needs a decision or a fix before going live; info: a fact support needs, no action by itself.
+// A rule that needs a measurement decides nothing without enough of it (too few timings, a slow clock read, no probe).
+// Thresholds live here and nowhere else; the screen explains each code (strings.js 'verdict.<code>').
+const T = {
+  minSamples: 20,           // below this, percentiles say nothing
+  writerP95Ms: 1000,        // one signal's transaction, begin -> commit
+  expressWarnPct: 70, expressFailPct: 90,
+  volumeFreePct: 10,
+  fullBackupMaxH: 7 * 24, logBackupMaxH: 24,
+  finalizeBehindH: 2, finalizePendingMaxH: 1,
+  clockSkewMs: 5000, clockRttMaxMs: 500,
+};
+const HOUR = 3600e3;
+const floorHour = t => Math.floor(t / HOUR) * HOUR;
+const num = v => (v == null || v === '' ? null : Number.isFinite(Number(v)) ? Number(v) : null);
+const timeMs = v => { if (!v) return null; const t = new Date(v).getTime(); return Number.isFinite(t) ? t : null; };
+
+// how far finalize is behind where it should be: the boundary should sit at floorHour(dbNow − accept_hours)
+function finalizeLag(d) {
+  const s = d.settings || {}; const now = timeMs(d.db && d.db.now_utc);
+  const fb = timeMs(s.finalized_before_utc); const pend = timeMs(s.finalize_pending_utc);
+  const accept = Math.min(72, Math.max(24, num(s.accept_hours) ?? 24));
+  return {
+    behind_h: now != null && fb != null ? Math.max(0, Math.round((floorHour(now - accept * HOUR) - fb) / HOUR)) : null,
+    pending_age_h: now != null && pend != null ? Math.round((now - pend) / HOUR * 10) / 10 : null,
+  };
+}
+
+function verdict(d, { now = Date.now() } = {}) {
+  const out = [];
+  const add = (level, code) => out.push({ level, code });
+  const db = d.db || {}; const ops = db.ops || {}; const host = d.host || null; const ps = host && host.ps;
+  const eng = d.engine || {}; const h = eng.health || null; const perf = eng.perf || null; const hb = (d.perf_db || {}).cycle || null;
+  const set = d.settings || {};
+
+  // the database and the schema
+  if (db.error) add('fail', 'db_unreachable');
+  else {
+    if (db.schema && !db.schema.error && ((db.schema.problems || []).length || (db.schema.pending || []).length)) add('fail', 'schema_problem');
+    if (db.admins_active === 0) add('fail', 'no_admin');
+    const pct = num(db.express_used_pct);
+    if (pct != null && pct >= T.expressFailPct) add('fail', 'express_over_90'); else if (pct != null && pct >= T.expressWarnPct) add('warn', 'express_over_70');
+    if (num(db.rtt_ms) != null && db.rtt_ms < T.clockRttMaxMs && Math.abs(num(db.clock_skew_ms) || 0) > T.clockSkewMs) add('warn', 'clock_skew');
+  }
+  // the saving engine (same rule as /api/v1/health: 2 cycles + 10 s without a full save)
+  if (h && eng.running) {
+    if (h.lastSaveFailures > 0) add('fail', 'save_failing');
+    else if (h.lastFullSaveMs != null && now - h.lastFullSaveMs > 2 * (h.cycleS || 10) * 1000 + 10000) add('fail', 'save_stale');
+  }
+  // database operations (Q19)
+  if (ops.encrypted === 'FALSE') add('warn', 'db_not_encrypted');
+  if (ops.options && !ops.options.error) {
+    if (ops.options.auto_close) add('warn', 'auto_close_on');
+    if (ops.options.auto_shrink) add('warn', 'auto_shrink_on');
+  }
+  if (num(ops.volume_free_pct) != null && ops.volume_free_pct < T.volumeFreePct) add('warn', 'volume_free_low');
+  const b = ops.backup;
+  if (b === 'no_permission' || (b && b.error)) add('info', 'backup_not_visible');
+  else if (b && typeof b === 'object') {
+    if (b.full === 'none') add('warn', 'no_full_backup'); else if (num(b.full) != null && b.full > T.fullBackupMaxH) add('warn', 'full_backup_old');
+    const full = ops.options && /^FULL$|^BULK_LOGGED$/.test(ops.options.recovery || '');
+    if (full && (b.log === 'none' || (num(b.log) != null && b.log > T.logBackupMaxH))) add('warn', 'log_backup_old');
+  }
+  if (ops.view_server_state === 0) add('info', 'no_view_server_state');
+  // write path (RC-6)
+  if (perf && perf.n >= T.minSamples && perf.tx_ms.p95 > T.writerP95Ms) add('warn', 'writer_slow');
+  if (perf && perf.gave_up > 0) add('warn', 'writer_gave_up');
+  if (hb && hb.n >= T.minSamples && num(set.cycle_s) && hb.p95 > Number(set.cycle_s) * 1000) add('warn', 'cycle_over_budget');
+  if (d.perf_db && num(d.perf_db.late_24h) > 0) add('warn', 'late_samples');
+  const lag = finalizeLag(d);
+  if (lag.behind_h != null && lag.behind_h > T.finalizeBehindH) add('warn', 'finalize_behind');
+  if (lag.pending_age_h != null && lag.pending_age_h > T.finalizePendingMaxH) add('warn', 'finalize_stuck');
+  // the Windows host (Q22, S-04)
+  if (host && host.platform === 'windows') {
+    if (!ps) add('info', 'host_not_checked');
+    else {
+      if (!ps.complete) add('fail', 'powershell_blocked');
+      if (/^(ConstrainedLanguage|RestrictedLanguage|NoLanguage)$/.test(ps.ps_language || '')) add('fail', 'constrained_language');
+      const cu = ps.dpapi_current_user === 'ok'; const lm = ps.dpapi_local_machine === 'ok';
+      if (!cu && !lm) add('fail', 'dpapi_blocked'); else if (!cu || !lm) add('warn', 'dpapi_partial');
+      if (ps.integrity === 'system' || ps.integrity === 'admin') add('warn', 'elevated');
+      if (ps.users_can_write_exe || ps.users_can_write_dir) add('warn', 'users_can_write_exe');
+      if (ps.session_id != null && ps.session_id > 0) add('info', 'interactive_session');   // not the task's session 0: DPAPI may differ under the task account
+    }
+    if (typeof host.motw_zone === 'number' && host.motw_zone >= 3) add('warn', 'downloaded_mark');
+  }
+  if (host && host.os_tz && set.display_tz && host.os_tz !== set.display_tz) add('info', 'tz_differs');
+  if (d.config && d.config.trust_cert) add('info', 'trust_cert');
+  const rank = { fail: 0, warn: 1, info: 2 };
+  return out.sort((a, b2) => rank[a.level] - rank[b2.level]);
+}
+
+module.exports = { verdict, finalizeLag, T };
