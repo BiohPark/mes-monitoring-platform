@@ -29,7 +29,8 @@ const SCRIPT = [
   "foreach ($k in 'EXE', 'DIR') { try { $t = $env:EMS_PROBE_EXE; if (-not $t) { 'EMS_ACL_' + $k + '=none'; continue }; $m = 0xD0006; if ($k -eq 'DIR') { $t = Split-Path -LiteralPath $t; $m = 0xD0046 }; $w = 0; foreach ($a in (Get-Item -LiteralPath $t -Force -ErrorAction Stop).GetAccessControl('Access').GetAccessRules($true, $true, [Security.Principal.SecurityIdentifier])) { if ($a.AccessControlType -ne 'Allow') { continue }; if ([int]$a.PropagationFlags -band 2) { continue }; $sid = $a.IdentityReference.Value; if (($users -contains $sid) -and ([int64]$a.FileSystemRights -band $m)) { $w = 1 } }; 'EMS_ACL_' + $k + '=' + $w } catch { 'EMS_ACL_' + $k + '=error' } }",
   "'EMS_DONE=1'",
   'exit 0',
-].join('; ');
+// before each statement its number: a run that stops says where (EMS_STEP keeps the last one printed)
+].map((st, i, all) => (i === 0 || i === all.length - 1 ? st : `'EMS_STEP=${i}'; ${st}`)).join('; ');
 
 const TOKEN = /^EMS_([A-Za-z_]{1,32})=([A-Za-z0-9_]{0,40})\r?$/;
 function parse(stdout) {
@@ -43,7 +44,7 @@ function interpret(t, run) {
   const dpapi = k => (t[`DPAPI_${k}`] ? t[`DPAPI_${k}`].toLowerCase() : run.code === 'ok' ? 'not_run' : run.code);
   const lang = t.LANG || null;
   return {
-    run: run.code, exit: run.exit, ms: run.ms, complete: t.DONE === '1',
+    run: run.code, exit: run.exit, ms: run.ms, complete: t.DONE === '1', last_step: /^\d{1,2}$/.test(t.STEP || '') ? Number(t.STEP) : null,
     ps_language: lang,
     integrity: t.SYSTEM === '1' ? 'system' : t.ADMIN === '1' ? 'admin' : t.ADMIN === '0' ? 'standard' : 'unknown',
     session_id: /^\d{1,5}$/.test(t.SESSION || '') ? Number(t.SESSION) : null,

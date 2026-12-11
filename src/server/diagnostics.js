@@ -243,7 +243,7 @@ function shareText(d) {
     L.push(`host.platform: ${code(h.platform)}`); L.push(`host.checked_utc: ${timeOr(h.checked_utc)}`); L.push(`host.active: ${!!h.active}`);
     L.push(`host.os_tz: ${h.os_tz ? zone(h.os_tz) : '-'}`); L.push(`host.session: ${code(h.session)}`);
     L.push(`host.exe_sha256: ${/^[0-9a-f]{64}$/.test(String(h.exe_sha256)) ? h.exe_sha256 : '-'}`); L.push(`host.motw_zone: ${code(h.motw_zone)}`);
-    if (h.ps) kv('host.ps', h.ps, ['run', 'exit', 'ms', 'complete', 'ps_language', 'integrity', 'session_id', 'dpapi_load', 'dpapi_current_user', 'dpapi_local_machine', 'users_can_write_exe', 'users_can_write_dir']);
+    if (h.ps) kv('host.ps', h.ps, ['run', 'exit', 'ms', 'complete', 'last_step', 'ps_language', 'integrity', 'session_id', 'dpapi_load', 'dpapi_current_user', 'dpapi_local_machine', 'users_can_write_exe', 'users_can_write_dir']);
   }
   if (d.db.error) L.push(`db.error: ${errCode(d.db.error)}${d.db.number ? ` (${errCode(d.db.number)})` : ''}`);
   else {
