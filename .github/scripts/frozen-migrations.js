@@ -34,8 +34,9 @@ else {
   // once anything is frozen, every migration file is append-only: a file added after the freeze but not listed yet still
   // may not be edited or removed
   if (Object.keys(before).length) {
-    const changed = git(['diff', '--name-status', '--no-renames', base, 'HEAD', '--', 'db/migrations']).split('\n').filter(l => l && !/^A\t/.test(l) && /\.sql$/.test(l));   // a rename is a delete of the .sql file
-    for (const l of changed) errors.push(`${l.replace(/\t/g, ' ')}: migrations are append-only after the freeze`);
+    // -z: paths as they are (no quoting of unusual names); a rename is a delete of the .sql file plus an add
+    const f = git(['diff', '--name-status', '--no-renames', '-z', base, 'HEAD', '--', 'db/migrations']).split('\0');
+    for (let i = 0; i + 1 < f.length; i += 2) if (f[i] && f[i] !== 'A' && /\.sql$/i.test(f[i + 1])) errors.push(`${f[i]} ${f[i + 1]}: migrations are append-only after the freeze`);
   }
 }
 if (errors.length) { for (const e of errors) console.log(`::error::${e}`); process.exit(1); }

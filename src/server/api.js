@@ -104,7 +104,7 @@ function createApi({ pool, engine, log = () => {}, cookieSecure = false, diag = 
     if (typeof login !== 'string' || typeof password !== 'string') return reply.code(400).send({ error: 'login and password required' });
     const f = fails.get(login);
     if (f && f.count >= 5 && Date.now() - f.at < 60000) return reply.code(429).send({ error: 'too many attempts, wait a minute' });
-    const u = (await pool.request().input('l', sql.NVarChar(64), login).query('SELECT id, login, pw_hash, role, disabled FROM app_user WHERE login = @l')).recordset[0];
+    const u = (await pool.request().input('l', sql.NVarChar(64), login).query('SELECT id, login, pw_hash, role, disabled, wall_board_uid FROM app_user WHERE login = @l')).recordset[0];
     const ok = u && !u.disabled && (await verifyPassword(password, u.pw_hash));
     if (!ok) {
       fails.set(login, { count: (f && Date.now() - f.at < 60000 ? f.count : 0) + 1, at: Date.now() });
@@ -116,7 +116,7 @@ function createApi({ pool, engine, log = () => {}, cookieSecure = false, diag = 
     sessions.set(sid, { userId: u.id, pwHash: u.pw_hash, expires: Date.now() + SESSION_MS });
     await audit(u.login, 'login', 'app_user', u.id, null, null);
     reply.header('set-cookie', `ems_sid=${sid}; Path=/; HttpOnly; SameSite=Strict; Max-Age=${SESSION_MS / 1000}${cookieSecure ? '; Secure' : ''}`);
-    return { login: u.login, role: u.role };
+    return { login: u.login, role: u.role, ...(u.role === 'wall' ? { wall_board_uid: wallHome({ role: u.role, wallBoard: u.wall_board_uid }) } : {}) };
   });
   app.post('/api/v1/logout', async (req, reply) => {
     const sid = cookieOf(req); if (sid) sessions.delete(sid);
@@ -134,7 +134,7 @@ function createApi({ pool, engine, log = () => {}, cookieSecure = false, diag = 
         st.hold_kind, CASE WHEN st.hold_kind IS NOT NULL THEN st.raw_state END AS raw_state, st.hold_window_id AS maintenance_window_id, mw.name AS maintenance_window
       FROM signal s JOIN signal_category c ON c.id = s.category_id JOIN target t ON t.id = s.target_id LEFT JOIN signal_state st ON st.signal_id = s.id
         LEFT JOIN source src ON src.id = s.source_id LEFT JOIN service_group g ON g.id = s.service_group_id LEFT JOIN maintenance_window mw ON mw.id = st.hold_window_id
-      WHERE s.enabled = 1 AND t.enabled = 1 AND (s.source_id IS NULL OR src.enabled = 1) ORDER BY c.sort, t.name, s.name`)).recordset.map(r => ({ ...r, state: r.state || 'gray', gray_kind: r.state ? r.gray_kind : 'unknown', last_reason_code: r.state ? r.last_reason_code : 'no_data' }));
+      WHERE s.enabled = 1 AND t.enabled = 1 AND (s.source_id IS NULL OR src.enabled = 1) ORDER BY c.sort, t.name, s.name`)).recordset.map(({ maintenance_window_id: mwId, maintenance_window: mwName, ...r }) => ({ ...r, maintenance_window: mwId != null ? { id: mwId, name: mwName } : null, state: r.state || 'gray', gray_kind: r.state ? r.gray_kind : 'unknown', last_reason_code: r.state ? r.last_reason_code : 'no_data' }));
   }
 
   async function summary() {
@@ -200,18 +200,18 @@ function createApi({ pool, engine, log = () => {}, cookieSecure = false, diag = 
     if (user.role !== 'wall') return null;
     const home = wallHome(user);
     const b = (await pool.request().input('u', sql.NVarChar(64), home).query('SELECT uid, kind, definition_json FROM board WHERE uid = @u')).recordset[0];
-    const out = new Set([home]);
-    if (b && b.kind === 'rotation') { try { for (const u of JSON.parse(b.definition_json).boards || []) out.add(String(u)); } catch { /* none */ } }
+    const out = new Set([home.toLowerCase()]);   // board uids compare without case, as the database does
+    if (b && b.kind === 'rotation') { try { for (const u of JSON.parse(b.definition_json).boards || []) out.add(String(u).toLowerCase()); } catch { /* none */ } }
     return out;
   }
   app.get('/api/v1/boards', { preHandler: anyRole }, async req => {
     const rows = (await pool.request().query('SELECT uid, kind, title, version, origin, enabled FROM board ORDER BY kind, uid')).recordset;
     const only = await wallBoards(req.user);
-    return only ? rows.filter(r => only.has(r.uid)) : rows;
+    return only ? rows.filter(r => only.has(r.uid.toLowerCase())) : rows;
   });
   app.get('/api/v1/boards/:uid', { preHandler: anyRole }, async (req, reply) => {
     const only = await wallBoards(req.user);
-    if (only && !only.has(req.params.uid)) return reply.code(403).send({ error: 'not allowed', hint: 'a wall account shows its own board' });
+    if (only && !only.has(String(req.params.uid).toLowerCase())) return reply.code(403).send({ error: 'not allowed', hint: 'a wall account shows its own board' });
     const b = (await pool.request().input('u', sql.NVarChar(64), req.params.uid).query('SELECT uid, kind, title, definition_json, version, enabled FROM board WHERE uid = @u')).recordset[0];
     if (!b || !b.enabled) return reply.code(404).send({ error: 'no such board' });
     return { uid: b.uid, kind: b.kind, title: b.title, version: b.version, definition: JSON.parse(b.definition_json) };
@@ -221,6 +221,17 @@ function createApi({ pool, engine, log = () => {}, cookieSecure = false, diag = 
   const NEXT_UPDATED = 'CASE WHEN CAST(SYSUTCDATETIME() AS datetime2(3)) > updated_utc THEN CAST(SYSUTCDATETIME() AS datetime2(3)) ELSE DATEADD(millisecond, 1, updated_utc) END';
   const adminLock = async txReq => (await txReq().query("DECLARE @rc int; EXEC @rc = sp_getapplock @Resource = 'ems_admin_save', @LockMode = 'Exclusive', @LockOwner = 'Transaction', @LockTimeout = 10000; SELECT @rc AS rc")).recordset[0].rc >= 0;
   const isBusy = e => e && (e.number === 1205 || e.number === 1222 || e.code === 'ETIMEOUT');
+  // administration saves wait for their turn here, holding no database connection (a queue of saves must not take the
+  // pool the engine needs); the database lock above stays as the guard across processes
+  let gateTail = Promise.resolve();
+  async function adminGate(reply, fn) {
+    const prev = gateTail; let release; const mine = new Promise(r => { release = r; });
+    gateTail = prev.then(() => mine);
+    let timer; const turn = await Promise.race([prev.then(() => true), new Promise(r => { timer = setTimeout(() => r(false), 10000); })]);
+    clearTimeout(timer);
+    if (!turn) { prev.then(release); return reply.code(503).send({ error: 'busy', hint: 'another change is being saved; try again' }); }
+    try { return await fn(); } catch (e) { if (isBusy(e)) return reply.code(503).send({ error: 'busy', hint: 'the database is busy; try again' }); throw e; } finally { release(); }
+  }
   // checks read through the save's own transaction (req), so what they see is what the save writes against
   const poolReq = () => pool.request();
   async function fcmRows(req = poolReq) { return (await req().query('SELECT source_type, reason_code, overridable FROM failure_class_map')).recordset; }
@@ -300,15 +311,17 @@ function createApi({ pool, engine, log = () => {}, cookieSecure = false, diag = 
           }
         } else if (o.kind === 'rotation') {
           if (!Array.isArray(d.boards) || !d.boards.length) errs.push('definition.boards must list board uids');
+          const members = [];
           for (const u of d.boards || []) {
-            if (u === o.uid) { errs.push('definition.boards: a rotation cannot show itself'); continue; }
-            const b = (await req().input('u', sql.NVarChar(64), u).query("SELECT kind FROM board WHERE uid = @u")).recordset[0];
-            if (!b || b.kind !== 'board') errs.push(`definition.boards: ${u} is not a board`);
+            if (String(u).toLowerCase() === String(o.uid).toLowerCase()) { errs.push('definition.boards: a rotation cannot show itself'); continue; }
+            const b = (await req().input('u', sql.NVarChar(64), String(u)).query("SELECT uid, kind FROM board WHERE uid = @u")).recordset[0];
+            if (!b || b.kind !== 'board') errs.push(`definition.boards: ${u} is not a board`); else members.push(b.uid);   // stored as the board has it
           }
+          if (Array.isArray(d.boards)) o.definition_json = { ...d, boards: members };
           // this board, shown by another rotation, would make that rotation show a rotation (saves are one at a time)
           for (const r of (await req().input('u', sql.NVarChar(64), o.uid).query("SELECT uid, definition_json FROM board WHERE kind = 'rotation' AND uid <> @u")).recordset) {
             let list = []; try { list = JSON.parse(r.definition_json).boards || []; } catch { /* none */ }
-            if (list.includes(o.uid)) errs.push(`rotation ${r.uid} shows this board: it must stay a board`);
+            if (list.some(x => String(x).toLowerCase() === String(o.uid).toLowerCase())) errs.push(`rotation ${r.uid} shows this board: it must stay a board`);
           }
           if (!isInt(d.interval_s, 5, 3600)) errs.push('definition.interval_s must be 5..3600');
         } else errs.push('kind must be board or rotation');
@@ -321,7 +334,10 @@ function createApi({ pool, engine, log = () => {}, cookieSecure = false, diag = 
         if (!/^[A-Za-z0-9_.-]{1,64}$/.test(o.login || '')) errs.push('login must be 1..64 letters, digits, _ . -');
         if (!['admin', 'operator', 'viewer', 'wall'].includes(o.role)) errs.push('role must be admin, operator, viewer or wall');
         if (o.role !== 'wall') o.wall_board_uid = null;   // only a wall account has a wall board; leaving the role clears it
-        else if (o.wall_board_uid != null && !(await req().input('u', sql.NVarChar(64), String(o.wall_board_uid)).query('SELECT 1 AS x FROM board WHERE uid = @u')).recordset.length) errs.push('wall_board_uid: no such board');
+        else if (o.wall_board_uid != null) {
+          const wb = (await req().input('u', sql.NVarChar(64), String(o.wall_board_uid)).query('SELECT uid FROM board WHERE uid = @u')).recordset[0];
+          if (!wb) errs.push('wall_board_uid: no such board'); else o.wall_board_uid = wb.uid;   // stored as the board has it
+        }
         if (o.password != null) {
           if (typeof o.password !== 'string' || o.password.length < 12) errs.push('password must be at least 12 characters');
           else o.pw_hash = pwHash;   // hashed before the transaction: scrypt is slow and must not hold the user lock
@@ -344,7 +360,7 @@ function createApi({ pool, engine, log = () => {}, cookieSecure = false, diag = 
         if (!validTz(o.tz)) errs.push('tz must be a time zone name such as Asia/Seoul');
         if (o.kind === 'once') {
           // whole seconds, as stored (datetime2(0)): checked on what the database will keep
-          const utc = v => (typeof v === 'string' && /^\d{4}-\d\d-\d\d[T ]\d\d:\d\d(:\d\d(\.\d+)?)?$/.test(v) ? `${v.replace(' ', 'T')}Z` : v);   // no offset: UTC, not the server's zone
+          const utc = v => (typeof v === 'string' && /^\d{4}-\d\d-\d\d[T ]/.test(v.trim()) && !/(Z|[+-]\d\d:?\d\d)$/i.test(v.trim()) ? `${v.trim().replace(' ', 'T').replace(/T(\d):/, 'T0$1:')}Z` : v);   // no offset: UTC, not the server's zone
           const sec = v => (v == null ? NaN : Math.floor(new Date(utc(v)).getTime() / 1000) * 1000);
           const a = sec(o.start_utc); const b = sec(o.end_utc);
           if (Number.isFinite(a) && Number.isFinite(b)) { o.start_utc = new Date(a); o.end_utc = new Date(b); }
@@ -443,8 +459,8 @@ function createApi({ pool, engine, log = () => {}, cookieSecure = false, diag = 
       if (spec.table === 'app_user' && before && (after.disabled || after.pw_hash !== before.pw_hash)) dropSessions(before.id);
       return reply.code(before ? 200 : 201).send(fromRow(spec, after));
     }
-    app.post(`/api/v1/admin/${name}`, { preHandler: admin }, (req, reply) => save(req, reply, null));
-    app.put(`/api/v1/admin/${name}/:k`, { preValidation: admin, schema: key === 'id' ? idParam('k') : undefined }, (req, reply) => save(req, reply, req.params.k));
+    app.post(`/api/v1/admin/${name}`, { preHandler: admin }, (req, reply) => adminGate(reply, () => save(req, reply, null)));
+    app.put(`/api/v1/admin/${name}/:k`, { preValidation: admin, schema: key === 'id' ? idParam('k') : undefined }, (req, reply) => adminGate(reply, () => save(req, reply, req.params.k)));
   }
   // --- diagnostics (D1): the full view for the site's screen; the share text (safe fields only) for a support conversation;
   // one source collected now with its saved settings, nothing saved (one at a time)
@@ -465,7 +481,7 @@ function createApi({ pool, engine, log = () => {}, cookieSecure = false, diag = 
       // a request that is not a plain read (POST with a body) may change something on the target: only when asked twice
       let cfg = {}; try { cfg = JSON.parse(src.config_json || '{}'); } catch { /* the adapter reports it */ }
       // the confirmation names the source as it was shown (its last save): a change in between asks again
-      const token = new Date(src.updated_utc).toISOString();
+      const token = `${src.id}@${new Date(src.updated_utc).toISOString()}`;
       if (src.source_type === 'http_check' && cfg.method && !['GET', 'HEAD'].includes(cfg.method) && req.body.confirm !== token) return reply.code(409).send({ error: 'confirm_required', method: cfg.method, confirm: token });
       // audited before the target is touched: a test that ran always has its row, and a failed write stops it here
       await audit(req.user.login, 'probe', 'source', src.id, null, { method: cfg.method || null });
@@ -483,7 +499,8 @@ function createApi({ pool, engine, log = () => {}, cookieSecure = false, diag = 
   app.get('/api/v1/admin/categories', { preHandler: admin }, async () => (await pool.request().query('SELECT * FROM signal_category ORDER BY sort')).recordset);
   app.get('/api/v1/admin/failure-classes', { preHandler: admin }, async () => (await pool.request().query('SELECT * FROM failure_class_map ORDER BY source_type, reason_code')).recordset);
   app.get('/api/v1/admin/settings', { preHandler: admin }, async () => (await pool.request().query('SELECT * FROM setting')).recordset);
-  app.put('/api/v1/admin/settings/:key', { preHandler: admin }, async (req, reply) => {
+  app.put('/api/v1/admin/settings/:key', { preHandler: admin }, (req, reply) => adminGate(reply, () => putSetting(req, reply)));
+  async function putSetting(req, reply) {
     const v = req.body && req.body.value;
     if (typeof v !== 'string' || !v.length || v.length > 400) throw new Invalid(['value must be a non-empty string']);
     const known = (await pool.request().input('k', sql.NVarChar(64), req.params.key).query('SELECT [key] FROM setting WHERE [key] = @k')).recordset[0];
@@ -508,7 +525,7 @@ function createApi({ pool, engine, log = () => {}, cookieSecure = false, diag = 
       await tx.commit();
     } catch (e) { await tx.rollback().catch(() => {}); if (isBusy(e)) return reply.code(503).send({ error: 'busy', hint: 'the database is busy; try again' }); throw e; }
     return { key, value: v };
-  });
+  }
   app.get('/api/v1/admin/audit', { preHandler: admin }, async () => (await pool.request().query('SELECT TOP (200) * FROM audit_log ORDER BY id DESC')).recordset);
 
   // --- static web

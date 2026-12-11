@@ -61,7 +61,7 @@ export function Signal({ id }) {
     {sig.error && !sig.data ? <p className="err" role="alert">{t('common.failed')}</p> : sig.data && !r ? <p className="err" role="alert">{t('signal.notfound', { id })}</p> : !r ? <Loading /> : <section className="widget" data-testid="signal-head">
       <p><StateBadge state={r.state} grayKind={r.gray_kind} /> <b>{r.name}</b> · {t('signal.meta', { category: r.category, target: r.target })}</p>
       <p>{t('col.value')} {r.last_value ?? t('common.none')} · {t('col.reason')} <code>{r.last_reason_code || t('common.none')}</code> · {t('col.last_sample')} {full(r.last_sample_utc)}</p>
-      {r.hold_kind && <p data-testid="signal-hold">{r.hold_kind === 'maintenance' ? t('signal.held_maintenance', { name: r.maintenance_window || r.maintenance_window_id || '' }) : t('signal.held')}
+      {r.hold_kind && <p data-testid="signal-hold">{r.hold_kind === 'maintenance' ? t('signal.held_maintenance', { name: r.maintenance_window ? r.maintenance_window.name : '' }) : t('signal.held')}
         {' · '}{t('signal.raw_state')} <StateBadge state={r.raw_state || 'gray'} grayKind={r.raw_state === 'gray' || !r.raw_state ? 'unknown' : null} /></p>}
     </section>}
     <section className="widget"><h2>{t('signal.periods')}</h2>

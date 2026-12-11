@@ -8,7 +8,7 @@ const rag = require('./rag');
 const { adapters } = require('./collectors');
 const { makeClassifier } = require('./classify');
 const { createAlerts } = require('./alerts');
-const { activeFor } = require('./maintenance');
+const { activeFor, startOf } = require('./maintenance');
 
 const DEFAULT_POLICY = { direction: 'high', amber_on: null, red_on: null, inclusive: true, enter_n: 3, exit_n: 2, target_fail_state: 'red', gray_escalate_s: 900 };
 const SELF = { category: 'platform', target: 'platform', metric: 'self', name: 'Platform' };
@@ -214,9 +214,11 @@ function createEngine({ pool, log = () => {}, now = () => new Date(), env = proc
     // a source being tested from diagnostics waits for the next cycle (one call per source at a time; no sample for the
     // wait). Decided here, with no await between this check and runSource: a test cannot start in between
     const due = [...cfg.sources.values()].filter(s => s.enabled && used.has(s.id) && !probing.has(s.id) && (force || nowMs - (lastRun.get(s.id) ?? -Infinity) >= s.interval_s * 1000));
+    // what each signal meant when these calls started: a result is applied only to the same target and metric
+    const keysAtStart = new Map(cfg.signals.map(x => [x.id, alerts.dedupKey(x)]));
     const all = due.map(src => {
       if (!running.has(src.id)) lastRun.set(src.id, nowMs);
-      return runSource(src).then(r => { pending.push({ ...r, source_id: src.id, started_ms: nowMs, ts_utc: now() }); });
+      return runSource(src).then(r => { pending.push({ ...r, source_id: src.id, started_ms: nowMs, keys: keysAtStart, ts_utc: now() }); });
     });
     let bt;
     if (!stopRequested) await Promise.race([Promise.all(all), new Promise(r => { bt = setTimeout(r, budget); cutBudget = r; })]);
@@ -225,6 +227,7 @@ function createEngine({ pool, log = () => {}, now = () => new Date(), env = proc
     const bySource = new Map();
     for (const r of batch) {
       if (r.started_ms < (sourceOnAt.get(r.source_id) ?? -Infinity)) continue;   // started before the source was switched back on
+      if (r.skipped && r.started_ms === sourceOnAt.get(r.source_id)) continue;   // an old call still running when it came back: not a failure of the new one
       if (!bySource.has(r.source_id)) bySource.set(r.source_id, []); bySource.get(r.source_id).push(r);
     }
     const ts = now();
@@ -237,6 +240,11 @@ function createEngine({ pool, log = () => {}, now = () => new Date(), env = proc
     for (const s of cfg.signals) {
       if (s.id === selfSignalId) continue;
       const prev = cfg.states.get(s.id) || null;
+      // S-30: held by its hold_reason, else by a maintenance window active at the cycle time (the earliest-started one,
+      // then the lowest id, is recorded)
+      const wins = s.hold_reason ? [] : activeFor(cfg.windows, s, ts.getTime()).map(w => ({ id: w.id, start: startOf(w, ts.getTime()) })).sort((a, b) => a.start - b.start || a.id - b.id);
+      const heldBy = s.hold_reason ? 'hold' : wins.length ? 'maintenance' : null;
+      const windowId = heldBy === 'maintenance' ? wins[0].id : null;
       if (!active(s)) {   // switched off: no collection, no notification; open alerts close and the state starts over when back on
         const why = !s.enabled ? 'signal_disabled' : !s.target_enabled ? 'target_disabled' : 'source_disabled';
         const toGray = prev && !(prev.state === 'gray' && prev.gray_kind === 'unknown' && prev.last_reason_code === why && !prev.hold_kind);
@@ -244,16 +252,12 @@ function createEngine({ pool, log = () => {}, now = () => new Date(), env = proc
         try {
           await inTx(async (req, notes) => {
             if (toGray) { const r = rag.forceGray(prev, 'unknown', why, ts); await apply(req, notes, s, prev, { ...r, next: { ...r.next, hold_kind: null, hold_window_id: null } }); }
-            await alerts.closeFor(req, s, why, ts, prev && prev.hold_kind ? null : notes);   // off wins over a hold; silent while held
+            await alerts.closeFor(req, s, why, ts, (prev && prev.hold_kind) || heldBy ? null : notes);   // off wins over a hold; silent when held
           });
         } catch (e) { saveFailed++; log({ event: 'signal_eval_failed', signal_id: s.id, code: e.code || e.name }); }
         continue;
       }
       const policy = policyOf(s);
-      // S-30: held by its hold_reason, else by a maintenance window active at the cycle time (the lowest id is recorded)
-      const wins = s.hold_reason ? [] : activeFor(cfg.windows, s, ts.getTime());
-      const heldBy = s.hold_reason ? 'hold' : wins.length ? 'maintenance' : null;
-      const windowId = heldBy === 'maintenance' ? Math.min(...wins.map(w => w.id)) : null;
       try {
         const next = await inTx(async (req, notes) => {
           let base = prev;
@@ -265,11 +269,15 @@ function createEngine({ pool, log = () => {}, now = () => new Date(), env = proc
           const keyChanged = base && (openOld || (base.eval_key != null && base.eval_key !== key));
           // raw: what the samples say. Outside a hold it is the shown state; under one, the raw_* columns
           let raw = rawOf(base);
+          const rawTr = [];
           if (keyChanged) {
             if (!wasHeld && !heldBy) { base = await restart(req, notes, s, base, ts); raw = base; }
-            else raw = { ...rag.initialState(ts), last_reason_code: 'key_changed', eval_key: key };   // held: start the raw state over, shown stays held
+            else {   // held: the raw state starts over (recorded as a raw transition), shown stays held
+              const r = rag.forceGray(raw, 'unknown', 'key_changed', ts);
+              raw = { ...r.next, pending_state: null, pending_count: 0, last_value: null, eval_key: key };
+              if (r.transition) rawTr.push(r.transition);
+            }
           }
-          const rawTr = [];
           const step = r => { raw = r.next; if (r.transition) rawTr.push(r.transition); };
           const src = s.source_id != null ? cfg.sources.get(s.source_id) : null;
           if (!src || !src.enabled || !adapters.has(src.source_type)) step(rag.forceGray(raw, 'unknown', 'not_collectable', ts));
@@ -279,6 +287,7 @@ function createEngine({ pool, log = () => {}, now = () => new Date(), env = proc
               let overrides = null;
               try { overrides = src.failure_overrides_json ? JSON.parse(src.failure_overrides_json) : null; } catch { overrides = null; }
               for (const r of list) {   // each finished result once, oldest first, at the time it finished
+                if (r.keys && r.keys.get(s.id) !== key) continue;   // collected for another target or metric of this signal
                 const out = r.samples;
                 let one = out.find(x => x.metric === '*') || out.find(x => x.metric === s.metric);
                 if (!one) one = { value: null, quality: 'collector_fail', reason_code: src.source_type === 'sql_scan' ? 'sql_result_shape' : 'http_body_parse' };
@@ -292,13 +301,13 @@ function createEngine({ pool, log = () => {}, now = () => new Date(), env = proc
                 await insertSample(req, s, sample);   // recorded under a hold too (C13: a hold stops only what is shown)
                 step(rag.evaluate(policy, raw, sample, at));
               }
-            } else {
-              const last = raw && raw.last_sample_utc ? new Date(raw.last_sample_utc).getTime() : null;
-              const age = last == null ? Infinity : ts.getTime() - last;
-              if (s.stale_after_s > 0 && age > s.stale_after_s * 1000 && !(raw && raw.state === 'gray' && raw.last_reason_code === 'stale')) step(rag.forceGray(raw, 'unknown', 'stale', ts));
             }
+            // stale after the results too: a result that finished long ago does not count as fresh
+            const last = raw && raw.last_sample_utc ? new Date(raw.last_sample_utc).getTime() : null;
+            const age = last == null ? Infinity : ts.getTime() - last;
+            if (s.stale_after_s > 0 && age > s.stale_after_s * 1000 && !(raw && raw.state === 'gray' && raw.last_reason_code === 'stale')) step(rag.forceGray(raw, 'unknown', 'stale', ts));
           }
-          if (!raw) return base;
+          if (!raw) { if (!heldBy) return base; raw = rag.initialState(ts); }   // held before its first result: shown held all the same
           raw = { ...raw, eval_key: key };
           if (!wasHeld && !heldBy) {   // not held: the raw state is what is shown (as before S-30)
             for (const tr of rawTr) await saveTransition(req, notes, s, tr);

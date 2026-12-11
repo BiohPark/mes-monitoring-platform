@@ -171,7 +171,10 @@ test('Review fixes: wall boards, rotations, saves that move forward, settings, r
   try {
     const c = await client(app.base);
     // a wall account reads only its own board (and the boards its rotation shows)
-    await c.post('/api/v1/admin/users', { login: 'w9', role: 'wall', wall_board_uid: 't1-summary', password: 'wall-pass-12345' });
+    const w9 = await c.post('/api/v1/admin/users', { login: 'w9', role: 'wall', wall_board_uid: 'T1-SUMMARY', password: 'wall-pass-12345' });
+    assert.strictEqual(w9.wall_board_uid, 't1-summary', 'stored as the board has it');
+    const login = await (await fetch(`${app.base}/api/v1/login`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ login: 'w9', password: 'wall-pass-12345' }) })).json();
+    assert.strictEqual(login.wall_board_uid, 't1-summary', 'the login answer names the board, so the screen goes there first');
     const w = await client(app.base, 'w9', 'wall-pass-12345');
     assert.strictEqual((await w.get('/api/v1/me')).wall_board_uid, 't1-summary', 'the screen lands on the assigned board');
     assert.deepStrictEqual((await w.get('/api/v1/boards')).map(b => b.uid), ['t1-summary']);

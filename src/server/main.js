@@ -174,10 +174,11 @@ async function main() {
     await schemaOk();
     // the lock connection of a running platform may have dropped for a moment (it takes the locks back within seconds):
     // its heartbeat still says it is alive. After a crash this clears within two cycles + 10 s (at most 2 minutes).
-    if (await platformAlive(() => pool.request(), 120)) throw new Refused(EXIT.schema, 'instance_running', { reason: 'heartbeat_recent', hint: 'another EMS wrote its heartbeat moments ago; after a crash, wait two cycles' });
+    // permissions before any table read of ours: a table the login cannot read is a missing grant, not a fatal query error
     const access = await runtimeObjectAccess(pool);
     if (access.denied.length) throw new Refused(EXIT.access, 'runtime_privileged', { checks: access.denied, hint: 'a permission grants.sql denies is in effect (a direct grant or role membership)' });
     if (access.missing.length) throw new Refused(EXIT.access, 'runtime_grants_missing', { missing: access.missing, hint: 'run --migrate-only (re-applies grants.sql) and add the login to ems_runtime' });
+    if (await platformAlive(() => pool.request(), 120)) throw new Refused(EXIT.schema, 'instance_running', { reason: 'heartbeat_recent', hint: 'another EMS wrote its heartbeat moments ago; after a crash, wait two cycles' });
     await checkAdmin(pool);
     if (stopping) return;
     await ensurePresets(pool);

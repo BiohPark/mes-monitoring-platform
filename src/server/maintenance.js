@@ -34,10 +34,11 @@ function localToUtc(y, m, d, h, mi, tz) {
 }
 const WEEKDAY_BIT = [64, 1, 2, 4, 8, 16, 32];   // by Date.getUTCDay(): Sun 64, Mon 1 … Sat 32
 
-function inWindow(w, atMs) {
-  if (!w.enabled) return false;
-  if (w.kind === 'once') return atMs >= new Date(w.start_utc).getTime() && atMs < new Date(w.end_utc).getTime();
-  if (w.kind !== 'weekly') return false;
+// the start (ms) of the occurrence of w that covers atMs, or null
+function startOf(w, atMs) {
+  if (!w.enabled) return null;
+  if (w.kind === 'once') { const a = new Date(w.start_utc).getTime(); return atMs >= a && atMs < new Date(w.end_utc).getTime() ? a : null; }
+  if (w.kind !== 'weekly') return null;
   const [hh, mm] = String(w.local_start).split(':').map(Number);
   const dur = w.duration_min * 60000;
   // the window may have started today, yesterday or the day before — calendar days in the window's zone: a day can be
@@ -47,10 +48,11 @@ function inWindow(w, atMs) {
     const day = new Date(Date.UTC(today.y, today.m - 1, today.d - back));
     if (!(w.weekdays & WEEKDAY_BIT[day.getUTCDay()])) continue;
     const start = localToUtc(day.getUTCFullYear(), day.getUTCMonth() + 1, day.getUTCDate(), hh, mm, w.tz);
-    if (atMs >= start && atMs < start + dur) return true;
+    if (atMs >= start && atMs < start + dur) return start;
   }
-  return false;
+  return null;
 }
+const inWindow = (w, atMs) => startOf(w, atMs) != null;
 
 function applies(w, signal) {
   switch (w.scope) {
@@ -65,4 +67,4 @@ function applies(w, signal) {
 // the windows a signal is in at atMs (empty when none)
 const activeFor = (windows, signal, atMs) => windows.filter(w => applies(w, signal) && inWindow(w, atMs));
 
-module.exports = { inWindow, applies, activeFor, localToUtc };
+module.exports = { inWindow, startOf, applies, activeFor, localToUtc };

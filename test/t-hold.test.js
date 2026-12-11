@@ -133,7 +133,7 @@ test('T-HOLD: hold and maintenance windows change only what is shown', { skip: s
     s = await st();
     assert.deepStrictEqual([s.state, s.hold_kind, s.hold_window_id], ['gray', 'maintenance', mw.id], 'the lowest id of the active windows');
     const row = (await c.get('/api/v1/signals')).find(x => x.id === sig.id);
-    assert.deepStrictEqual([row.hold_kind, row.raw_state, row.maintenance_window], ['maintenance', 'green', 'nightly']);
+    assert.deepStrictEqual([row.hold_kind, row.raw_state, row.maintenance_window], ['maintenance', 'green', { id: mw.id, name: 'nightly' }]);
     const self = (await q(pool, `SELECT st.hold_kind FROM signal_state st WHERE st.signal_id = ${app.engine.selfSignalId}`))[0];
     assert.strictEqual(self.hold_kind, null, 'the platform signal is never held');
     // a manual hold over a maintenance window: still held, same start, the stronger kind
@@ -148,6 +148,30 @@ test('T-HOLD: hold and maintenance windows change only what is shown', { skip: s
     s = await st();
     assert.deepStrictEqual([s.state, s.hold_kind], ['green', null]);
 
+    // 9. an acknowledged alert, then the raw state recovers during a hold: resolved quietly as well
+    await cycle('down500');
+    const D = (await alerts()).find(a => a.status === 'open');
+    assert.ok(D, 'red again, alert D');
+    await c.post(`/api/v1/alerts/${D.id}/ack`, {});
+    sent.length = 0;
+    await hold('work 9'); await cycle('down500'); await cycle('ok');
+    assert.deepStrictEqual((await alerts()).filter(a => a.id === D.id).map(a => [a.status, a.resolved_reason]), [['resolved', 'recovered']]);
+    assert.deepStrictEqual(sent, []);
+    await hold(null); await cycle('ok');
+
+    // 10. switched off in the cycle a window starts: the alert closes quietly
+    await cycle('down500');
+    const E = (await alerts()).find(a => a.status === 'open');
+    sent.length = 0;
+    const w2 = await c.post('/api/v1/admin/maintenance', { name: 'w2', scope: 'signal', scope_id: sig.id, kind: 'once', start_utc: new Date(clock + 5000).toISOString(), end_utc: new Date(clock + 3600e3).toISOString() });
+    await c.put(`/api/v1/admin/targets/${tg.id}`, { enabled: false });
+    await cycle('down500');
+    assert.strictEqual((await alerts()).find(a => a.id === E.id).resolved_reason, 'target_disabled');
+    assert.deepStrictEqual(sent, [], 'no notification: the signal was held as it was switched off');
+    await c.put(`/api/v1/admin/maintenance/${w2.id}`, { enabled: false });
+    await c.put(`/api/v1/admin/targets/${tg.id}`, { enabled: true });
+    await cycle('ok'); await cycle('ok');
+
     // 8. released while not collectable: shown unknown Gray from the release (the escalation clock starts there)
     await hold('work 8'); await cycle('ok');
     await c.put(`/api/v1/admin/sources/${src.id}`, { source_type: 'http_check', config_json: { url: `http://127.0.0.1:${port}/health` }, enabled: true });
@@ -157,5 +181,22 @@ test('T-HOLD: hold and maintenance windows change only what is shown', { skip: s
     await hold(null); await cycle('ok');
     s = await st();
     assert.deepStrictEqual([s.state, s.gray_kind, new Date(s.since_utc).getTime()], ['gray', 'unknown', clock]);
+  } finally { await app.close(); await fake.close(); await pool.close(); }
+});
+
+test('T-HOLD: a signal held before its first result is shown held', { skip: skipNoDb, timeout: 60e3 }, async () => {
+  const pool = await freshDb('hold_first');
+  const fake = createFakeTarget(); fake.setMode('hang'); const port = await fake.listen();
+  const app = await startApp(pool, { budgetMs: 500, graceMs: 200 });
+  try {
+    const c = await client(app.base);
+    const cats = await catIds(c);
+    const src = await c.post('/api/v1/admin/sources', { source_type: 'http_check', name: 'slow', interval_s: 60, timeout_ms: 5000, config_json: { url: `http://127.0.0.1:${port}/health` } });
+    const tg = await c.post('/api/v1/admin/targets', { name: 'first-t' });
+    const sig = await c.post('/api/v1/admin/signals', { name: 'first-s', category_id: cats.app, target_id: tg.id, metric: 'up', source_id: src.id, stale_after_s: 0 });
+    await c.post('/api/v1/admin/maintenance', { name: 'now', scope: 'all', kind: 'once', start_utc: new Date(Date.now() - 60e3).toISOString(), end_utc: new Date(Date.now() + 3600e3).toISOString() });
+    await app.engine.runCycle({ force: true });   // the call is still running when the cycle ends: no result yet
+    const st = (await q(pool, `SELECT state, gray_kind, hold_kind FROM signal_state WHERE signal_id = ${sig.id}`))[0];
+    assert.deepStrictEqual(st, { state: 'gray', gray_kind: 'hold', hold_kind: 'maintenance' });
   } finally { await app.close(); await fake.close(); await pool.close(); }
 });
