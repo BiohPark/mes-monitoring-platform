@@ -19,7 +19,7 @@ const SETTING_LIMITS = {
   raw_days: [1, 3650], hourly_days: [1, 36500], heartbeat_days: [1, 3650], retention_hour_local: [0, 23], retention_batch: [100, 100000], buffer_max: [0, 1000000],
   accept_hours: [24, 72],   // samples for older hours are late (not summarized); raising it never reopens a closed hour
 };
-const SYSTEM_SETTINGS = ['finalized_before_utc', 'engine_generation', 'last_purge_local_date', 'stopped_utc'];
+const SYSTEM_SETTINGS = ['finalized_before_utc', 'finalize_pending_utc', 'engine_generation', 'last_purge_local_date', 'stopped_utc'];
 const SECRETISH = /(pass(word)?|pwd|secret|token|api[_-]?key|credential)$/i;
 
 class Invalid extends Error { constructor(errors) { super('invalid'); this.errors = errors; } }
@@ -221,7 +221,7 @@ function createApi({ pool, engine, log = () => {}, cookieSecure = false, diag = 
   // --- admin CRUD
   const NEXT_UPDATED = 'CASE WHEN CAST(SYSUTCDATETIME() AS datetime2(3)) > updated_utc THEN CAST(SYSUTCDATETIME() AS datetime2(3)) ELSE DATEADD(millisecond, 1, updated_utc) END';
   const adminLock = async txReq => (await txReq().query("DECLARE @rc int; EXEC @rc = sp_getapplock @Resource = 'ems_admin_save', @LockMode = 'Exclusive', @LockOwner = 'Transaction', @LockTimeout = 10000; SELECT @rc AS rc")).recordset[0].rc >= 0;
-  const isBusy = e => e && (e.number === 1205 || e.number === 1222 || e.code === 'ETIMEOUT');
+  const isBusy = e => e && (e.number === 1205 || e.number === 1222 || e.code === 'ETIMEOUT' || e.code === 'EWRITER_BUSY');
   // administration saves wait for their turn here, holding no database connection (a queue of saves must not take the
   // pool the engine needs); the database lock above stays as the guard across processes
   let gateTail = Promise.resolve();
@@ -412,7 +412,7 @@ function createApi({ pool, engine, log = () => {}, cookieSecure = false, diag = 
         if (!(await adminLock(txReq))) { await tx.rollback(); return reply.code(503).send({ error: 'busy', hint: 'another change is being saved; try again' }); }
         // a change to what a signal means (S-29) is made under the storage writer lock (admin lock, then storage lock; the
         // engine never takes the admin lock): no ingest transaction runs between its version check and its commit
-        if (spec.table === 'signal' || spec.table === 'source') await writerLock(txReq);
+        if (spec.table === 'signal' || spec.table === 'source') await writerLock(txReq, 5000);   // within the save's 10 s turn; busy is 503
         if (k != null) {
           before = await getOne(k, txReq, true);
           if (!before) { await tx.rollback(); return reply.code(404).send({ error: 'not found' }); }
@@ -423,7 +423,7 @@ function createApi({ pool, engine, log = () => {}, cookieSecure = false, diag = 
         const o = before ? { ...fromRow({ ...spec, hidden: [] }, before) } : { ...(spec.defaults || {}) };
         for (const [c, v] of Object.entries(body)) if ((c in spec.cols && c !== 'config_version') || c === 'password') o[c] = v;
         // the signal's meaning: a new version when what it measures changes (thresholds do not count)
-        if (spec.table === 'signal' && before && ['target_id', 'metric', 'source_id', 'unit'].some(c => (o[c] ?? null) !== (before[c] ?? null))) o.config_version = before.config_version + 1;
+        if (spec.table === 'signal' && before && ['target_id', 'metric', 'source_id', 'unit'].some(c => String(o[c] ?? '') !== String(before[c] ?? ''))) o.config_version = before.config_version + 1;   // "7" and 7 are the same target
         if (before && key === 'uid') o.uid = before.uid;
         const errs = [];
         await spec.check(o, errs, before, req.user.login, { req: txReq, pwHash });

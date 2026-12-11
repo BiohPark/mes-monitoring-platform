@@ -48,9 +48,9 @@ function stateSeconds(startKey, transitions, from, to) {
 }
 
 // --- the one storage writer
-const WRITER = "DECLARE @rc int; EXEC @rc = sp_getapplock @Resource = 'ems_storage_writer', @LockMode = 'Exclusive', @LockOwner = 'Transaction', @LockTimeout = 30000; SELECT @rc AS rc";
-async function writerLock(req) {
-  if ((await req().query(WRITER)).recordset[0].rc < 0) throw Object.assign(new Error('storage writer busy'), { code: 'EWRITER_BUSY' });
+async function writerLock(req, waitMs = 30000) {
+  const rc = (await req().input('w', sql.Int, waitMs).query("DECLARE @rc int; EXEC @rc = sp_getapplock @Resource = 'ems_storage_writer', @LockMode = 'Exclusive', @LockOwner = 'Transaction', @LockTimeout = @w; SELECT @rc AS rc")).recordset[0].rc;
+  if (rc < 0) throw Object.assign(new Error('storage writer busy'), { code: 'EWRITER_BUSY' });
 }
 async function inTx(pool, fn) {
   const tx = new sql.Transaction(pool);
@@ -90,7 +90,7 @@ async function rollBucket(req, s, h, v) {
 
 async function roll(pool, { limit = 200 } = {}) {
   const cands = (await pool.request().input('n', sql.Int, limit).query(`SELECT TOP (@n) signal_id, hour_utc, config_version
-    FROM bucket_state WITH (READPAST, FORCESEEK (ix_bucket_state_work (is_final))) WHERE is_final = 0 AND dirty = 1 ORDER BY hour_utc`)).recordset;
+    FROM bucket_state WITH (READCOMMITTEDLOCK, READPAST, FORCESEEK (ix_bucket_state_work (is_final))) WHERE is_final = 0 AND dirty = 1 ORDER BY hour_utc`)).recordset;
   let n = 0;
   for (const c of cands) n += await inTx(pool, req => rollBucket(req, c.signal_id, new Date(c.hour_utc), c.config_version));
   return n;
@@ -121,6 +121,16 @@ async function finalizeOne(req, sig, h) {
     UPDATE bucket_state SET is_final = 1, finalized_utc = SYSUTCDATETIME() WHERE signal_id = @s AND hour_utc = @h;`);
 }
 
+async function finalizeHour(pool, b, selfId) {
+  const he = new Date(b.getTime() + HOUR);
+  // the signals that had a shown state by the end of the hour, or samples in it (not the platform signal)
+  const sigs = (await pool.request().input('h', sql.DateTime2(0), b).input('e', sql.DateTime2(3), he).input('self', sql.Int, selfId ?? -1).query(`SELECT s.id, s.config_version FROM signal s
+    WHERE s.id <> @self AND (EXISTS (SELECT 1 FROM state_transition t WHERE t.signal_id = s.id AND t.kind = 'shown' AND t.at_utc < @e)
+      OR EXISTS (SELECT 1 FROM bucket_state k WHERE k.signal_id = s.id AND k.hour_utc = @h))`)).recordset;
+  for (const sig of sigs) await inTx(pool, tx => finalizeOne(tx, sig, b));
+  await inTx(pool, tx => setSetting(tx, 'finalize_pending_utc', ''));
+}
+
 // Close hours up to (database now - accept_hours), one hour at a time, at most maxHours per call. Restartable: an hour
 // is done again in full if the boundary did not move past it.
 async function finalize(pool, { selfId = null, maxHours = 24 } = {}) {
@@ -134,15 +144,20 @@ async function finalize(pool, { selfId = null, maxHours = 24 } = {}) {
     b = new Date(Math.min(target.getTime(), ...earliest));
     await inTx(pool, tx => setSetting(tx, 'finalized_before_utc', b.toISOString()));
   }
+  // an hour closed by an earlier run that stopped before finishing it: finish it first
+  const pending = dateOr(await getSetting(req, 'finalize_pending_utc'));
+  if (pending) await finalizeHour(pool, pending, selfId);
   let hours = 0;
   while (b < target && hours < maxHours) {
     const he = new Date(b.getTime() + HOUR);
-    // the signals that had a shown state by the end of the hour, or samples in it (not the platform signal)
-    const sigs = (await req().input('h', sql.DateTime2(0), b).input('e', sql.DateTime2(3), he).input('self', sql.Int, selfId ?? -1).query(`SELECT s.id, s.config_version FROM signal s
-      WHERE s.id <> @self AND (EXISTS (SELECT 1 FROM state_transition t WHERE t.signal_id = s.id AND t.kind = 'shown' AND t.at_utc < @e)
-        OR EXISTS (SELECT 1 FROM bucket_state k WHERE k.signal_id = s.id AND k.hour_utc = @h))`)).recordset;
-    for (const sig of sigs) await inTx(pool, tx => finalizeOne(tx, sig, b));
-    await inTx(pool, async tx => { const cur = dateOr(await getSetting(tx, 'finalized_before_utc')); if (!cur || cur < he) await setSetting(tx, 'finalized_before_utc', he.toISOString()); });
+    // close the hour for writers first (a sample for it from now on is late), then finalize what is in it: nothing can
+    // land in it while or after it is finalized. The hour is remembered until it is done (a restart finishes it).
+    await inTx(pool, async tx => {
+      const cur = dateOr(await getSetting(tx, 'finalized_before_utc'));
+      if (!cur || cur < he) await setSetting(tx, 'finalized_before_utc', he.toISOString());
+      await setSetting(tx, 'finalize_pending_utc', b.toISOString());
+    });
+    await finalizeHour(pool, b, selfId);
     b = he; hours++;
   }
   return { hours, boundary: b.toISOString() };
@@ -163,21 +178,23 @@ async function purge(pool, s, now = new Date()) {
   // raw: final buckets whose hour ended before the cutoff (hour < cutoff, both whole hours); re-checked under the lock
   for (let round = 0; round < 1000; round++) {
     const cands = (await pool.request().input('c', sql.DateTime2(0), rawCut).query(`SELECT TOP (50) signal_id, hour_utc, config_version
-      FROM bucket_state WITH (READPAST, FORCESEEK (ix_bucket_state_work (is_final, hour_utc))) WHERE is_final = 1 AND hour_utc < @c ORDER BY hour_utc`)).recordset;
+      FROM bucket_state WITH (READCOMMITTEDLOCK, READPAST, FORCESEEK (ix_bucket_state_work (is_final, hour_utc))) WHERE is_final = 1 AND hour_utc < @c ORDER BY hour_utc`)).recordset;
     if (!cands.length) break;
     for (const c of cands) {
-      await inTx(pool, async req => {
-        const key = q => q.input('s', sql.Int, c.signal_id).input('h', sql.DateTime2(0), new Date(c.hour_utc)).input('v', sql.Int, c.config_version);
-        const b = (await key(req()).query('SELECT is_final FROM bucket_state WITH (UPDLOCK, ROWLOCK) WHERE signal_id = @s AND hour_utc = @h AND config_version = @v')).recordset[0];
-        if (!b || !b.is_final) return;
-        for (;;) {
+      const key = q => q.input('s', sql.Int, c.signal_id).input('h', sql.DateTime2(0), new Date(c.hour_utc)).input('v', sql.Int, c.config_version);
+      for (;;) {   // one batch per transaction: the writer lock is released between batches
+        const done = await inTx(pool, async req => {
+          const b = (await key(req()).query('SELECT is_final, dirty, applied_seq, max_seq FROM bucket_state WITH (UPDLOCK, ROWLOCK) WHERE signal_id = @s AND hour_utc = @h AND config_version = @v')).recordset[0];
+          if (!b || !b.is_final || b.dirty || String(b.applied_seq) !== String(b.max_seq)) return true;   // not (or no longer) fully summarized: kept
           const r = await key(req()).input('e', sql.DateTime2(3), new Date(new Date(c.hour_utc).getTime() + HOUR)).input('n', sql.Int, batch)
             .query('DELETE TOP (@n) FROM sample_raw WHERE signal_id = @s AND observed_utc >= @h AND observed_utc < @e AND config_version = @v');
           out.sample_raw += r.rowsAffected[0];
-          if (r.rowsAffected[0] < batch) break;
-        }
-        out.bucket_state += (await key(req()).query('DELETE FROM bucket_state WHERE signal_id = @s AND hour_utc = @h AND config_version = @v')).rowsAffected[0];
-      });
+          if (r.rowsAffected[0] >= batch) return false;
+          out.bucket_state += (await key(req()).query('DELETE FROM bucket_state WHERE signal_id = @s AND hour_utc = @h AND config_version = @v')).rowsAffected[0];
+          return true;
+        });
+        if (done) break;
+      }
     }
   }
   // hourly: per signal (the key leads with signal_id)
@@ -185,7 +202,7 @@ async function purge(pool, s, now = new Date()) {
   for (const { id } of (await pool.request().query('SELECT id FROM signal')).recordset) {
     for (;;) {
       const n = await inTx(pool, async req => (await req().input('s', sql.Int, id).input('c', sql.DateTime2(0), hourCut).input('n', sql.Int, batch)
-        .query('DELETE TOP (@n) FROM sample_hourly WHERE signal_id = @s AND hour_utc < @c')).rowsAffected[0]);
+        .query('DELETE TOP (@n) FROM sample_hourly WHERE signal_id = @s AND hour_utc < @c AND is_final = 1')).rowsAffected[0]);
       out.sample_hourly += n;
       if (n < batch) break;
     }
@@ -234,17 +251,46 @@ function createMaintenance({ pool, log = () => {}, now = () => new Date(), selfI
   }
 }
 
-// Daily aggregate by local date (display tz). Value statistics only from rows of the signal's current meaning
-// (config_version): a different target or unit is not averaged in. Counts and seconds from every row.
-async function daily(pool, signalId, tzWindows = 'Korea Standard Time') {
-  return (await pool.request().input('s', sql.Int, signalId).input('tz', sql.NVarChar(64), tzWindows).query(`
+// Daily aggregate by local date (display tz). Samples and value statistics only from rows of the signal's current
+// meaning (config_version): a different target or unit is not mixed in (other_meaning_count says how many there were).
+// Seconds per state from final hours; hours not closed yet (the last accept_hours) are computed now from the shown
+// history and the day is marked provisional (days that have hourly rows already).
+async function daily(pool, signalId, tzWindows = 'Korea Standard Time', tz = 'Asia/Seoul') {
+  const rows = (await pool.request().input('s', sql.Int, signalId).input('tz', sql.NVarChar(64), tzWindows).query(`
     DECLARE @cv int = (SELECT config_version FROM signal WHERE id = @s);
     SELECT CONVERT(char(10), CAST((hour_utc AT TIME ZONE 'UTC') AT TIME ZONE @tz AS date), 23) AS local_date,
       MIN(CASE WHEN config_version = @cv THEN value_min END) AS min_value, MAX(CASE WHEN config_version = @cv THEN value_max END) AS max_value,
       SUM(CASE WHEN config_version = @cv THEN value_sum END) / NULLIF(SUM(CASE WHEN config_version = @cv THEN ok_count END), 0) AS avg_value,
-      SUM(ok_count + target_fail_count + collector_fail_count) AS [count], SUM(target_fail_count) AS target_fail_count, SUM(collector_fail_count) AS collector_fail_count,
+      ISNULL(SUM(CASE WHEN config_version = @cv THEN ok_count + target_fail_count + collector_fail_count END), 0) AS [count],
+      ISNULL(SUM(CASE WHEN config_version = @cv THEN target_fail_count END), 0) AS target_fail_count, ISNULL(SUM(CASE WHEN config_version = @cv THEN collector_fail_count END), 0) AS collector_fail_count,
+      ISNULL(SUM(CASE WHEN config_version <> @cv THEN ok_count + target_fail_count + collector_fail_count END), 0) AS other_meaning_count,
       SUM(green_s) AS green_s, SUM(amber_s) AS amber_s, SUM(red_s) AS red_s, SUM(unknown_s) AS unknown_s, SUM(hold_s) AS hold_s, SUM(disabled_s) AS disabled_s
     FROM sample_hourly WHERE signal_id = @s GROUP BY CAST((hour_utc AT TIME ZONE 'UTC') AT TIME ZONE @tz AS date) ORDER BY local_date`)).recordset;
+  const req = () => pool.request();
+  const dbNow = new Date((await req().query('SELECT SYSUTCDATETIME() AS n')).recordset[0].n);
+  const bnd = dateOr(await getSetting(req, 'finalized_before_utc'));
+  const from = new Date(Math.max(bnd ? bnd.getTime() : 0, floorHour(new Date(dbNow.getTime() - 80 * HOUR)).getTime()));
+  const bind = q => q.input('s', sql.Int, signalId).input('f', sql.DateTime2(3), from);
+  const start = (await bind(req()).query("SELECT TOP (1) to_state, gray_kind, reason_code FROM state_transition WHERE signal_id = @s AND kind = 'shown' AND at_utc < @f ORDER BY at_utc DESC, id DESC")).recordset[0];
+  const trs = (await bind(req()).query("SELECT to_state, gray_kind, reason_code, at_utc FROM state_transition WHERE signal_id = @s AND kind = 'shown' AND at_utc >= @f ORDER BY at_utc, id")).recordset
+    .map(t => ({ at_utc: t.at_utc, key: keyOf(t.to_state, t.gray_kind, t.reason_code) }));
+  if (!start && !trs.length) return rows;
+  const byDate = new Map(rows.map(r => [r.local_date, r]));
+  let key = start ? keyOf(start.to_state, start.gray_kind, start.reason_code) : 'unknown';
+  // before the signal's first shown state there is nothing to count
+  const first = start ? from : floorHour(new Date(trs[0].at_utc));
+  for (let h = first; h < dbNow; h = new Date(h.getTime() + HOUR)) {
+    const he = new Date(Math.min(h.getTime() + HOUR, dbNow.getTime()));
+    const within = trs.filter(t => new Date(t.at_utc) >= h && new Date(t.at_utc) < he);
+    const secs = stateSeconds(key, within, h, he);
+    if (within.length) key = within[within.length - 1].key;
+    const date = localParts(h, tz).date;
+    const r = byDate.get(date);
+    if (!r) continue;   // a day without any hourly row yet is not listed (B3b: the query contract lists provisional days)
+    for (const k of KEYS) r[`${k}_s`] = (r[`${k}_s`] || 0) + (secs[k] || 0);
+    r.provisional = true;
+  }
+  return [...byDate.values()].sort((x, y) => (x.local_date < y.local_date ? -1 : 1));
 }
 
 module.exports = { roll, finalize, purge, createMaintenance, daily, stateSeconds, keyOf, localParts, writerLock, LIMITS, HOUR };

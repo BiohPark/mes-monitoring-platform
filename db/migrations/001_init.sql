@@ -310,7 +310,7 @@ INSERT setting ([key], value) VALUES
   ('cycle_s', '10'), ('self_stale_s', '30'), ('raw_days', '30'), ('hourly_days', '730'), ('heartbeat_days', '7'),
   ('retention_hour_local', '3'), ('retention_batch', '5000'), ('display_tz', 'Asia/Seoul'), ('buffer_max', '10000'),
   ('accept_hours', '24'),                                     -- samples for hours older than this are late (24..72)
-  ('finalized_before_utc', ''), ('engine_generation', '0');   -- closed boundary and engine generation (system-managed)
+  ('finalized_before_utc', ''), ('finalize_pending_utc', ''), ('engine_generation', '0');   -- closed boundary and engine generation (system-managed)
 INSERT channel (name, kind, config_json, enabled) VALUES ('log', 'log', '{"file":"alerts.log"}', 1);
 INSERT failure_class_map (source_type, reason_code, default_class, overridable, [rule], note) VALUES
   ('http_check', 'http_conn_refused', 'target', 0, NULL, 'the check measures reachability itself'),

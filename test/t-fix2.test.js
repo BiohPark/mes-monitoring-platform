@@ -65,7 +65,7 @@ test('Retention: raw is deleted on time even when hourly is kept for less', { sk
     // a final hour two days ago: its raw row, its bucket and its hourly row
     const h = new Date(now.getTime() - 2 * DAY - 10 * 60e3);
     await pool.request().input('s', sid).input('h', sql.DateTime2(0), h).input('t', sql.DateTime2(3), new Date(h.getTime() + 60e3)).query(`
-      INSERT bucket_state (signal_id, hour_utc, config_version, is_final, dirty, max_seq) VALUES (@s, @h, 1, 1, 0, 1);
+      INSERT bucket_state (signal_id, hour_utc, config_version, is_final, dirty, max_seq, applied_seq) VALUES (@s, @h, 1, 1, 0, 1, 1);
       INSERT sample_raw (signal_id, observed_utc, generation, config_version, value, quality) VALUES (@s, @t, 1, 1, 1, 0);
       INSERT sample_hourly (signal_id, hour_utc, config_version, ok_count, value_sum, value_min, value_max, target_fail_count, collector_fail_count, is_final) VALUES (@s, @h, 1, 1, 1, 1, 1, 0, 0, 1)`);
     const s = { raw_days: '30', hourly_days: '1', heartbeat_days: '7', retention_batch: '100' };

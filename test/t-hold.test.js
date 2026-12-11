@@ -55,6 +55,7 @@ test('T-HOLD: hold and maintenance windows change only what is shown', { skip: s
     let al = await alerts();
     assert.strictEqual(al.length, 1); assert.strictEqual(al[0].status, 'open');
     assert.deepStrictEqual(sent, [`alert_open:${al[0].id}`], 'notified once, at the release');
+    assert.strictEqual((await q(pool, `SELECT reason_code FROM alert WHERE id = ${al[0].id}`))[0].reason_code, 'http_5xx', 'the new alert says why, not that the hold ended');
     assert.deepStrictEqual(await kinds(), ['shown:green', 'shown:gray', 'raw:red', 'shown:red'], 'raw history kept, shown has start and release only');
     assert.ok(!(await c.get(`/api/v1/signals/${sig.id}/transitions`)).some(x => x.to_state === 'red' && x.reason_code !== 'hold_released'), 'timeline shows shown transitions only');
 
@@ -105,6 +106,8 @@ test('T-HOLD: hold and maintenance windows change only what is shown', { skip: s
     assert.deepStrictEqual([s.state, s.gray_kind, s.raw_state], ['gray', 'hold', 'green']);
     const lastRaw = (await q(pool, `SELECT TOP (1) from_state, to_state FROM state_transition WHERE signal_id = ${sig.id} AND kind = 'raw' ORDER BY id DESC`))[0];
     assert.deepStrictEqual(lastRaw, { from_state: 'gray', to_state: 'green' }, 'the raw state started over (from unknown, not from the old key\'s Red)');
+    const twoRaw = (await q(pool, `SELECT TOP (2) from_state, to_state, reason_code FROM state_transition WHERE signal_id = ${sig.id} AND kind = 'raw' ORDER BY id DESC`)).reverse();
+    assert.deepStrictEqual(twoRaw.map(t => `${t.from_state}>${t.to_state}:${t.reason_code}`), ['red>gray:key_changed', 'gray>green:null'], 'the raw history records the key change');
     assert.deepStrictEqual(sent, [], 'nothing notified for the key change under the hold');
     assert.strictEqual((await kinds()).filter(k => k.startsWith('shown')).length, shownBefore);
     await c.put(`/api/v1/admin/signals/${sig.id}`, { metric: 'up' });
@@ -131,12 +134,12 @@ test('T-HOLD: hold and maintenance windows change only what is shown', { skip: s
     const mw = await c.post('/api/v1/admin/maintenance', { name: 'nightly', scope: 'target', scope_id: tg.id, kind: 'once',
       start_utc: new Date(clock).toISOString(), end_utc: new Date(clock + 3600e3).toISOString() });
     const all = await c.post('/api/v1/admin/maintenance', { name: 'everything', scope: 'all', kind: 'once',
-      start_utc: new Date(clock).toISOString(), end_utc: new Date(clock + 3600e3).toISOString() });
+      start_utc: new Date(clock - 600e3).toISOString(), end_utc: new Date(clock + 3600e3).toISOString() });
     await cycle('ok');
     s = await st();
-    assert.deepStrictEqual([s.state, s.hold_kind, s.hold_window_id], ['gray', 'maintenance', mw.id], 'the lowest id of the active windows');
+    assert.deepStrictEqual([s.state, s.hold_kind, s.hold_window_id], ['gray', 'maintenance', all.id], 'the earliest-started window (not the lowest id)');
     const row = (await c.get('/api/v1/signals')).find(x => x.id === sig.id);
-    assert.deepStrictEqual([row.hold_kind, row.raw_state, row.maintenance_window], ['maintenance', 'green', { id: mw.id, name: 'nightly' }]);
+    assert.deepStrictEqual([row.hold_kind, row.raw_state, row.maintenance_window], ['maintenance', 'green', { id: all.id, name: 'everything' }]);
     const self = (await q(pool, `SELECT st.hold_kind FROM signal_state st WHERE st.signal_id = ${app.engine.selfSignalId}`))[0];
     assert.strictEqual(self.hold_kind, null, 'the platform signal is never held');
     // a manual hold over a maintenance window: still held, same start, the stronger kind

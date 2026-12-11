@@ -6,7 +6,7 @@
 const test = require('node:test');
 const assert = require('node:assert');
 const { sql, skipNoDb, freshDb, startApp, client, catIds } = require('./helpers');
-const { roll, finalize, purge, daily, stateSeconds } = require('../src/server/retention');
+const { roll, finalize, purge, daily, stateSeconds, localParts } = require('../src/server/retention');
 const { createFakeTarget } = require('../tools/fake-target');
 
 const HOUR = 3600e3, DAY = 24 * HOUR;
@@ -92,8 +92,13 @@ test('T-RET: roll, finalize, purge and KST daily aggregates', { skip: skipNoDb, 
     // a non-final bucket is never purged, however old
     await pool.request().query(`INSERT bucket_state (signal_id, hour_utc, config_version, is_final, dirty, max_seq) VALUES (${sid}, '2026-09-01T00:00:00', 1, 0, 1, 0);
       INSERT sample_raw (signal_id, observed_utc, generation, config_version, value, quality) VALUES (${sid}, '2026-09-01T00:10:00', 1, 1, 1, 0)`);
-    await purge(pool, s, END);
-    assert.strictEqual((await q(pool, `SELECT COUNT(*) AS n FROM sample_raw WHERE observed_utc < '2026-10-01'`))[0].n, 1);
+    // ... nor a final bucket that is dirty again; an hourly row not final is not purged by a short hourly_days
+    await pool.request().query(`INSERT bucket_state (signal_id, hour_utc, config_version, is_final, dirty, max_seq) VALUES (${sid}, '2026-09-02T00:00:00', 1, 1, 1, 5);
+      INSERT sample_raw (signal_id, observed_utc, generation, config_version, value, quality) VALUES (${sid}, '2026-09-02T00:10:00', 1, 1, 1, 0);
+      INSERT sample_hourly (signal_id, hour_utc, config_version, ok_count, target_fail_count, collector_fail_count, is_final) VALUES (${sid}, '2026-09-03T00:00:00', 1, 1, 0, 0, 0)`);
+    await purge(pool, { ...s, hourly_days: '1' }, END);
+    assert.strictEqual((await q(pool, `SELECT COUNT(*) AS n FROM sample_raw WHERE observed_utc < '2026-10-01'`))[0].n, 2);
+    assert.strictEqual((await q(pool, `SELECT COUNT(*) AS n FROM sample_hourly WHERE hour_utc = '2026-09-03T00:00:00'`))[0].n, 1, 'not final: kept');
   } finally { await pool.close(); }
 });
 
@@ -128,6 +133,8 @@ test('S-29: late samples, retry cursor, config version, one storage writer', { s
     assert.ok(lost, 'an acknowledgement was lost');
     assert.strictEqual(await raws(), 2, 'one sample for the one result');
     assert.strictEqual((await q(pool, `SELECT COUNT(*) AS n FROM state_transition WHERE signal_id = ${sig.id}`))[0].n, trBefore + 1, 'one transition');
+    const lostAlert = (await q(pool, `SELECT id, notify_count FROM alert WHERE signal_id = ${sig.id} AND status = 'open'`))[0];
+    assert.strictEqual(lostAlert.notify_count, 1, 'its notification, lost with the acknowledgement, is sent at the end of the cycle');
 
     // the meaning changes after the cycle read it: the result is dropped, nothing is written for the old meaning
     fake.setMode('ok');
@@ -148,16 +155,30 @@ test('S-29: late samples, retry cursor, config version, one storage writer', { s
     await c.put(`/api/v1/admin/sources/${src.id}`, { config_json: { url: `http://127.0.0.1:${port}/health?x=1` } });
     await c.put(`/api/v1/admin/signals/${sig.id}`, { unit: 'ms' });
     await c.put(`/api/v1/admin/policies/${(await c.get('/api/v1/admin/policies')).find(p => p.signal_id === sig.id).id}`, { enter_n: 2 });
-    await c.put(`/api/v1/admin/signals/${sig.id}`, { name: 'renamed', config_version: 99 });
-    assert.strictEqual(await version(), v0 + 2, 'source config and unit count; a threshold, a name and a version sent by the client do not');
+    await c.put(`/api/v1/admin/signals/${sig.id}`, { name: 'renamed', config_version: 99, target_id: String(tg.id) });
+    assert.strictEqual(await version(), v0 + 2, 'source config and unit count; a threshold, a name, a version sent by the client and "7" for 7 do not');
+    // the daily table: samples of the current meaning only; today's seconds are provisional (not closed yet)
+    await app.engine.runCycle({ force: true }); await roll(pool);
+    const today = (await daily(pool, sig.id)).find(r => r.local_date === localParts(new Date(), 'Asia/Seoul').date);
+    assert.ok(today && today.provisional, 'today is provisional');
+    const cur = (await q(pool, `SELECT COUNT(*) AS n FROM sample_raw WHERE signal_id = ${sig.id} AND config_version = (SELECT config_version FROM signal WHERE id = ${sig.id})`))[0].n;
+    assert.ok(today.other_meaning_count > 0, 'samples of earlier meanings are counted apart');
+    assert.strictEqual(today.count, cur, 'count = samples of the current meaning only');
+    assert.ok(today.green_s + today.red_s + today.unknown_s > 0, 'seconds before the hour closes');
+    // a bucket already final takes no new raw row: late
+    await pool.request().query(`UPDATE bucket_state SET is_final = 1 WHERE signal_id = ${sig.id}`);
+    const lateBefore = (await q(pool, `SELECT COUNT(*) AS n FROM late_samples`))[0].n; const rawB = await raws();
+    await app.engine.runCycle({ force: true });
+    assert.deepStrictEqual([(await q(pool, `SELECT COUNT(*) AS n FROM late_samples`))[0].n - lateBefore, await raws() - rawB], [1, 0], 'into a final bucket: late');
+    await pool.request().query(`UPDATE bucket_state SET is_final = 0 WHERE signal_id = ${sig.id}`);
 
     // a sample for a closed hour goes to late_samples and changes no summary
     await pool.request().query(`UPDATE setting SET value = '${new Date(Math.floor(clock / HOUR) * HOUR).toISOString()}' WHERE [key] = 'finalized_before_utc'`);
     clock -= 2 * HOUR;
-    const rawBefore = await raws();
+    const rawBefore = await raws(); const late0 = (await q(pool, `SELECT COUNT(*) AS n FROM late_samples WHERE signal_id = ${sig.id}`))[0].n;
     await app.engine.runCycle({ force: true });
     assert.strictEqual(await raws(), rawBefore);
-    assert.strictEqual((await q(pool, `SELECT COUNT(*) AS n FROM late_samples WHERE signal_id = ${sig.id}`))[0].n, 1);
+    assert.strictEqual((await q(pool, `SELECT COUNT(*) AS n FROM late_samples WHERE signal_id = ${sig.id}`))[0].n, late0 + 1);
     clock += 2 * HOUR;
 
     // engine and job together: no deadlock, no key error, totals exact
@@ -165,7 +186,8 @@ test('S-29: late samples, retry cursor, config version, one storage writer', { s
     const errors = [];
     for (let i = 0; i < 10; i++) {
       clock += 60e3;
-      await Promise.all([app.engine.runCycle({ force: true }), roll(pool), finalize(pool, { selfId: app.engine.selfSignalId })].map(p => p.catch(e => errors.push(e.number || e.code))));
+      const [cy] = await Promise.all([app.engine.runCycle({ force: true }), roll(pool), finalize(pool, { selfId: app.engine.selfSignalId })].map(p => p.catch(e => { errors.push(e.number || e.code); return null; })));
+      if (cy && cy.save_failed) errors.push(`save_failed ${cy.save_failed}`);
     }
     assert.deepStrictEqual(errors, []);
     await roll(pool);

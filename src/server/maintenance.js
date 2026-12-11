@@ -44,7 +44,7 @@ function startOf(w, atMs) {
   // the window may have started today, yesterday or the day before — calendar days in the window's zone: a day can be
   // 23 or 25 hours, so a 1440-minute window started on a day before a 23-hour day is still on two days later
   const today = parts(atMs, w.tz);
-  for (const back of [0, 1, 2]) {
+  for (const back of [2, 1, 0]) {   // the earliest occurrence that still covers atMs (two can overlap across a clock change)
     const day = new Date(Date.UTC(today.y, today.m - 1, today.d - back));
     if (!(w.weekdays & WEEKDAY_BIT[day.getUTCDay()])) continue;
     const start = localToUtc(day.getUTCFullYear(), day.getUTCMonth() + 1, day.getUTCDate(), hh, mm, w.tz);

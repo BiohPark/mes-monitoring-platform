@@ -3,7 +3,7 @@
 // scope matching. No database.
 const test = require('node:test');
 const assert = require('node:assert');
-const { inWindow, applies, activeFor, localToUtc } = require('../src/server/maintenance');
+const { inWindow, startOf, applies, activeFor, localToUtc } = require('../src/server/maintenance');
 
 const at = s => Date.parse(s);
 const weekly = o => ({ kind: 'weekly', enabled: true, tz: 'Asia/Seoul', ...o });
@@ -63,6 +63,9 @@ test('a day of 23 or 25 hours, and zones beyond UTC+12', () => {
   // (-04, 03:30Z), Sunday has 23 hours, the window ends Mon 00:30 (-03) = 03:30Z on the 7th
   const scl = weekly({ tz: 'America/Santiago', weekdays: 32, local_start: '23:30', duration_min: 1440 });
   assert.deepStrictEqual(['2026-09-06T03:29', '2026-09-06T03:30', '2026-09-07T03:15', '2026-09-07T03:30'].map(x => inWindow(scl, at(`${x}:00Z`))), [false, true, true, false]);
+  // two occurrences overlap across a clock change: the earliest one is the one that started the window
+  const nyd = weekly({ tz: 'America/New_York', weekdays: 64 + 1, local_start: '00:30', duration_min: 1440 });
+  assert.strictEqual(startOf(nyd, at('2026-03-09T05:00:00Z')), at('2026-03-08T05:30:00Z'));
   // Kiritimati (UTC+14), no clock changes
   assert.strictEqual(new Date(localToUtc(2026, 12, 10, 9, 0, 'Pacific/Kiritimati')).toISOString(), '2026-12-09T19:00:00.000Z');
 });

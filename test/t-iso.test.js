@@ -88,6 +88,6 @@ test('T-ISO: late results are evaluated exactly once, in order', { skip: skipNoD
     const rows = (await pool.request().input('s', sql.Int, sig.id).query('SELECT value FROM sample_raw WHERE signal_id = @s ORDER BY observed_utc, ingest_seq')).recordset.map(r => r.value);
     assert.deepStrictEqual(rows, [1, 2, 3], 'each result stored once, in completion order');
     const tr = (await pool.request().input('s', sql.Int, sig.id).query('SELECT to_state, value FROM state_transition WHERE signal_id = @s ORDER BY id')).recordset;
-    assert.deepStrictEqual(tr.map(x => [x.to_state, x.value]), [['green', 1], ['red', 2]], 'the late value 1 was evaluated before 2');
+    assert.deepStrictEqual(tr.filter(x => x.value != null).map(x => [x.to_state, x.value]), [['green', 1], ['red', 2]], 'the late value 1 was evaluated before 2');
   } finally { await app.close(); await pool.close(); }
 });
