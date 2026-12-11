@@ -138,6 +138,17 @@ test('T-REPORT: monthly report in the display time zone', { skip: skipNoDb, time
     assert.deepStrictEqual([rb.availability, rb.unknown_share, rb.seconds.hold], [null, null, 3600], 'held all month: no ratio, not 0 or 100 %');
     assert.strictEqual(r.total.availability, 0.75);
     assert.strictEqual(r.categories.find(x => x.key === 'app').seconds.hold, 7200);
+    // hours after the closed boundary come from the shown history; the state at the boundary is the latest transition
+    // by time (B's two rows are inserted out of order: the later one has the lower id)
+    await pool.request().query(`UPDATE setting SET value = '2026-11-25T00:00:00Z' WHERE [key] = 'finalized_before_utc';
+      INSERT state_transition (signal_id, from_state, to_state, at_utc, kind) VALUES (${b}, 'gray', 'red', '2026-11-24T12:00:00', 'shown');
+      INSERT state_transition (signal_id, from_state, to_state, at_utc, kind) VALUES (${b}, 'gray', 'green', '2026-11-24T00:00:00', 'shown');
+      INSERT state_transition (signal_id, from_state, to_state, at_utc, kind) VALUES (${a}, 'gray', 'green', '2026-11-26T00:00:00', 'shown');`);
+    const open = await c.get('/api/v1/reports/monthly?month=2026-11');
+    assert.strictEqual(open.provisional, true, 'hours not closed yet');
+    assert.strictEqual(open.signals.find(x => x.signal_id === a).seconds.green, 5400 + 111 * 3600, 'A: Green from 26 Nov to the end of the local month');
+    assert.strictEqual(open.signals.find(x => x.signal_id === b).seconds.red, 135 * 3600, 'B: Red (latest by time) from the boundary');
+    await pool.request().query(`UPDATE setting SET value = '2026-12-05T00:00:00Z' WHERE [key] = 'finalized_before_utc'; DELETE FROM state_transition`);
     // the current month is provisional, its open hours come from the shown history
     await pool.request().query(`INSERT state_transition (signal_id, from_state, to_state, at_utc, kind) VALUES (${a}, 'red', 'green', '2026-12-04T00:00:00', 'shown')`);
     const month = new Intl.DateTimeFormat('en-CA', { timeZone: 'Asia/Seoul', year: 'numeric', month: '2-digit' }).format(new Date()).slice(0, 7);
@@ -185,6 +196,7 @@ test('Capacity: Amber at 70 % of the Express limit, never Red; not Express or un
     const s = await c.get('/api/v1/summary');
     assert.notStrictEqual(s.platform.state, 'amber', 'the platform state is the self signal, not capacity');
     await step('fail');
+    assert.ok(!(await c.get('/api/v1/signals')).some(x => x.id === app.engine.capSignalId), 'not in the signal list either');
     const s2 = await c.get('/api/v1/summary');
     assert.ok(!s2.unknown_gray.some(x => x.id === app.engine.capSignalId), 'Gray capacity is not in the site lists');
     assert.deepStrictEqual([(await capOf()).state, (await capOf()).reason_code, (await capOf()).pct], ['gray', 'capacity_query_failed', null]);

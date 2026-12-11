@@ -136,7 +136,9 @@ function createApi({ pool, engine, log = () => {}, cookieSecure = false, diag = 
         st.hold_kind, CASE WHEN st.hold_kind IS NOT NULL THEN st.raw_state END AS raw_state, st.hold_window_id AS maintenance_window_id, mw.name AS maintenance_window
       FROM signal s JOIN signal_category c ON c.id = s.category_id JOIN target t ON t.id = s.target_id LEFT JOIN signal_state st ON st.signal_id = s.id
         LEFT JOIN source src ON src.id = s.source_id LEFT JOIN service_group g ON g.id = s.service_group_id LEFT JOIN maintenance_window mw ON mw.id = st.hold_window_id
-      WHERE s.enabled = 1 AND t.enabled = 1 AND (s.source_id IS NULL OR src.enabled = 1) ORDER BY c.sort, t.name, s.name`)).recordset.map(({ maintenance_window_id: mwId, maintenance_window: mwName, ...r }) => ({ ...r, maintenance_window: mwId != null ? { id: mwId, name: mwName } : null, state: r.state || 'gray', gray_kind: r.state ? r.gray_kind : 'unknown', last_reason_code: r.state ? r.last_reason_code : 'no_data' }));
+      WHERE s.enabled = 1 AND t.enabled = 1 AND (s.source_id IS NULL OR src.enabled = 1)
+        AND NOT (c.code = 'platform' AND t.name = 'platform' AND s.metric = 'capacity_pct')   -- an alarm shown in the platform block, not a site signal
+      ORDER BY c.sort, t.name, s.name`)).recordset.map(({ maintenance_window_id: mwId, maintenance_window: mwName, ...r }) => ({ ...r, maintenance_window: mwId != null ? { id: mwId, name: mwName } : null, state: r.state || 'gray', gray_kind: r.state ? r.gray_kind : 'unknown', last_reason_code: r.state ? r.last_reason_code : 'no_data' }));
   }
 
   async function summary() {

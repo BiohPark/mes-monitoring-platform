@@ -26,6 +26,7 @@ const ceilHour = d => new Date(Math.ceil(d.getTime() / HOUR) * HOUR);
 
 async function displayTz(pool) {
   const v = (await pool.request().query("SELECT value FROM setting WHERE [key] = 'display_tz'")).recordset.map(r => r.value)[0];
+  if (!v) return 'Asia/Seoul';
   try { new Intl.DateTimeFormat('en', { timeZone: v }); return v; } catch { return 'Asia/Seoul'; }
 }
 async function closedBefore(pool) {
@@ -165,8 +166,9 @@ async function monthly(pool, month) {
   const sec = new Map(sigs.map(s => [s.id, zero()]));
   const finalTo = bnd ? new Date(Math.min(h1.getTime(), bnd.getTime())) : h0;
   if (finalTo > h0) {
-    for (const r of (await req().input('a', sql.DateTime2(0), h0).input('b', sql.DateTime2(0), finalTo).query(`SELECT h.signal_id, SUM(green_s) AS green, SUM(amber_s) AS amber, SUM(red_s) AS red,
-        SUM(unknown_s) AS unknown, SUM(hold_s) AS hold, SUM(disabled_s) AS disabled FROM sample_hourly h WHERE hour_utc >= @a AND hour_utc < @b AND is_final = 1 GROUP BY h.signal_id`)).recordset) {
+    for (const r of (await req().input('a', sql.DateTime2(0), h0).input('b', sql.DateTime2(0), finalTo).query(`SELECT s.id AS signal_id, x.* FROM signal s CROSS APPLY (
+        SELECT SUM(green_s) AS green, SUM(amber_s) AS amber, SUM(red_s) AS red, SUM(unknown_s) AS unknown, SUM(hold_s) AS hold, SUM(disabled_s) AS disabled
+        FROM sample_hourly h WHERE h.signal_id = s.id AND h.hour_utc >= @a AND h.hour_utc < @b AND h.is_final = 1) x WHERE x.green IS NOT NULL`)).recordset) {
       if (sec.has(r.signal_id)) addSec(sec.get(r.signal_id), r);
     }
   }
@@ -174,10 +176,14 @@ async function monthly(pool, month) {
   const liveFrom = new Date(Math.max(finalTo.getTime(), h0.getTime())); const liveTo = new Date(Math.min(h1.getTime(), dbNow.getTime()));
   if (liveTo > liveFrom) {
     const bind = r => r.input('f', sql.DateTime2(3), liveFrom).input('t', sql.DateTime2(3), liveTo);
-    const starts = new Map((await bind(req()).query(`SELECT t.signal_id, t.to_state, t.gray_kind, t.reason_code FROM state_transition t
-      JOIN (SELECT signal_id, MAX(id) AS mid FROM state_transition WHERE kind = 'shown' AND at_utc < @f GROUP BY signal_id) x ON t.id = x.mid`)).recordset.map(r => [r.signal_id, keyOf(r.to_state, r.gray_kind, r.reason_code)]));
+    // the state at liveFrom: the latest shown transition by time (then id), one seek per signal
+    const starts = new Map((await bind(req()).query(`SELECT s.id AS signal_id, x.to_state, x.gray_kind, x.reason_code FROM signal s CROSS APPLY (
+        SELECT TOP (1) to_state, gray_kind, reason_code FROM state_transition t WHERE t.signal_id = s.id AND t.kind = 'shown' AND t.at_utc < @f ORDER BY t.at_utc DESC, t.id DESC) x`)).recordset
+      .map(r => [r.signal_id, keyOf(r.to_state, r.gray_kind, r.reason_code)]));
     const within = new Map();
-    for (const r of (await bind(req()).query("SELECT signal_id, to_state, gray_kind, reason_code, at_utc FROM state_transition WHERE kind = 'shown' AND at_utc >= @f AND at_utc < @t ORDER BY signal_id, at_utc, id")).recordset) {
+    for (const r of (await bind(req()).query(`SELECT s.id AS signal_id, x.to_state, x.gray_kind, x.reason_code, x.at_utc FROM signal s CROSS APPLY (
+        SELECT to_state, gray_kind, reason_code, at_utc, id FROM state_transition t WHERE t.signal_id = s.id AND t.kind = 'shown' AND t.at_utc >= @f AND t.at_utc < @t) x
+        ORDER BY s.id, x.at_utc, x.id`)).recordset) {
       if (!within.has(r.signal_id)) within.set(r.signal_id, []);
       within.get(r.signal_id).push({ at_utc: r.at_utc, key: keyOf(r.to_state, r.gray_kind, r.reason_code) });
     }

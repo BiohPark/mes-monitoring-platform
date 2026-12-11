@@ -45,19 +45,19 @@ function createEngine({ pool, log = () => {}, now = () => new Date(), env = proc
 
   async function ensureSelfSignal() {
     selfSignalId = await ensurePlatformSignal(SELF, 1);
-    capSignalId = await ensurePlatformSignal(CAP, null);
+    capSignalId = await ensurePlatformSignal(CAP, null, 70);   // the row matches CAP_POLICY (the engine evaluates with CAP_POLICY)
     return selfSignalId;
   }
   // the platform's own signals (created at start, not by the migration: a new one needs no new 001)
-  async function ensurePlatformSignal(SIG, redOn) {
-    const r = await pool.request().input('t', sql.NVarChar(128), SIG.target).input('c', sql.NVarChar(32), SIG.category).input('m', sql.NVarChar(64), SIG.metric).input('n', sql.NVarChar(128), SIG.name).input('ro', sql.Float, redOn).batch(`
+  async function ensurePlatformSignal(SIG, redOn, amberOn = null) {
+    const r = await pool.request().input('t', sql.NVarChar(128), SIG.target).input('c', sql.NVarChar(32), SIG.category).input('m', sql.NVarChar(64), SIG.metric).input('n', sql.NVarChar(128), SIG.name).input('ro', sql.Float, redOn).input('ao', sql.Float, amberOn).batch(`
       IF NOT EXISTS (SELECT 1 FROM target WHERE name = @t) INSERT target (name, kind) VALUES (@t, 'platform');
       DECLARE @tid int = (SELECT id FROM target WHERE name = @t), @cid int = (SELECT id FROM signal_category WHERE code = @c);
       IF NOT EXISTS (SELECT 1 FROM signal WHERE category_id = @cid AND target_id = @tid AND metric = @m)
         INSERT signal (name, category_id, target_id, metric, source_id, stale_after_s) VALUES (@n, @cid, @tid, @m, NULL, 0);
       DECLARE @sid int = (SELECT id FROM signal WHERE category_id = @cid AND target_id = @tid AND metric = @m);
       IF NOT EXISTS (SELECT 1 FROM rag_policy WHERE signal_id = @sid)
-        INSERT rag_policy (signal_id, direction, red_on, inclusive, enter_n, exit_n, gray_escalate_s) VALUES (@sid, 'high', @ro, 1, 1, 1, 0);
+        INSERT rag_policy (signal_id, direction, amber_on, red_on, inclusive, enter_n, exit_n, gray_escalate_s) VALUES (@sid, 'high', @ao, @ro, 1, 1, 1, 0);
       SELECT @sid AS id;`);
     return r.recordset[0].id;
   }
