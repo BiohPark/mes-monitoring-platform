@@ -20,7 +20,7 @@ const timeMs = v => { if (!v) return null; const t = new Date(v).getTime(); retu
 // how far finalize is behind where it should be: the boundary should sit at floorHour(dbNow − accept_hours)
 function finalizeLag(d) {
   const s = d.settings || {}; const now = timeMs(d.db && d.db.now_utc);
-  const fb = timeMs(s.finalized_before_utc); const pend = timeMs(s.finalize_pending_utc);
+  const fb = timeMs(s.finalized_before_utc); const pend = s.finalize_pending_utc ? timeMs(d.finalize_pending_since_utc) : null;   // the value is the hour; the write time is when
   const accept = Math.min(72, Math.max(24, num(s.accept_hours) ?? 24));
   return {
     behind_h: now != null && fb != null ? Math.max(0, Math.round((floorHour(now - accept * HOUR) - fb) / HOUR)) : null,
@@ -45,10 +45,12 @@ function verdict(d, { now = Date.now() } = {}) {
     if (num(db.rtt_ms) != null && db.rtt_ms < T.clockRttMaxMs && Math.abs(num(db.clock_skew_ms) || 0) > T.clockSkewMs) add('warn', 'clock_skew');
   }
   // the saving engine (same rule as /api/v1/health: 2 cycles + 10 s without a full save)
+  const cycleS = num(set.cycle_s) || 10;
   if (h && eng.running) {
     if (h.lastSaveFailures > 0) add('fail', 'save_failing');
     else if (h.lastFullSaveMs != null && now - h.lastFullSaveMs > 2 * (h.cycleS || 10) * 1000 + 10000) add('fail', 'save_stale');
-  }
+  } else if (eng.lock && eng.lock.platform_running === true && num(eng.heartbeat_age_s) != null && eng.heartbeat_age_s > 2 * cycleS + 10) add('fail', 'save_stale');   // --diagnose: from the database
+  else if (eng.lock && eng.lock.platform_running === false && eng.lock.migration_running === false) add('info', 'platform_not_running');
   // database operations (Q19)
   if (ops.encrypted === 'FALSE') add('warn', 'db_not_encrypted');
   if (ops.options && !ops.options.error) {
@@ -78,8 +80,10 @@ function verdict(d, { now = Date.now() } = {}) {
     else {
       if (!ps.complete) add('fail', 'powershell_blocked');
       if (/^(ConstrainedLanguage|RestrictedLanguage|NoLanguage)$/.test(ps.ps_language || '')) add('fail', 'constrained_language');
+      // DPAPI is judged only where it was tried (ok, mismatch, fail_<hresult>); a PowerShell that never got there is powershell_blocked
+      const tried = v => /^(ok|mismatch|fail_)/.test(v || '');
       const cu = ps.dpapi_current_user === 'ok'; const lm = ps.dpapi_local_machine === 'ok';
-      if (!cu && !lm) add('fail', 'dpapi_blocked'); else if (!cu || !lm) add('warn', 'dpapi_partial');
+      if (tried(ps.dpapi_current_user) || tried(ps.dpapi_local_machine)) { if (!cu && !lm) add('fail', 'dpapi_blocked'); else if (!cu || !lm) add('warn', 'dpapi_partial'); }
       if (ps.integrity === 'system' || ps.integrity === 'admin') add('warn', 'elevated');
       if (ps.users_can_write_exe || ps.users_can_write_dir) add('warn', 'users_can_write_exe');
       if (ps.session_id != null && ps.session_id > 0) add('info', 'interactive_session');   // not the task's session 0: DPAPI may differ under the task account

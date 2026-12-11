@@ -505,7 +505,7 @@ function createApi({ pool, engine, log = () => {}, cookieSecure = false, diag = 
       hostChecked = h;
       log({ event: 'host_check_done', ms: h.ps ? h.ps.ms : 0, code: h.ps ? h.ps.run : h.platform });
       reply.header('cache-control', 'no-store');
-      return diagnose();
+      return await diagnose();   // await: one at a time until the answer is built
     } finally { hostChecking = false; }
   });
   let probing = false;   // this route between its checks and the engine's test; the engine holds a source until its call ends

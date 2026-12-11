@@ -13,7 +13,7 @@ const { verdict, finalizeLag } = require('../src/server/diag-rules');
 const { probeHost, runPowerShell, parse, interpret, zoneOf } = require('../src/server/hostcheck');
 const { createPerf } = require('../src/server/perf');
 const { shareText, collect } = require('../src/server/diagnostics');
-const { REASONS } = require('../src/server/reasons');
+const { REASONS, isReason, isEventCode } = require('../src/server/reasons');
 const { expressLimitBytes } = require('../src/server/db');
 const { skipNoDb, freshDb, startApp, client, runtimeLogin, catIds, sql } = require('./helpers');
 
@@ -36,7 +36,11 @@ test('verdict: each rule fires on its fact and stays quiet without enough measur
   assert.deepStrictEqual(finalizeLag({ ...base, settings: { ...base.settings, finalized_before_utc: fbOk } }).behind_h, 0);
   const fbLate = new Date(Math.floor((now - 30 * H) / H) * H).toISOString();
   assert.deepStrictEqual(v({ settings: { ...base.settings, finalized_before_utc: fbLate } }), ['finalize_behind']);
-  assert.deepStrictEqual(v({ settings: { ...base.settings, finalize_pending_utc: new Date(now - 2 * H).toISOString() } }), ['finalize_stuck']);
+  // finalize_pending_utc holds the HOUR being finalized (a day back): age comes from when it was written
+  const hourBack = new Date(Math.floor((now - 25 * H) / H) * H).toISOString();
+  assert.deepStrictEqual(v({ settings: { ...base.settings, finalize_pending_utc: hourBack }, finalize_pending_since_utc: new Date(now - 1000).toISOString() }), [], 'just started: not stuck');
+  assert.deepStrictEqual(v({ settings: { ...base.settings, finalize_pending_utc: hourBack }, finalize_pending_since_utc: new Date(now - 2 * H).toISOString() }), ['finalize_stuck']);
+  assert.deepStrictEqual(v({ settings: { ...base.settings, finalize_pending_utc: '' }, finalize_pending_since_utc: new Date(now - 2 * H).toISOString() }), [], 'cleared: nothing pending');
   assert.deepStrictEqual(v({ settings: { ...base.settings, finalized_before_utc: '' } }), [], 'not set yet: nothing to say');
   // timings: below 20 measurements nothing is judged
   const perf = (n, p95) => ({ engine: { running: true, health: { lastSaveFailures: 0, lastFullSaveMs: now, cycleS: 10 }, perf: { n, tx_ms: { p95 }, gave_up: 0 } } });
@@ -48,6 +52,10 @@ test('verdict: each rule fires on its fact and stays quiet without enough measur
   assert.deepStrictEqual(v({ engine: { running: true, health: { lastSaveFailures: 0, lastFullSaveMs: now - 29000, cycleS: 10 } } }), []);
   assert.deepStrictEqual(v({ engine: { running: true, health: { lastSaveFailures: 0, lastFullSaveMs: now - 31000, cycleS: 10 } } }), ['save_stale']);
   assert.deepStrictEqual(v({ engine: { running: true, health: { lastSaveFailures: 2, lastFullSaveMs: now, cycleS: 10 } } }), ['save_failing']);
+  // --diagnose has no engine in memory: the heartbeat's age in the database decides
+  assert.deepStrictEqual(v({ engine: { heartbeat_age_s: 3600, lock: { platform_running: true, migration_running: false } } }), ['save_stale']);
+  assert.deepStrictEqual(v({ engine: { heartbeat_age_s: 20, lock: { platform_running: true, migration_running: false } } }), []);
+  assert.deepStrictEqual(v({ engine: { heartbeat_age_s: 3600, lock: { platform_running: false, migration_running: false } } }), ['platform_not_running']);
   // database operations
   assert.deepStrictEqual(v({ db: { ops: { encrypted: 'no_permission', view_server_state: 0, backup: 'no_permission' } } }), ['backup_not_visible', 'no_view_server_state'], 'a missing permission is information, not a fault');
   assert.deepStrictEqual(v({ db: { ops: { encrypted: 'FALSE' } } }), ['db_not_encrypted']);
@@ -61,8 +69,9 @@ test('verdict: each rule fires on its fact and stays quiet without enough measur
   assert.deepStrictEqual(v({ host: { platform: 'windows', motw_zone: 'none' } }), ['host_not_checked']);
   assert.deepStrictEqual(v(ps({ dpapi_current_user: 'fail_80090345', dpapi_local_machine: 'fail_80090345' })), ['dpapi_blocked']);
   assert.deepStrictEqual(v(ps({ dpapi_local_machine: 'mismatch' })), ['dpapi_partial']);
-  assert.deepStrictEqual(v(ps({ ps_language: 'ConstrainedLanguage', dpapi_current_user: 'not_run', dpapi_local_machine: 'not_run' })), ['constrained_language', 'dpapi_blocked']);
-  assert.deepStrictEqual(v(ps({ complete: false, dpapi_current_user: 'timeout', dpapi_local_machine: 'timeout' })), ['powershell_blocked', 'dpapi_blocked']);
+  assert.deepStrictEqual(v(ps({ ps_language: 'ConstrainedLanguage', dpapi_current_user: 'fail_80131500', dpapi_local_machine: 'fail_80131500' })), ['constrained_language', 'dpapi_blocked']);
+  assert.deepStrictEqual(v(ps({ complete: false, dpapi_current_user: 'timeout', dpapi_local_machine: 'timeout' })), ['powershell_blocked'], 'never tried: not a DPAPI result');
+  assert.deepStrictEqual(v(ps({ complete: false, dpapi_current_user: 'spawn_failed', dpapi_local_machine: 'spawn_failed' })), ['powershell_blocked']);
   assert.deepStrictEqual(v(ps({ integrity: 'system', users_can_write_dir: true, session_id: 2 })), ['elevated', 'users_can_write_exe', 'interactive_session']);
   assert.deepStrictEqual(v({ host: { platform: 'windows', motw_zone: 3, os_tz: 'UTC', ps: ps({}).host.ps } }), ['downloaded_mark', 'tz_differs']);
   assert.deepStrictEqual(v({ config: { trust_cert: true } }), ['trust_cert']);
@@ -130,6 +139,8 @@ test('host check: PowerShell results in our words; failures of the child are res
   assert.strictEqual(hung.code, 'timeout');
   const flood = await runPowerShell({ env, spawnFn: fakeSpawn({ stdout: 'x'.repeat(70 * 1024), exit: 0 }) });
   assert.strictEqual(flood.code, 'output_too_large');
+  const wide = await runPowerShell({ env, spawnFn: fakeSpawn({ stdout: '가'.repeat(30000), exit: 0 }) });   // 30 000 characters, 90 000 bytes
+  assert.strictEqual(wide.code, 'output_too_large', 'the cap counts bytes');
   // off Windows: nothing is started
   const sp2 = fakeSpawn({ stdout: GOOD });
   const h = await probeHost({ active: true, platform: 'linux', spawnFn: sp2 });
@@ -180,16 +191,17 @@ test('share text: new fields keep only known forms; stored reasons only when the
     engine: { perf: { n: 3, tx_ms: { p50: 1, p95: 2, max: 3 }, lock_ms: { p95: 0, max: 0 }, failed: { [`${C}.lan`]: 1, 1205: 2 }, gave_up: 0 } },
     perf_db: { cycle: { n: 10, p50: 100, p95: 200, max: 300 }, late_24h: 0 }, finalize: { behind_h: 0, pending_age_h: null },
     maintenance: { finalize: { at_utc: '2026-12-11T00:00:00.000Z', ms: 12, rows: 3, hours: 1 }, purge: null },
-    reasons_known: ['http_5xx'],
     sources: [{ id: 1, type: 'http_check', host: `${C}.lan`, enabled: true, interval_s: 10, timeout_ms: 1000, secrets: [], stats: { runs: 1, fails: 1, last_quality: 'target_fail', last_reason: 'SITEHOST01', last_ms: 1 } }],
     signals: { by_state: { gray: 4, green: 1 }, gray_reasons: { SITEHOST01: 2, OTHERHOST: 1, stale: 1, none: 1 } },
     alerts: { unresolved: 3, by_reason: { 'open:SITEHOST01': 1, 'open:http_5xx': 1, 'acknowledged:none': 1 } },
     verdict: [{ level: 'fail', code: 'dpapi_blocked' }, { level: 'info', code: `${C}.x` }],
+    events: [{ at: '2026-12-11T00:00:00.000Z', event: 'db_connect_failed', code: 'SITEACCOUNT01', reason: 'SITEHOST01' }, { at: '2026-12-11T00:00:00.000Z', event: 'shutdown_start', reason: 'SIGTERM', code: 'ESOCKET' }],
   };
   d.db.error = undefined;
   const text = shareText(d);
   assert.ok(!text.includes(C), text.split('\n').filter(l => l.includes(C)).join('\n'));
-  assert.ok(!text.includes('SITEHOST01') && !text.includes('OTHERHOST'), 'a code-shaped site name in a stored reason is not repeated');
+  assert.ok(!/SITEHOST01|OTHERHOST|SITEACCOUNT01/.test(text), 'a code-shaped site name in a stored reason, an event or an error is not repeated');
+  assert.match(text, /^event: at=\S+ event=shutdown_start reason=SIGTERM code=ESOCKET$/m);
   assert.match(text, /^verdict\.fail: dpapi_blocked$/m);
   assert.match(text, /^verdict\.info: \?$/m);
   assert.match(text, /^host\.ps\.dpapi_local_machine: ok$/m);
@@ -202,6 +214,10 @@ test('share text: new fields keep only known forms; stored reasons only when the
   assert.match(text, /last=target_fail\/\? /);
   assert.match(text, /^settings: finalize_pending_utc=2026-12-11T00:00:00.000Z$/m);
   assert.match(shareText({ ...d, db: { error: `C:\\${C}` } }), /^db\.error: \?$/m);
+  assert.match(shareText({ ...d, db: { error: 'SITEACCOUNT01', number: 18456 } }), /^db\.error: \? \(18456\)$/m);
+  assert.match(shareText({ ...d, db: { error: 'ELOGIN' } }), /^db\.error: ELOGIN$/m);
+  // a failure-map row edited in the database is not trusted: the bundled migrations say what the map's codes are
+  assert.match(shareText({ ...d, signals: { by_state: {}, gray_reasons: { http_5xx: 1 } } }), /"http_5xx":1/);
 });
 
 test('every reason code our code writes is in the allowlist (reasons.js) or the failure map', () => {
@@ -220,6 +236,16 @@ test('every reason code our code writes is in the allowlist (reasons.js) or the 
   assert.ok(found.size >= 10, `found ${[...found]}`);
   const missing = [...found].filter(r => !REASONS.has(r) && !map.has(r));
   assert.deepStrictEqual(missing, []);
+  assert.deepStrictEqual([...map].filter(r => !isReason(r)), [], 'the bundled map is read');
+  // literal codes and reasons in log events and thrown errors are kept by the share text's event filter
+  const ev = new Set();
+  for (const f of files) {
+    const t = fs.readFileSync(f, 'utf8');
+    for (const m of t.matchAll(/log\(\{ event: [^)]*?\b(?:code|reason): '([A-Za-z0-9_]+)'/g)) ev.add(m[1]);
+    for (const m of t.matchAll(/new Error\([^)]*\), \{ code: '([A-Za-z0-9_]+)'/g)) ev.add(m[1]);
+    for (const m of t.matchAll(/onStop\('([a-z_]+)'\)/g)) ev.add(m[1]);
+  }
+  assert.deepStrictEqual([...ev].filter(x => !isEventCode(x)), []);
 });
 
 test('database facts under the runtime login; the host check route', { skip: skipNoDb, timeout: 120e3 }, async () => {
@@ -227,16 +253,22 @@ test('database facts under the runtime login; the host check route', { skip: ski
   const rt = await runtimeLogin('diag2', 'ems_t_diag2');
   const rp = await rt.pool();
   let release; const gate = new Promise(r => { release = r; });
-  const calls = [];
+  const calls = []; let answered = 0; let probeDone = 0;
   const fakeProbe = async opts => {
-    // the audit row is there before anything is started
-    calls.push({ opts, audited: (await pool.request().query("SELECT COUNT(*) AS n FROM audit_log WHERE action = 'host_check'")).recordset[0].n });
-    await gate;
+    // the audit row is there before anything is started; a check never starts while the previous answer is still built
+    calls.push({ opts, answeredBefore: answered, audited: (await pool.request().query("SELECT COUNT(*) AS n FROM audit_log WHERE action = 'host_check'")).recordset[0].n });
+    await gate; probeDone++;
     return { checked_utc: new Date().toISOString(), active: true, platform: 'windows', os_tz: 'Asia/Seoul', session: 'none', exe_sha256: null, motw_zone: 'none',
       ps: { run: 'ok', exit: 0, ms: 5, complete: true, ps_language: 'FullLanguage', integrity: 'standard', session_id: 0, dpapi_load: 'ok', dpapi_current_user: 'fail_80090345', dpapi_local_machine: 'ok', users_can_write_exe: false, users_can_write_dir: false } };
   };
   const app = await startApp(pool, { diag: { probeHost: fakeProbe } });
   try {
+    await pool.request().query(`INSERT heartbeat (at_utc, cycle_ms, sources_run, target_fail, collector_fail, process_start_utc, restart_count) VALUES
+        (DATEADD(minute, -1, SYSUTCDATETIME()), 100, 0, 0, 0, SYSUTCDATETIME(), 0), (DATEADD(minute, -2, SYSUTCDATETIME()), 200, 0, 0, 0, SYSUTCDATETIME(), 0),
+        (DATEADD(minute, -3, SYSUTCDATETIME()), 300, 0, 0, 0, SYSUTCDATETIME(), 0), (DATEADD(hour, -25, SYSUTCDATETIME()), 99999, 0, 0, 0, SYSUTCDATETIME(), 0);
+      INSERT late_samples (signal_id, observed_utc, generation, config_version, value, quality) VALUES (1, DATEADD(day, -3, SYSUTCDATETIME()), 1, 1, 1, 0);
+      INSERT late_samples (signal_id, observed_utc, received_utc, generation, config_version, value, quality) VALUES (1, DATEADD(day, -3, SYSUTCDATETIME()), DATEADD(hour, -30, SYSUTCDATETIME()), 1, 1, 1, 0);
+      UPDATE setting SET value = CONVERT(nvarchar(40), DATEADD(hour, -25, SYSUTCDATETIME()), 127), updated_utc = DATEADD(minute, -90, SYSUTCDATETIME()) WHERE [key] = 'finalize_pending_utc';`);
     // least privilege: no server state, no msdb history — answered as results, the rest still read
     const d = await collect({ pool: rp });
     assert.ok(!d.db.error, JSON.stringify(d.db));
@@ -246,8 +278,10 @@ test('database facts under the runtime login; the host check route', { skip: ski
     assert.strictEqual(d.db.ops.volume_free_pct, 'no_permission');
     assert.match(d.db.ops.files.data.growth, /^(none|pct\d+|mb\d+|mixed)$/);
     assert.ok(d.db.ops.options && typeof d.db.ops.options.auto_close === 'boolean');
-    assert.ok(d.perf_db.cycle && d.perf_db.late_24h === 0, JSON.stringify(d.perf_db));
+    assert.deepStrictEqual(d.perf_db.cycle, { n: 3, p50: 200, p95: 290, max: 300 }, 'the last 24 hours only');
+    assert.strictEqual(d.perf_db.late_24h, 1);
     assert.ok(codes(d.verdict).includes('no_view_server_state'));
+    assert.ok(codes(d.verdict).includes('finalize_stuck') && d.finalize.pending_age_h >= 1.4 && d.finalize.pending_age_h < 2, `pending since its write, not since its hour: ${JSON.stringify(d.finalize)}`);
     assert.ok(!codes(d.verdict, 'fail').length, JSON.stringify(d.verdict));
     // the server login sees more (and SQL Server in a container is not Express here, or it is: either way a number or null)
     const ds = await collect({ pool });
@@ -278,7 +312,14 @@ test('database facts under the runtime login; the host check route', { skip: ski
     const second = await c.post('/api/v1/admin/diagnostics/host-check', {}).catch(e => e);
     assert.strictEqual(second.status, 429);
     release();
-    const r = await first;
+    while (!probeDone) await new Promise(r => setImmediate(r));
+    // the probe is done, the answer (diagnostics) is still being read: a second check waits its turn
+    const third = c.post('/api/v1/admin/diagnostics/host-check', {}).catch(e => e);
+    const r = await first; answered++;
+    const t3 = await third;
+    assert.ok(t3.status === 429 || calls.length === 2, `third: ${t3.status}`);
+    for (const x of calls.slice(1)) assert.strictEqual(x.answeredBefore, 1, 'a check started before the previous answer was sent');
+    if (calls.length === 2) calls.pop();
     assert.strictEqual(calls.length, 1); assert.strictEqual(calls[0].audited, 1, 'audited before the check started');
     assert.strictEqual(calls[0].opts.active, true);
     assert.ok(codes(r.verdict).includes('dpapi_partial'), JSON.stringify(r.verdict));

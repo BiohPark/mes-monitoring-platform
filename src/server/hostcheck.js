@@ -24,7 +24,7 @@ const SCRIPT = [
   "try { Add-Type -AssemblyName System.Security; 'EMS_DPAPI_LOAD=ok' } catch { 'EMS_DPAPI_LOAD=fail' }",
   "foreach ($s in 'CurrentUser', 'LocalMachine') { try { $b = New-Object byte[] 16; (New-Object Security.Cryptography.RNGCryptoServiceProvider).GetBytes($b); $e = [Security.Cryptography.ProtectedData]::Protect($b, $null, $s); $d = [Security.Cryptography.ProtectedData]::Unprotect($e, $null, $s); if ([Convert]::ToBase64String($d) -eq [Convert]::ToBase64String($b)) { \"EMS_DPAPI_$s=ok\" } else { \"EMS_DPAPI_$s=mismatch\" } } catch { $h = $_.Exception.HResult; if ($_.Exception.InnerException) { $h = $_.Exception.InnerException.HResult }; \"EMS_DPAPI_$s=fail_\" + ('{0:X8}' -f $h) } }",
   "$users = @('S-1-1-0', 'S-1-5-11', 'S-1-5-32-545')",
-  "foreach ($k in 'EXE', 'DIR') { try { $t = $env:EMS_PROBE_EXE; if ($k -eq 'DIR') { $t = Split-Path -Parent $t }; if (-not $t) { \"EMS_ACL_$k=none\"; continue }; $w = 0; foreach ($a in (Get-Item -LiteralPath $t -Force).GetAccessControl('Access').GetAccessRules($true, $true, [Security.Principal.SecurityIdentifier])) { if ($a.AccessControlType -ne 'Allow') { continue }; $sid = $a.IdentityReference.Value; if (($users -contains $sid) -and ([int64]$a.FileSystemRights -band 0xD0006)) { $w = 1 } }; \"EMS_ACL_$k=$w\" } catch { \"EMS_ACL_$k=error\" } }",
+  "foreach ($k in 'EXE', 'DIR') { try { $t = $env:EMS_PROBE_EXE; if (-not $t) { \"EMS_ACL_$k=none\"; continue }; $m = 0xD0006; if ($k -eq 'DIR') { $t = Split-Path -Parent $t; $m = 0xD0046 }; $w = 0; foreach ($a in (Get-Item -LiteralPath $t -Force).GetAccessControl('Access').GetAccessRules($true, $true, [Security.Principal.SecurityIdentifier])) { if ($a.AccessControlType -ne 'Allow') { continue }; if ([int]$a.PropagationFlags -band 2) { continue }; $sid = $a.IdentityReference.Value; if (($users -contains $sid) -and ([int64]$a.FileSystemRights -band $m)) { $w = 1 } }; \"EMS_ACL_$k=$w\" } catch { \"EMS_ACL_$k=error\" } }",
   "'EMS_DONE=1'",
 ].join('\n') + '\n';
 
@@ -63,14 +63,15 @@ function runPowerShell({ env = process.env, exePath, spawnFn = spawn, timeoutMs 
   if (exePath) childEnv.EMS_PROBE_EXE = exePath;
   const t0 = Date.now();
   return new Promise(resolve => {
-    let child; let out = ''; let done = false; let code = null;
-    const finish = (c, exit = null) => { if (done) return; done = true; clearTimeout(timer); resolve({ code: c, exit, ms: Date.now() - t0, stdout: out }); };
+    let child; const chunks = []; let size = 0; let done = false; let code = null;
+    const text = () => Buffer.concat(chunks).toString('utf8');
+    const finish = (c, exit = null) => { if (done) return; done = true; clearTimeout(timer); resolve({ code: c, exit, ms: Date.now() - t0, stdout: text() }); };
     try {
       child = spawnFn(ps, ['-NoLogo', '-NoProfile', '-NonInteractive', '-Command', '-'], { env: childEnv, windowsHide: true, stdio: ['pipe', 'pipe', 'ignore'] });
     } catch (e) { return resolve({ code: 'spawn_failed', exit: null, ms: Date.now() - t0, stdout: '', error: e.code || e.name }); }
     const timer = setTimeout(() => { try { child.kill(); } catch { /* gone */ } finish('timeout'); }, timeoutMs);
     child.on('error', () => finish('spawn_failed'));
-    child.stdout.on('data', b => { out += b.toString('utf8'); if (out.length > OUT_MAX) { code = 'output_too_large'; out = out.slice(0, OUT_MAX); try { child.kill(); } catch { /* gone */ } } });
+    child.stdout.on('data', b => { if (code) return; size += b.length; if (size > OUT_MAX) { code = 'output_too_large'; try { child.kill(); } catch { /* gone */ } return; } chunks.push(b); });
     child.on('close', exit => finish(code || (exit === 0 ? 'ok' : 'exit_nonzero'), exit));
     child.stdin.on('error', () => { /* a child that died early: close reports it */ });
     child.stdin.end(SCRIPT);

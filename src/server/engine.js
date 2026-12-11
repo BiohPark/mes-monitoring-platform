@@ -114,11 +114,11 @@ function createEngine({ pool, log = () => {}, now = () => new Date(), env = proc
       const tx = new sql.Transaction(pool);
       const notes = [];
       let out;
-      const t0 = performance.now(); let tLock = null;
+      const t0 = performance.now(); let tl = null; let tLock = null;
       try {
         await tx.begin();
         const req = () => new sql.Request(tx);
-        const tl = performance.now();
+        tl = performance.now();
         await writerLock(req);
         tLock = performance.now() - tl;
         out = await fn(req, notes);
@@ -127,7 +127,8 @@ function createEngine({ pool, log = () => {}, now = () => new Date(), env = proc
       } catch (e) {
         await tx.rollback().catch(() => {});
         const retry = attempt < 2 && (RETRY.has(e.number) || RETRY_CODES.has(e.code));
-        perf.add({ lock_ms: tLock, tx_ms: null, failed: e.number || e.code || e.name || 'error', gave_up: !retry });
+        // a lock that was not got: how long it was waited for (a 30 s wait that failed is the number that matters)
+        perf.add({ lock_ms: tLock ?? (tl != null ? performance.now() - tl : null), tx_ms: null, failed: e.number || e.code || e.name || 'error', gave_up: !retry });
         if (!retry) throw e;
         await new Promise(r => setTimeout(r, 100 + Math.random() * 200));
         continue;

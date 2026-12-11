@@ -9,4 +9,21 @@ const REASONS = new Set([
   'not_express', 'capacity_query_failed', 'http_body_parse', 'sql_result_shape', 'sql_value_truncated',
   'plat_adapter_error', 'plat_heartbeat_gap', 'plat_internal', 'plat_save_failed', 'plat_skipped_overrun',
 ]);
-module.exports = { REASONS };
+// words our log events carry in `reason` and `code` besides reason codes: stop reasons, refusals, our own error codes
+const EVENT_WORDS = new Set(['stop_file', 'schema_lock_lost', 'instance_lock_lost', 'schema_check_failed', 'lock_busy', 'heartbeat_recent', 'config_changed',
+  'migrate_locked', 'migration_running', 'stopped', 'admin_disabled', 'schema_refused', 'schema_newer', 'schema_behind', 'hash_mismatch', 'error', 'diagnose_timeout', 'no_connection']);
+// an error code from a driver or Node (ESOCKET, ELOGIN, ECONNREFUSED), an error name (ConnectionError), a number
+const ERROR_SHAPE = /^(E[A-Z0-9_]{1,31}|[A-Z][A-Za-z]{1,40}Error|\d{1,10}|SIG[A-Z]{2,8})$/;
+// failure-map reason codes as the migrations write them (the bundled files, never the database: a row can be edited there)
+let MAP = null;
+function mapReasons() {
+  if (!MAP) {
+    MAP = new Set();
+    try { for (const f of require('./db').migrationFiles()) for (const m of f.text.matchAll(/\('[a-z_]+', '([a-z0-9_]+)', '(?:target|collector)'/g)) MAP.add(m[1]); } catch { /* none */ }
+  }
+  return MAP;
+}
+const isReason = v => v != null && (REASONS.has(String(v)) || mapReasons().has(String(v)));
+// a value of an event's code or reason, or a database error: ours, or the shape of a driver's error code
+const isEventCode = v => v != null && (isReason(v) || EVENT_WORDS.has(String(v)) || ERROR_SHAPE.test(String(v)));
+module.exports = { REASONS, EVENT_WORDS, isReason, isEventCode, mapReasons };

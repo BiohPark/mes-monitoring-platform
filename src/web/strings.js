@@ -66,6 +66,7 @@ const ko = {
   'verdict.late_samples': '최근 24시간에 늦게 도착해 평가되지 않은 표본이 있습니다',
   'verdict.finalize_behind': '시간 확정이 정해진 위치보다 2시간 넘게 뒤처져 있습니다',
   'verdict.finalize_stuck': '시간 확정 작업이 1시간 넘게 끝나지 않았습니다',
+  'verdict.platform_not_running': 'EMS가 실행 중이 아닙니다(마지막 종료 뒤 기동하지 않음)',
   'verdict.host_not_checked': '아직 환경 점검을 실행하지 않았습니다',
   'verdict.powershell_blocked': 'PowerShell이 끝까지 실행되지 않았습니다(차단·시간 초과). 보안 프로그램 기록을 확인하세요',
   'verdict.constrained_language': 'PowerShell이 제한 언어 모드입니다(보안 정책). 비밀값 보관(DPAPI) 방식을 다시 정해야 합니다',
