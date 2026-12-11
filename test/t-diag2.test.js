@@ -121,6 +121,7 @@ test('host check: PowerShell results in our words; failures of the child are res
   assert.match(script, /ProtectedData\]::Unprotect/);
   assert.ok(!script.includes('"') && !script.includes('\n'), 'no double quote for Windows argument quoting to escape, one line');
   assert.ok(script.length < 8000, 'well inside the Windows command line limit');
+  assert.ok(!/\b(Add-Type|New-Object|Get-Item|Split-Path|Get-Acl|Import-Module)\b/.test(script), 'no cmdlet that loads a module (it stopped the run on Windows CI)');
   assert.ok(script.endsWith("'EMS_DONE=1'; exit 0"));
   assert.deepStrictEqual(interpret(parse(r.stdout), r), { run: 'ok', exit: 0, ms: r.ms, complete: true, last_step: null, ps_language: 'FullLanguage', integrity: 'standard', session_id: 0, dpapi_load: 'ok',
     dpapi_current_user: 'ok', dpapi_local_machine: 'ok', users_can_write_exe: false, users_can_write_dir: true });
