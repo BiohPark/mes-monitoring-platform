@@ -8,7 +8,7 @@ const { hashPassword, verifyPassword } = require('./auth');
 const { adapters } = require('./collectors');
 const rag = require('./rag');
 const { readAsset, typeOf } = require('./assets');
-const { daily, writerLock } = require('./retention');
+const { daily, writerLock, SYSTEM_SIGNAL } = require('./retention');
 const reads = require('./reads');
 
 const SESSION_MS = 12 * 3600 * 1000;
@@ -140,13 +140,16 @@ function createApi({ pool, engine, log = () => {}, cookieSecure = false, diag = 
   }
 
   async function summary() {
-    const [cats, sigs, hb, st, tr, al] = await Promise.all([
+    const [cats, sigs, hb, st, tr, al, sys] = await Promise.all([
       pool.request().query("SELECT id, code, name, sort FROM signal_category WHERE code <> 'platform' ORDER BY sort"),
       signalRows(),
       pool.request().query('SELECT TOP (1) at_utc, cycle_ms, sources_run, target_fail, collector_fail, skipped, process_start_utc, restart_count FROM heartbeat ORDER BY id DESC'),
       pool.request().query("SELECT [key], value FROM setting WHERE [key] IN ('self_stale_s', 'display_tz')"),
       pool.request().query(`SELECT COUNT(*) AS n FROM state_transition WHERE kind = 'shown' AND at_utc >= CAST(CAST(CAST((SYSUTCDATETIME() AT TIME ZONE 'UTC') AT TIME ZONE 'Korea Standard Time' AS date) AS datetime2) AT TIME ZONE 'Korea Standard Time' AT TIME ZONE 'UTC' AS datetime2)`),
       pool.request().query("SELECT COUNT(*) AS n FROM alert WHERE status <> 'resolved'"),
+      // the engine's own signals by their fixed key (enabled or not; a site signal in the platform category is not them)
+      pool.request().query(`SELECT s.metric, st.state, st.last_reason_code, st.last_value, st.last_sample_utc FROM signal s JOIN signal_category c ON c.id = s.category_id
+        JOIN target tg ON tg.id = s.target_id LEFT JOIN signal_state st ON st.signal_id = s.id WHERE ${SYSTEM_SIGNAL}`),
     ]);
     const set = Object.fromEntries(st.recordset.map(r => [r.key, r.value]));
     const nowMs = Date.now();
@@ -157,9 +160,8 @@ function createApi({ pool, engine, log = () => {}, cookieSecure = false, diag = 
       const agg = rag.aggregate(mine) || { state: 'gray', gray_kind: 'unknown' };
       return { code: c.code, name: c.name, state: agg.state, gray_kind: agg.gray_kind, counts, total: mine.length, empty: mine.length === 0 };
     });
-    const live = sigs.filter(s => s.category !== 'platform');
-    const self = sigs.find(s => s.category === 'platform' && s.metric === 'self');
-    const cap = sigs.find(s => s.category === 'platform' && s.metric === 'capacity_pct');
+    const live = sigs.filter(s => !(s.category === 'platform' && s.target === 'platform' && ['self', 'capacity_pct'].includes(s.metric)));
+    const self = sys.recordset.find(s => s.metric === 'self'); const cap = sys.recordset.find(s => s.metric === 'capacity_pct');
     const h = hb.recordset[0];
     return {
       generated_utc: new Date(nowMs).toISOString(),
@@ -170,9 +172,9 @@ function createApi({ pool, engine, log = () => {}, cookieSecure = false, diag = 
       transitions_today: tr.recordset[0].n,
       open_alerts: al.recordset[0].n,
       platform: {
-        state: self ? self.state : 'gray', reason_code: self ? self.last_reason_code : null,
+        state: self && self.state ? self.state : 'gray', reason_code: self ? self.last_reason_code : null,
         // A7: data used against the Express limit (Amber at 70 %); not part of the platform's state or health
-        capacity: cap ? { state: cap.state, pct: cap.last_value == null ? null : Math.round(cap.last_value * 10) / 10, reason_code: cap.last_reason_code, at_utc: cap.last_sample_utc } : null,
+        capacity: cap && cap.state ? { state: cap.state, pct: cap.last_value == null ? null : Math.round(cap.last_value * 10) / 10, reason_code: cap.last_reason_code, at_utc: cap.last_sample_utc } : null,
         last_heartbeat_utc: h ? h.at_utc : null, cycle_ms: h ? h.cycle_ms : null, process_start_utc: h ? h.process_start_utc : null, restart_count: h ? h.restart_count : null,
         self_stale_s: Number(set.self_stale_s || 30), display_tz: set.display_tz || 'Asia/Seoul',
         health: healthOf(), last_full_save_utc: engine.health.lastFullSaveMs ? new Date(engine.health.lastFullSaveMs).toISOString() : null, save_failures: engine.health.lastSaveFailures,

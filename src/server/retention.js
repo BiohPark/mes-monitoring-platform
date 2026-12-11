@@ -24,6 +24,8 @@ function localParts(d, tz) {
 
 // shown state -> key of the hourly seconds (S-30: exclusive keys)
 const KEYS = ['green', 'amber', 'red', 'unknown', 'hold', 'disabled'];
+// the engine's own signals (platform/platform self and capacity_pct); a site signal in the platform category is an ordinary signal (aliases s, c, tg)
+const SYSTEM_SIGNAL = "(c.code = 'platform' AND tg.name = 'platform' AND s.metric IN ('self', 'capacity_pct'))";
 const DISABLED = new Set(['signal_disabled', 'target_disabled', 'source_disabled']);
 const keyOf = (state, grayKind, reason) => (state !== 'gray' ? state : grayKind === 'hold' ? 'hold' : DISABLED.has(reason) ? 'disabled' : 'unknown');
 
@@ -125,8 +127,8 @@ async function finalizeHour(pool, b, selfId) {
   const he = new Date(b.getTime() + HOUR);
   // the signals that had a shown state by the end of the hour, or samples in it (not the platform's own signals)
   const sigs = (await pool.request().input('h', sql.DateTime2(0), b).input('e', sql.DateTime2(3), he).input('self', sql.Int, selfId ?? -1).query(`SELECT s.id, s.config_version FROM signal s
-    JOIN signal_category c ON c.id = s.category_id
-    WHERE s.id <> @self AND c.code <> 'platform' AND (EXISTS (SELECT 1 FROM state_transition t WHERE t.signal_id = s.id AND t.kind = 'shown' AND t.at_utc < @e)
+    JOIN signal_category c ON c.id = s.category_id JOIN target tg ON tg.id = s.target_id
+    WHERE s.id <> @self AND NOT ${SYSTEM_SIGNAL} AND (EXISTS (SELECT 1 FROM state_transition t WHERE t.signal_id = s.id AND t.kind = 'shown' AND t.at_utc < @e)
       OR EXISTS (SELECT 1 FROM bucket_state k WHERE k.signal_id = s.id AND k.hour_utc = @h))`)).recordset;
   for (const sig of sigs) await inTx(pool, tx => finalizeOne(tx, sig, b));
   await inTx(pool, tx => setSetting(tx, 'finalize_pending_utc', ''));
@@ -294,4 +296,4 @@ async function daily(pool, signalId, tzWindows = 'Korea Standard Time', tz = 'As
   return [...byDate.values()].sort((x, y) => (x.local_date < y.local_date ? -1 : 1));
 }
 
-module.exports = { roll, finalize, purge, createMaintenance, daily, stateSeconds, keyOf, localParts, writerLock, LIMITS, HOUR };
+module.exports = { SYSTEM_SIGNAL, roll, finalize, purge, createMaintenance, daily, stateSeconds, keyOf, localParts, writerLock, LIMITS, HOUR };

@@ -32,11 +32,13 @@ test('T-CONTRACT: series, paging, roles', { skip: skipNoDb, timeout: 120e3 }, as
     const iso = ms => new Date(ms).toISOString();
     // validation
     for (const [qs, why] of [[`from=${iso(now)}&to=${iso(now)}`, 'from = to'], [`from=${iso(now - 401 * 24 * HOUR)}&to=${iso(now)}`, 'over 400 days'],
-      [`from=2026-12-01&to=${iso(now)}`, 'not a UTC time'], [`from=${iso(now - HOUR)}&to=${iso(now)}&step=week`, 'bad step']]) {
+      [`from=2026-12-01&to=${iso(now)}`, 'not a UTC time'], [`from=${iso(now - HOUR)}&to=${iso(now)}&step=week`, 'bad step'],
+      ['from=2026-02-30T00:00:00Z&to=2026-03-02T00:00:00Z', 'no such date'], ['from=0000-01-01T00:00:00Z&to=0000-01-02T00:00:00Z', 'year out of range']]) {
       assert.strictEqual(await st(c.get(`${base}?${qs}`)), 400, why);
     }
     await assert.rejects(c.get(`${base}?from=${iso(now - 30 * HOUR)}&to=${iso(now)}&step=raw`), e => e.status === 400 && e.body.error === 'too_many_points' && e.body.use === 'hour');
-    await assert.rejects(c.get(`${base}?from=${iso(now - 120 * 24 * HOUR)}&to=${iso(now)}&step=hour`), e => e.status === 400 && e.body.use === 'day');
+    const longHours = await c.get(`${base}?from=${iso(now - 120 * 24 * HOUR)}&to=${iso(now)}&step=hour`);
+    assert.strictEqual(longHours.meta.step, 'hour', 'the limit is on the points answered, not on the span');
     assert.strictEqual(await st(c.get(`/api/v1/signals/999999/series?from=${iso(now - HOUR)}&to=${iso(now)}`)), 404);
     // automatic step: raw while it fits, else hour
     const small = await c.get(`${base}?from=${iso(now - 30 * HOUR)}&to=${iso(now - 29 * HOUR)}`);
@@ -74,6 +76,8 @@ test('T-CONTRACT: series, paging, roles', { skip: skipNoDb, timeout: 120e3 }, as
     assert.deepStrictEqual([p2.body.map(x => x.to_state), p2.more, p2.next], [['green'], 'false', null], 'the raw transition is never listed');
     assert.strictEqual((await get(`/api/v1/signals/${sid}/transitions?limit=0`)).status, 400);
     assert.strictEqual((await get(`/api/v1/signals/${sid}/transitions?before_id=abc`)).status, 400);
+    assert.strictEqual((await get(`/api/v1/signals/${sid}/transitions?before_id=9223372036854775807`)).status, 200, 'any positive bigint');
+    assert.strictEqual((await get(`/api/v1/signals/${sid}/transitions?before_id=9223372036854775808`)).status, 400);
 
     // alerts: an old open alert stays in the list behind 205 newer resolved ones; resolved are paged
     await pool.request().query(`INSERT alert (dedup_key, signal_id, status, reason_code, opened_utc) VALUES ('old', ${sid}, 'open', 'http_5xx', '2026-01-01T00:00:00');
@@ -142,6 +146,18 @@ test('T-REPORT: monthly report in the display time zone', { skip: skipNoDb, time
     if (month === '2026-12') assert.ok(cur.signals.find(x => x.signal_id === a).seconds.green > 0, 'hours after the closed boundary counted from the history');
     assert.strictEqual(await st(c.get('/api/v1/reports/monthly?month=2099-01')), 400);
     assert.strictEqual(await st(c.get('/api/v1/reports/monthly?month=2026-13')), 400);
+    assert.strictEqual(await st(c.get('/api/v1/reports/monthly?month=0099-01')), 400);
+    // an hour of the month still being finalized: the month is provisional
+    await pool.request().query("UPDATE setting SET value = '2026-11-20T00:00:00Z' WHERE [key] = 'finalize_pending_utc'");
+    assert.strictEqual((await c.get('/api/v1/reports/monthly?month=2026-11')).provisional, true);
+    await pool.request().query("UPDATE setting SET value = '' WHERE [key] = 'finalize_pending_utc'");
+    // a site signal in the platform category is an ordinary signal: in the report and in the rollup
+    const pcat = (await q(pool, "SELECT id FROM signal_category WHERE code = 'platform'"))[0].id;
+    const ptg = (await q(pool, "INSERT target (name) OUTPUT inserted.id VALUES (N'site-platform')"))[0].id;
+    const ps = (await q(pool, `INSERT signal (name, category_id, target_id, metric) OUTPUT inserted.id VALUES (N'site queue', ${pcat}, ${ptg}, 'self')`))[0].id;
+    await pool.request().query(`INSERT sample_hourly (signal_id, hour_utc, config_version, ok_count, target_fail_count, collector_fail_count, green_s, is_final) VALUES (${ps}, '2026-11-15T00:00:00', 1, 1, 0, 0, 3600, 1)`);
+    assert.ok((await c.get('/api/v1/reports/monthly?month=2026-11')).signals.some(x => x.signal_id === ps));
+    assert.ok(!(await c.get('/api/v1/reports/monthly?month=2026-11')).signals.some(x => x.signal_id === app.engine.selfSignalId || x.signal_id === app.engine.capSignalId));
   } finally { await app.close(); await pool.close(); }
 });
 
@@ -168,8 +184,9 @@ test('Capacity: Amber at 70 % of the Express limit, never Red; not Express or un
     assert.strictEqual((await capOf()).state, 'amber', 'never Red');
     const s = await c.get('/api/v1/summary');
     assert.notStrictEqual(s.platform.state, 'amber', 'the platform state is the self signal, not capacity');
-    assert.ok(!s.red.length && !s.unknown_gray.some(x => x.metric === 'capacity_pct'), 'not in the site lists');
     await step('fail');
+    const s2 = await c.get('/api/v1/summary');
+    assert.ok(!s2.unknown_gray.some(x => x.id === app.engine.capSignalId), 'Gray capacity is not in the site lists');
     assert.deepStrictEqual([(await capOf()).state, (await capOf()).reason_code, (await capOf()).pct], ['gray', 'capacity_query_failed', null]);
     // measured once an hour, not every cycle
     fake = { ed: 4, bytes: 0.1 * 10 * 1024 ** 3 }; clock += 60e3; await app.engine.runCycle({ force: true });

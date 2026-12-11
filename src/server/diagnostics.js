@@ -83,7 +83,7 @@ async function collect({ pool, engine = null, log = null, env = process.env, log
     const r = (await pool.request().query(`SELECT COALESCE(st.state, 'none') AS state, st.gray_kind, st.last_reason_code AS reason, COUNT(*) AS n
         FROM signal s JOIN target t ON t.id = s.target_id LEFT JOIN source so ON so.id = s.source_id LEFT JOIN signal_state st ON st.signal_id = s.id
         JOIN signal_category c ON c.id = s.category_id
-        WHERE s.enabled = 1 AND t.enabled = 1 AND (s.source_id IS NULL OR so.enabled = 1) AND c.code <> 'platform' GROUP BY st.state, st.gray_kind, st.last_reason_code`)).recordset;
+        WHERE s.enabled = 1 AND t.enabled = 1 AND (s.source_id IS NULL OR so.enabled = 1) AND NOT (c.code = 'platform' AND t.name = 'platform' AND s.metric IN ('self', 'capacity_pct')) GROUP BY st.state, st.gray_kind, st.last_reason_code`)).recordset;
     const by = {}; const gray = {};
     for (const x of r) {
       const k = x.state === 'gray' && x.gray_kind === 'hold' ? 'hold' : x.state; by[k] = (by[k] || 0) + x.n;

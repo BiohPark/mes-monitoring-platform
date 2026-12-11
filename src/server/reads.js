@@ -4,7 +4,7 @@
 // here, by the local start of each UTC hour in the validated display_tz (any offset, also 30/45 minutes and DST): an
 // hour belongs to the day/month in which it starts locally, and seconds are never split at local midnight.
 const { sql } = require('./db');
-const { stateSeconds, keyOf, localParts, HOUR } = require('./retention');
+const { stateSeconds, keyOf, localParts, HOUR, SYSTEM_SIGNAL } = require('./retention');
 const { localToUtc } = require('./maintenance');
 
 const DAY = 24 * HOUR;
@@ -15,8 +15,12 @@ class Bad extends Error { constructor(status, body) { super(body.error); this.st
 
 const UTC = /^\d{4}-\d\d-\d\dT\d\d:\d\d(:\d\d(\.\d{1,3})?)?Z$/;
 function utcParam(v, name) {
-  if (typeof v !== 'string' || !UTC.test(v) || !Number.isFinite(Date.parse(v))) throw new Bad(400, { error: 'bad_time', hint: `${name} must be a UTC time like 2026-12-01T00:00:00Z` });
-  return new Date(v);
+  const d = typeof v === 'string' && UTC.test(v) ? new Date(v) : null;
+  // a real calendar date (no 2026-02-30 rolled into March), years 2000..2999
+  if (!d || !Number.isFinite(d.getTime()) || d.toISOString().slice(0, 10) !== v.slice(0, 10) || d.getUTCFullYear() < 2000 || d.getUTCFullYear() > 2999) {
+    throw new Bad(400, { error: 'bad_time', hint: `${name} must be a UTC time like 2026-12-01T00:00:00Z` });
+  }
+  return d;
 }
 const ceilHour = d => new Date(Math.ceil(d.getTime() / HOUR) * HOUR);
 
@@ -39,20 +43,31 @@ async function series(pool, id, q) {
   if (!sig) throw new Bad(404, { error: 'not found' });
   const v = sig.config_version; const tz = await displayTz(pool); const bnd = await closedBefore(pool);
   const bind = r => r.input('s', sql.Int, id).input('v', sql.Int, v).input('f', sql.DateTime2(3), from).input('t', sql.DateTime2(3), to);
-  const hours = Math.ceil((to - from) / HOUR);
-  let step = q.step;
-  const rawCount = async () => (await bind(pool.request()).query('SELECT COUNT(*) AS n FROM sample_raw WHERE signal_id = @s AND config_version = @v AND observed_utc >= @f AND observed_utc < @t')).recordset[0].n;
-  if (!step) step = to - from <= 2 * DAY && (await rawCount()) <= CAP ? 'raw' : hours <= CAP ? 'hour' : 'day';
-  else if (step === 'raw' && (await rawCount()) > CAP) throw new Bad(400, { error: 'too_many_points', use: 'hour' });
-  else if (step === 'hour' && hours > CAP) throw new Bad(400, { error: 'too_many_points', use: 'day' });
+  // rows are read up to CAP + 1: the limit is on what would be answered, not on the span
+  const readRaw = async () => (await bind(pool.request()).input('n', sql.Int, CAP + 1).query(`SELECT TOP (@n) observed_utc, value, quality FROM sample_raw
+    WHERE signal_id = @s AND config_version = @v AND observed_utc >= @f AND observed_utc < @t ORDER BY observed_utc, ingest_seq`)).recordset;
+  // an hour is in the range when its UTC start is
+  const readHours = async () => (await bind(pool.request()).input('n', sql.Int, CAP + 1).query(`SELECT TOP (@n) hour_utc, value_min, value_max, value_sum, ok_count, target_fail_count, collector_fail_count, is_final
+    FROM sample_hourly WHERE signal_id = @s AND config_version = @v AND hour_utc >= @f AND hour_utc < @t ORDER BY hour_utc`)).recordset;
+  let step = q.step; let rawRows = null; let rows = null;
+  if (!step || step === 'raw') {
+    if (step === 'raw' || to - from <= 2 * DAY) rawRows = await readRaw();
+    if (rawRows && rawRows.length <= CAP) step = 'raw';
+    else if (step === 'raw') { rows = await readHours(); throw new Bad(400, { error: 'too_many_points', use: rows.length <= CAP ? 'hour' : 'day' }); }
+  }
+  if (step !== 'raw' && step !== 'day') {
+    rows = rows || await readHours();
+    if (rows.length <= CAP) step = 'hour';
+    else if (step === 'hour') throw new Bad(400, { error: 'too_many_points', use: 'day' });
+    else step = 'day';
+  }
   let points;
   if (step === 'raw') {
     const Q = ['ok', 'target_fail', 'collector_fail'];
-    points = (await bind(pool.request()).query(`SELECT observed_utc, value, quality FROM sample_raw WHERE signal_id = @s AND config_version = @v
-      AND observed_utc >= @f AND observed_utc < @t ORDER BY observed_utc, ingest_seq`)).recordset.map(r => ({ t: r.observed_utc, v: r.value, q: Q[r.quality] }));
+    points = rawRows.map(r => ({ t: r.observed_utc, v: r.value, q: Q[r.quality] }));
   } else {
-    // an hour is in the range when its UTC start is
-    const rows = (await bind(pool.request()).query(`SELECT hour_utc, value_min, value_max, value_sum, ok_count, target_fail_count, collector_fail_count, is_final
+    // a day answer reads every hour of the span (at most 400 days x 24 x versions of one signal: bounded)
+    if (step === 'day' && (!rows || rows.length > CAP)) rows = (await bind(pool.request()).query(`SELECT hour_utc, value_min, value_max, value_sum, ok_count, target_fail_count, collector_fail_count, is_final
       FROM sample_hourly WHERE signal_id = @s AND config_version = @v AND hour_utc >= @f AND hour_utc < @t ORDER BY hour_utc`)).recordset;
     const pt = (t, a) => ({ t, min: a.ok ? a.min : null, max: a.ok ? a.max : null, avg: a.ok ? a.sum / a.ok : null, ok: a.ok, tf: a.tf, cf: a.cf, provisional: a.prov });
     const acc = r => ({ min: r.value_min, max: r.value_max, sum: r.value_sum || 0, ok: r.ok_count, tf: r.target_fail_count, cf: r.collector_fail_count, prov: !r.is_final });
@@ -77,7 +92,7 @@ async function series(pool, id, q) {
 function pageArgs(q) {
   const limit = q.limit == null ? 200 : Number(q.limit);
   if (!Number.isInteger(limit) || limit < 1 || limit > 500) throw new Bad(400, { error: 'bad_limit', hint: 'limit is 1..500' });
-  if (q.before_id != null && !/^[1-9]\d{0,17}$/.test(String(q.before_id))) throw new Bad(400, { error: 'bad_before_id' });
+  if (q.before_id != null && !(/^[1-9]\d{0,18}$/.test(String(q.before_id)) && BigInt(q.before_id) <= 9223372036854775807n)) throw new Bad(400, { error: 'bad_before_id' });
   return { limit, before: q.before_id != null ? String(q.before_id) : null };
 }
 function paged(reply, rows, limit) {
@@ -110,7 +125,8 @@ async function alertList(pool, reply, q) {
     .query(`SELECT TOP (@n) ${ALERT_COLS} ${ALERT_FROM} WHERE a.status = 'resolved' AND (@b IS NULL OR a.id < @b) ORDER BY a.id DESC`)).recordset, limit);
   if (status === 'resolved' || (status === 'all' && before)) return resolved();
   if (status !== 'all') { reply.header('x-has-more', 'false'); return active(); }
-  return [...(await active()), ...(await resolved())];
+  const act = await active(); const res = await resolved(); const seen = new Set(act.map(a => String(a.id)));
+  return [...act, ...res.filter(a => !seen.has(String(a.id)))];   // resolved between the two reads: listed once
 }
 
 // --- monthly report
@@ -129,7 +145,7 @@ const zero = () => Object.fromEntries(KEYS.map(k => [k, 0]));
 const addSec = (a, b) => { for (const k of KEYS) a[k] += b[k] || 0; return a; };
 
 async function monthly(pool, month) {
-  const m = /^(\d{4})-(0[1-9]|1[0-2])$/.exec(month || '');
+  const m = /^(2\d{3})-(0[1-9]|1[0-2])$/.exec(month || '');
   if (!m) throw new Bad(400, { error: 'bad_month', hint: 'month is YYYY-MM' });
   const tz = await displayTz(pool);
   const y = Number(m[1]); const mo = Number(m[2]);
@@ -139,10 +155,13 @@ async function monthly(pool, month) {
   if (start > dbNow) throw new Bad(400, { error: 'future_month' });
   // the hours that start locally in the month
   const h0 = ceilHour(start); const h1 = ceilHour(next);
-  const bnd = await closedBefore(pool);
-  const sigs = (await req().query(`SELECT s.id, s.name, s.unit, c.code AS category, c.name AS category_name, t.name AS target, s.service_group_id, g.name AS service_group
-    FROM signal s JOIN signal_category c ON c.id = s.category_id JOIN target t ON t.id = s.target_id LEFT JOIN service_group g ON g.id = s.service_group_id
-    WHERE c.code <> 'platform'`)).recordset;
+  // closed: before the boundary and not the hour being finalized now (its rows are final only signal by signal)
+  const pend = (await req().query("SELECT value FROM setting WHERE [key] = 'finalize_pending_utc'")).recordset.map(r => (r.value ? new Date(r.value) : null))[0] || null;
+  const b0 = await closedBefore(pool);
+  const bnd = b0 && pend && pend < b0 ? pend : b0;
+  const sigs = (await req().query(`SELECT s.id, s.name, s.unit, c.code AS category, c.name AS category_name, tg.name AS target, s.service_group_id, g.name AS service_group
+    FROM signal s JOIN signal_category c ON c.id = s.category_id JOIN target tg ON tg.id = s.target_id LEFT JOIN service_group g ON g.id = s.service_group_id
+    WHERE NOT ${SYSTEM_SIGNAL}`)).recordset;
   const sec = new Map(sigs.map(s => [s.id, zero()]));
   const finalTo = bnd ? new Date(Math.min(h1.getTime(), bnd.getTime())) : h0;
   if (finalTo > h0) {

@@ -40,7 +40,7 @@ function createEngine({ pool, log = () => {}, now = () => new Date(), env = proc
   const sourceOff = new Set(); const sourceOnAt = new Map();
   const pending = [];          // finished results in completion order, not yet evaluated (never overwritten)
   const health = { lastFullSaveMs: null, lastCycleMs: null, lastSaveFailures: 0, cycleS: 10 };   // in memory: answers even when the DB does not
-  let timer = null; let stopped = true; let processStart = now(); let restartCount = 0; let selfSignalId = null; let capSignalId = null; let lastCapMs = null;
+  let timer = null; let stopped = true; let processStart = now(); let restartCount = 0; let selfSignalId = null; let capSignalId = null; let lastCapMs = null; let capBusy = false;
   let generation = 0; let resultSeq = 0;   // S-29: every result is (generation, seq); generation rises on every start
 
   async function ensureSelfSignal() {
@@ -467,11 +467,16 @@ function createEngine({ pool, log = () => {}, now = () => new Date(), env = proc
     const selfSample = saveFailed ? { ts_utc: ts, value: saveFailed, quality: 'ok', reason_code: 'plat_save_failed' }
       : { ts_utc: ts, value: escalated, quality: 'ok', reason_code: escalated ? 'gray_escalated' : null };
     try { await inTx(async (req, notes) => { const sp = (await req().input('id', sql.Int, selfSignalId).query('SELECT * FROM signal_state WITH (UPDLOCK, ROWLOCK) WHERE signal_id = @id')).recordset[0] || null; return apply(req, notes, selfSig, sp, rag.evaluate(SELF_POLICY, sp, selfSample, ts)); }); } catch (e) { saveFailed++; log({ event: 'self_save_failed', code: e.code || e.name }); }
-    // capacity: at the first cycle, then once an hour. Not part of the platform's health (it is an alarm, not a failure)
-    if (capSignalId != null && (lastCapMs == null || ts.getTime() - lastCapMs >= CAP_EVERY_MS)) {
+    // health: a cycle counts as saved only when every signal, the self signal and the heartbeat were written
+    health.lastCycleMs = Date.now(); health.lastSaveFailures = saveFailed;
+    if (!saveFailed) health.lastFullSaveMs = health.lastCycleMs;
+    // capacity: at the first cycle, then once an hour — after health is recorded, at most 5 s: a slow size query never
+    // makes a cycle that saved everything look stale. Not part of the platform's health (an alarm, not a failure)
+    if (capSignalId != null && !capBusy && (lastCapMs == null || ts.getTime() - lastCapMs >= CAP_EVERY_MS)) {
+      capBusy = true;
       const capSig = cfg.signals.find(x => x.id === capSignalId) || { id: capSignalId, target_id: null, metric: CAP.metric, name: CAP.name, target_name: CAP.target };
-      const sample = await measureCapacity(ts);
-      try {
+      const run = (async () => {
+        const sample = await measureCapacity(ts);
         await inTx(async (req, notes) => {
           const cp = (await req().input('id', sql.Int, capSignalId).query('SELECT * FROM signal_state WITH (UPDLOCK, ROWLOCK) WHERE signal_id = @id')).recordset[0] || null;
           const r = rag.evaluate(CAP_POLICY, cp, sample, ts);
@@ -479,11 +484,9 @@ function createEngine({ pool, log = () => {}, now = () => new Date(), env = proc
           return apply(req, notes, capSig, cp, r);
         });
         lastCapMs = ts.getTime();
-      } catch (e) { log({ event: 'capacity_save_failed', code: e.code || e.name }); }
+      })().catch(e => log({ event: 'capacity_save_failed', code: e.code || e.name })).finally(() => { capBusy = false; });
+      let ct; await Promise.race([run, new Promise(r => { ct = setTimeout(r, 5000); })]); clearTimeout(ct);
     }
-    // health: a cycle counts as saved only when every signal, the self signal and the heartbeat were written
-    health.lastCycleMs = Date.now(); health.lastSaveFailures = saveFailed;
-    if (!saveFailed) health.lastFullSaveMs = health.lastCycleMs;
     if (skipped) log({ event: 'sources_skipped_overrun', count: skipped });
     if (discarded) log({ event: 'results_discarded', count: discarded, reason: 'config_changed' });
     return { cycle_ms: cycleMs, save_failed: saveFailed, due: due.length, sources_run: ran, target_fail: targetFail, collector_fail: collectorFail, skipped, escalated, discarded };
