@@ -122,7 +122,16 @@ CREATE TABLE signal_state (
   last_value        float         NULL,
   last_sample_utc   datetime2(3)  NULL,
   last_ok_utc       datetime2(3)  NULL,
-  eval_key          nvarchar(200) NULL   -- target and metric the state was built on; a change starts the state over
+  eval_key          nvarchar(200) NULL,  -- target and metric the state was built on; a change starts the state over
+  -- S-30: a hold (hold_reason or a maintenance window) changes only what is shown. The columns above are the shown state;
+  -- raw_* are what the samples say (the consecutive-N machine keeps running under a hold). Outside a hold they are equal.
+  raw_state         nvarchar(8)   NULL CHECK (raw_state IN ('green', 'amber', 'red', 'gray')),   -- raw Gray is always unknown
+  raw_since_utc     datetime2(3)  NULL,
+  raw_pending_state nvarchar(8)   NULL,
+  raw_pending_count int           NOT NULL DEFAULT 0,
+  raw_reason_code   nvarchar(64)  NULL,
+  hold_kind         nvarchar(12)  NULL CHECK (hold_kind IN ('hold', 'maintenance')),
+  hold_window_id    int           NULL   -- the maintenance window the engine applied (lowest id of those active)
 );
 CREATE TABLE state_transition (
   id           bigint IDENTITY PRIMARY KEY,
@@ -133,7 +142,10 @@ CREATE TABLE state_transition (
   at_utc       datetime2(3)  NOT NULL,
   value        float         NULL,
   quality      nvarchar(16)  NULL,
-  reason_code  nvarchar(64)  NULL
+  reason_code  nvarchar(64)  NULL,
+  -- 'shown': what boards, timelines and state seconds use. 'raw': what the samples said during a hold (S-30), kept so
+  -- the history has no hole; every reader of shown history filters on it
+  kind         nvarchar(5)   NOT NULL DEFAULT 'shown' CHECK (kind IN ('shown', 'raw'))
 );
 CREATE INDEX ix_transition_signal_at ON state_transition (signal_id, at_utc);
 CREATE TABLE alert (
@@ -146,7 +158,7 @@ CREATE TABLE alert (
   ack_utc              datetime2(3)  NULL,
   ack_by               nvarchar(64)  NULL,
   resolved_utc         datetime2(3)  NULL,
-  resolved_reason      nvarchar(32)  NULL,   -- recovered | signal_disabled | target_disabled | source_disabled | key_changed
+  resolved_reason      nvarchar(32)  NULL,   -- recovered | signal_disabled | target_disabled | source_disabled | key_changed | hold_ended
   assignee             nvarchar(64)  NULL,   -- who took it (U2a); the history of ack / assign / note is in audit_log
   ack_expires_utc      datetime2(3)  NULL,   -- an acknowledgement ends (shift end): the alert shows as unacknowledged again
   note_count           int           NOT NULL DEFAULT 0,

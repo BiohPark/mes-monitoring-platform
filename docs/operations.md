@@ -29,6 +29,18 @@ EMS checks before it reads or writes anything and logs one line with the reason;
 | 4 | `admin_missing` | no active administrator · re-enable one as the schema owner (`UPDATE app_user SET disabled = 0 WHERE login = 'admin'`), or `migrate.ps1 -FirstInstall` when there is no `admin` login at all (it refuses, `admin_disabled`, when a disabled one exists) |
 | 5 | `runtime_privileged`, `runtime_grants_missing` | wrong runtime login · see Install 1 |
 
+## Hold and maintenance windows
+A signal is held by its `hold_reason` or by an enabled maintenance window that covers it at the cycle time (scope: all,
+service group, target or signal; the platform's own signal is never held). A hold changes only what is shown:
+- collection, evaluation and recording go on (samples, and the raw state with its consecutive count, kept in the
+  database — a restart continues it); the board shows Gray/hold, the signal page shows the real state under it;
+- no alert opens and nothing is sent while held; an alert open when the hold starts stays open, and closes quietly at
+  the moment the real state recovers (`recovered`);
+- at the end the shown state is the real state at once. Still Red: the old alert closes (`hold_ended`) and a new one
+  opens and is sent. Unknown Gray: its escalation time counts from the end of the hold;
+- switching a signal, target or source off wins over a hold (its alerts close).
+The engine looks at windows once per cycle: a window that starts and ends between two cycles is not seen.
+
 ## Diagnostics (remote support)
 - **관리 → 진단** (`#/admin/diagnostics`, administrators): build (version, commit, build time), database (version, edition, round trip, clock difference to this server, size against the Express 10 GB limit, schema, the start checks again), engine health and queue, every source with its collection statistics since start, signal states and Gray reasons, unresolved alerts, the last 300 log events.
 - **공유용 복사** copies a text for a support conversation. It is built from safe fields only: targets, sources and signals become numbers (`source#12`), addresses become `host#1`, and database name, logins, folder paths, URLs and secret values are left out. The screen itself shows names and addresses — do not send screenshots out.

@@ -5,6 +5,7 @@ const ko = {
   'nav.logout': '로그아웃', 'nav.skip': '본문으로 건너뛰기', 'nav.main': '주 메뉴', 'nav.user': '{login} ({role})',
   'login.title': 'EMS 로그인', 'login.login': '계정', 'login.password': '비밀번호', 'login.submit': '로그인',
   'login.expired': '로그인이 끝났습니다(시간 만료 또는 서버 재시작). 다시 로그인하면 보던 화면으로 돌아갑니다.',
+  'signal.held': '보류 중 — 수집·기록은 계속, 알림은 멈춤', 'signal.held_maintenance': '점검 창 「{name}」 중 — 수집·기록은 계속, 알림은 멈춤', 'signal.raw_state': '실제 상태',
   'state.green': '정상', 'state.amber': '주의', 'state.red': '위험', 'state.gray': '모름', 'state.hold': '홀드',
   'dur.s': '{n}초', 'dur.m': '{n}분', 'dur.h': '{h}시간 {m}분', 'dur.d': '{d}일 {h}시간',
   'common.loading': '불러오는 중…', 'common.failed': '불러오기 실패', 'common.none': '—', 'common.all': '전체',

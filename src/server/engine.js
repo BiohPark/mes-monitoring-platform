@@ -8,6 +8,7 @@ const rag = require('./rag');
 const { adapters } = require('./collectors');
 const { makeClassifier } = require('./classify');
 const { createAlerts } = require('./alerts');
+const { activeFor } = require('./maintenance');
 
 const DEFAULT_POLICY = { direction: 'high', amber_on: null, red_on: null, inclusive: true, enter_n: 3, exit_n: 2, target_fail_state: 'red', gray_escalate_s: 900 };
 const SELF = { category: 'platform', target: 'platform', metric: 'self', name: 'Platform' };
@@ -49,18 +50,19 @@ function createEngine({ pool, log = () => {}, now = () => new Date(), env = proc
   }
 
   async function loadConfig() {
-    const [sources, signals, states, fcm] = await Promise.all([
+    const [sources, signals, states, fcm, windows] = await Promise.all([
       pool.request().query('SELECT * FROM source'),
       pool.request().query(`SELECT s.id, s.name, s.category_id, c.code AS category, s.target_id, t.name AS target_name, t.enabled AS target_enabled,
-          s.metric, s.source_id, s.stale_after_s, s.hold_reason, s.enabled, src.enabled AS source_enabled,
+          s.metric, s.source_id, s.stale_after_s, s.hold_reason, s.enabled, src.enabled AS source_enabled, s.service_group_id,
           p.direction, p.amber_on, p.red_on, p.inclusive, p.enter_n, p.exit_n, p.target_fail_state, p.gray_escalate_s, p.id AS policy_id
         FROM signal s JOIN signal_category c ON c.id = s.category_id JOIN target t ON t.id = s.target_id LEFT JOIN rag_policy p ON p.signal_id = s.id
           LEFT JOIN source src ON src.id = s.source_id`),
       pool.request().query('SELECT * FROM signal_state'),
       pool.request().query('SELECT * FROM failure_class_map'),
+      pool.request().query('SELECT id, scope, scope_id, kind, start_utc, end_utc, weekdays, local_start, duration_min, tz, enabled FROM maintenance_window WHERE enabled = 1'),
     ]);
     const st = new Map(states.recordset.map(r => [r.signal_id, r]));
-    return { sources: new Map(sources.recordset.map(r => [r.id, r])), signals: signals.recordset, states: st, classify: makeClassifier(fcm.recordset) };
+    return { sources: new Map(sources.recordset.map(r => [r.id, r])), signals: signals.recordset, states: st, classify: makeClassifier(fcm.recordset), windows: windows.recordset };
   }
 
   const policyOf = s => (s.policy_id == null ? { ...DEFAULT_POLICY } : {
@@ -130,21 +132,30 @@ function createEngine({ pool, log = () => {}, now = () => new Date(), env = proc
   }
 
   async function saveState(req, signalId, next) {
-    await req().input('id', sql.Int, signalId).input('st', sql.NVarChar(8), next.state).input('gk', sql.NVarChar(8), next.state === 'gray' ? next.gray_kind : null)
+    const r = req().input('id', sql.Int, signalId);
+    r.input('st', sql.NVarChar(8), next.state).input('gk', sql.NVarChar(8), next.state === 'gray' ? next.gray_kind : null)
       .input('since', sql.DateTime2(3), next.since_utc).input('ps', sql.NVarChar(8), next.pending_state || null).input('pc', sql.Int, next.pending_count || 0)
       .input('lq', sql.NVarChar(16), next.last_quality || null).input('lr', sql.NVarChar(64), next.last_reason_code || null).input('lv', sql.Float, next.last_value ?? null)
-      .input('ls', sql.DateTime2(3), next.last_sample_utc || null).input('lo', sql.DateTime2(3), next.last_ok_utc || null).input('ek', sql.NVarChar(200), next.eval_key || null)
-      .query(`MERGE signal_state AS d USING (SELECT @id AS signal_id) AS s ON d.signal_id = s.signal_id
-        WHEN MATCHED THEN UPDATE SET state = @st, gray_kind = @gk, since_utc = @since, pending_state = @ps, pending_count = @pc, last_quality = @lq, last_reason_code = @lr, last_value = @lv, last_sample_utc = @ls, last_ok_utc = @lo, eval_key = @ek
-        WHEN NOT MATCHED THEN INSERT (signal_id, state, gray_kind, since_utc, pending_state, pending_count, last_quality, last_reason_code, last_value, last_sample_utc, last_ok_utc, eval_key)
-          VALUES (@id, @st, @gk, @since, @ps, @pc, @lq, @lr, @lv, @ls, @lo, @ek);`);
+      .input('ls', sql.DateTime2(3), next.last_sample_utc || null).input('lo', sql.DateTime2(3), next.last_ok_utc || null).input('ek', sql.NVarChar(200), next.eval_key || null);
+    // raw_*: under a hold, what the samples say; otherwise the shown state itself (so a hold can start from it)
+    const held = !!next.hold_kind;
+    r.input('rs', sql.NVarChar(8), held ? next.raw_state : next.state).input('rsi', sql.DateTime2(3), held ? next.raw_since_utc : next.since_utc)
+      .input('rps', sql.NVarChar(8), (held ? next.raw_pending_state : next.pending_state) || null).input('rpc', sql.Int, (held ? next.raw_pending_count : next.pending_count) || 0)
+      .input('rr', sql.NVarChar(64), (held ? next.raw_reason_code : next.last_reason_code) || null).input('hk', sql.NVarChar(12), held ? next.hold_kind : null).input('hw', sql.Int, held ? next.hold_window_id ?? null : null);
+    await r.query(`MERGE signal_state AS d USING (SELECT @id AS signal_id) AS s ON d.signal_id = s.signal_id
+        WHEN MATCHED THEN UPDATE SET state = @st, gray_kind = @gk, since_utc = @since, pending_state = @ps, pending_count = @pc, last_quality = @lq, last_reason_code = @lr, last_value = @lv, last_sample_utc = @ls, last_ok_utc = @lo, eval_key = @ek,
+          raw_state = @rs, raw_since_utc = @rsi, raw_pending_state = @rps, raw_pending_count = @rpc, raw_reason_code = @rr, hold_kind = @hk, hold_window_id = @hw
+        WHEN NOT MATCHED THEN INSERT (signal_id, state, gray_kind, since_utc, pending_state, pending_count, last_quality, last_reason_code, last_value, last_sample_utc, last_ok_utc, eval_key,
+          raw_state, raw_since_utc, raw_pending_state, raw_pending_count, raw_reason_code, hold_kind, hold_window_id)
+          VALUES (@id, @st, @gk, @since, @ps, @pc, @lq, @lr, @lv, @ls, @lo, @ek, @rs, @rsi, @rps, @rpc, @rr, @hk, @hw);`);
   }
 
-  async function saveTransition(req, notes, signal, tr) {
-    await req().input('s', sql.Int, signal.id).input('f', sql.NVarChar(8), tr.from_state).input('t', sql.NVarChar(8), tr.to_state).input('gk', sql.NVarChar(8), tr.gray_kind)
+  // kind 'shown' drives alerts; 'raw' (under a hold) is history only. alerting false: the caller handles the alert itself
+  async function saveTransition(req, notes, signal, tr, kind = 'shown', alerting = true) {
+    await req().input('s', sql.Int, signal.id).input('k', sql.NVarChar(5), kind).input('f', sql.NVarChar(8), tr.from_state).input('t', sql.NVarChar(8), tr.to_state).input('gk', sql.NVarChar(8), tr.gray_kind)
       .input('at', sql.DateTime2(3), tr.at_utc).input('v', sql.Float, tr.value).input('q', sql.NVarChar(16), tr.quality).input('r', sql.NVarChar(64), tr.reason_code)
-      .query('INSERT state_transition (signal_id, from_state, to_state, gray_kind, at_utc, value, quality, reason_code) VALUES (@s, @f, @t, @gk, @at, @v, @q, @r)');
-    await alerts.onTransition(req, signal, tr, notes);
+      .query('INSERT state_transition (signal_id, from_state, to_state, gray_kind, at_utc, value, quality, reason_code, kind) VALUES (@s, @f, @t, @gk, @at, @v, @q, @r, @k)');
+    if (alerting) await alerts.onTransition(req, signal, tr, notes);
   }
 
   async function apply(req, notes, signal, prev, result) {
@@ -155,6 +166,10 @@ function createEngine({ pool, log = () => {}, now = () => new Date(), env = proc
     if (result.transition) await saveTransition(req, notes, signal, result.transition);
     return next;
   }
+
+  // the raw state of a stored row: under a hold the raw_* columns (raw Gray is unknown), otherwise the row itself
+  const rawOf = st => (!st ? null : !st.hold_kind ? (st.state === 'gray' && st.gray_kind === 'hold' ? { ...st, gray_kind: 'unknown' } : st) : { ...st, state: st.raw_state || 'gray', gray_kind: (st.raw_state || 'gray') === 'gray' ? 'unknown' : null,
+    since_utc: st.raw_since_utc || st.since_utc, pending_state: st.raw_pending_state || null, pending_count: st.raw_pending_count || 0, last_reason_code: st.raw_reason_code || null, hold_kind: null, hold_window_id: null });
 
   // Target or metric changed: the old state and its consecutive counts belong to something else. Start over as unknown.
   async function restart(req, notes, signal, prev, at) {
@@ -224,56 +239,100 @@ function createEngine({ pool, log = () => {}, now = () => new Date(), env = proc
       const prev = cfg.states.get(s.id) || null;
       if (!active(s)) {   // switched off: no collection, no notification; open alerts close and the state starts over when back on
         const why = !s.enabled ? 'signal_disabled' : !s.target_enabled ? 'target_disabled' : 'source_disabled';
-        const toGray = prev && !(prev.state === 'gray' && prev.gray_kind === 'unknown' && prev.last_reason_code === why);
+        const toGray = prev && !(prev.state === 'gray' && prev.gray_kind === 'unknown' && prev.last_reason_code === why && !prev.hold_kind);
         if (!toGray && !openKeys.has(s.id)) continue;
         try {
           await inTx(async (req, notes) => {
-            if (toGray) await apply(req, notes, s, prev, rag.forceGray(prev, 'unknown', why, ts));
-            await alerts.closeFor(req, s, why, ts, notes);
+            if (toGray) { const r = rag.forceGray(prev, 'unknown', why, ts); await apply(req, notes, s, prev, { ...r, next: { ...r.next, hold_kind: null, hold_window_id: null } }); }
+            await alerts.closeFor(req, s, why, ts, prev && prev.hold_kind ? null : notes);   // off wins over a hold; silent while held
           });
         } catch (e) { saveFailed++; log({ event: 'signal_eval_failed', signal_id: s.id, code: e.code || e.name }); }
         continue;
       }
       const policy = policyOf(s);
+      // S-30: held by its hold_reason, else by a maintenance window active at the cycle time (the lowest id is recorded)
+      const wins = s.hold_reason ? [] : activeFor(cfg.windows, s, ts.getTime());
+      const heldBy = s.hold_reason ? 'hold' : wins.length ? 'maintenance' : null;
+      const windowId = heldBy === 'maintenance' ? Math.min(...wins.map(w => w.id)) : null;
       try {
         const next = await inTx(async (req, notes) => {
           let base = prev;
+          const wasHeld = !!(base && base.hold_kind);
+          const quiet = wasHeld || heldBy ? null : notes;   // no notification while held (before or now)
           const key = alerts.dedupKey(s);
           const openOld = (openKeys.get(s.id) || []).some(k => k !== key);   // an open alert under the old target or metric
-          if (openOld) await alerts.closeFor(req, s, 'key_changed', ts, notes);
-          if (base && (openOld || (base.eval_key != null && base.eval_key !== key))) base = await restart(req, notes, s, base, ts);
-          if (s.hold_reason) return apply(req, notes, s, base, rag.forceGray(base, 'hold', 'hold', ts));
-          if (base && base.state === 'gray' && base.gray_kind === 'hold') {   // hold lifted: start over as unknown
-            base = await apply(req, notes, s, base, rag.forceGray(base, 'unknown', 'hold_released', ts));
+          if (openOld) await alerts.closeFor(req, s, 'key_changed', ts, quiet);
+          const keyChanged = base && (openOld || (base.eval_key != null && base.eval_key !== key));
+          // raw: what the samples say. Outside a hold it is the shown state; under one, the raw_* columns
+          let raw = rawOf(base);
+          if (keyChanged) {
+            if (!wasHeld && !heldBy) { base = await restart(req, notes, s, base, ts); raw = base; }
+            else raw = { ...rag.initialState(ts), last_reason_code: 'key_changed', eval_key: key };   // held: start the raw state over, shown stays held
           }
+          const rawTr = [];
+          const step = r => { raw = r.next; if (r.transition) rawTr.push(r.transition); };
           const src = s.source_id != null ? cfg.sources.get(s.source_id) : null;
-          if (!src || !src.enabled || !adapters.has(src.source_type)) return apply(req, notes, s, base, rag.forceGray(base, 'unknown', 'not_collectable', ts));
-          const list = bySource.get(src.id);
-          if (list && list.length) {
-            let overrides = null;
-            try { overrides = src.failure_overrides_json ? JSON.parse(src.failure_overrides_json) : null; } catch { overrides = null; }
-            for (const r of list) {   // each finished result once, oldest first, at the time it finished
-              const out = r.samples;
-              let raw = out.find(x => x.metric === '*') || out.find(x => x.metric === s.metric);
-              if (!raw) raw = { value: null, quality: 'collector_fail', reason_code: src.source_type === 'sql_scan' ? 'sql_result_shape' : 'http_body_parse' };
-              const at = r.ts_utc || ts;
-              let sample = { ts_utc: at, value: raw.quality === 'ok' ? raw.value : null, quality: 'ok', reason_code: null };
-              if (raw.quality !== 'ok') {
-                const c = cfg.classify(src.source_type, raw.reason_code, s.category, overrides);
-                sample = { ...sample, quality: c.quality, reason_code: c.reason_code };
-                if (c.quality === 'target_fail') targetFail++; else collectorFail++;
+          if (!src || !src.enabled || !adapters.has(src.source_type)) step(rag.forceGray(raw, 'unknown', 'not_collectable', ts));
+          else {
+            const list = bySource.get(src.id);
+            if (list && list.length) {
+              let overrides = null;
+              try { overrides = src.failure_overrides_json ? JSON.parse(src.failure_overrides_json) : null; } catch { overrides = null; }
+              for (const r of list) {   // each finished result once, oldest first, at the time it finished
+                const out = r.samples;
+                let one = out.find(x => x.metric === '*') || out.find(x => x.metric === s.metric);
+                if (!one) one = { value: null, quality: 'collector_fail', reason_code: src.source_type === 'sql_scan' ? 'sql_result_shape' : 'http_body_parse' };
+                const at = r.ts_utc || ts;
+                let sample = { ts_utc: at, value: one.quality === 'ok' ? one.value : null, quality: 'ok', reason_code: null };
+                if (one.quality !== 'ok') {
+                  const c = cfg.classify(src.source_type, one.reason_code, s.category, overrides);
+                  sample = { ...sample, quality: c.quality, reason_code: c.reason_code };
+                  if (c.quality === 'target_fail') targetFail++; else collectorFail++;
+                }
+                await insertSample(req, s, sample);   // recorded under a hold too (C13: a hold stops only what is shown)
+                step(rag.evaluate(policy, raw, sample, at));
               }
-              await insertSample(req, s, sample);
-              base = await apply(req, notes, s, base, rag.evaluate(policy, base, sample, at));
+            } else {
+              const last = raw && raw.last_sample_utc ? new Date(raw.last_sample_utc).getTime() : null;
+              const age = last == null ? Infinity : ts.getTime() - last;
+              if (s.stale_after_s > 0 && age > s.stale_after_s * 1000 && !(raw && raw.state === 'gray' && raw.last_reason_code === 'stale')) step(rag.forceGray(raw, 'unknown', 'stale', ts));
             }
-            return base;
           }
-          const last = base && base.last_sample_utc ? new Date(base.last_sample_utc).getTime() : null;
-          const age = last == null ? Infinity : ts.getTime() - last;
-          if (s.stale_after_s > 0 && age > s.stale_after_s * 1000 && !(base && base.state === 'gray' && base.gray_kind === 'unknown' && base.last_reason_code === 'stale')) {
-            return apply(req, notes, s, base, rag.forceGray(base, 'unknown', 'stale', ts));
+          if (!raw) return base;
+          raw = { ...raw, eval_key: key };
+          if (!wasHeld && !heldBy) {   // not held: the raw state is what is shown (as before S-30)
+            for (const tr of rawTr) await saveTransition(req, notes, s, tr);
+            if (raw !== prev) await saveState(req, s.id, raw);
+            return raw;
           }
-          return base;
+          // under a hold (now, or until this cycle): raw transitions are history; a recovery closes the alert, silently
+          for (const tr of rawTr) {
+            await saveTransition(req, null, s, tr, 'raw', false);
+            if (tr.to_state === 'green') await alerts.closeFor(req, s, 'recovered', tr.at_utc, null);
+          }
+          if (heldBy) {
+            let shown;
+            if (!wasHeld) {   // the hold starts: shown Gray/hold, one shown transition, no alert change
+              const r = rag.forceGray(base, 'hold', heldBy, ts);
+              if (r.transition) await saveTransition(req, null, s, r.transition, 'shown', false);
+              shown = r.next;
+            } else shown = { ...base, last_reason_code: heldBy };   // still held (hold <-> maintenance keeps since_utc)
+            const row = { ...shown, eval_key: key, last_quality: raw.last_quality, last_value: raw.last_value, last_sample_utc: raw.last_sample_utc, last_ok_utc: raw.last_ok_utc,
+              raw_state: raw.state, raw_since_utc: raw.since_utc, raw_pending_state: raw.pending_state || null, raw_pending_count: raw.pending_count || 0, raw_reason_code: raw.last_reason_code || null,
+              hold_kind: heldBy, hold_window_id: windowId };
+            await saveState(req, s.id, row);
+            return row;
+          }
+          // the hold ends: shown becomes the raw state at once (it already counted its N), one transition at release time
+          const shown = { ...raw, gray_kind: raw.state === 'gray' ? 'unknown' : null, since_utc: ts, hold_kind: null, hold_window_id: null };
+          const tr = { from_state: base.state, to_state: shown.state, gray_kind: shown.gray_kind, at_utc: ts, value: raw.last_value ?? null, quality: raw.last_quality || null, reason_code: 'hold_released' };
+          await saveTransition(req, null, s, tr, 'shown', false);
+          if (shown.state === 'red') {   // still Red: the alert from before the hold ends, a new one opens (new id, notified)
+            await alerts.closeFor(req, s, 'hold_ended', ts, null);
+            await alerts.onTransition(req, s, tr, notes);
+          } else if (shown.state === 'green') await alerts.closeFor(req, s, 'recovered', ts, null);
+          await saveState(req, s.id, shown);
+          return shown;
         });
         if (next) evalStates.push({ signal: s, policy, state: next });
       } catch (e) {

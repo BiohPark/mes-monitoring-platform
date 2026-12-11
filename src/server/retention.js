@@ -59,9 +59,9 @@ async function inTx(pool, fn) {
 async function hourStateSeconds(req, signalId, h) {
   const he = new Date(h.getTime() + HOUR);
   const before = (await req().input('s', sql.Int, signalId).input('f', sql.DateTime2(3), h)
-    .query('SELECT TOP (1) to_state, gray_kind FROM state_transition WHERE signal_id = @s AND at_utc < @f ORDER BY at_utc DESC, id DESC')).recordset[0];
+    .query("SELECT TOP (1) to_state, gray_kind FROM state_transition WHERE signal_id = @s AND kind = 'shown' AND at_utc < @f ORDER BY at_utc DESC, id DESC")).recordset[0];
   const within = (await req().input('s', sql.Int, signalId).input('f', sql.DateTime2(3), h).input('e', sql.DateTime2(3), he)
-    .query('SELECT to_state, gray_kind, at_utc FROM state_transition WHERE signal_id = @s AND at_utc >= @f AND at_utc < @e ORDER BY at_utc, id')).recordset;
+    .query("SELECT to_state, gray_kind, at_utc FROM state_transition WHERE signal_id = @s AND kind = 'shown' AND at_utc >= @f AND at_utc < @e ORDER BY at_utc, id")).recordset;
   return stateSeconds(before ? keyOf(before.to_state, before.gray_kind) : 'gray_unknown', within.map(t => ({ at_utc: t.at_utc, key: keyOf(t.to_state, t.gray_kind) })), h, he);
 }
 

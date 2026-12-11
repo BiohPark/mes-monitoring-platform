@@ -130,9 +130,10 @@ function createApi({ pool, engine, log = () => {}, cookieSecure = false, diag = 
     // the signals the engine works on (engine.js active()): signal, target and its source switched on
     return (await pool.request().query(`SELECT s.id, s.name, c.code AS category, c.name AS category_name, s.target_id, t.name AS target, s.metric, s.source_id, s.hold_reason, s.enabled,
         s.unit, s.service_group_id, g.name AS service_group,
-        st.state, st.gray_kind, st.since_utc, st.last_quality, st.last_reason_code, st.last_value, st.last_sample_utc, st.pending_state, st.pending_count
+        st.state, st.gray_kind, st.since_utc, st.last_quality, st.last_reason_code, st.last_value, st.last_sample_utc, st.pending_state, st.pending_count,
+        st.hold_kind, CASE WHEN st.hold_kind IS NOT NULL THEN st.raw_state END AS raw_state, st.hold_window_id AS maintenance_window_id, mw.name AS maintenance_window
       FROM signal s JOIN signal_category c ON c.id = s.category_id JOIN target t ON t.id = s.target_id LEFT JOIN signal_state st ON st.signal_id = s.id
-        LEFT JOIN source src ON src.id = s.source_id LEFT JOIN service_group g ON g.id = s.service_group_id
+        LEFT JOIN source src ON src.id = s.source_id LEFT JOIN service_group g ON g.id = s.service_group_id LEFT JOIN maintenance_window mw ON mw.id = st.hold_window_id
       WHERE s.enabled = 1 AND t.enabled = 1 AND (s.source_id IS NULL OR src.enabled = 1) ORDER BY c.sort, t.name, s.name`)).recordset.map(r => ({ ...r, state: r.state || 'gray', gray_kind: r.state ? r.gray_kind : 'unknown', last_reason_code: r.state ? r.last_reason_code : 'no_data' }));
   }
 
@@ -142,7 +143,7 @@ function createApi({ pool, engine, log = () => {}, cookieSecure = false, diag = 
       signalRows(),
       pool.request().query('SELECT TOP (1) at_utc, cycle_ms, sources_run, target_fail, collector_fail, skipped, process_start_utc, restart_count FROM heartbeat ORDER BY id DESC'),
       pool.request().query("SELECT [key], value FROM setting WHERE [key] IN ('self_stale_s', 'display_tz')"),
-      pool.request().query(`SELECT COUNT(*) AS n FROM state_transition WHERE at_utc >= CAST(CAST(CAST((SYSUTCDATETIME() AT TIME ZONE 'UTC') AT TIME ZONE 'Korea Standard Time' AS date) AS datetime2) AT TIME ZONE 'Korea Standard Time' AT TIME ZONE 'UTC' AS datetime2)`),
+      pool.request().query(`SELECT COUNT(*) AS n FROM state_transition WHERE kind = 'shown' AND at_utc >= CAST(CAST(CAST((SYSUTCDATETIME() AT TIME ZONE 'UTC') AT TIME ZONE 'Korea Standard Time' AS date) AS datetime2) AT TIME ZONE 'Korea Standard Time' AT TIME ZONE 'UTC' AS datetime2)`),
       pool.request().query("SELECT COUNT(*) AS n FROM alert WHERE status <> 'resolved'"),
     ]);
     const set = Object.fromEntries(st.recordset.map(r => [r.key, r.value]));
@@ -176,7 +177,7 @@ function createApi({ pool, engine, log = () => {}, cookieSecure = false, diag = 
   app.get('/api/v1/summary', { preHandler: anyRole }, summary);
   app.get('/api/v1/signals', { preHandler: anyRole }, signalRows);
   app.get('/api/v1/signals/:id/transitions', { preValidation: anyRole, schema: idParam('id') }, async req =>
-    (await pool.request().input('s', sql.Int, req.params.id).query('SELECT TOP (200) id, from_state, to_state, gray_kind, at_utc, value, quality, reason_code FROM state_transition WHERE signal_id = @s ORDER BY id DESC')).recordset);
+    (await pool.request().input('s', sql.Int, req.params.id).query("SELECT TOP (200) id, from_state, to_state, gray_kind, at_utc, value, quality, reason_code FROM state_transition WHERE signal_id = @s AND kind = 'shown' ORDER BY id DESC")).recordset);
   app.get('/api/v1/signals/:id/daily', { preValidation: anyRole, schema: idParam('id') }, async req => daily(pool, req.params.id));
   app.get('/api/v1/alerts', { preHandler: anyRole }, async () =>
     (await pool.request().query('SELECT TOP (200) id, dedup_key, signal_id, status, reason_code, opened_utc, ack_utc, ack_by, resolved_utc, notify_count, repeat_count, last_channel_result FROM alert ORDER BY id DESC')).recordset);

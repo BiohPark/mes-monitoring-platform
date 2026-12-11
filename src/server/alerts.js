@@ -66,11 +66,12 @@ function createAlerts({ pool, logDir, log = () => {} }) {
   async function resolve(req, id, key, signal, reason, at, notes) {
     await req().input('id', sql.BigInt, id).input('t', sql.DateTime2(3), at).input('why', sql.NVarChar(32), reason)
       .query("UPDATE alert SET status = 'resolved', resolved_utc = @t, resolved_reason = @why WHERE id = @id AND status <> 'resolved'");
-    notes.push({ id, payload: { kind: 'alert_resolved', at_utc: at, alert_id: String(id), dedup_key: key, signal: signal.name, target: signal.target_name, metric: signal.metric, resolved_reason: reason } });
+    if (notes) notes.push({ id, payload: { kind: 'alert_resolved', at_utc: at, alert_id: String(id), dedup_key: key, signal: signal.name, target: signal.target_name, metric: signal.metric, resolved_reason: reason } });
   }
 
   // Close a signal's unresolved alerts that no longer apply: the signal or its target was disabled (every key),
-  // or its target/metric changed (keys other than the current one).
+  // or its target/metric changed (keys other than the current one). notes null: silently (the signal is held, S-30).
+  // reason 'recovered' / 'hold_ended' close the current key's alert too.
   async function closeFor(req, signal, reason, at, notes) {
     const keep = reason === 'key_changed' ? dedupKey(signal) : null;
     const open = (await req().input('s', sql.Int, signal.id).query("SELECT id, dedup_key FROM alert WHERE signal_id = @s AND status <> 'resolved'")).recordset;
