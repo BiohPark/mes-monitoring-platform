@@ -67,6 +67,9 @@ CREATE TABLE signal (
   enabled        bit           NOT NULL DEFAULT 1,
   unit           nvarchar(16)  NULL,                          -- shown next to values (ms, %, count)
   service_group_id int         NULL REFERENCES service_group(id),
+  -- the signal's meaning: rises (in the admin save, under the storage writer lock) when its target, metric, source or
+  -- unit changes, or its source's type or configuration does. Thresholds do not change it. Samples carry it.
+  config_version int           NOT NULL DEFAULT 1,
   updated_utc    datetime2(3)  NOT NULL DEFAULT SYSUTCDATETIME(),
   CONSTRAINT uq_signal_key UNIQUE (category_id, target_id, metric)
 );
@@ -84,32 +87,71 @@ CREATE TABLE rag_policy (
   version            int          NOT NULL DEFAULT 1,
   updated_utc        datetime2(3) NOT NULL DEFAULT SYSUTCDATETIME()
 );
+-- Storage (rollup v2), as measured by the P-1 storage admission gate (docs/storage-gate.md, with its lock rules).
+-- Every raw sample carries observed time, received time, receive sequence, engine generation and the signal's
+-- config_version. Hourly summaries keep count/sum/min/max (recomputable) per (signal, hour, config_version), plus the
+-- seconds per shown state on the hour's highest-version row. bucket_state says whether an hour is open or final and up
+-- to which receive sequence its summary reflects. A sample for an hour before the closed boundary
+-- (setting finalized_before_utc) goes to late_samples. Raw rows are deleted only when their bucket is final and older
+-- than the raw retention. Every storage writer takes the applock 'ems_storage_writer' first (one writer at a time).
 CREATE TABLE sample_raw (
-  id           bigint IDENTITY NOT NULL,
-  signal_id    int           NOT NULL,
-  ts_utc       datetime2(3)  NOT NULL,
-  value        float         NULL,
-  quality      nvarchar(16)  NOT NULL CHECK (quality IN ('ok', 'target_fail', 'collector_fail')),
-  reason_code  nvarchar(64)  NULL,
-  source_id    int           NULL,
-  ingested_utc datetime2(3)  NOT NULL CONSTRAINT df_sample_raw_ingested DEFAULT SYSUTCDATETIME(),   -- when the row was written: late rows are found by this
-  CONSTRAINT pk_sample_raw PRIMARY KEY NONCLUSTERED (id)
+  signal_id       int           NOT NULL,
+  observed_utc    datetime2(3)  NOT NULL,   -- when the collection finished (EMS clock)
+  ingest_seq      bigint        IDENTITY NOT NULL,
+  received_utc    datetime2(3)  NOT NULL CONSTRAINT df_sample_raw_received DEFAULT SYSUTCDATETIME(),
+  generation      int           NOT NULL,   -- engine generation: rises on every start, never goes back
+  config_version  int           NOT NULL,
+  value           float         NULL,
+  quality         tinyint       NOT NULL CONSTRAINT ck_sample_raw_quality CHECK (quality IN (0, 1, 2)),  -- 0 ok, 1 target_fail, 2 collector_fail
+  reason_code     varchar(64)   NULL,
+  CONSTRAINT pk_sample_raw PRIMARY KEY CLUSTERED (signal_id, observed_utc, ingest_seq)
 );
-CREATE CLUSTERED INDEX ix_sample_raw_signal_ts ON sample_raw (signal_id, ts_utc);
-CREATE INDEX ix_sample_raw_ts ON sample_raw (ts_utc);
-CREATE INDEX ix_sample_raw_ingested ON sample_raw (ingested_utc) INCLUDE (ts_utc);
 CREATE TABLE sample_hourly (
   signal_id             int           NOT NULL,
   hour_utc              datetime2(0)  NOT NULL,
-  min_value             float         NULL,
-  max_value             float         NULL,
-  avg_value             float         NULL,
-  [count]               int           NOT NULL,
+  config_version        int           NOT NULL,
+  ok_count              int           NOT NULL,
+  value_sum             float         NULL,
+  value_min             float         NULL,
+  value_max             float         NULL,
   target_fail_count     int           NOT NULL,
   collector_fail_count  int           NOT NULL,
-  state_seconds_json    nvarchar(400) NULL,
-  PRIMARY KEY (signal_id, hour_utc)
+  -- seconds per shown state, written when the hour is final, on the hour's highest-version row (others 0)
+  green_s               int           NOT NULL CONSTRAINT df_hourly_green DEFAULT 0,
+  amber_s               int           NOT NULL CONSTRAINT df_hourly_amber DEFAULT 0,
+  red_s                 int           NOT NULL CONSTRAINT df_hourly_red DEFAULT 0,
+  unknown_s             int           NOT NULL CONSTRAINT df_hourly_unknown DEFAULT 0,
+  hold_s                int           NOT NULL CONSTRAINT df_hourly_hold DEFAULT 0,
+  disabled_s            int           NOT NULL CONSTRAINT df_hourly_disabled DEFAULT 0,
+  is_final              bit           NOT NULL CONSTRAINT df_hourly_final DEFAULT 0,
+  CONSTRAINT pk_sample_hourly PRIMARY KEY CLUSTERED (signal_id, hour_utc, config_version)
 );
+CREATE TABLE bucket_state (
+  signal_id       int           NOT NULL,
+  hour_utc        datetime2(0)  NOT NULL,
+  config_version  int           NOT NULL,
+  is_final        bit           NOT NULL CONSTRAINT df_bucket_final DEFAULT 0,
+  dirty           bit           NOT NULL CONSTRAINT df_bucket_dirty DEFAULT 1,
+  max_seq         bigint        NOT NULL,           -- highest ingest_seq written into this bucket
+  applied_seq     bigint        NOT NULL CONSTRAINT df_bucket_applied DEFAULT 0,  -- highest ingest_seq the summary reflects
+  finalized_utc   datetime2(3)  NULL,
+  CONSTRAINT pk_bucket_state PRIMARY KEY CLUSTERED (signal_id, hour_utc, config_version)
+);
+-- work index for roll / finalize / purge: dirty is included, not a key (flipping it must not move index rows — P-1)
+CREATE INDEX ix_bucket_state_work ON bucket_state (is_final, hour_utc) INCLUDE (dirty);
+CREATE TABLE late_samples (
+  id              bigint        IDENTITY NOT NULL,
+  signal_id       int           NOT NULL,
+  observed_utc    datetime2(3)  NOT NULL,
+  received_utc    datetime2(3)  NOT NULL CONSTRAINT df_late_received DEFAULT SYSUTCDATETIME(),
+  generation      int           NOT NULL,
+  config_version  int           NOT NULL,
+  value           float         NULL,
+  quality         tinyint       NOT NULL,
+  reason_code     varchar(64)   NULL,
+  CONSTRAINT pk_late_samples PRIMARY KEY CLUSTERED (received_utc, id)
+);
+CREATE INDEX ix_late_samples_signal ON late_samples (signal_id, received_utc);
 CREATE TABLE signal_state (
   signal_id         int           NOT NULL PRIMARY KEY,
   state             nvarchar(8)   NOT NULL CHECK (state IN ('green', 'amber', 'red', 'gray')),
@@ -131,7 +173,10 @@ CREATE TABLE signal_state (
   raw_pending_count int           NOT NULL DEFAULT 0,
   raw_reason_code   nvarchar(64)  NULL,
   hold_kind         nvarchar(12)  NULL CHECK (hold_kind IN ('hold', 'maintenance')),
-  hold_window_id    int           NULL   -- the maintenance window the engine applied (lowest id of those active)
+  hold_window_id    int           NULL,  -- the maintenance window the engine applied (earliest-started of those active)
+  -- retry cursor (S-29): the last result applied, (generation, seq); a retried transaction skips what is not newer
+  last_gen          int           NULL,
+  last_seq          bigint        NULL
 );
 CREATE TABLE state_transition (
   id           bigint IDENTITY PRIMARY KEY,
@@ -264,7 +309,8 @@ INSERT signal_category (code, name, sort) VALUES ('web_was', N'Web/WAS', 1), ('o
 INSERT setting ([key], value) VALUES
   ('cycle_s', '10'), ('self_stale_s', '30'), ('raw_days', '30'), ('hourly_days', '730'), ('heartbeat_days', '7'),
   ('retention_hour_local', '3'), ('retention_batch', '5000'), ('display_tz', 'Asia/Seoul'), ('buffer_max', '10000'),
-  ('rollup_hour_utc', ''), ('rollup_mark_utc', ''), ('raw_purged_before_utc', '');   -- rollup progress (system-managed)
+  ('accept_hours', '24'),                                     -- samples for hours older than this are late (24..72)
+  ('finalized_before_utc', ''), ('engine_generation', '0');   -- closed boundary and engine generation (system-managed)
 INSERT channel (name, kind, config_json, enabled) VALUES ('log', 'log', '{"file":"alerts.log"}', 1);
 INSERT failure_class_map (source_type, reason_code, default_class, overridable, [rule], note) VALUES
   ('http_check', 'http_conn_refused', 'target', 0, NULL, 'the check measures reachability itself'),

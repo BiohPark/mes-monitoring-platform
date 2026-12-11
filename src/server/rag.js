@@ -50,12 +50,17 @@ function evaluate(policy, prev, sample, now) {
   return { next, transition: makeTransition(p, next, sample, now) };
 }
 
-// Immediate gray without the N rule: stale, not_collectable (unknown) or a known hold.
+// switched off (signal, target or source): Gray, counted as its own time in the hourly seconds (S-30)
+const OFF = new Set(['signal_disabled', 'target_disabled', 'source_disabled']);
+const isOff = st => st.state === 'gray' && OFF.has(st.last_reason_code);
+
+// Immediate gray without the N rule: stale, not_collectable (unknown) or a known hold. Switching off and back on is a
+// transition too, even from or to unknown Gray: the history must say when the signal was off.
 function forceGray(prev, kind, reason, now) {
   const p = prev || initialState(now);
   if (p.state === 'gray' && p.gray_kind === kind && p.last_reason_code === reason) return { next: p, transition: null };
   const next = { ...p, state: 'gray', gray_kind: kind, last_reason_code: reason, pending_state: null, pending_count: 0 };
-  const changed = !(p.state === 'gray' && p.gray_kind === kind);
+  const changed = !(p.state === 'gray' && p.gray_kind === kind) || isOff(p) !== isOff(next);
   if (changed) next.since_utc = now;
   return { next, transition: changed ? makeTransition(p, next, { quality: 'collector_fail', reason_code: reason, value: null }, now) : null };
 }
@@ -75,4 +80,4 @@ function aggregate(states) {
   return worst === 'unknown' ? { state: 'gray', gray_kind: 'unknown' } : { state: worst, gray_kind: null };
 }
 
-module.exports = { classifyValue, observe, needed, evaluate, forceGray, aggregate, initialState };
+module.exports = { classifyValue, observe, needed, evaluate, forceGray, aggregate, initialState, isOff };

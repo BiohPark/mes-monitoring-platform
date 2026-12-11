@@ -47,7 +47,7 @@ test('T-FAIL-T: target failures go Red, recover to Green', { skip: skipNoDb }, a
       const tr = (await transitionsOf(pool, s.id)).at(-1);
       assert.deepStrictEqual([tr.from_state, tr.to_state, tr.quality, tr.reason_code], ['green', 'red', 'target_fail', want[k]], k);
     }
-    const raw = (await pool.request().query("SELECT DISTINCT reason_code FROM sample_raw WHERE quality = 'target_fail'")).recordset.map(r => r.reason_code).sort();
+    const raw = (await pool.request().query('SELECT DISTINCT reason_code FROM sample_raw WHERE quality = 1')).recordset.map(r => r.reason_code).sort();
     assert.deepStrictEqual(raw, Object.values(want).sort());
 
     // recovery: exit_n = 2 good samples

@@ -1,9 +1,19 @@
 'use strict';
-// Hourly rollup (sample_raw -> sample_hourly incl. seconds per state from state_transition) and retention deletes
-// in small batches. Storage is UTC; the daily job hour and daily aggregates follow the display time zone (Asia/Seoul).
+// Rollup v2 (P-3) and retention. Storage is UTC; the daily job hour and the daily table follow the display time zone.
+//
+// Every writer of storage rows takes the applock 'ems_storage_writer' first (one writer at a time: the engine's
+// per-signal transaction, roll, finalize, purge, and the admin save that changes a signal's meaning). Inside, the
+// storage gate's order holds: bucket_state before sample_raw (docs/storage-gate.md, lock rules).
+//   roll      a dirty, non-final bucket: its summary is recomputed from raw (count/sum/min/max per config_version)
+//   finalize  the hour before the closed boundary moves forward (setting finalized_before_utc, never back): per signal,
+//             dirty buckets rolled, seconds per shown state written, buckets and hourly rows final. A sample for a
+//             closed hour goes to late_samples (engine), so a final hour never changes again
+//   purge     final buckets older than raw_days: raw rows, then the bucket; hourly rows older than hourly_days;
+//             late samples after 30 days; heartbeats after heartbeat_days. History tables are never purged.
 const { sql } = require('./db');
 
 const HOUR = 3600 * 1000;
+const DAY = 24 * HOUR;
 const floorHour = d => new Date(Math.floor(d.getTime() / HOUR) * HOUR);
 
 // Local wall-clock parts for a time zone (no DST assumptions).
@@ -12,156 +22,133 @@ function localParts(d, tz) {
   return { date: `${p.year}-${p.month}-${p.day}`, hour: Number(p.hour) };
 }
 
-// Seconds spent in each state inside [from, to) given the state at `from` and the transitions within.
-function stateSeconds(startState, transitions, from, to) {
-  const out = {};
-  let cur = startState; let t = from.getTime();
+// shown state -> key of the hourly seconds (S-30: exclusive keys)
+const KEYS = ['green', 'amber', 'red', 'unknown', 'hold', 'disabled'];
+const DISABLED = new Set(['signal_disabled', 'target_disabled', 'source_disabled']);
+const keyOf = (state, grayKind, reason) => (state !== 'gray' ? state : grayKind === 'hold' ? 'hold' : DISABLED.has(reason) ? 'disabled' : 'unknown');
+
+// Seconds in each key inside [from, to), given the key at `from` and the transitions within. Counted in milliseconds
+// and rounded once: the keys always sum to the whole span (an hour is 3600, never 3601).
+function stateSeconds(startKey, transitions, from, to) {
+  const ms = {}; let cur = startKey; let t = from.getTime(); const end = to.getTime();
   for (const tr of transitions) {
     const at = new Date(tr.at_utc).getTime();
     if (at < t) { cur = tr.key; continue; }
-    if (at >= to.getTime()) break;
-    if (cur) out[cur] = (out[cur] || 0) + Math.round((at - t) / 1000);
+    if (at >= end) break;
+    if (cur) ms[cur] = (ms[cur] || 0) + (at - t);
     cur = tr.key; t = at;
   }
-  if (cur) out[cur] = (out[cur] || 0) + Math.round((to.getTime() - t) / 1000);
+  if (cur) ms[cur] = (ms[cur] || 0) + (end - t);
+  const out = {}; let sum = 0;
+  for (const [k, v] of Object.entries(ms)) { out[k] = Math.floor(v / 1000); sum += out[k]; }
+  const total = Math.round((end - from.getTime()) / 1000);
+  const rest = Object.entries(ms).map(([k, v]) => [k, v / 1000 - Math.floor(v / 1000)]).sort((a, b) => b[1] - a[1]);
+  for (let i = 0; sum < total && i < rest.length; i++, sum++) out[rest[i][0]]++;
   return out;
 }
-const keyOf = (state, grayKind) => (state === 'gray' ? `gray_${grayKind || 'unknown'}` : state);
 
-// Progress is kept in settings so an interrupted run resumes exactly:
-//   rollup_hour_utc        every hour before this one has been rolled up (advanced in the same transaction as each hour)
-//   rollup_mark_utc        every raw row with ingested_utc <= mark is reflected in sample_hourly
-//   raw_purged_before_utc  raw rows of hours before this may already be deleted (those hours are never recomputed from raw)
-const MIN_SETTLE_MS = 5;
-const MARKS = ['rollup_hour_utc', 'rollup_mark_utc', 'raw_purged_before_utc'];
-const HOUR_EXPR = "DATEADD(hour, DATEDIFF(hour, '2000-01-01', ts_utc), '2000-01-01')";
-const AGG = `MIN(CASE WHEN quality = 'ok' THEN value END) AS min_value, MAX(CASE WHEN quality = 'ok' THEN value END) AS max_value,
-      AVG(CASE WHEN quality = 'ok' THEN value END) AS avg_value, SUM(CASE WHEN quality = 'ok' THEN value END) AS sum_ok,
-      SUM(CASE WHEN quality = 'ok' AND value IS NOT NULL THEN 1 ELSE 0 END) AS ok_count, COUNT(*) AS [count],
-      SUM(CASE WHEN quality = 'target_fail' THEN 1 ELSE 0 END) AS target_fail_count, SUM(CASE WHEN quality = 'collector_fail' THEN 1 ELSE 0 END) AS collector_fail_count`;
-
-async function readMarks(req) {
-  const out = {};
-  for (const r of (await req().query(`SELECT [key], value FROM setting WHERE [key] IN (${MARKS.map(k => `'${k}'`).join(', ')})`)).recordset) out[r.key] = r.value ? new Date(r.value) : null;
-  return out;
+// --- the one storage writer
+const WRITER = "DECLARE @rc int; EXEC @rc = sp_getapplock @Resource = 'ems_storage_writer', @LockMode = 'Exclusive', @LockOwner = 'Transaction', @LockTimeout = 30000; SELECT @rc AS rc";
+async function writerLock(req) {
+  if ((await req().query(WRITER)).recordset[0].rc < 0) throw Object.assign(new Error('storage writer busy'), { code: 'EWRITER_BUSY' });
 }
-async function setMark(req, key, d) {
-  await req().input('k', sql.NVarChar(64), key).input('v', sql.NVarChar(400), d.toISOString()).query(`MERGE setting AS d USING (SELECT @k AS [key]) AS x ON d.[key] = x.[key]
-    WHEN MATCHED THEN UPDATE SET value = @v, updated_utc = SYSUTCDATETIME(), updated_by = 'system' WHEN NOT MATCHED THEN INSERT ([key], value, updated_by) VALUES (@k, @v, 'system');`);
-}
-
 async function inTx(pool, fn) {
   const tx = new sql.Transaction(pool);
   await tx.begin();
-  try { const out = await fn(() => new sql.Request(tx)); await tx.commit(); return out; } catch (e) { await tx.rollback().catch(() => {}); throw e; }
+  const req = () => new sql.Request(tx);
+  try { await writerLock(req); const out = await fn(req); await tx.commit(); return out; } catch (e) { await tx.rollback().catch(() => {}); throw e; }
 }
 
-async function hourStateSeconds(req, signalId, h) {
+async function getSetting(req, key) { const r = (await req().input('k', sql.NVarChar(64), key).query('SELECT value FROM setting WHERE [key] = @k')).recordset[0]; return r ? r.value : null; }
+async function setSetting(req, key, value) {
+  await req().input('k', sql.NVarChar(64), key).input('v', sql.NVarChar(400), value).query(`MERGE setting AS d USING (SELECT @k AS [key]) AS x ON d.[key] = x.[key]
+    WHEN MATCHED THEN UPDATE SET value = @v, updated_utc = SYSUTCDATETIME(), updated_by = 'system' WHEN NOT MATCHED THEN INSERT ([key], value, updated_by) VALUES (@k, @v, 'system');`);
+}
+const acceptHours = v => { const n = Number(v); return Number.isInteger(n) ? Math.min(72, Math.max(24, n)) : 24; };
+const dateOr = v => (v ? new Date(v) : null);
+
+// --- roll: one bucket, inside a writer transaction
+async function rollBucket(req, s, h, v) {
   const he = new Date(h.getTime() + HOUR);
-  const before = (await req().input('s', sql.Int, signalId).input('f', sql.DateTime2(3), h)
-    .query("SELECT TOP (1) to_state, gray_kind FROM state_transition WHERE signal_id = @s AND kind = 'shown' AND at_utc < @f ORDER BY at_utc DESC, id DESC")).recordset[0];
-  const within = (await req().input('s', sql.Int, signalId).input('f', sql.DateTime2(3), h).input('e', sql.DateTime2(3), he)
-    .query("SELECT to_state, gray_kind, at_utc FROM state_transition WHERE signal_id = @s AND kind = 'shown' AND at_utc >= @f AND at_utc < @e ORDER BY at_utc, id")).recordset;
-  return stateSeconds(before ? keyOf(before.to_state, before.gray_kind) : 'gray_unknown', within.map(t => ({ at_utc: t.at_utc, key: keyOf(t.to_state, t.gray_kind) })), h, he);
-}
-
-async function writeHourly(req, r, h, secs) {
-  await req().input('s', sql.Int, r.signal_id).input('h', sql.DateTime2(0), h).input('mn', sql.Float, r.min_value).input('mx', sql.Float, r.max_value).input('av', sql.Float, r.avg_value)
-    .input('c', sql.Int, r.count).input('tf', sql.Int, r.target_fail_count).input('cf', sql.Int, r.collector_fail_count).input('j', sql.NVarChar(400), JSON.stringify(secs))
-    .query(`INSERT sample_hourly (signal_id, hour_utc, min_value, max_value, avg_value, [count], target_fail_count, collector_fail_count, state_seconds_json)
-      VALUES (@s, @h, @mn, @mx, @av, @c, @tf, @cf, @j)`);
-}
-
-// Hour h rebuilt from raw (only valid while none of its raw rows were purged). signalId null = every signal.
-async function recompute(req, h, signalId, upTo) {
-  const he = new Date(h.getTime() + HOUR);
-  const one = signalId == null ? '' : ' AND signal_id = @s';
-  const bind = q => { q.input('h', sql.DateTime2(3), h).input('e', sql.DateTime2(3), he).input('u', sql.DateTime2(3), upTo); if (signalId != null) q.input('s', sql.Int, signalId); return q; };
-  await bind(req()).query(`DELETE FROM sample_hourly WHERE hour_utc = @h${one}`);
-  const agg = (await bind(req()).query(`SELECT signal_id, ${AGG} FROM sample_raw WHERE ts_utc >= @h AND ts_utc < @e AND ingested_utc <= @u${one} GROUP BY signal_id`)).recordset;
-  for (const r of agg) await writeHourly(req, r, h, await hourStateSeconds(req, r.signal_id, h));
-  return agg.length;
-}
-
-// Late rows for an hour whose raw data is (partly) purged: add them to the hourly row and delete them in the same transaction.
-async function mergeLate(req, h, signalId, after, upTo) {
-  const he = new Date(h.getTime() + HOUR);
-  const bind = q => q.input('h', sql.DateTime2(3), h).input('e', sql.DateTime2(3), he).input('s', sql.Int, signalId).input('a', sql.DateTime2(3), after).input('u', sql.DateTime2(3), upTo);
-  const where = 'signal_id = @s AND ts_utc >= @h AND ts_utc < @e AND ingested_utc > @a AND ingested_utc <= @u';
-  const n = (await bind(req()).query(`SELECT signal_id, ${AGG} FROM sample_raw WHERE ${where} GROUP BY signal_id`)).recordset[0];
-  if (!n) return 0;
-  const old = (await bind(req()).query('SELECT * FROM sample_hourly WITH (UPDLOCK) WHERE signal_id = @s AND hour_utc = @h')).recordset[0];
-  if (!old) await writeHourly(req, n, h, await hourStateSeconds(req, signalId, h));
-  else {
-    const okOld = old.count - old.target_fail_count - old.collector_fail_count;
-    const okAll = okOld + n.ok_count;
-    const avg = okAll ? ((old.avg_value || 0) * okOld + (n.sum_ok || 0)) / okAll : null;
-    const pickMin = (x, y) => (x == null ? y : y == null ? x : Math.min(x, y));
-    const pickMax = (x, y) => (x == null ? y : y == null ? x : Math.max(x, y));
-    await bind(req()).input('mn', sql.Float, pickMin(old.min_value, n.min_value)).input('mx', sql.Float, pickMax(old.max_value, n.max_value)).input('av', sql.Float, avg)
-      .input('c', sql.Int, n.count).input('tf', sql.Int, n.target_fail_count).input('cf', sql.Int, n.collector_fail_count)
-      .query(`UPDATE sample_hourly SET min_value = @mn, max_value = @mx, avg_value = @av, [count] = [count] + @c,
-        target_fail_count = target_fail_count + @tf, collector_fail_count = collector_fail_count + @cf WHERE signal_id = @s AND hour_utc = @h`);
-  }
-  await bind(req()).query(`DELETE FROM sample_raw WHERE ${where}`);
+  const key = q => q.input('s', sql.Int, s).input('h', sql.DateTime2(0), h).input('v', sql.Int, v);
+  const b = (await key(req()).query('SELECT dirty, max_seq FROM bucket_state WITH (UPDLOCK, ROWLOCK) WHERE signal_id = @s AND hour_utc = @h AND config_version = @v')).recordset[0];
+  if (!b || !b.dirty) return 0;
+  const a = (await key(req()).input('e', sql.DateTime2(3), he).query(`SELECT
+      ISNULL(SUM(CASE WHEN quality = 0 AND value IS NOT NULL THEN 1 ELSE 0 END), 0) AS ok_count, SUM(CASE WHEN quality = 0 THEN value END) AS value_sum,
+      MIN(CASE WHEN quality = 0 THEN value END) AS value_min, MAX(CASE WHEN quality = 0 THEN value END) AS value_max,
+      ISNULL(SUM(CASE WHEN quality = 1 THEN 1 ELSE 0 END), 0) AS tf, ISNULL(SUM(CASE WHEN quality = 2 THEN 1 ELSE 0 END), 0) AS cf
+    FROM sample_raw WITH (FORCESEEK) WHERE signal_id = @s AND observed_utc >= @h AND observed_utc < @e AND config_version = @v`)).recordset[0];
+  await key(req()).input('ok', sql.Int, a.ok_count).input('sum', sql.Float, a.value_sum).input('mn', sql.Float, a.value_min).input('mx', sql.Float, a.value_max)
+    .input('tf', sql.Int, a.tf).input('cf', sql.Int, a.cf).query(`MERGE sample_hourly AS d USING (SELECT @s AS signal_id, @h AS hour_utc, @v AS config_version) AS x
+      ON d.signal_id = x.signal_id AND d.hour_utc = x.hour_utc AND d.config_version = x.config_version
+      WHEN MATCHED THEN UPDATE SET ok_count = @ok, value_sum = @sum, value_min = @mn, value_max = @mx, target_fail_count = @tf, collector_fail_count = @cf
+      WHEN NOT MATCHED THEN INSERT (signal_id, hour_utc, config_version, ok_count, value_sum, value_min, value_max, target_fail_count, collector_fail_count)
+        VALUES (@s, @h, @v, @ok, @sum, @mn, @mx, @tf, @cf);`);
+  await key(req()).input('m', sql.BigInt, b.max_seq).query('UPDATE bucket_state SET dirty = 0, applied_seq = @m WHERE signal_id = @s AND hour_utc = @h AND config_version = @v');
   return 1;
 }
 
-// Roll up every complete hour before now, plus hours that received late rows since the last run.
-// settleMs: rows written in the last few seconds wait for the next run (a transaction may commit after its row time).
-async function rollup(pool, now = new Date(), { settleMs = 5000 } = {}) {
-  const end = floorHour(now);
+async function roll(pool, { limit = 200 } = {}) {
+  const cands = (await pool.request().input('n', sql.Int, limit).query(`SELECT TOP (@n) signal_id, hour_utc, config_version
+    FROM bucket_state WITH (READPAST, FORCESEEK (ix_bucket_state_work (is_final))) WHERE is_final = 0 AND dirty = 1 ORDER BY hour_utc`)).recordset;
+  let n = 0;
+  for (const c of cands) n += await inTx(pool, req => rollBucket(req, c.signal_id, new Date(c.hour_utc), c.config_version));
+  return n;
+}
+
+// --- finalize: one signal's hour, inside a writer transaction
+async function finalizeOne(req, sig, h) {
+  const he = new Date(h.getTime() + HOUR);
+  const bind = q => q.input('s', sql.Int, sig.id).input('h', sql.DateTime2(0), h).input('e', sql.DateTime2(3), he);
+  const buckets = (await bind(req()).query('SELECT config_version, dirty FROM bucket_state WITH (UPDLOCK, ROWLOCK, FORCESEEK) WHERE signal_id = @s AND hour_utc = @h')).recordset;
+  for (const b of buckets) if (b.dirty) await rollBucket(req, sig.id, h, b.config_version);
+  // any raw row of the hour, in any version, failures included
+  const raw = (await bind(req()).query('SELECT TOP (1) 1 AS x FROM sample_raw WITH (FORCESEEK) WHERE signal_id = @s AND observed_utc >= @h AND observed_utc < @e')).recordset.length > 0;
+  const start = (await bind(req()).query("SELECT TOP (1) to_state, gray_kind, reason_code FROM state_transition WHERE signal_id = @s AND kind = 'shown' AND at_utc < @h ORDER BY at_utc DESC, id DESC")).recordset[0];
+  const within = (await bind(req()).query("SELECT to_state, gray_kind, reason_code, at_utc FROM state_transition WHERE signal_id = @s AND kind = 'shown' AND at_utc >= @h AND at_utc < @e ORDER BY at_utc, id")).recordset;
+  let secs = stateSeconds(start ? keyOf(start.to_state, start.gray_kind, start.reason_code) : 'unknown', within.map(t => ({ at_utc: t.at_utc, key: keyOf(t.to_state, t.gray_kind, t.reason_code) })), h, he);
+  // a silent hour does not stretch the last Green: without any raw row, all but hold and disabled time is unknown
+  if (!raw) { const moved = Object.entries(secs).filter(([k]) => k !== 'hold' && k !== 'disabled').reduce((a, [, v]) => a + v, 0); secs = { hold: secs.hold || 0, disabled: secs.disabled || 0, unknown: moved }; }
+  const top = buckets.length ? Math.max(...buckets.map(b => b.config_version)) : sig.config_version;
+  const r = bind(req()).input('v', sql.Int, top);
+  for (const k of KEYS) r.input(k, sql.Int, secs[k] || 0);
+  await r.query(`UPDATE sample_hourly SET green_s = 0, amber_s = 0, red_s = 0, unknown_s = 0, hold_s = 0, disabled_s = 0, is_final = 1 WHERE signal_id = @s AND hour_utc = @h;
+    MERGE sample_hourly AS d USING (SELECT @s AS signal_id, @h AS hour_utc, @v AS config_version) AS x
+      ON d.signal_id = x.signal_id AND d.hour_utc = x.hour_utc AND d.config_version = x.config_version
+      WHEN MATCHED THEN UPDATE SET green_s = @green, amber_s = @amber, red_s = @red, unknown_s = @unknown, hold_s = @hold, disabled_s = @disabled, is_final = 1
+      WHEN NOT MATCHED THEN INSERT (signal_id, hour_utc, config_version, ok_count, target_fail_count, collector_fail_count, green_s, amber_s, red_s, unknown_s, hold_s, disabled_s, is_final)
+        VALUES (@s, @h, @v, 0, 0, 0, @green, @amber, @red, @unknown, @hold, @disabled, 1);
+    UPDATE bucket_state SET is_final = 1, finalized_utc = SYSUTCDATETIME() WHERE signal_id = @s AND hour_utc = @h;`);
+}
+
+// Close hours up to (database now - accept_hours), one hour at a time, at most maxHours per call. Restartable: an hour
+// is done again in full if the boundary did not move past it.
+async function finalize(pool, { selfId = null, maxHours = 24 } = {}) {
   const req = () => pool.request();
-  const m = await readMarks(req);
   const dbNow = new Date((await req().query('SELECT SYSUTCDATETIME() AS n')).recordset[0].n);
-  const mark = m.rollup_mark_utc || new Date(0);
-  // strictly before the database clock: a row written after this query can never carry a time <= upTo
-  const upTo = new Date(Math.max(mark.getTime(), dbNow.getTime() - Math.max(MIN_SETTLE_MS, settleMs)));
-  const purgedBefore = m.raw_purged_before_utc || new Date(0);
-  let next = m.rollup_hour_utc;
-  if (!next) {
-    const first = (await req().input('u', sql.DateTime2(3), upTo).query('SELECT MIN(ts_utc) AS t FROM sample_raw WHERE ingested_utc <= @u')).recordset[0].t;
-    if (!first) return { hours: 0, rows: 0 };
-    next = floorHour(new Date(first));
+  const target = floorHour(new Date(dbNow.getTime() - acceptHours(await getSetting(req, 'accept_hours')) * HOUR));
+  let b = dateOr(await getSetting(req, 'finalized_before_utc'));
+  if (!b) {
+    const first = (await req().query("SELECT (SELECT MIN(hour_utc) FROM bucket_state) AS b, (SELECT MIN(at_utc) FROM state_transition WHERE kind = 'shown') AS t")).recordset[0];
+    const earliest = [first.b, first.t].filter(Boolean).map(x => floorHour(new Date(x)).getTime());
+    b = new Date(Math.min(target.getTime(), ...earliest));
+    await inTx(pool, tx => setSetting(tx, 'finalized_before_utc', b.toISOString()));
   }
-  let rows = 0, hours = 0, late = 0;
-
-  // 1. late rows in hours already rolled up
-  const dirty = (await req().input('a', sql.DateTime2(3), mark).input('u', sql.DateTime2(3), upTo).input('r', sql.DateTime2(3), next)
-    .query(`SELECT DISTINCT signal_id, ${HOUR_EXPR} AS hour_utc FROM sample_raw WHERE ingested_utc > @a AND ingested_utc <= @u AND ts_utc < @r`)).recordset;
-  for (const d of dirty) {
-    const h = new Date(d.hour_utc);
-    rows += await inTx(pool, tx => (h >= purgedBefore ? recompute(tx, h, d.signal_id, upTo) : mergeLate(tx, h, d.signal_id, mark, upTo)));
-    late++;
+  let hours = 0;
+  while (b < target && hours < maxHours) {
+    const he = new Date(b.getTime() + HOUR);
+    // the signals that had a shown state by the end of the hour, or samples in it (not the platform signal)
+    const sigs = (await req().input('h', sql.DateTime2(0), b).input('e', sql.DateTime2(3), he).input('self', sql.Int, selfId ?? -1).query(`SELECT s.id, s.config_version FROM signal s
+      WHERE s.id <> @self AND (EXISTS (SELECT 1 FROM state_transition t WHERE t.signal_id = s.id AND t.kind = 'shown' AND t.at_utc < @e)
+        OR EXISTS (SELECT 1 FROM bucket_state k WHERE k.signal_id = s.id AND k.hour_utc = @h))`)).recordset;
+    for (const sig of sigs) await inTx(pool, tx => finalizeOne(tx, sig, b));
+    await inTx(pool, async tx => { const cur = dateOr(await getSetting(tx, 'finalized_before_utc')); if (!cur || cur < he) await setSetting(tx, 'finalized_before_utc', he.toISOString()); });
+    b = he; hours++;
   }
-
-  // 2. new complete hours, each in its own transaction together with the progress mark
-  while (next < end) {
-    const t = (await req().input('h', sql.DateTime2(3), next).input('e', sql.DateTime2(3), end).input('u', sql.DateTime2(3), upTo)
-      .query('SELECT MIN(ts_utc) AS t FROM sample_raw WHERE ts_utc >= @h AND ts_utc < @e AND ingested_utc <= @u')).recordset[0].t;
-    const h = t ? floorHour(new Date(t)) : end;
-    if (h >= end) { await setMark(req, 'rollup_hour_utc', end); break; }
-    const after = new Date(h.getTime() + HOUR);
-    rows += await inTx(pool, async tx => { const n = await recompute(tx, h, null, upTo); await setMark(tx, 'rollup_hour_utc', after); return n; });
-    hours++;
-    next = after;
-  }
-
-  // 3. everything ingested up to upTo is now reflected
-  if (upTo > mark) await setMark(req, 'rollup_mark_utc', upTo);
-  return late ? { hours, rows, late } : { hours, rows };
+  return { hours, boundary: b.toISOString() };
 }
 
-async function deleteBatched(pool, table, col, before, batch) {
-  let total = 0;
-  for (;;) {
-    const r = await pool.request().input('b', sql.DateTime2(3), before).input('n', sql.Int, batch).query(`DELETE TOP (@n) FROM ${table} WHERE ${col} < @b`);
-    total += r.rowsAffected[0];
-    if (r.rowsAffected[0] < batch) return total;
-  }
-}
-
-// Same lower limits as the settings API, so a value written around the API cannot delete unrolled data or loop.
+// Same lower limits as the settings API, so a value written around the API cannot delete what is still needed or loop.
 const LIMITS = { raw_days: [1, 3650, 30], hourly_days: [1, 36500, 730], heartbeat_days: [1, 3650, 7], retention_batch: [100, 100000, 5000] };
 function limited(s, key) {
   const [lo, hi, def] = LIMITS[key];
@@ -169,38 +156,58 @@ function limited(s, key) {
   return Number.isInteger(v) ? Math.min(hi, Math.max(lo, v)) : def;
 }
 
-// Purge: never touches state_transition, alert, audit_log. A raw row is deleted only when its hour is rolled up and
-// it was ingested before the rollup mark — both marks say it is in the rollup. This does not depend on the hourly row
-// still existing: hourly may be kept for a shorter time than raw (hourly_days < raw_days) and is purged on its own.
-async function purge(pool, s, now = new Date(), opts = {}) {
+async function purge(pool, s, now = new Date()) {
   const batch = limited(s, 'retention_batch');
-  const day = 24 * HOUR;
-  await rollup(pool, now, opts);
-  const req = () => pool.request();
-  const m = await readMarks(req);
-  let raw = 0;
-  if (m.rollup_hour_utc && m.rollup_mark_utc) {
-    const cutoff = new Date(Math.min(floorHour(new Date(now - limited(s, 'raw_days') * day)).getTime(), m.rollup_hour_utc.getTime()));
-    // first record that these hours are no longer complete in raw, so a late row is merged instead of recomputed
-    if (!m.raw_purged_before_utc || cutoff > m.raw_purged_before_utc) await setMark(req, 'raw_purged_before_utc', cutoff);
-    for (;;) {
-      const r = await req().input('c', sql.DateTime2(3), cutoff).input('m', sql.DateTime2(3), m.rollup_mark_utc).input('n', sql.Int, batch).query(`
-        DELETE TOP (@n) FROM sample_raw WHERE ts_utc < @c AND ingested_utc <= @m`);
-      raw += r.rowsAffected[0];
-      if (r.rowsAffected[0] < batch) break;
+  const rawCut = floorHour(new Date(now.getTime() - limited(s, 'raw_days') * DAY));
+  const out = { sample_raw: 0, bucket_state: 0, sample_hourly: 0, late_samples: 0, heartbeat: 0 };
+  // raw: final buckets whose hour ended before the cutoff (hour < cutoff, both whole hours); re-checked under the lock
+  for (let round = 0; round < 1000; round++) {
+    const cands = (await pool.request().input('c', sql.DateTime2(0), rawCut).query(`SELECT TOP (50) signal_id, hour_utc, config_version
+      FROM bucket_state WITH (READPAST, FORCESEEK (ix_bucket_state_work (is_final, hour_utc))) WHERE is_final = 1 AND hour_utc < @c ORDER BY hour_utc`)).recordset;
+    if (!cands.length) break;
+    for (const c of cands) {
+      await inTx(pool, async req => {
+        const key = q => q.input('s', sql.Int, c.signal_id).input('h', sql.DateTime2(0), new Date(c.hour_utc)).input('v', sql.Int, c.config_version);
+        const b = (await key(req()).query('SELECT is_final FROM bucket_state WITH (UPDLOCK, ROWLOCK) WHERE signal_id = @s AND hour_utc = @h AND config_version = @v')).recordset[0];
+        if (!b || !b.is_final) return;
+        for (;;) {
+          const r = await key(req()).input('e', sql.DateTime2(3), new Date(new Date(c.hour_utc).getTime() + HOUR)).input('n', sql.Int, batch)
+            .query('DELETE TOP (@n) FROM sample_raw WHERE signal_id = @s AND observed_utc >= @h AND observed_utc < @e AND config_version = @v');
+          out.sample_raw += r.rowsAffected[0];
+          if (r.rowsAffected[0] < batch) break;
+        }
+        out.bucket_state += (await key(req()).query('DELETE FROM bucket_state WHERE signal_id = @s AND hour_utc = @h AND config_version = @v')).rowsAffected[0];
+      });
     }
   }
-  return {
-    sample_raw: raw,
-    sample_hourly: await deleteBatched(pool, 'sample_hourly', 'hour_utc', new Date(now - limited(s, 'hourly_days') * day), batch),
-    heartbeat: await deleteBatched(pool, 'heartbeat', 'at_utc', new Date(now - limited(s, 'heartbeat_days') * day), batch),
-  };
+  // hourly: per signal (the key leads with signal_id)
+  const hourCut = new Date(now.getTime() - limited(s, 'hourly_days') * DAY);
+  for (const { id } of (await pool.request().query('SELECT id FROM signal')).recordset) {
+    for (;;) {
+      const n = await inTx(pool, async req => (await req().input('s', sql.Int, id).input('c', sql.DateTime2(0), hourCut).input('n', sql.Int, batch)
+        .query('DELETE TOP (@n) FROM sample_hourly WHERE signal_id = @s AND hour_utc < @c')).rowsAffected[0]);
+      out.sample_hourly += n;
+      if (n < batch) break;
+    }
+  }
+  for (;;) {
+    const n = await inTx(pool, async req => (await req().input('c', sql.DateTime2(3), new Date(now.getTime() - 30 * DAY)).input('n', sql.Int, batch)
+      .query('DELETE TOP (@n) FROM late_samples WHERE received_utc < @c')).rowsAffected[0]);
+    out.late_samples += n;
+    if (n < batch) break;
+  }
+  for (;;) {
+    const r = await pool.request().input('b', sql.DateTime2(3), new Date(now.getTime() - limited(s, 'heartbeat_days') * DAY)).input('n', sql.Int, batch).query('DELETE TOP (@n) FROM heartbeat WHERE at_utc < @b');
+    out.heartbeat += r.rowsAffected[0];
+    if (r.rowsAffected[0] < batch) break;
+  }
+  return out;
 }
 
-// Called every cycle: rollup when a new hour completed; purge once a day at retention_hour_local (display tz).
+// Called every cycle: roll and finalize at most once a minute; purge once a day at retention_hour_local (display tz).
 // One run at a time: a call while the previous run is still going returns { skipped: 'busy' } and does nothing.
-function createMaintenance({ pool, log = () => {}, now = () => new Date(), settleMs = 5000 }) {
-  let lastRollHour = null;
+function createMaintenance({ pool, log = () => {}, now = () => new Date(), selfId = () => null, everyMs = 60000 }) {
+  let lastRoll = -Infinity;
   let busy = false;
   return async function tick(s) {
     if (busy) return { skipped: 'busy' };
@@ -209,12 +216,16 @@ function createMaintenance({ pool, log = () => {}, now = () => new Date(), settl
   };
   async function run(s) {
     const n = now();
-    const h = floorHour(n).getTime();
-    if (lastRollHour !== h) { const r = await rollup(pool, n, { settleMs }); lastRollHour = h; if (r.rows) log({ event: 'rollup', ...r }); }
+    if (n.getTime() - lastRoll >= everyMs) {
+      const rolled = await roll(pool);
+      const f = await finalize(pool, { selfId: selfId() });
+      lastRoll = n.getTime();
+      if (rolled || f.hours) log({ event: 'rollup', rows: rolled, hours: f.hours });
+    }
     const tz = s.display_tz || 'Asia/Seoul';
     const lp = localParts(n, tz);
     if (lp.hour === Number(s.retention_hour_local ?? 3) && s.last_purge_local_date !== lp.date) {
-      const r = await purge(pool, s, n, { settleMs });
+      const r = await purge(pool, s, n);
       await pool.request().input('v', sql.NVarChar(400), lp.date).query(`MERGE setting AS d USING (SELECT 'last_purge_local_date' AS [key]) AS x ON d.[key] = x.[key]
         WHEN MATCHED THEN UPDATE SET value = @v, updated_utc = SYSUTCDATETIME(), updated_by = 'system' WHEN NOT MATCHED THEN INSERT ([key], value, updated_by) VALUES ('last_purge_local_date', @v, 'system');`);
       log({ event: 'purge', local_date: lp.date, ...r });
@@ -223,13 +234,17 @@ function createMaintenance({ pool, log = () => {}, now = () => new Date(), settl
   }
 }
 
-// Daily aggregate by local date (display tz), from the hourly rollup.
+// Daily aggregate by local date (display tz). Value statistics only from rows of the signal's current meaning
+// (config_version): a different target or unit is not averaged in. Counts and seconds from every row.
 async function daily(pool, signalId, tzWindows = 'Korea Standard Time') {
   return (await pool.request().input('s', sql.Int, signalId).input('tz', sql.NVarChar(64), tzWindows).query(`
+    DECLARE @cv int = (SELECT config_version FROM signal WHERE id = @s);
     SELECT CONVERT(char(10), CAST((hour_utc AT TIME ZONE 'UTC') AT TIME ZONE @tz AS date), 23) AS local_date,
-      MIN(min_value) AS min_value, MAX(max_value) AS max_value, SUM(avg_value * ([count] - target_fail_count - collector_fail_count)) / NULLIF(SUM([count] - target_fail_count - collector_fail_count), 0) AS avg_value,
-      SUM([count]) AS [count], SUM(target_fail_count) AS target_fail_count, SUM(collector_fail_count) AS collector_fail_count
+      MIN(CASE WHEN config_version = @cv THEN value_min END) AS min_value, MAX(CASE WHEN config_version = @cv THEN value_max END) AS max_value,
+      SUM(CASE WHEN config_version = @cv THEN value_sum END) / NULLIF(SUM(CASE WHEN config_version = @cv THEN ok_count END), 0) AS avg_value,
+      SUM(ok_count + target_fail_count + collector_fail_count) AS [count], SUM(target_fail_count) AS target_fail_count, SUM(collector_fail_count) AS collector_fail_count,
+      SUM(green_s) AS green_s, SUM(amber_s) AS amber_s, SUM(red_s) AS red_s, SUM(unknown_s) AS unknown_s, SUM(hold_s) AS hold_s, SUM(disabled_s) AS disabled_s
     FROM sample_hourly WHERE signal_id = @s GROUP BY CAST((hour_utc AT TIME ZONE 'UTC') AT TIME ZONE @tz AS date) ORDER BY local_date`)).recordset;
 }
 
-module.exports = { rollup, purge, createMaintenance, daily, stateSeconds, localParts, LIMITS };
+module.exports = { roll, finalize, purge, createMaintenance, daily, stateSeconds, keyOf, localParts, writerLock, LIMITS, HOUR };

@@ -51,13 +51,13 @@ test('T-ISO: a misbehaving source does not hold up the others', { skip: skipNoDb
     for (let i = 1; i < hb.length; i++) assert.ok(hb[i].at_utc - hb[i - 1].at_utc < 2 * 1000 + 500, 'cycles keep their period');
 
     // healthy source: an ok sample in every cycle
-    const okSamples = (await pool.request().input('s', sigs.healthy.id).input('t0', t0).query("SELECT ts_utc, quality FROM sample_raw WHERE signal_id = @s AND ts_utc >= @t0 ORDER BY ts_utc")).recordset;
+    const okSamples = (await pool.request().input('s', sigs.healthy.id).input('t0', t0).query("SELECT observed_utc, quality FROM sample_raw WHERE signal_id = @s AND observed_utc >= @t0 ORDER BY observed_utc")).recordset;
     assert.ok(okSamples.length >= hb.length - 1, `healthy sampled each cycle (${okSamples.length} samples / ${hb.length} cycles)`);
-    assert.ok(okSamples.every(s => s.quality === 'ok'));
+    assert.ok(okSamples.every(s => s.quality === 0), 'quality 0 = ok');
     assert.strictEqual((await stateOf(pool, sigs.healthy.id)).state, 'green');
 
     // caps and overruns recorded
-    const reasons = (await pool.request().input('t0', t0).query('SELECT DISTINCT reason_code FROM sample_raw WHERE ts_utc >= @t0 AND reason_code IS NOT NULL')).recordset.map(r => r.reason_code);
+    const reasons = (await pool.request().input('t0', t0).query('SELECT DISTINCT reason_code FROM sample_raw WHERE observed_utc >= @t0 AND reason_code IS NOT NULL')).recordset.map(r => r.reason_code);
     for (const r of ['http_timeout', 'http_too_large', 'sql_row_limit', 'plat_adapter_error', 'plat_skipped_overrun']) assert.ok(reasons.includes(r), `${r} recorded (got ${reasons.join(',')})`);
     assert.ok(hb.length && (await pool.request().query('SELECT SUM(skipped) AS n FROM heartbeat')).recordset[0].n > 0, 'overrun skips counted in heartbeat');
     assert.ok(app.logLines.some(l => l.includes('sources_skipped_overrun')));
@@ -85,7 +85,7 @@ test('T-ISO: late results are evaluated exactly once, in order', { skip: skipNoD
     await sleep(1000);                                        // call 1 finishes between cycles
     await app.engine.runCycle({ force: true });               // call 2 finishes at once: both are evaluated, 1 first
     await app.engine.runCycle({ force: true });               // call 3
-    const rows = (await pool.request().input('s', sql.Int, sig.id).query('SELECT value FROM sample_raw WHERE signal_id = @s ORDER BY ts_utc, id')).recordset.map(r => r.value);
+    const rows = (await pool.request().input('s', sql.Int, sig.id).query('SELECT value FROM sample_raw WHERE signal_id = @s ORDER BY observed_utc, ingest_seq')).recordset.map(r => r.value);
     assert.deepStrictEqual(rows, [1, 2, 3], 'each result stored once, in completion order');
     const tr = (await pool.request().input('s', sql.Int, sig.id).query('SELECT to_state, value FROM state_transition WHERE signal_id = @s ORDER BY id')).recordset;
     assert.deepStrictEqual(tr.map(x => [x.to_state, x.value]), [['green', 1], ['red', 2]], 'the late value 1 was evaluated before 2');

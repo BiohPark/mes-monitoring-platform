@@ -29,6 +29,17 @@ EMS checks before it reads or writes anything and logs one line with the reason;
 | 4 | `admin_missing` | no active administrator · re-enable one as the schema owner (`UPDATE app_user SET disabled = 0 WHERE login = 'admin'`), or `migrate.ps1 -FirstInstall` when there is no `admin` login at all (it refuses, `admin_disabled`, when a disabled one exists) |
 | 5 | `runtime_privileged`, `runtime_grants_missing` | wrong runtime login · see Install 1 |
 
+## Storage and rollup
+- Samples are summarized per hour. An hour closes `accept_hours` (24, up to 72) after it ends: a sample for a closed
+  hour arriving later is kept 30 days in `late_samples` and not counted. Raising `accept_hours` never reopens an hour.
+- The seconds per state (green, amber, red, unknown, hold, off) are written when the hour closes; an hour with no
+  sample at all counts as unknown (it does not stretch the last Green).
+- Changing a signal's target, metric, source or unit, or its source's configuration, starts a new meaning
+  (`config_version`): its state starts over, and value statistics of different meanings are not averaged together.
+- Raw samples are deleted after `raw_days` only once their hour is closed; hourly rows after `hourly_days`.
+- One writer at a time (`ems_storage_writer`): the engine, the rollup job and such admin changes wait for each other
+  briefly. Re-measure on the target server before release (`docs/storage-gate.md`, "Before release").
+
 ## Hold and maintenance windows
 A signal is held by its `hold_reason` or by an enabled maintenance window that covers it at the cycle time (scope: all,
 service group, target or signal; the platform's own signal is never held). A hold changes only what is shown:

@@ -1,184 +1,175 @@
 'use strict';
-// T-RET: synthetic raw samples over ~37 days (KST midnights and two month ends) -> retention job.
-// Raw rows outside raw_days are deleted (in batches), the hourly rollup matches the raw data (min/max/avg/count/failures),
-// transitions are untouched, storage stays UTC and daily aggregates use Asia/Seoul dates.
+// T-RET (rollup v2, P-3): synthetic raw samples over ~37 days (KST midnights and a month end) -> roll, finalize, purge.
+// Hourly rows match raw (count/sum/min/max/failures per config_version), seconds per shown state sum to the hour, a
+// silent hour is unknown, raw rows go only with final buckets past raw_days, daily aggregates use Asia/Seoul dates.
+// Write contract (S-29): late samples, retry cursor, config version, one storage writer with the job running alongside.
 const test = require('node:test');
 const assert = require('node:assert');
-const { sql, skipNoDb, freshDb, sleep } = require('./helpers');
-const { rollup, purge, createMaintenance, daily, localParts } = require('../src/server/retention');
-const { settings } = require('../src/server/engine');
+const { sql, skipNoDb, freshDb, startApp, client, catIds } = require('./helpers');
+const { roll, finalize, purge, daily, stateSeconds } = require('../src/server/retention');
+const { createFakeTarget } = require('../tools/fake-target');
 
 const HOUR = 3600e3, DAY = 24 * HOUR;
 const START = new Date('2026-10-25T00:00:00Z');
-const NOW = new Date('2026-11-30T18:30:00Z');          // 2026-12-01 03:30 KST: right after the month end, at retention_hour_local
+const END = new Date('2026-11-30T18:30:00Z');          // 2026-12-01 03:30 KST: right after the month end
 const STEP_MIN = 10;
-const N = Math.floor((NOW - START) / (STEP_MIN * 60e3));
-const gen = i => (i % 7 === 3 ? { q: 'target_fail', v: null } : i % 11 === 5 ? { q: 'collector_fail', v: null } : { q: 'ok', v: i % 100 });
+const N = Math.floor((END - START) / (STEP_MIN * 60e3));
+const q = async (pool, text) => (await pool.request().query(text)).recordset;
 
-test('T-RET: purge, rollup and KST daily aggregates', { skip: skipNoDb }, async () => {
+test('stateSeconds: milliseconds rounded once, an hour is always 3600', () => {
+  const h = new Date('2026-12-01T00:00:00Z'); const e = new Date(h.getTime() + HOUR);
+  const s = stateSeconds('green', [{ at_utc: new Date(h.getTime() + 500), key: 'hold' }, { at_utc: new Date(h.getTime() + 1800500), key: 'red' }], h, e);
+  assert.strictEqual(Object.values(s).reduce((a, b) => a + b, 0), 3600);
+  assert.deepStrictEqual(s, { green: 1, hold: 1800, red: 1799 });
+});
+
+test('T-RET: roll, finalize, purge and KST daily aggregates', { skip: skipNoDb, timeout: 300e3 }, async () => {
   const pool = await freshDb('ret');
   try {
-    const cat = (await pool.request().query("SELECT id FROM signal_category WHERE code = 'app'")).recordset[0].id;
-    const tid = (await pool.request().query("INSERT target (name) OUTPUT inserted.id VALUES (N'synthetic-ret')")).recordset[0].id;
-    const sid = (await pool.request().input('c', cat).input('t', tid).query("INSERT signal (name, category_id, target_id, metric) OUTPUT inserted.id VALUES (N'ret metric', @c, @t, 'v')")).recordset[0].id;
+    const cat = (await q(pool, "SELECT id FROM signal_category WHERE code = 'app'"))[0].id;
+    const tid = (await q(pool, "INSERT target (name) OUTPUT inserted.id VALUES (N'synthetic-ret')"))[0].id;
+    const sid = (await q(pool, `INSERT signal (name, category_id, target_id, metric) OUTPUT inserted.id VALUES (N'ret metric', ${cat}, ${tid}, 'v')`))[0].id;
+    // samples every 10 minutes, except a silent day (2026-11-10 UTC); failures every 7th and 11th
     await pool.request().input('s', sql.Int, sid).input('st', sql.DateTime2(3), START).input('n', sql.Int, N).query(`
       WITH n AS (SELECT TOP (@n) ROW_NUMBER() OVER (ORDER BY (SELECT NULL)) - 1 AS i FROM sys.all_objects a CROSS JOIN sys.all_objects b)
-      INSERT sample_raw (signal_id, ts_utc, value, quality, reason_code)
-      SELECT @s, DATEADD(minute, ${STEP_MIN} * i, @st),
+      INSERT sample_raw (signal_id, observed_utc, generation, config_version, value, quality, reason_code)
+      SELECT @s, DATEADD(minute, ${STEP_MIN} * i, @st), 1, 1,
         CASE WHEN i % 7 = 3 OR i % 11 = 5 THEN NULL ELSE CAST(i % 100 AS float) END,
-        CASE WHEN i % 7 = 3 THEN 'target_fail' WHEN i % 11 = 5 THEN 'collector_fail' ELSE 'ok' END,
-        CASE WHEN i % 7 = 3 THEN 'http_5xx' WHEN i % 11 = 5 THEN 'sql_syntax' END FROM n`);
-    // transitions (one older than raw_days) and old heartbeats
-    const trs = [['gray', 'green', '2026-10-25T00:00:00Z'], ['green', 'red', '2026-11-30T14:30:00Z'], ['red', 'green', '2026-11-30T15:15:00Z']];
-    for (const [f, t, at] of trs) await pool.request().input('s', sid).input('f', f).input('t', t).input('a', sql.DateTime2(3), new Date(at))
-      .query("INSERT state_transition (signal_id, from_state, to_state, at_utc, quality) VALUES (@s, @f, @t, @a, 'ok')");
-    for (const at of [new Date(NOW - 10 * DAY), new Date(NOW - HOUR)]) await pool.request().input('a', sql.DateTime2(3), at)
-      .query("INSERT heartbeat (at_utc, cycle_ms, sources_run, target_fail, collector_fail, process_start_utc, restart_count) VALUES (@a, 10, 1, 0, 0, @a, 0)");
-    await pool.request().query("UPDATE setting SET value = '200' WHERE [key] = 'retention_batch'");
+        CASE WHEN i % 7 = 3 THEN 1 WHEN i % 11 = 5 THEN 2 ELSE 0 END,
+        CASE WHEN i % 7 = 3 THEN 'http_5xx' WHEN i % 11 = 5 THEN 'sql_syntax' END FROM n
+      WHERE CAST(DATEADD(minute, ${STEP_MIN} * i, @st) AS date) <> '2026-11-10';
+      INSERT bucket_state (signal_id, hour_utc, config_version, max_seq)
+      SELECT signal_id, DATEADD(hour, DATEDIFF(hour, '2000-01-01', observed_utc), '2000-01-01'), config_version, MAX(ingest_seq) FROM sample_raw GROUP BY signal_id, DATEADD(hour, DATEDIFF(hour, '2000-01-01', observed_utc), '2000-01-01'), config_version;
+      -- shown history: green from the start, red 2026-11-20 10:30..11:15, held 11:15..12:00, switched off 12:00..13:00, green after
+      INSERT state_transition (signal_id, from_state, to_state, gray_kind, at_utc, reason_code, kind) VALUES
+        (@s, 'gray', 'green', NULL, @st, NULL, 'shown'),
+        (@s, 'green', 'red', NULL, '2026-11-20T10:30:00', 'http_5xx', 'shown'),
+        (@s, 'red', 'green', NULL, '2026-11-20T10:40:00', NULL, 'raw'),   -- what the samples said: not counted
+        (@s, 'red', 'gray', 'hold', '2026-11-20T11:15:00', 'hold', 'shown'),
+        (@s, 'gray', 'gray', 'unknown', '2026-11-20T12:00:00', 'signal_disabled', 'shown'),
+        (@s, 'gray', 'green', NULL, '2026-11-20T13:00:00', NULL, 'shown');`);
 
-    // expected hourly rows from the generator (all complete hours before NOW)
-    const want = new Map();
-    for (let i = 0; i < N; i++) {
-      const ts = START.getTime() + i * STEP_MIN * 60e3;
-      const h = Math.floor(ts / HOUR) * HOUR;
-      if (h >= Math.floor(NOW / HOUR) * HOUR) continue;
-      const g = gen(i);
-      const w = want.get(h) || { min: null, max: null, sum: 0, ok: 0, count: 0, tf: 0, cf: 0 };
-      w.count++;
-      if (g.q === 'target_fail') w.tf++; else if (g.q === 'collector_fail') w.cf++;
-      else { w.ok++; w.sum += g.v; w.min = w.min == null ? g.v : Math.min(w.min, g.v); w.max = w.max == null ? g.v : Math.max(w.max, g.v); }
-      want.set(h, w);
-    }
+    assert.ok(await roll(pool, { limit: 5000 }) > 800, 'every dirty bucket rolled');
+    const f = await finalize(pool, { maxHours: 2000 });
+    assert.ok(f.hours > 800);
+    // hourly = raw, hour by hour
+    const diff = await q(pool, `SELECT COUNT(*) AS n FROM (
+        SELECT DATEADD(hour, DATEDIFF(hour, '2000-01-01', observed_utc), '2000-01-01') AS h, SUM(CASE WHEN quality = 0 AND value IS NOT NULL THEN 1 ELSE 0 END) AS ok, SUM(CASE WHEN quality = 0 THEN value END) AS v,
+          SUM(CASE WHEN quality = 1 THEN 1 ELSE 0 END) AS tf, SUM(CASE WHEN quality = 2 THEN 1 ELSE 0 END) AS cf
+        FROM sample_raw WHERE signal_id = ${sid} GROUP BY DATEADD(hour, DATEDIFF(hour, '2000-01-01', observed_utc), '2000-01-01')) r
+      FULL JOIN (SELECT hour_utc, ok_count, value_sum, target_fail_count, collector_fail_count FROM sample_hourly WHERE signal_id = ${sid} AND ok_count + target_fail_count + collector_fail_count > 0) h ON h.hour_utc = r.h
+      WHERE r.h IS NULL OR h.hour_utc IS NULL OR r.ok <> h.ok_count OR ISNULL(r.v, -1) <> ISNULL(h.value_sum, -1) OR r.tf <> h.target_fail_count OR r.cf <> h.collector_fail_count`);
+    assert.strictEqual(diff[0].n, 0, 'each hour summarizes its raw rows');
+    // seconds: every final hour sums to 3600; the hours with red, hold and off; a silent hour is unknown, not green
+    assert.strictEqual((await q(pool, `SELECT COUNT(*) AS n FROM sample_hourly WHERE signal_id = ${sid} AND green_s + amber_s + red_s + unknown_s + hold_s + disabled_s <> 3600`))[0].n, 0);
+    const hourOf = async t => (await q(pool, `SELECT green_s, red_s, unknown_s, hold_s, disabled_s FROM sample_hourly WHERE signal_id = ${sid} AND hour_utc = '${t}'`))[0];
+    assert.deepStrictEqual(await hourOf('2026-11-20T10:00:00'), { green_s: 1800, red_s: 1800, unknown_s: 0, hold_s: 0, disabled_s: 0 }, 'the raw transition does not count');
+    assert.deepStrictEqual(await hourOf('2026-11-20T11:00:00'), { green_s: 0, red_s: 900, unknown_s: 0, hold_s: 2700, disabled_s: 0 });
+    assert.deepStrictEqual(await hourOf('2026-11-20T12:00:00'), { green_s: 0, red_s: 0, unknown_s: 0, hold_s: 0, disabled_s: 3600 });
+    assert.deepStrictEqual(await hourOf('2026-11-10T05:00:00'), { green_s: 0, red_s: 0, unknown_s: 3600, hold_s: 0, disabled_s: 0 }, 'no sample: unknown, and the row exists');
+    assert.strictEqual((await q(pool, `SELECT COUNT(*) AS n FROM bucket_state WHERE is_final = 0`))[0].n, 0, 'every closed hour is final');
 
-    // retention runs from the maintenance tick at 03:xx KST, once per local date
-    assert.deepStrictEqual(localParts(NOW, 'Asia/Seoul'), { date: '2026-12-01', hour: 3 });
-    const events = [];
-    const tick = createMaintenance({ pool, log: e => events.push(e), now: () => NOW, settleMs: 0 });
-    await sleep(300);   // rows written in the last few ms wait for the next rollup
-    await tick(await settings(pool));
-    await tick(await settings(pool));
-    assert.strictEqual(events.filter(e => e.event === 'purge').length, 1, 'purge once per local date');
-    const purgeEv = events.find(e => e.event === 'purge');
-    assert.strictEqual(purgeEv.local_date, '2026-12-01');
+    // daily: KST dates; the month end; counts equal raw by KST date
+    const d = await daily(pool, sid);
+    const byDate = Object.fromEntries(d.map(r => [r.local_date, r]));
+    const rawKst = await q(pool, `SELECT CONVERT(char(10), CAST((observed_utc AT TIME ZONE 'UTC') AT TIME ZONE 'Korea Standard Time' AS date), 23) AS d, COUNT(*) AS n
+      FROM sample_raw WHERE signal_id = ${sid} GROUP BY CAST((observed_utc AT TIME ZONE 'UTC') AT TIME ZONE 'Korea Standard Time' AS date)`);
+    for (const r of rawKst) assert.strictEqual(byDate[r.d].count, r.n, `count on ${r.d}`);
+    assert.ok(byDate['2026-11-30'] && byDate['2026-12-01'], 'both sides of the month end');
+    const nov20 = byDate['2026-11-20'];
+    assert.strictEqual(nov20.green_s + nov20.red_s + nov20.unknown_s + nov20.hold_s + nov20.disabled_s + nov20.amber_s, 86400);
 
-    // raw: nothing older than raw_days (30, whole hours), everything newer kept
-    const cutoff = new Date(Math.floor((NOW - 30 * DAY) / HOUR) * HOUR);
-    const raw = (await pool.request().input('c', sql.DateTime2(3), cutoff).query('SELECT SUM(CASE WHEN ts_utc < @c THEN 1 ELSE 0 END) AS old, COUNT(*) AS n FROM sample_raw')).recordset[0];
-    assert.strictEqual(raw.old, 0);
-    let keep = 0; for (let i = 0; i < N; i++) if (START.getTime() + i * STEP_MIN * 60e3 >= cutoff.getTime()) keep++;
-    assert.strictEqual(raw.n, keep);
-    assert.strictEqual(purgeEv.sample_raw, N - keep, 'deleted in batches of 200');
-    assert.strictEqual(purgeEv.heartbeat, 1);
-
-    // hourly rollup matches the generator for every hour (including the purged days)
-    const hourly = (await pool.request().input('s', sid).query('SELECT * FROM sample_hourly WHERE signal_id = @s ORDER BY hour_utc')).recordset;
-    assert.strictEqual(hourly.length, want.size);
-    for (const r of hourly) {
-      const w = want.get(new Date(r.hour_utc).getTime());
-      assert.ok(w, `unexpected hour ${r.hour_utc.toISOString()}`);
-      assert.deepStrictEqual([r.count, r.target_fail_count, r.collector_fail_count, r.min_value, r.max_value], [w.count, w.tf, w.cf, w.min, w.max], r.hour_utc.toISOString());
-      assert.ok(Math.abs(r.avg_value - w.sum / w.ok) < 1e-9);
-      const secs = JSON.parse(r.state_seconds_json);
-      assert.strictEqual(Object.values(secs).reduce((a, b) => a + b, 0), 3600, 'state seconds cover the hour');
-    }
-    const h1430 = hourly.find(r => r.hour_utc.toISOString() === '2026-11-30T14:00:00.000Z');
-    assert.deepStrictEqual(JSON.parse(h1430.state_seconds_json), { green: 1800, red: 1800 });
-    const h1500 = hourly.find(r => r.hour_utc.toISOString() === '2026-11-30T15:00:00.000Z');
-    assert.deepStrictEqual(JSON.parse(h1500.state_seconds_json), { red: 900, green: 2700 });
-
-    // transitions untouched, including the one older than raw_days
-    assert.strictEqual((await pool.request().query('SELECT COUNT(*) AS n FROM state_transition')).recordset[0].n, trs.length);
-
-    // daily by KST date: 15:00Z is local midnight
-    const days = await daily(pool, sid);
-    const byDate = Object.fromEntries(days.map(d => [d.local_date, d]));
-    const sumHours = (fromIso, toIso) => [...want].filter(([h]) => h >= Date.parse(fromIso) && h < Date.parse(toIso)).reduce((a, [, w]) => a + w.count, 0);
-    assert.strictEqual(byDate['2026-11-30'].count, sumHours('2026-11-29T15:00:00Z', '2026-11-30T15:00:00Z'));
-    assert.strictEqual(byDate['2026-11-01'].count, sumHours('2026-10-31T15:00:00Z', '2026-11-01T15:00:00Z'), 'Oct/Nov month end on the KST date');
-    assert.strictEqual(byDate['2026-11-01'].count, 24 * 6);
-    assert.strictEqual(byDate['2026-12-01'].count, sumHours('2026-11-30T15:00:00Z', '2026-12-01T15:00:00Z'), 'Nov/Dec month end');
-    assert.strictEqual(days[0].local_date, '2026-10-25');
-    // storage is UTC: a known raw row keeps its UTC timestamp
-    const last = (await pool.request().input('s', sid).query('SELECT TOP (1) ts_utc FROM sample_raw WHERE signal_id = @s ORDER BY ts_utc DESC')).recordset[0];
-    assert.strictEqual(last.ts_utc.toISOString(), new Date(START.getTime() + (N - 1) * STEP_MIN * 60e3).toISOString());
-    // running rollup again changes nothing
-    assert.deepStrictEqual(await rollup(pool, NOW, { settleMs: 0 }), { hours: 0, rows: 0 });
-    const again = await purge(pool, await settings(pool), NOW, { settleMs: 0 });
-    assert.deepStrictEqual(again, { sample_raw: 0, sample_hourly: 0, heartbeat: 0 });
+    // purge on 2026-12-01 03:30 KST, raw_days 30: final buckets before 2026-11-01 lose their raw rows and themselves
+    const s = { raw_days: '30', hourly_days: '730', heartbeat_days: '7', retention_batch: '500' };
+    const before = (await q(pool, `SELECT COUNT(*) AS n FROM sample_raw WHERE observed_utc >= '2026-10-31T18:00:00'`))[0].n;
+    const hourlyBefore = (await q(pool, 'SELECT COUNT(*) AS n FROM sample_hourly'))[0].n;
+    const p = await purge(pool, s, END);
+    assert.ok(p.sample_raw > 0 && p.bucket_state > 0);
+    assert.strictEqual((await q(pool, `SELECT COUNT(*) AS n FROM sample_raw WHERE observed_utc < '2026-10-31T18:00:00'`))[0].n, 0, 'older than raw_days: gone');
+    assert.strictEqual((await q(pool, `SELECT COUNT(*) AS n FROM sample_raw WHERE observed_utc >= '2026-10-31T18:00:00'`))[0].n, before, 'inside raw_days: kept');
+    assert.strictEqual((await q(pool, 'SELECT COUNT(*) AS n FROM sample_hourly'))[0].n, hourlyBefore, 'hourly kept (hourly_days)');
+    assert.strictEqual((await q(pool, 'SELECT COUNT(*) AS n FROM state_transition'))[0].n, 6, 'history untouched');
+    // a non-final bucket is never purged, however old
+    await pool.request().query(`INSERT bucket_state (signal_id, hour_utc, config_version, is_final, dirty, max_seq) VALUES (${sid}, '2026-09-01T00:00:00', 1, 0, 1, 0);
+      INSERT sample_raw (signal_id, observed_utc, generation, config_version, value, quality) VALUES (${sid}, '2026-09-01T00:10:00', 1, 1, 1, 0)`);
+    await purge(pool, s, END);
+    assert.strictEqual((await q(pool, `SELECT COUNT(*) AS n FROM sample_raw WHERE observed_utc < '2026-10-01'`))[0].n, 1);
   } finally { await pool.close(); }
 });
 
-// Review fix 1: progress is per hour, late samples are never lost, raw is deleted only once it is in the rollup,
-// and zero/too-small retention settings are refused.
-test('T-RET: interrupted rollup, late samples, verified purge, zero settings', { skip: skipNoDb }, async () => {
-  const { startApp, client } = require('./helpers');
-  const pool = await freshDb('ret2');
-  const app = await startApp(pool);
+test('S-29: late samples, retry cursor, config version, one storage writer', { skip: skipNoDb, timeout: 120e3 }, async () => {
+  const pool = await freshDb('ret_w');
+  const fake = createFakeTarget(); const port = await fake.listen();
+  let clock = Date.now();
+  const app = await startApp(pool, { now: () => new Date(clock) });
   try {
-    const cat = (await pool.request().query("SELECT id FROM signal_category WHERE code = 'app'")).recordset[0].id;
-    const tid = (await pool.request().query("INSERT target (name) OUTPUT inserted.id VALUES (N'synthetic-ret2')")).recordset[0].id;
-    const sig = [];
-    for (const m of ['a', 'b']) sig.push((await pool.request().input('c', cat).input('t', tid).input('m', m).query('INSERT signal (name, category_id, target_id, metric) OUTPUT inserted.id VALUES (@m, @c, @t, @m)')).recordset[0].id);
-    const NOW2 = new Date(Math.floor(Date.now() / HOUR) * HOUR + 10 * 60e3);
-    const H = k => new Date(Math.floor(NOW2 / HOUR) * HOUR - (50 - k) * HOUR);   // H(0)..H(4): two days back
-    const put = async (s, ts, v, q = 'ok') => pool.request().input('s', sql.Int, s).input('t', sql.DateTime2(3), ts).input('v', sql.Float, v).input('q', q)
-      .query('INSERT sample_raw (signal_id, ts_utc, value, quality) VALUES (@s, @t, @v, @q)');
-    // a late row lands well clear of the rollups around it: database sessions can differ by a few ms in SYSUTCDATETIME
-    const putLate = async (...a) => { await sleep(300); await put(...a); await sleep(300); };
-    const SETTLE = { settleMs: 150 };
-    for (let k = 0; k < 5; k++) for (const s of sig) for (let j = 0; j < 6; j++) await put(s, new Date(H(k).getTime() + j * 10 * 60e3), k * 10 + j);
-    await sleep(300);
-    const hourly = async (s, h) => (await pool.request().input('s', s).input('h', sql.DateTime2(0), h).query('SELECT * FROM sample_hourly WHERE signal_id = @s AND hour_utc = @h')).recordset[0];
-    const mark = async k => (await pool.request().input('k', k).query('SELECT value FROM setting WHERE [key] = @k')).recordset[0].value;
-
-    // 1. the rollup dies while writing hour H(2) (signal a written, b fails): nothing of H(2) stays, progress stops before it
-    await pool.request().batch(`CREATE TRIGGER t_fail_hourly ON sample_hourly AFTER INSERT AS
-      IF EXISTS (SELECT 1 FROM inserted WHERE hour_utc = '${H(2).toISOString().slice(0, 19)}' AND signal_id = ${sig[1]}) THROW 50000, 'test: rollup interrupted', 1;`);
-    await assert.rejects(rollup(pool, NOW2, SETTLE), /rollup interrupted/);
-    assert.strictEqual(new Date(await mark('rollup_hour_utc')).getTime(), H(2).getTime(), 'progress stops at the failed hour');
-    assert.strictEqual(await hourly(sig[0], H(2)), undefined, 'the half-written hour was rolled back');
-    assert.ok(await hourly(sig[1], H(1)), 'hours before it are kept');
-    assert.strictEqual(await mark('rollup_mark_utc'), '', 'ingest mark not advanced');
-    await pool.request().batch('DROP TRIGGER t_fail_hourly');
-    await rollup(pool, NOW2, SETTLE);
-    for (let k = 0; k < 5; k++) for (const s of sig) assert.strictEqual((await hourly(s, H(k))).count, 6, `hour ${k} complete after resuming`);
-
-    // 2. late sample for a rolled hour whose raw is still there -> that hour is recomputed
-    await putLate(sig[0], new Date(H(1).getTime() + 59 * 60e3), 99);
-    const r2 = await rollup(pool, NOW2, SETTLE);
-    assert.strictEqual(r2.late, 1);
-    const h1 = await hourly(sig[0], H(1));
-    assert.deepStrictEqual([h1.count, h1.max_value], [7, 99]);
-
-    // 3. purge deletes only raw rows that are in the rollup: a row that arrived after the mark survives
-    await putLate(sig[1], new Date(H(3).getTime() + 59 * 60e3), 500);
-    const p = await purge(pool, { raw_days: '1', hourly_days: '730', heartbeat_days: '7', retention_batch: '100' }, NOW2, { settleMs: 3600e3 });
-    assert.strictEqual(p.sample_raw, 5 * 6 * 2 + 1, 'all rolled rows of the purged hours deleted');
-    const left = (await pool.request().query('SELECT signal_id, value FROM sample_raw')).recordset;
-    assert.deepStrictEqual(left.map(r => [r.signal_id, r.value]), [[sig[1], 500]], 'the row not yet in the rollup is kept');
-    assert.strictEqual((await hourly(sig[1], H(3))).count, 6);
-
-    // 4. late rows in purged hours are merged into the hourly row (not recomputed from the remaining raw) and then removed
-    await putLate(sig[0], new Date(H(0).getTime() + 30 * 60e3), null, 'target_fail');
-    const r4 = await rollup(pool, NOW2, SETTLE);
-    assert.strictEqual(r4.late, 2);
-    const h3 = await hourly(sig[1], H(3));
-    assert.deepStrictEqual([h3.count, h3.min_value, h3.max_value], [7, 30, 500]);
-    assert.ok(Math.abs(h3.avg_value - (30 + 31 + 32 + 33 + 34 + 35 + 500) / 7) < 1e-9, 'average weighted by ok samples');
-    const h0 = await hourly(sig[0], H(0));
-    assert.deepStrictEqual([h0.count, h0.target_fail_count, h0.min_value, h0.max_value], [7, 1, 0, 5]);
-    assert.strictEqual((await pool.request().query('SELECT COUNT(*) AS n FROM sample_raw')).recordset[0].n, 0, 'merged late rows removed with the merge');
-    assert.deepStrictEqual(await rollup(pool, NOW2, SETTLE), { hours: 0, rows: 0 }, 'nothing counted twice');
-
-    // 5. zero settings: refused by the API; a value written around the API is clamped (no loop, current hour kept)
     const c = await client(app.base);
-    for (const [k, v] of [['raw_days', '0'], ['retention_batch', '0'], ['retention_batch', '50'], ['hourly_days', '0'], ['heartbeat_days', '0'], ['retention_hour_local', '24'], ['rollup_mark_utc', '2026-01-01T00:00:00Z']]) {
-      await assert.rejects(c.put(`/api/v1/admin/settings/${k}`, { value: v }), e => e.status === 400, `${k}=${v} refused`);
+    const cats = await catIds(c);
+    const src = await c.post('/api/v1/admin/sources', { source_type: 'http_check', name: 'w', interval_s: 1, timeout_ms: 2000, config_json: { url: `http://127.0.0.1:${port}/health` } });
+    const tg = await c.post('/api/v1/admin/targets', { name: 'w-t' });
+    const sig = await c.post('/api/v1/admin/signals', { name: 'w-s', category_id: cats.app, target_id: tg.id, metric: 'up', source_id: src.id });
+    await c.post('/api/v1/admin/policies', { signal_id: sig.id, direction: 'low', red_on: 0, enter_n: 1, exit_n: 1 });
+    const raws = async () => (await q(pool, `SELECT COUNT(*) AS n FROM sample_raw WHERE signal_id = ${sig.id}`))[0].n;
+    const version = async () => (await q(pool, `SELECT config_version FROM signal WHERE id = ${sig.id}`))[0].config_version;
+
+    await app.engine.runCycle({ force: true });
+    assert.strictEqual(await raws(), 1);
+    const b = (await q(pool, `SELECT dirty, max_seq FROM bucket_state WHERE signal_id = ${sig.id}`))[0];
+    assert.ok(b.dirty && b.max_seq > 0, 'the bucket is marked and knows its last row');
+    const st = (await q(pool, `SELECT last_gen, last_seq FROM signal_state WHERE signal_id = ${sig.id}`))[0];
+    assert.strictEqual(st.last_gen, app.engine.generation, 'cursor = (generation, seq)');
+
+    // a commit whose acknowledgement is lost: the retry finds the result applied and does not apply it again
+    const commit = sql.Transaction.prototype.commit; let lost = false;
+    sql.Transaction.prototype.commit = async function () { const r = await commit.call(this); if (!lost) { lost = true; throw Object.assign(new Error('socket hang up'), { code: 'ESOCKET' }); } return r; };
+    const trBefore = (await q(pool, `SELECT COUNT(*) AS n FROM state_transition WHERE signal_id = ${sig.id}`))[0].n;
+    fake.setMode('down500');
+    try { await app.engine.runCycle({ force: true }); } finally { sql.Transaction.prototype.commit = commit; }
+    assert.ok(lost, 'an acknowledgement was lost');
+    assert.strictEqual(await raws(), 2, 'one sample for the one result');
+    assert.strictEqual((await q(pool, `SELECT COUNT(*) AS n FROM state_transition WHERE signal_id = ${sig.id}`))[0].n, trBefore + 1, 'one transition');
+
+    // the meaning changes after the cycle read it: the result is dropped, nothing is written for the old meaning
+    fake.setMode('ok');
+    // (the engine's transaction reads the version; another connection changes it just before — not blocked by the applock)
+    const query0 = sql.Request.prototype.query; let bumped = false;
+    sql.Request.prototype.query = function (text, ...a) {
+      if (!bumped && /SELECT config_version FROM signal WHERE id = @id/.test(text)) { bumped = true; return pool.request().query(`UPDATE signal SET config_version = config_version + 1 WHERE id = ${sig.id}`).then(() => query0.call(this, text, ...a)); }
+      return query0.call(this, text, ...a);
+    };
+    let res; try { res = await app.engine.runCycle({ force: true }); } finally { sql.Request.prototype.query = query0; }
+    assert.ok(bumped);
+    assert.strictEqual(res.discarded, 1);
+    assert.strictEqual(await raws(), 2, 'no sample under either meaning');
+    await app.engine.runCycle({ force: true });
+    assert.strictEqual((await q(pool, `SELECT TOP (1) config_version FROM sample_raw WHERE signal_id = ${sig.id} ORDER BY ingest_seq DESC`))[0].config_version, await version(), 'the next cycle writes under the new meaning');
+    // what changes the meaning: the source's configuration, the unit; not a threshold
+    const v0 = await version();
+    await c.put(`/api/v1/admin/sources/${src.id}`, { config_json: { url: `http://127.0.0.1:${port}/health?x=1` } });
+    await c.put(`/api/v1/admin/signals/${sig.id}`, { unit: 'ms' });
+    await c.put(`/api/v1/admin/policies/${(await c.get('/api/v1/admin/policies')).find(p => p.signal_id === sig.id).id}`, { enter_n: 2 });
+    await c.put(`/api/v1/admin/signals/${sig.id}`, { name: 'renamed', config_version: 99 });
+    assert.strictEqual(await version(), v0 + 2, 'source config and unit count; a threshold, a name and a version sent by the client do not');
+
+    // a sample for a closed hour goes to late_samples and changes no summary
+    await pool.request().query(`UPDATE setting SET value = '${new Date(Math.floor(clock / HOUR) * HOUR).toISOString()}' WHERE [key] = 'finalized_before_utc'`);
+    clock -= 2 * HOUR;
+    const rawBefore = await raws();
+    await app.engine.runCycle({ force: true });
+    assert.strictEqual(await raws(), rawBefore);
+    assert.strictEqual((await q(pool, `SELECT COUNT(*) AS n FROM late_samples WHERE signal_id = ${sig.id}`))[0].n, 1);
+    clock += 2 * HOUR;
+
+    // engine and job together: no deadlock, no key error, totals exact
+    await pool.request().query("UPDATE setting SET value = '' WHERE [key] = 'finalized_before_utc'");
+    const errors = [];
+    for (let i = 0; i < 10; i++) {
+      clock += 60e3;
+      await Promise.all([app.engine.runCycle({ force: true }), roll(pool), finalize(pool, { selfId: app.engine.selfSignalId })].map(p => p.catch(e => errors.push(e.number || e.code))));
     }
-    assert.strictEqual((await c.put('/api/v1/admin/settings/raw_days', { value: '1' })).value, '1');
-    await put(sig[0], new Date(NOW2.getTime() - 5 * 60e3), 1);
-    const z = await purge(pool, { raw_days: '0', hourly_days: '0', heartbeat_days: '0', retention_batch: '0' }, NOW2, SETTLE);
-    assert.strictEqual(z.sample_raw, 0, 'current-hour raw is not purged with raw_days=0');
-    assert.strictEqual((await pool.request().query('SELECT COUNT(*) AS n FROM sample_raw')).recordset[0].n, 1);
-  } finally { await app.close(); await pool.close(); }
+    assert.deepStrictEqual(errors, []);
+    await roll(pool);
+    const sum = (await q(pool, `SELECT SUM(ok_count + target_fail_count + collector_fail_count) AS n FROM sample_hourly WHERE signal_id = ${sig.id}`))[0].n;
+    assert.strictEqual(sum, await raws(), 'every raw row is in exactly one summary');
+  } finally { await app.close(); await fake.close(); await pool.close(); }
 });

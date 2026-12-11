@@ -45,7 +45,7 @@ async function dbFacts(pool, { light = false } = {}) {
   const powers = await step(() => runtimePrivileges(pool));
   const access = await step(() => runtimeObjectAccess(pool));
   const rows = await step(async () => Object.fromEntries((await pool.request().query(`SELECT t.name, SUM(p.rows) AS n FROM sys.tables t JOIN sys.partitions p ON p.object_id = t.object_id AND p.index_id IN (0, 1)
-      WHERE t.name IN ('sample_raw', 'sample_hourly', 'state_transition', 'alert', 'audit_log', 'heartbeat') GROUP BY t.name`)).recordset.map(r => [r.name, Number(r.n)])), {});
+      WHERE t.name IN ('sample_raw', 'sample_hourly', 'bucket_state', 'late_samples', 'state_transition', 'alert', 'audit_log', 'heartbeat') GROUP BY t.name`)).recordset.map(r => [r.name, Number(r.n)])), {});
   return { ...base, schema, admins_active, powers, access, rows };
 }
 
@@ -102,7 +102,7 @@ async function collect({ pool, engine = null, log = null, env = process.env, log
 const SAFE_EVENT_KEYS = new Set(['at', 'event', 'code', 'number', 'attempt', 'count', 'ms', 'reason', 'exit', 'version', 'signal_id', 'alert_id', 'restart_count', 'startup_ms', 'sea',
   'pending_dropped', 'abandoned', 'route', 'applied', 'pending', 'checks', 'missing', 'problems', 'hours', 'rows', 'deleted', 'local_date', 'port']);
 const SAFE_SETTINGS = new Set(['cycle_s', 'self_stale_s', 'raw_days', 'hourly_days', 'heartbeat_days', 'retention_hour_local', 'retention_batch', 'display_tz', 'buffer_max',
-  'rollup_hour_utc', 'rollup_mark_utc', 'raw_purged_before_utc', 'last_purge_local_date', 'stopped_utc']);
+  'accept_hours', 'finalized_before_utc', 'engine_generation', 'last_purge_local_date', 'stopped_utc']);
 const val = v => (v == null ? '-' : typeof v === 'object' ? JSON.stringify(v) : String(v));
 // values: the share text keeps a value only when it has the form of what we produce — a code (letters, digits, "_"; no
 // dot, slash, colon or "@", so never a URL, address, path, account or host name), a number, a time. Anything else,

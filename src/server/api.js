@@ -8,7 +8,7 @@ const { hashPassword, verifyPassword } = require('./auth');
 const { adapters } = require('./collectors');
 const rag = require('./rag');
 const { readAsset, typeOf } = require('./assets');
-const { daily } = require('./retention');
+const { daily, writerLock } = require('./retention');
 
 const SESSION_MS = 12 * 3600 * 1000;
 const WIDGETS = ['category_tiles', 'red_list', 'unknown_gray_list', 'platform_status', 'signal_table'];
@@ -17,8 +17,9 @@ const SETTING_LIMITS = {
   cycle_s: [1, 3600],
   self_stale_s: [6, 86400],   // the browser polls the summary every 5 s: a shorter limit would flash 「데이터가 멈춤」 while the loop runs
   raw_days: [1, 3650], hourly_days: [1, 36500], heartbeat_days: [1, 3650], retention_hour_local: [0, 23], retention_batch: [100, 100000], buffer_max: [0, 1000000],
+  accept_hours: [24, 72],   // samples for older hours are late (not summarized); raising it never reopens a closed hour
 };
-const SYSTEM_SETTINGS = ['rollup_hour_utc', 'rollup_mark_utc', 'raw_purged_before_utc', 'last_purge_local_date', 'stopped_utc'];
+const SYSTEM_SETTINGS = ['finalized_before_utc', 'engine_generation', 'last_purge_local_date', 'stopped_utc'];
 const SECRETISH = /(pass(word)?|pwd|secret|token|api[_-]?key|credential)$/i;
 
 class Invalid extends Error { constructor(errors) { super('invalid'); this.errors = errors; } }
@@ -266,7 +267,7 @@ function createApi({ pool, engine, log = () => {}, cookieSecure = false, diag = 
         }
         o.secret_env_names = envNamesOf(cfg) || null;
       } },
-    signals: { table: 'signal', cols: { name: 'str', category_id: 'int', target_id: 'int', metric: 'str', source_id: 'int', stale_after_s: 'int', hold_reason: 'str', enabled: 'bit', unit: 'str', service_group_id: 'int' },
+    signals: { table: 'signal', cols: { name: 'str', category_id: 'int', target_id: 'int', metric: 'str', source_id: 'int', stale_after_s: 'int', hold_reason: 'str', enabled: 'bit', unit: 'str', service_group_id: 'int', config_version: 'int' },
       defaults: { stale_after_s: 300, enabled: true, source_id: null, hold_reason: null, unit: null, service_group_id: null },
       async check(o, errs, before, actor, { req }) {
         if (!o.name) errs.push('name is required');
@@ -409,6 +410,9 @@ function createApi({ pool, engine, log = () => {}, cookieSecure = false, diag = 
         // administrator, boards a rotation shows) see no save in between, two saves never wait on each other's rows, and
         // a save stuck behind a lock holds one connection while the others give up after 10 s instead of filling the pool
         if (!(await adminLock(txReq))) { await tx.rollback(); return reply.code(503).send({ error: 'busy', hint: 'another change is being saved; try again' }); }
+        // a change to what a signal means (S-29) is made under the storage writer lock (admin lock, then storage lock; the
+        // engine never takes the admin lock): no ingest transaction runs between its version check and its commit
+        if (spec.table === 'signal' || spec.table === 'source') await writerLock(txReq);
         if (k != null) {
           before = await getOne(k, txReq, true);
           if (!before) { await tx.rollback(); return reply.code(404).send({ error: 'not found' }); }
@@ -417,7 +421,9 @@ function createApi({ pool, engine, log = () => {}, cookieSecure = false, diag = 
           if (stale) { await tx.rollback(); return reply.code(409).send({ error: 'conflict', current: fromRow(spec, before) }); }
         }
         const o = before ? { ...fromRow({ ...spec, hidden: [] }, before) } : { ...(spec.defaults || {}) };
-        for (const [c, v] of Object.entries(body)) if (c in spec.cols || c === 'password') o[c] = v;
+        for (const [c, v] of Object.entries(body)) if ((c in spec.cols && c !== 'config_version') || c === 'password') o[c] = v;
+        // the signal's meaning: a new version when what it measures changes (thresholds do not count)
+        if (spec.table === 'signal' && before && ['target_id', 'metric', 'source_id', 'unit'].some(c => (o[c] ?? null) !== (before[c] ?? null))) o.config_version = before.config_version + 1;
         if (before && key === 'uid') o.uid = before.uid;
         const errs = [];
         await spec.check(o, errs, before, req.user.login, { req: txReq, pwHash });
@@ -450,6 +456,10 @@ function createApi({ pool, engine, log = () => {}, cookieSecure = false, diag = 
         if (spec.table === 'app_user' && before) {
           const n = (await txReq().query("SELECT COUNT(*) AS n FROM app_user WITH (UPDLOCK, HOLDLOCK) WHERE role = 'admin' AND disabled = 0")).recordset[0].n;
           if (!n) throw new Invalid(['this is the last active administrator']);
+        }
+        // a source collecting differently (type or configuration): every signal it feeds means something new
+        if (spec.table === 'source' && before && (o.source_type !== before.source_type || JSON.stringify(o.config_json ?? null) !== JSON.stringify(before.config_json == null ? null : typeof before.config_json === 'string' ? JSON.parse(before.config_json) : before.config_json))) {
+          await txReq().input('id', sql.Int, id).query('UPDATE signal SET config_version = config_version + 1 WHERE source_id = @id');
         }
         after = await getOne(id, txReq);
         await audit(req.user.login, before ? 'update' : 'create', spec.table, id, before ? fromRow(spec, before) : null, fromRow(spec, after), txReq);

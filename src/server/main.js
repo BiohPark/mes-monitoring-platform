@@ -188,7 +188,7 @@ async function main() {
     await engine.startup();
     if (stopping) return;
     engine.start();
-    maintenance = createMaintenance({ pool, log });
+    maintenance = createMaintenance({ pool, log, selfId: () => engine.selfSignalId });
     // the next run is scheduled when the previous one has finished, so two never overlap; none is scheduled once stopping
     const loop = () => { if (!stopping) mt = setTimeout(() => { mRun = settings(pool).then(maintenance).catch(e => log({ event: 'maintenance_failed', code: e.code || e.name })).finally(loop); }, 60000); };
     loop();

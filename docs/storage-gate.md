@@ -1,6 +1,6 @@
 # Storage admission gate (P-1) — result
 
-**Question.** Can the rollup-v2 storage tables (`db/next/001_init.sql`) live in SQL Server **Express** (10 GB data limit, 1 socket / 4 cores, ~1.4 GB buffer pool) at the planned size, while ingest, boards, rollup and purge run at the same time?
+**Question.** Can the rollup-v2 storage tables (then `db/next/001_init.sql`, now part of `db/migrations/001_init.sql`) live in SQL Server **Express** (10 GB data limit, 1 socket / 4 cores, ~1.4 GB buffer pool) at the planned size, while ingest, boards, rollup and purge run at the same time?
 
 **Answer (2026-12-06).** Yes, enough to **keep building on Express**: at plan size the data file is 3.0 GB of an 8 GB line, with no late ingest, timeout or deadlock (19 of 19 checks). It is **not yet a production acceptance**: the gate exercised its own write path, not the product's, on a Mac. Before the first release the measurement is repeated on the target Windows Server with the product write path after P-3 (see "Limits" and "Before release").
 

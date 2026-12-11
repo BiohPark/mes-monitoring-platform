@@ -122,6 +122,9 @@ test('T-HOLD: hold and maintenance windows change only what is shown', { skip: s
     s = await st();
     assert.deepStrictEqual([s.state, s.gray_kind, s.hold_kind], ['gray', 'unknown', null]);
     await c.put(`/api/v1/admin/signals/${sig.id}`, { enabled: true, hold_reason: null });
+    await cycle('auth', 10000);   // back on, but nothing known yet: still unknown Gray, yet the off time ends here
+    const offOn = (await q(pool, `SELECT reason_code FROM state_transition WHERE signal_id = ${sig.id} AND kind = 'shown' AND reason_code IN ('signal_disabled', 'switched_on') ORDER BY id`)).map(r => r.reason_code);
+    assert.deepStrictEqual(offOn.slice(-2), ['signal_disabled', 'switched_on'], 'the shown history says when it was off');
     await cycle('ok'); await cycle('ok');
 
     // 7. a maintenance window applied by the engine; the platform signal is not held by an "all" window

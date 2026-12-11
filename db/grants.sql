@@ -33,6 +33,8 @@ GRANT INSERT, UPDATE ON dbo.alert TO ems_runtime;
 -- samples, rollup and retention
 GRANT INSERT, DELETE ON dbo.sample_raw TO ems_runtime;
 GRANT INSERT, UPDATE, DELETE ON dbo.sample_hourly TO ems_runtime;
+GRANT INSERT, UPDATE, DELETE ON dbo.bucket_state TO ems_runtime;
+GRANT INSERT, DELETE ON dbo.late_samples TO ems_runtime;
 GRANT INSERT, DELETE ON dbo.heartbeat TO ems_runtime;
 -- history: append only. DENY wins over a grant someone adds later; ALTER is denied too, because ALTER on a table allows
 -- TRUNCATE. DENY does not bind db_owner, which is why the platform refuses to run as one.

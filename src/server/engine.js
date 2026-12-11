@@ -9,6 +9,7 @@ const { adapters } = require('./collectors');
 const { makeClassifier } = require('./classify');
 const { createAlerts } = require('./alerts');
 const { activeFor, startOf } = require('./maintenance');
+const { writerLock } = require('./retention');
 
 const DEFAULT_POLICY = { direction: 'high', amber_on: null, red_on: null, inclusive: true, enter_n: 3, exit_n: 2, target_fail_state: 'red', gray_escalate_s: 900 };
 const SELF = { category: 'platform', target: 'platform', metric: 'self', name: 'Platform' };
@@ -34,6 +35,7 @@ function createEngine({ pool, log = () => {}, now = () => new Date(), env = proc
   const pending = [];          // finished results in completion order, not yet evaluated (never overwritten)
   const health = { lastFullSaveMs: null, lastCycleMs: null, lastSaveFailures: 0, cycleS: 10 };   // in memory: answers even when the DB does not
   let timer = null; let stopped = true; let processStart = now(); let restartCount = 0; let selfSignalId = null;
+  let generation = 0; let resultSeq = 0;   // S-29: every result is (generation, seq); generation rises on every start
 
   async function ensureSelfSignal() {
     const r = await pool.request().input('t', sql.NVarChar(128), SELF.target).input('c', sql.NVarChar(32), SELF.category).input('m', sql.NVarChar(64), SELF.metric).input('n', sql.NVarChar(128), SELF.name).batch(`
@@ -50,13 +52,15 @@ function createEngine({ pool, log = () => {}, now = () => new Date(), env = proc
   }
 
   async function loadConfig() {
-    const [sources, signals, states, fcm, windows] = await Promise.all([
-      pool.request().query('SELECT * FROM source'),
-      pool.request().query(`SELECT s.id, s.name, s.category_id, c.code AS category, s.target_id, t.name AS target_name, t.enabled AS target_enabled,
+    // signals before sources: a source changed in between makes its signals' versions newer than the ones read here,
+    // so results collected with the new source configuration fail the version check (dropped), never the other way
+    const signals = await pool.request().query(`SELECT s.id, s.config_version, s.name, s.category_id, c.code AS category, s.target_id, t.name AS target_name, t.enabled AS target_enabled,
           s.metric, s.source_id, s.stale_after_s, s.hold_reason, s.enabled, src.enabled AS source_enabled, s.service_group_id,
           p.direction, p.amber_on, p.red_on, p.inclusive, p.enter_n, p.exit_n, p.target_fail_state, p.gray_escalate_s, p.id AS policy_id
         FROM signal s JOIN signal_category c ON c.id = s.category_id JOIN target t ON t.id = s.target_id LEFT JOIN rag_policy p ON p.signal_id = s.id
-          LEFT JOIN source src ON src.id = s.source_id`),
+          LEFT JOIN source src ON src.id = s.source_id`);
+    const [sources, states, fcm, windows] = await Promise.all([
+      pool.request().query('SELECT * FROM source'),
       pool.request().query('SELECT * FROM signal_state'),
       pool.request().query('SELECT * FROM failure_class_map'),
       pool.request().query('SELECT id, scope, scope_id, kind, start_utc, end_utc, weekdays, local_start, duration_min, tz, enabled FROM maintenance_window WHERE enabled = 1'),
@@ -74,17 +78,29 @@ function createEngine({ pool, log = () => {}, now = () => new Date(), env = proc
   const active = s => !!s.enabled && !!s.target_enabled && (s.source_id == null || !!s.source_enabled);
 
   // One transaction for writes that belong together (state, transition, alert, sample); notifications after commit.
+  // Every transaction here writes storage or state: it takes the storage writer lock first (retention.js). Retried at
+  // most twice on a lock or connection error; a commit whose acknowledgement was lost is caught by the retry cursor.
+  const RETRY = new Set([1205, 1222]); const RETRY_CODES = new Set(['ETIMEOUT', 'ESOCKET', 'ECONNRESET', 'EWRITER_BUSY']);
   async function inTx(fn) {
-    const tx = new sql.Transaction(pool);
-    await tx.begin();
-    const notes = [];
-    let out;
-    try {
-      out = await fn(() => new sql.Request(tx), notes);
-      await tx.commit();
-    } catch (e) { await tx.rollback().catch(() => {}); throw e; }
-    for (const n of notes) await alerts.deliver(n).catch(e => log({ event: 'alert_delivery_failed', alert_id: String(n.id), code: e.code || e.name }));
-    return out;
+    for (let attempt = 0; ; attempt++) {
+      const tx = new sql.Transaction(pool);
+      const notes = [];
+      let out;
+      try {
+        await tx.begin();
+        const req = () => new sql.Request(tx);
+        await writerLock(req);
+        out = await fn(req, notes);
+        await tx.commit();
+      } catch (e) {
+        await tx.rollback().catch(() => {});
+        if (attempt >= 2 || !(RETRY.has(e.number) || RETRY_CODES.has(e.code))) throw e;
+        await new Promise(r => setTimeout(r, 100 + Math.random() * 200));
+        continue;
+      }
+      for (const n of notes) await alerts.deliver(n).catch(e => log({ event: 'alert_delivery_failed', alert_id: String(n.id), code: e.code || e.name }));
+      return out;
+    }
   }
 
   // Run one source with a hard deadline. Never throws. A still-running previous call -> overrun skip.
@@ -141,13 +157,14 @@ function createEngine({ pool, log = () => {}, now = () => new Date(), env = proc
     const held = !!next.hold_kind;
     r.input('rs', sql.NVarChar(8), held ? next.raw_state : next.state).input('rsi', sql.DateTime2(3), held ? next.raw_since_utc : next.since_utc)
       .input('rps', sql.NVarChar(8), (held ? next.raw_pending_state : next.pending_state) || null).input('rpc', sql.Int, (held ? next.raw_pending_count : next.pending_count) || 0)
-      .input('rr', sql.NVarChar(64), (held ? next.raw_reason_code : next.last_reason_code) || null).input('hk', sql.NVarChar(12), held ? next.hold_kind : null).input('hw', sql.Int, held ? next.hold_window_id ?? null : null);
+      .input('rr', sql.NVarChar(64), (held ? next.raw_reason_code : next.last_reason_code) || null).input('hk', sql.NVarChar(12), held ? next.hold_kind : null).input('hw', sql.Int, held ? next.hold_window_id ?? null : null)
+      .input('lg', sql.Int, next.last_gen ?? null).input('lsq', sql.BigInt, next.last_seq ?? null);
     await r.query(`MERGE signal_state AS d USING (SELECT @id AS signal_id) AS s ON d.signal_id = s.signal_id
         WHEN MATCHED THEN UPDATE SET state = @st, gray_kind = @gk, since_utc = @since, pending_state = @ps, pending_count = @pc, last_quality = @lq, last_reason_code = @lr, last_value = @lv, last_sample_utc = @ls, last_ok_utc = @lo, eval_key = @ek,
-          raw_state = @rs, raw_since_utc = @rsi, raw_pending_state = @rps, raw_pending_count = @rpc, raw_reason_code = @rr, hold_kind = @hk, hold_window_id = @hw
+          raw_state = @rs, raw_since_utc = @rsi, raw_pending_state = @rps, raw_pending_count = @rpc, raw_reason_code = @rr, hold_kind = @hk, hold_window_id = @hw, last_gen = @lg, last_seq = @lsq
         WHEN NOT MATCHED THEN INSERT (signal_id, state, gray_kind, since_utc, pending_state, pending_count, last_quality, last_reason_code, last_value, last_sample_utc, last_ok_utc, eval_key,
-          raw_state, raw_since_utc, raw_pending_state, raw_pending_count, raw_reason_code, hold_kind, hold_window_id)
-          VALUES (@id, @st, @gk, @since, @ps, @pc, @lq, @lr, @lv, @ls, @lo, @ek, @rs, @rsi, @rps, @rpc, @rr, @hk, @hw);`);
+          raw_state, raw_since_utc, raw_pending_state, raw_pending_count, raw_reason_code, hold_kind, hold_window_id, last_gen, last_seq)
+          VALUES (@id, @st, @gk, @since, @ps, @pc, @lq, @lr, @lv, @ls, @lo, @ek, @rs, @rsi, @rps, @rpc, @rr, @hk, @hw, @lg, @lsq);`);
   }
 
   // kind 'shown' drives alerts; 'raw' (under a hold) is history only. alerting false: the caller handles the alert itself
@@ -158,9 +175,10 @@ function createEngine({ pool, log = () => {}, now = () => new Date(), env = proc
     if (alerting) await alerts.onTransition(req, signal, tr, notes);
   }
 
+  const evalKeyOf = signal => `${alerts.dedupKey(signal)}#v${signal.config_version ?? 1}`;   // what the state was built on
   async function apply(req, notes, signal, prev, result) {
     let next = result.next;
-    const key = alerts.dedupKey(signal);
+    const key = evalKeyOf(signal);
     if (next.eval_key !== key) next = { ...next, eval_key: key };
     if (next !== prev) await saveState(req, signal.id, next);
     if (result.transition) await saveTransition(req, notes, signal, result.transition);
@@ -174,16 +192,30 @@ function createEngine({ pool, log = () => {}, now = () => new Date(), env = proc
   // Target or metric changed: the old state and its consecutive counts belong to something else. Start over as unknown.
   async function restart(req, notes, signal, prev, at) {
     const r = rag.forceGray(prev, 'unknown', 'key_changed', at);
-    const next = { ...r.next, pending_state: null, pending_count: 0, last_value: null, eval_key: alerts.dedupKey(signal) };
+    const next = { ...r.next, pending_state: null, pending_count: 0, last_value: null, eval_key: evalKeyOf(signal) };
     await saveState(req, signal.id, next);
     if (r.transition) await saveTransition(req, notes, signal, r.transition);
     return next;
   }
 
-  async function insertSample(req, signal, sample) {
-    await req().input('s', sql.Int, signal.id).input('ts', sql.DateTime2(3), sample.ts_utc).input('v', sql.Float, sample.value)
-      .input('q', sql.NVarChar(16), sample.quality).input('r', sql.NVarChar(64), sample.reason_code || null).input('src', sql.Int, signal.source_id)
-      .query('INSERT sample_raw (signal_id, ts_utc, value, quality, reason_code, source_id) VALUES (@s, @ts, @v, @q, @r, @src)');
+  const QUALITY = { ok: 0, target_fail: 1, collector_fail: 2 };
+  const HOUR = 3600000;
+  async function insertSample(req, signal, sample, closedBefore) {
+    const at = new Date(sample.ts_utc); const h = new Date(Math.floor(at.getTime() / HOUR) * HOUR);
+    const r = req().input('s', sql.Int, signal.id).input('o', sql.DateTime2(3), at).input('g', sql.Int, generation).input('v', sql.Int, signal.config_version ?? 1)
+      .input('val', sql.Float, sample.value).input('q', sql.TinyInt, QUALITY[sample.quality]).input('r', sql.VarChar(64), sample.reason_code || null).input('h', sql.DateTime2(0), h);
+    if (closedBefore && h < closedBefore) {   // the hour is final: kept 30 days, never summarized
+      await r.query('INSERT late_samples (signal_id, observed_utc, generation, config_version, value, quality, reason_code) VALUES (@s, @o, @g, @v, @val, @q, @r)');
+      return;
+    }
+    // storage gate lock rules: the bucket row first (UPDLOCK, ROWLOCK, no HOLDLOCK: new keys come from the one writer),
+    // then the raw row, then the bucket's max_seq
+    await r.query(`MERGE bucket_state WITH (UPDLOCK, ROWLOCK) AS d USING (SELECT @s AS signal_id, @h AS hour_utc, @v AS config_version) AS x
+        ON d.signal_id = x.signal_id AND d.hour_utc = x.hour_utc AND d.config_version = x.config_version
+        WHEN MATCHED THEN UPDATE SET dirty = 1 WHEN NOT MATCHED THEN INSERT (signal_id, hour_utc, config_version, dirty, max_seq) VALUES (@s, @h, @v, 1, 0);
+      DECLARE @seq TABLE (n bigint);
+      INSERT sample_raw (signal_id, observed_utc, generation, config_version, value, quality, reason_code) OUTPUT inserted.ingest_seq INTO @seq VALUES (@s, @o, @g, @v, @val, @q, @r);
+      UPDATE bucket_state SET max_seq = (SELECT MAX(n) FROM @seq) WHERE signal_id = @s AND hour_utc = @h AND config_version = @v;`);
   }
 
   // A cycle that throws (database gone, configuration unreadable) is a failed save for health, not "nothing happened".
@@ -215,10 +247,10 @@ function createEngine({ pool, log = () => {}, now = () => new Date(), env = proc
     // wait). Decided here, with no await between this check and runSource: a test cannot start in between
     const due = [...cfg.sources.values()].filter(s => s.enabled && used.has(s.id) && !probing.has(s.id) && (force || nowMs - (lastRun.get(s.id) ?? -Infinity) >= s.interval_s * 1000));
     // what each signal meant when these calls started: a result is applied only to the same target and metric
-    const keysAtStart = new Map(cfg.signals.map(x => [x.id, alerts.dedupKey(x)]));
+    const keysAtStart = new Map(cfg.signals.map(x => [x.id, evalKeyOf(x)]));
     const all = due.map(src => {
       if (!running.has(src.id)) lastRun.set(src.id, nowMs);
-      return runSource(src).then(r => { pending.push({ ...r, source_id: src.id, started_ms: nowMs, keys: keysAtStart, ts_utc: now() }); });
+      return runSource(src).then(r => { pending.push({ ...r, source_id: src.id, started_ms: nowMs, keys: keysAtStart, gen: generation, seq: ++resultSeq, ts_utc: now() }); });
     });
     let bt;
     if (!stopRequested) await Promise.race([Promise.all(all), new Promise(r => { bt = setTimeout(r, budget); cutBudget = r; })]);
@@ -231,7 +263,7 @@ function createEngine({ pool, log = () => {}, now = () => new Date(), env = proc
       if (!bySource.has(r.source_id)) bySource.set(r.source_id, []); bySource.get(r.source_id).push(r);
     }
     const ts = now();
-    let targetFail = 0, collectorFail = 0, saveFailed = 0;
+    let targetFail = 0, collectorFail = 0, saveFailed = 0, discarded = 0;   // discarded: signals whose meaning changed since this cycle read it
     const skipped = batch.filter(r => r.skipped).length;
     const openKeys = await alerts.openKeys();
 
@@ -260,25 +292,32 @@ function createEngine({ pool, log = () => {}, now = () => new Date(), env = proc
       const policy = policyOf(s);
       try {
         const next = await inTx(async (req, notes) => {
-          let base = prev;
+          // S-29, under the storage writer lock: the signal still means what this cycle read (else its results are
+          // dropped and it waits for the next cycle), and the state is read again (a retried transaction sees what an
+          // earlier attempt committed)
+          const ver = (await req().input('id', sql.Int, s.id).query('SELECT config_version FROM signal WHERE id = @id')).recordset[0];
+          if (!ver || ver.config_version !== (s.config_version ?? 1)) { discarded++; return null; }
+          let base = (await req().input('id', sql.Int, s.id).query('SELECT * FROM signal_state WITH (UPDLOCK, ROWLOCK) WHERE signal_id = @id')).recordset[0] || null;
           const wasHeld = !!(base && base.hold_kind);
           const quiet = wasHeld || heldBy ? null : notes;   // no notification while held (before or now)
-          const key = alerts.dedupKey(s);
+          const key = alerts.dedupKey(s); const evalKey = evalKeyOf(s);
           const openOld = (openKeys.get(s.id) || []).some(k => k !== key);   // an open alert under the old target or metric
           if (openOld) await alerts.closeFor(req, s, 'key_changed', ts, quiet);
-          const keyChanged = base && (openOld || (base.eval_key != null && base.eval_key !== key));
+          const keyChanged = base && (openOld || (base.eval_key != null && base.eval_key !== evalKey));
           // raw: what the samples say. Outside a hold it is the shown state; under one, the raw_* columns
           let raw = rawOf(base);
           const rawTr = [];
+          let cursor = null;
           if (keyChanged) {
             if (!wasHeld && !heldBy) { base = await restart(req, notes, s, base, ts); raw = base; }
             else {   // held: the raw state starts over (recorded as a raw transition), shown stays held
               const r = rag.forceGray(raw, 'unknown', 'key_changed', ts);
-              raw = { ...r.next, pending_state: null, pending_count: 0, last_value: null, eval_key: key };
+              raw = { ...r.next, pending_state: null, pending_count: 0, last_value: null, eval_key: evalKey };
               if (r.transition) rawTr.push(r.transition);
             }
           }
           const step = r => { raw = r.next; if (r.transition) rawTr.push(r.transition); };
+          if (raw && rag.isOff(raw)) step(rag.forceGray(raw, 'unknown', 'switched_on', ts));   // back on: the off time ends here
           const src = s.source_id != null ? cfg.sources.get(s.source_id) : null;
           if (!src || !src.enabled || !adapters.has(src.source_type)) step(rag.forceGray(raw, 'unknown', 'not_collectable', ts));
           else {
@@ -286,8 +325,12 @@ function createEngine({ pool, log = () => {}, now = () => new Date(), env = proc
             if (list && list.length) {
               let overrides = null;
               try { overrides = src.failure_overrides_json ? JSON.parse(src.failure_overrides_json) : null; } catch { overrides = null; }
+              const closedBefore = (await req().query("SELECT value FROM setting WHERE [key] = 'finalized_before_utc'")).recordset.map(x => (x.value ? new Date(x.value) : null))[0] || null;
               for (const r of list) {   // each finished result once, oldest first, at the time it finished
-                if (r.keys && r.keys.get(s.id) !== key) continue;   // collected for another target or metric of this signal
+                // retry cursor: a result already applied (by an attempt whose acknowledgement was lost) is not applied again
+                if (base && base.last_gen != null && (r.gen < base.last_gen || (r.gen === base.last_gen && r.seq <= Number(base.last_seq)))) continue;
+                cursor = { last_gen: r.gen, last_seq: r.seq };
+                if (r.keys && r.keys.get(s.id) !== evalKey) continue;   // collected for another target, metric or meaning
                 const out = r.samples;
                 let one = out.find(x => x.metric === '*') || out.find(x => x.metric === s.metric);
                 if (!one) one = { value: null, quality: 'collector_fail', reason_code: src.source_type === 'sql_scan' ? 'sql_result_shape' : 'http_body_parse' };
@@ -298,7 +341,7 @@ function createEngine({ pool, log = () => {}, now = () => new Date(), env = proc
                   sample = { ...sample, quality: c.quality, reason_code: c.reason_code };
                   if (c.quality === 'target_fail') targetFail++; else collectorFail++;
                 }
-                await insertSample(req, s, sample);   // recorded under a hold too (C13: a hold stops only what is shown)
+                await insertSample(req, s, sample, closedBefore);   // recorded under a hold too (C13: a hold stops only what is shown)
                 step(rag.evaluate(policy, raw, sample, at));
               }
             }
@@ -308,7 +351,7 @@ function createEngine({ pool, log = () => {}, now = () => new Date(), env = proc
             if (s.stale_after_s > 0 && age > s.stale_after_s * 1000 && !(raw && raw.state === 'gray' && raw.last_reason_code === 'stale')) step(rag.forceGray(raw, 'unknown', 'stale', ts));
           }
           if (!raw) { if (!heldBy) return base; raw = rag.initialState(ts); }   // held before its first result: shown held all the same
-          raw = { ...raw, eval_key: key };
+          raw = { ...raw, eval_key: evalKey, ...(cursor || {}) };
           if (!wasHeld && !heldBy) {   // not held: the raw state is what is shown (as before S-30)
             for (const tr of rawTr) await saveTransition(req, notes, s, tr);
             if (raw !== prev) await saveState(req, s.id, raw);
@@ -326,7 +369,7 @@ function createEngine({ pool, log = () => {}, now = () => new Date(), env = proc
               if (r.transition) await saveTransition(req, null, s, r.transition, 'shown', false);
               shown = r.next;
             } else shown = { ...base, last_reason_code: heldBy };   // still held (hold <-> maintenance keeps since_utc)
-            const row = { ...shown, eval_key: key, last_quality: raw.last_quality, last_value: raw.last_value, last_sample_utc: raw.last_sample_utc, last_ok_utc: raw.last_ok_utc,
+            const row = { ...shown, eval_key: evalKey, last_gen: raw.last_gen ?? null, last_seq: raw.last_seq ?? null, last_quality: raw.last_quality, last_value: raw.last_value, last_sample_utc: raw.last_sample_utc, last_ok_utc: raw.last_ok_utc,
               raw_state: raw.state, raw_since_utc: raw.since_utc, raw_pending_state: raw.pending_state || null, raw_pending_count: raw.pending_count || 0, raw_reason_code: raw.last_reason_code || null,
               hold_kind: heldBy, hold_window_id: windowId };
             await saveState(req, s.id, row);
@@ -371,7 +414,8 @@ function createEngine({ pool, log = () => {}, now = () => new Date(), env = proc
     health.lastCycleMs = Date.now(); health.lastSaveFailures = saveFailed;
     if (!saveFailed) health.lastFullSaveMs = health.lastCycleMs;
     if (skipped) log({ event: 'sources_skipped_overrun', count: skipped });
-    return { cycle_ms: cycleMs, save_failed: saveFailed, due: due.length, sources_run: ran, target_fail: targetFail, collector_fail: collectorFail, skipped, escalated };
+    if (discarded) log({ event: 'results_discarded', count: discarded, reason: 'config_changed' });
+    return { cycle_ms: cycleMs, save_failed: saveFailed, due: due.length, sources_run: ran, target_fail: targetFail, collector_fail: collectorFail, skipped, escalated, discarded };
   }
 
   // On start: count restarts and, if the heartbeat stopped longer than self_stale_s, record it on the platform signal.
@@ -381,6 +425,9 @@ function createEngine({ pool, log = () => {}, now = () => new Date(), env = proc
     const s = await settings(pool);
     const last = (await pool.request().query('SELECT TOP (1) at_utc, restart_count FROM heartbeat ORDER BY id DESC')).recordset[0];
     restartCount = last ? last.restart_count + 1 : 0;
+    // generation: one atomic step per start, never reused (a start that dies before its first heartbeat still used one)
+    const g = (await pool.request().query("UPDATE setting SET value = CAST(ISNULL(TRY_CAST(value AS int), 0) + 1 AS nvarchar(400)), updated_utc = SYSUTCDATETIME(), updated_by = 'system' OUTPUT inserted.value WHERE [key] = 'engine_generation'")).recordset[0];
+    generation = g ? Number(g.value) : restartCount + 1;
     const staleS = Number(s.self_stale_s || 30);
     if (last && processStart.getTime() - new Date(last.at_utc).getTime() > staleS * 1000) {
       const prev = (await pool.request().input('id', sql.Int, selfSignalId).query('SELECT * FROM signal_state WHERE signal_id = @id')).recordset[0] || null;
@@ -453,7 +500,7 @@ function createEngine({ pool, log = () => {}, now = () => new Date(), env = proc
     return { ms: Date.now() - t0, timed_out: got === null, samples };
   }
 
-  return { startup, start, stop, runCycle, health, sourceStats, probe, get probingCount() { return probing.size; }, get pendingCount() { return pending.length; }, get stopped() { return stopped; }, ensureSelfSignal, alerts, get selfSignalId() { return selfSignalId; }, get restartCount() { return restartCount; }, get processStart() { return processStart; }, running };
+  return { startup, start, stop, runCycle, health, sourceStats, probe, get generation() { return generation; }, get probingCount() { return probing.size; }, get pendingCount() { return pending.length; }, get stopped() { return stopped; }, ensureSelfSignal, alerts, get selfSignalId() { return selfSignalId; }, get restartCount() { return restartCount; }, get processStart() { return processStart; }, running };
 }
 
 module.exports = { createEngine, settings, DEFAULT_POLICY };

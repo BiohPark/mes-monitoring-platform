@@ -12,7 +12,7 @@ const crypto = require('node:crypto');
 const nodeHttp = require('node:http');
 const httpc = require('../src/server/collectors/http');
 const sqlc = require('../src/server/collectors/sql');
-const { rollup, purge, createMaintenance } = require('../src/server/retention');
+const { purge, createMaintenance } = require('../src/server/retention');
 const { dbConfig, connect, migrate } = require('../src/server/db');
 const { sql, skipNoDb, freshDb, startApp, client, catIds, stateOf, ensureReader, dbEnv, sleep } = require('./helpers');
 
@@ -62,12 +62,16 @@ test('Retention: raw is deleted on time even when hourly is kept for less', { sk
     const tid = (await pool.request().query("INSERT target (name) OUTPUT inserted.id VALUES (N'synthetic-fix2')")).recordset[0].id;
     const sid = (await pool.request().input('c', cat).input('t', tid).query("INSERT signal (name, category_id, target_id, metric) OUTPUT inserted.id VALUES (N'r', @c, @t, 'r')")).recordset[0].id;
     const now = new Date(Math.floor(Date.now() / HOUR) * HOUR + 10 * 60e3);
-    await pool.request().input('s', sid).input('t', sql.DateTime2(3), new Date(now - 2 * DAY)).query("INSERT sample_raw (signal_id, ts_utc, value, quality) VALUES (@s, @t, 1, 'ok')");
-    await sleep(300);
+    // a final hour two days ago: its raw row, its bucket and its hourly row
+    const h = new Date(now.getTime() - 2 * DAY - 10 * 60e3);
+    await pool.request().input('s', sid).input('h', sql.DateTime2(0), h).input('t', sql.DateTime2(3), new Date(h.getTime() + 60e3)).query(`
+      INSERT bucket_state (signal_id, hour_utc, config_version, is_final, dirty, max_seq) VALUES (@s, @h, 1, 1, 0, 1);
+      INSERT sample_raw (signal_id, observed_utc, generation, config_version, value, quality) VALUES (@s, @t, 1, 1, 1, 0);
+      INSERT sample_hourly (signal_id, hour_utc, config_version, ok_count, value_sum, value_min, value_max, target_fail_count, collector_fail_count, is_final) VALUES (@s, @h, 1, 1, 1, 1, 1, 0, 0, 1)`);
     const s = { raw_days: '30', hourly_days: '1', heartbeat_days: '7', retention_batch: '100' };
-    const first = await purge(pool, s, now, { settleMs: 150 });
+    const first = await purge(pool, s, now);
     assert.deepStrictEqual([first.sample_raw, first.sample_hourly], [0, 1], 'day 0: the 2-day-old hourly row goes, raw stays');
-    const later = await purge(pool, s, new Date(now.getTime() + 31 * DAY), { settleMs: 150 });
+    const later = await purge(pool, s, new Date(now.getTime() + 31 * DAY));
     assert.strictEqual(later.sample_raw, 1, 'day 31: the raw row is past raw_days and goes');
     assert.strictEqual((await pool.request().query('SELECT COUNT(*) AS n FROM sample_raw')).recordset[0].n, 0);
   } finally { await pool.close(); }
@@ -85,9 +89,9 @@ test('Settings: protection, limits and audit use the stored key', { skip: skipNo
     }
     await assert.rejects(c.put('/api/v1/admin/settings/RAW_DAYS', { value: '0' }), e => e.status === 400, 'range check under another case');
     await assert.rejects(c.put('/api/v1/admin/settings/Retention_Batch', { value: '1' }), e => e.status === 400);
-    await assert.rejects(c.put('/api/v1/admin/settings/Rollup_Mark_UTC', { value: '2026-01-01T00:00:00Z' }), e => e.status === 400, 'system key under another case');
+    await assert.rejects(c.put('/api/v1/admin/settings/Finalized_Before_UTC', { value: '2026-01-01T00:00:00Z' }), e => e.status === 400, 'system key under another case');
     const set = await settingsOf(pool);
-    assert.deepStrictEqual([set.raw_days, set.retention_batch, set.rollup_mark_utc], ['30', '5000', ''], 'nothing written');
+    assert.deepStrictEqual([set.raw_days, set.retention_batch, set.finalized_before_utc], ['30', '5000', ''], 'nothing written');
     assert.deepStrictEqual(await c.put('/api/v1/admin/settings/Raw_Days', { value: '5' }), { key: 'raw_days', value: '5' });
     const a = (await pool.request().query("SELECT TOP (1) entity_id FROM audit_log WHERE entity = 'setting' ORDER BY id DESC")).recordset[0];
     assert.strictEqual(a.entity_id, 'raw_days', 'audited under the stored key');
@@ -137,11 +141,11 @@ test('Maintenance: a run still going is not overlapped', { skip: skipNoDb }, asy
   const pool = await freshDb('fix2_mt');
   const lock = new sql.Transaction(pool);
   try {
-    const tick = createMaintenance({ pool, settleMs: 0 });
+    const tick = createMaintenance({ pool, everyMs: 0 });
     const s = await settingsOf(pool);
     await lock.begin();
     // the first run waits on this row (a real change: a no-op update leaves the page clean and a reader may skip the lock)
-    await new sql.Request(lock).query("UPDATE setting SET updated_utc = SYSUTCDATETIME() WHERE [key] = 'rollup_hour_utc'");
+    await new sql.Request(lock).query("UPDATE setting SET updated_utc = SYSUTCDATETIME() WHERE [key] = 'accept_hours'");
     const first = tick(s);
     await sleep(300);
     const second = await Promise.race([tick(s), sleep(2000).then(() => 'still waiting')]);
@@ -170,12 +174,12 @@ test('Migrations: 001 holds what 002 added; a database from the earlier 001 is r
   try {
     await migrate(pool, { dir: MIGRATIONS });
     const cols = (await pool.request().query(`SELECT OBJECT_NAME(object_id) + '.' + name AS c FROM sys.columns
-      WHERE (object_id = OBJECT_ID('sample_raw') AND name = 'ingested_utc') OR (object_id = OBJECT_ID('alert') AND name = 'resolved_reason') OR (object_id = OBJECT_ID('signal_state') AND name = 'eval_key')`)).recordset.map(r => r.c).sort();
-    assert.deepStrictEqual(cols, ['alert.resolved_reason', 'sample_raw.ingested_utc', 'signal_state.eval_key']);
+      WHERE (object_id = OBJECT_ID('sample_raw') AND name = 'config_version') OR (object_id = OBJECT_ID('alert') AND name = 'resolved_reason') OR (object_id = OBJECT_ID('signal_state') AND name = 'eval_key')`)).recordset.map(r => r.c).sort();
+    assert.deepStrictEqual(cols, ['alert.resolved_reason', 'sample_raw.config_version', 'signal_state.eval_key']);
     const reasons = (await pool.request().query("SELECT reason_code FROM failure_class_map WHERE reason_code IN ('http_request_error', 'sql_value_truncated', 'secret_env_forbidden')")).recordset.length;
     assert.strictEqual(reasons, 3);
     const set = await settingsOf(pool);
-    assert.deepStrictEqual([set.rollup_hour_utc, set.rollup_mark_utc, set.raw_purged_before_utc], ['', '', '']);
+    assert.deepStrictEqual([set.accept_hours, set.finalized_before_utc, set.engine_generation], ['24', '', '0']);
     // the 001 released with 1a (before the fold) ran here: refused with nothing changed
     await pool.request().query("UPDATE schema_version SET script_hash = '10a0bfa778b51a56f5ba1886968329b49becb2184f0c224e78674ec8a1ec2ffc' WHERE version = 1");
     await assert.rejects(migrate(pool, { dir: MIGRATIONS }), e => e.code === 'schema_refused' && e.problems[0].code === 'hash_mismatch');

@@ -161,7 +161,10 @@ test('Runtime login: does its whole job, cannot rewrite history or change the sc
     assert.ok(alert, 'the failing target opened an alert');
     await c.post(`/api/v1/alerts/${alert.id}/ack`, {});
     await c.put('/api/v1/admin/settings/raw_days', { value: '30' });
-    await sa.request().query("INSERT sample_raw (signal_id, ts_utc, value, quality, ingested_utc) SELECT id, DATEADD(day, -40, SYSUTCDATETIME()), 1, 'ok', DATEADD(day, -40, SYSUTCDATETIME()) FROM signal WHERE name = 'rt'");
+    // a 40-day-old final hour: roll, finalize and purge all run as the runtime login
+    await sa.request().query(`DECLARE @h datetime2(0) = DATEADD(hour, DATEDIFF(hour, '2000-01-01', DATEADD(day, -40, SYSUTCDATETIME())), '2000-01-01');
+      INSERT bucket_state (signal_id, hour_utc, config_version, is_final, dirty, max_seq) SELECT id, @h, 1, 1, 0, 0 FROM signal WHERE name = 'rt';
+      INSERT sample_raw (signal_id, observed_utc, generation, config_version, value, quality) SELECT id, DATEADD(minute, 1, @h), 1, 1, 1, 0 FROM signal WHERE name = 'rt'`);
     await sa.request().query("UPDATE setting SET value = '' WHERE [key] = 'last_purge_local_date'; UPDATE setting SET value = CAST(DATEPART(hour, SYSDATETIMEOFFSET() AT TIME ZONE 'Korea Standard Time') AS nvarchar) WHERE [key] = 'retention_hour_local'");
     const logs = [];
     await createMaintenance({ pool, log: e => logs.push(e) })(await settings(pool));

@@ -47,8 +47,8 @@ test('U1a: URL state, keyboard, contrast, reflow, roles, late answers, daily tab
     // daily rows: 10 days ago with a 0 minimum, 8 days ago failures only, 9 days ago nothing
     const day = n => new Date(Date.now() - n * 864e5).toISOString().slice(0, 10);
     await pool.request().input('s', sql.Int, red.id).input('a', sql.NVarChar(30), `${day(10)}T03:00:00`).input('b', sql.NVarChar(30), `${day(8)}T03:00:00`)
-      .query(`INSERT sample_hourly (signal_id, hour_utc, min_value, max_value, avg_value, [count], target_fail_count, collector_fail_count) VALUES
-        (@s, @a, 0, 5, 2.5, 4, 0, 0), (@s, @b, NULL, NULL, NULL, 2, 2, 0)`);
+      .query(`INSERT sample_hourly (signal_id, hour_utc, config_version, ok_count, value_sum, value_min, value_max, target_fail_count, collector_fail_count) VALUES
+        (@s, @a, 1, 4, 10, 0, 5, 0, 0), (@s, @b, 1, 0, NULL, NULL, NULL, 2, 0)`);
     await c.post('/api/v1/admin/users', { login: 'ui-wall', role: 'wall', password: 'wall-password-123' });
     await c.post('/api/v1/admin/users', { login: 'ui-view', role: 'viewer', password: 'view-password-123' });
     const LONG = 'W'.repeat(64);
