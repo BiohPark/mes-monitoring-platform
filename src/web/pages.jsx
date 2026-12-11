@@ -160,7 +160,7 @@ function Diagnostics() {
     try { setProbes(p => ({ ...p, [id]: null })); const r = await run(false); setProbes(p => ({ ...p, [id]: r })); }
     catch (e) {
       if (e.status === 409 && e.body && e.body.error === 'confirm_required' && window.confirm(t('diag.confirm_post', { method: e.body.method }))) {
-        try { const r = await run(true); setProbes(p => ({ ...p, [id]: r })); } catch (e2) { setProbes(p => ({ ...p, [id]: { error: e2.message } })); }
+        try { const r = await run(e.body.confirm); setProbes(p => ({ ...p, [id]: r })); } catch (e2) { setProbes(p => ({ ...p, [id]: { error: e2.message } })); }
       } else setProbes(p => ({ ...p, [id]: { error: e.message } }));
     } finally { setBusy(null); }
   };

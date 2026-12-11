@@ -35,7 +35,7 @@ test('Start refusals and --migrate-only', { skip: skipNoDb, timeout: 180e3 }, as
     // migrate-only: migrations + grants + first administrator in one run
     const mig = spawnEms({ ...saEnv(db), EMS_ADMIN_PASSWORD: ADMIN_PW }, ['--migrate-only']);
     assert.strictEqual(await mig.exited, 0);
-    assert.deepStrictEqual(mig.events.filter(e => e.event === 'migration_applied').map(e => e.version), [1]);
+    assert.deepStrictEqual(mig.events.filter(e => e.event === 'migration_applied').map(e => e.version), require('../src/server/db').migrationFiles().map(f => Number(f.name.slice(0, 3))), 'every shipped file, in order');
     assert.ok(mig.events.some(e => e.event === 'grants_applied') && mig.events.some(e => e.event === 'admin_created'));
     assert.deepStrictEqual((await pool.request().query("SELECT actor, action, entity_id FROM audit_log")).recordset, [{ actor: 'system', action: 'create', entity_id: 'admin' }]);
     // again: nothing pending, grants re-applied, no second administrator

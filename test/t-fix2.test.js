@@ -157,7 +157,7 @@ test('Maintenance: a run still going is not overlapped', { skip: skipNoDb }, asy
 test('Migrations: 001 holds what 002 added; a database from the earlier 001 is refused, not patched', { skip: skipNoDb }, async () => {
   // before the pilot candidate 001 may be rewritten (master plan A1′); FROZEN.json lists what can no longer change
   const files = fs.readdirSync(MIGRATIONS).filter(f => /^\d{3}_.+\.sql$/.test(f)).sort();
-  assert.deepStrictEqual(files, ['001_init.sql']);
+  assert.strictEqual(files[0], '001_init.sql', '001 is the first file; later numbered files may follow')
   const frozen = JSON.parse(fs.readFileSync(path.join(MIGRATIONS, 'FROZEN.json'), 'utf8')).frozen;
   const sha = f => crypto.createHash('sha256').update(fs.readFileSync(path.join(MIGRATIONS, f), 'utf8')).digest('hex');
   for (const [f, h] of Object.entries(frozen)) assert.strictEqual(sha(f), h, `${f} is frozen`);

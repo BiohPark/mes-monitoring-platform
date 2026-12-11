@@ -99,8 +99,13 @@ test('Diagnostics: full view, share text without site data, one source collected
     await raced; await new Promise(r => setTimeout(r, 300));
     assert.strictEqual(hang.hits - hitsBefore, 1, 'one call to the source: the test\'s, not the cycle\'s too');
     // a POST source is sent only when asked twice
-    await assert.rejects(c.post(`/api/v1/admin/diagnostics/sources/${sPost.id}/probe`, {}), e => e.status === 409 && e.body.error === 'confirm_required');
-    const posted = await c.post(`/api/v1/admin/diagnostics/sources/${sPost.id}/probe`, { confirm: true });
+    let token = null;
+    await assert.rejects(c.post(`/api/v1/admin/diagnostics/sources/${sPost.id}/probe`, {}), e => e.status === 409 && e.body.error === 'confirm_required' && !!(token = e.body.confirm));
+    await assert.rejects(c.post(`/api/v1/admin/diagnostics/sources/${sPost.id}/probe`, { confirm: true }), e => e.status === 409, 'a bare yes is not a confirmation');
+    // the source changed after it was shown: the earlier confirmation does not carry over
+    await c.put(`/api/v1/admin/sources/${sPost.id}`, { timeout_ms: 3001 });
+    await assert.rejects(c.post(`/api/v1/admin/diagnostics/sources/${sPost.id}/probe`, { confirm: token }), e => e.status === 409 && !!(token = e.body.confirm));
+    const posted = await c.post(`/api/v1/admin/diagnostics/sources/${sPost.id}/probe`, { confirm: token });
     assert.deepStrictEqual(posted.samples.find(x => x.metric === 'up'), { metric: 'up', quality: 'ok', reason_code: null, value: 1 }, 'the POST was sent and answered');
     // a test needs a JSON body: a form or a bodiless request from another page on the same host is refused
     const bare = await fetch(`${app.base}/api/v1/admin/diagnostics/sources/${sUp.id}/probe`, { method: 'POST', headers: { cookie: await cookieOf(app.base) } });

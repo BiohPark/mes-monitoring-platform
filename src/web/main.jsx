@@ -35,7 +35,7 @@ const NotFound = ({ text }) => <Page title={t('page.notfound')}><p>{text || t('n
 // route -> { page, key } or { redirect }. Aliases and role redirects replace the history entry (no back-button trap).
 function resolve({ parts, query }, me) {
   const [a, b, ...rest] = parts;
-  if (me.role === 'wall') return a === 'wall' && b && !rest.length ? { wall: b } : { redirect: href(['wall', 'wall-rotate']) };
+  if (me.role === 'wall') { const home = me.wall_board_uid || 'wall-rotate'; return a === 'wall' && b === home && !rest.length ? { wall: b } : { redirect: href(['wall', home]) }; }
   if (!a) return { redirect: href(['summary']) };
   if (a === 'wall' && b && !rest.length) return { wall: b };
   if (a === 'summary' && !b) return { key: 'summary', page: <SummaryPage /> };

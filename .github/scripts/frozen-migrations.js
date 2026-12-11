@@ -23,6 +23,8 @@ for (const [name, hash] of Object.entries(now)) {
 const git = args => execFileSync('git', args, { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] }).trim();
 let base = process.env.BASE || '';
 if (!base) { try { base = git(['merge-base', 'HEAD', 'origin/main']); } catch { base = ''; } }
+// on main itself the merge base is HEAD: compare with the commit before it, or nothing would ever be compared
+try { if (base && base === git(['rev-parse', 'HEAD'])) base = git(['rev-parse', 'HEAD^']); } catch { /* the first commit */ }
 let known = false; try { git(['cat-file', '-e', `${base}^{commit}`]); known = !!base; } catch { known = false; }
 if (!known) errors.push(`no base commit to compare with (${base || 'BASE unset and no origin/main'})`);
 else {
@@ -32,7 +34,7 @@ else {
   // once anything is frozen, every migration file is append-only: a file added after the freeze but not listed yet still
   // may not be edited or removed
   if (Object.keys(before).length) {
-    const changed = git(['diff', '--name-status', base, 'HEAD', '--', 'db/migrations']).split('\n').filter(l => l && !/^A\t/.test(l) && /\.sql$/.test(l));
+    const changed = git(['diff', '--name-status', '--no-renames', base, 'HEAD', '--', 'db/migrations']).split('\n').filter(l => l && !/^A\t/.test(l) && /\.sql$/.test(l));   // a rename is a delete of the .sql file
     for (const l of changed) errors.push(`${l.replace(/\t/g, ' ')}: migrations are append-only after the freeze`);
   }
 }

@@ -56,9 +56,9 @@ function createApi({ pool, engine, log = () => {}, cookieSecure = false, diag = 
     const sid = cookieOf(req); const s = sid && sessions.get(sid);
     if (!s) return null;
     if (s.expires < Date.now()) { sessions.delete(sid); return null; }
-    const u = (await pool.request().input('id', sql.Int, s.userId).query('SELECT id, login, role, disabled, pw_hash FROM app_user WHERE id = @id')).recordset[0];
+    const u = (await pool.request().input('id', sql.Int, s.userId).query('SELECT id, login, role, disabled, pw_hash, wall_board_uid FROM app_user WHERE id = @id')).recordset[0];
     if (!u || u.disabled || u.pw_hash !== s.pwHash) { sessions.delete(sid); return null; }
-    return { login: u.login, role: u.role, userId: u.id };
+    return { login: u.login, role: u.role, userId: u.id, wallBoard: u.wall_board_uid };
   }
   const dropSessions = userId => { for (const [sid, s] of sessions) if (s.userId === userId) sessions.delete(sid); };
   const need = roles => async (req, reply) => {
@@ -123,7 +123,7 @@ function createApi({ pool, engine, log = () => {}, cookieSecure = false, diag = 
     reply.header('set-cookie', 'ems_sid=; Path=/; HttpOnly; SameSite=Strict; Max-Age=0');
     return { ok: true };
   });
-  app.get('/api/v1/me', { preHandler: anyRole }, async req => ({ login: req.user.login, role: req.user.role }));
+  app.get('/api/v1/me', { preHandler: anyRole }, async req => ({ login: req.user.login, role: req.user.role, ...(req.user.role === 'wall' ? { wall_board_uid: wallHome(req.user) } : {}) }));
 
   // --- read side
   async function signalRows() {
@@ -192,15 +192,34 @@ function createApi({ pool, engine, log = () => {}, cookieSecure = false, diag = 
     } catch (e) { await tx.rollback().catch(() => {}); throw e; }
     return { ok: true };
   });
-  app.get('/api/v1/boards', { preHandler: anyRole }, async () =>
-    (await pool.request().query('SELECT uid, kind, title, version, origin, enabled FROM board ORDER BY kind, uid')).recordset);
+  // a wall account reads only its own board (and, for a rotation, the boards it shows); board data (summary, signals)
+  // is the same for every role. No board assigned: the default wall rotation
+  const wallHome = user => (user.role === 'wall' ? user.wallBoard || 'wall-rotate' : null);
+  async function wallBoards(user) {
+    if (user.role !== 'wall') return null;
+    const home = wallHome(user);
+    const b = (await pool.request().input('u', sql.NVarChar(64), home).query('SELECT uid, kind, definition_json FROM board WHERE uid = @u')).recordset[0];
+    const out = new Set([home]);
+    if (b && b.kind === 'rotation') { try { for (const u of JSON.parse(b.definition_json).boards || []) out.add(String(u)); } catch { /* none */ } }
+    return out;
+  }
+  app.get('/api/v1/boards', { preHandler: anyRole }, async req => {
+    const rows = (await pool.request().query('SELECT uid, kind, title, version, origin, enabled FROM board ORDER BY kind, uid')).recordset;
+    const only = await wallBoards(req.user);
+    return only ? rows.filter(r => only.has(r.uid)) : rows;
+  });
   app.get('/api/v1/boards/:uid', { preHandler: anyRole }, async (req, reply) => {
+    const only = await wallBoards(req.user);
+    if (only && !only.has(req.params.uid)) return reply.code(403).send({ error: 'not allowed', hint: 'a wall account shows its own board' });
     const b = (await pool.request().input('u', sql.NVarChar(64), req.params.uid).query('SELECT uid, kind, title, definition_json, version, enabled FROM board WHERE uid = @u')).recordset[0];
     if (!b || !b.enabled) return reply.code(404).send({ error: 'no such board' });
     return { uid: b.uid, kind: b.kind, title: b.title, version: b.version, definition: JSON.parse(b.definition_json) };
   });
 
   // --- admin CRUD
+  const NEXT_UPDATED = 'CASE WHEN CAST(SYSUTCDATETIME() AS datetime2(3)) > updated_utc THEN CAST(SYSUTCDATETIME() AS datetime2(3)) ELSE DATEADD(millisecond, 1, updated_utc) END';
+  const adminLock = async txReq => (await txReq().query("DECLARE @rc int; EXEC @rc = sp_getapplock @Resource = 'ems_admin_save', @LockMode = 'Exclusive', @LockOwner = 'Transaction', @LockTimeout = 10000; SELECT @rc AS rc")).recordset[0].rc >= 0;
+  const isBusy = e => e && (e.number === 1205 || e.number === 1222 || e.code === 'ETIMEOUT');
   // checks read through the save's own transaction (req), so what they see is what the save writes against
   const poolReq = () => pool.request();
   async function fcmRows(req = poolReq) { return (await req().query('SELECT source_type, reason_code, overridable FROM failure_class_map')).recordset; }
@@ -281,8 +300,14 @@ function createApi({ pool, engine, log = () => {}, cookieSecure = false, diag = 
         } else if (o.kind === 'rotation') {
           if (!Array.isArray(d.boards) || !d.boards.length) errs.push('definition.boards must list board uids');
           for (const u of d.boards || []) {
+            if (u === o.uid) { errs.push('definition.boards: a rotation cannot show itself'); continue; }
             const b = (await req().input('u', sql.NVarChar(64), u).query("SELECT kind FROM board WHERE uid = @u")).recordset[0];
             if (!b || b.kind !== 'board') errs.push(`definition.boards: ${u} is not a board`);
+          }
+          // this board, shown by another rotation, would make that rotation show a rotation (saves are one at a time)
+          for (const r of (await req().input('u', sql.NVarChar(64), o.uid).query("SELECT uid, definition_json FROM board WHERE kind = 'rotation' AND uid <> @u")).recordset) {
+            let list = []; try { list = JSON.parse(r.definition_json).boards || []; } catch { /* none */ }
+            if (list.includes(o.uid)) errs.push(`rotation ${r.uid} shows this board: it must stay a board`);
           }
           if (!isInt(d.interval_s, 5, 3600)) errs.push('definition.interval_s must be 5..3600');
         } else errs.push('kind must be board or rotation');
@@ -318,7 +343,8 @@ function createApi({ pool, engine, log = () => {}, cookieSecure = false, diag = 
         if (!validTz(o.tz)) errs.push('tz must be a time zone name such as Asia/Seoul');
         if (o.kind === 'once') {
           // whole seconds, as stored (datetime2(0)): checked on what the database will keep
-          const sec = v => (v == null ? NaN : Math.floor(new Date(v).getTime() / 1000) * 1000);
+          const utc = v => (typeof v === 'string' && /^\d{4}-\d\d-\d\d[T ]\d\d:\d\d(:\d\d(\.\d+)?)?$/.test(v) ? `${v.replace(' ', 'T')}Z` : v);   // no offset: UTC, not the server's zone
+          const sec = v => (v == null ? NaN : Math.floor(new Date(utc(v)).getTime() / 1000) * 1000);
           const a = sec(o.start_utc); const b = sec(o.end_utc);
           if (Number.isFinite(a) && Number.isFinite(b)) { o.start_utc = new Date(a); o.end_utc = new Date(b); }
           if (!Number.isFinite(a) || !Number.isFinite(b)) errs.push('a one-time window needs start_utc and end_utc');
@@ -362,11 +388,10 @@ function createApi({ pool, engine, log = () => {}, cookieSecure = false, diag = 
       const txReq = () => new sql.Request(tx);
       let after, id, before = null;
       try {
-        // user changes one at a time, taken before any user row is read: the last-administrator check reads every row with
-        // locks held, and two changes to different users would otherwise each hold a row the other one's check waits for
-        if (spec.table === 'app_user' && (await txReq().query("DECLARE @rc int; EXEC @rc = sp_getapplock @Resource = 'ems_app_user', @LockMode = 'Exclusive', @LockOwner = 'Transaction', @LockTimeout = 10000; SELECT @rc AS rc")).recordset[0].rc < 0) {
-          await tx.rollback(); return reply.code(503).send({ error: 'busy', hint: 'another user change is in progress; try again' });   // not past the lock without it
-        }
+        // administration saves one at a time, taken before any row is read: checks that read other rows (the last
+        // administrator, boards a rotation shows) see no save in between, two saves never wait on each other's rows, and
+        // a save stuck behind a lock holds one connection while the others give up after 10 s instead of filling the pool
+        if (!(await adminLock(txReq))) { await tx.rollback(); return reply.code(503).send({ error: 'busy', hint: 'another change is being saved; try again' }); }
         if (k != null) {
           before = await getOne(k, txReq, true);
           if (!before) { await tx.rollback(); return reply.code(404).send({ error: 'not found' }); }
@@ -391,7 +416,7 @@ function createApi({ pool, engine, log = () => {}, cookieSecure = false, diag = 
         }
         if (before) {
           r.input('k', keyType, before[key]);
-          await r.query(`UPDATE ${spec.table} SET ${cols.filter(c => c !== key).map(c => `[${c}] = @${c}`).join(', ')}, updated_utc = SYSUTCDATETIME() WHERE ${key} = @k`).catch(e => {
+          await r.query(`UPDATE ${spec.table} SET ${cols.filter(c => c !== key).map(c => `[${c}] = @${c}`).join(', ')}, updated_utc = ${NEXT_UPDATED} WHERE ${key} = @k`).catch(e => {
             if (e.number === 2627 || e.number === 2601) throw new Invalid(['already exists (unique name or key)']);
             throw e;
           });
@@ -412,7 +437,7 @@ function createApi({ pool, engine, log = () => {}, cookieSecure = false, diag = 
         after = await getOne(id, txReq);
         await audit(req.user.login, before ? 'update' : 'create', spec.table, id, before ? fromRow(spec, before) : null, fromRow(spec, after), txReq);
         await tx.commit();
-      } catch (e) { await tx.rollback().catch(() => {}); throw e; }
+      } catch (e) { await tx.rollback().catch(() => {}); if (isBusy(e)) return reply.code(503).send({ error: 'busy', hint: 'the database is busy; try again' }); throw e; }
       // disabled or new password: end that user's sessions now (session() also checks on every request; role is read live)
       if (spec.table === 'app_user' && before && (after.disabled || after.pw_hash !== before.pw_hash)) dropSessions(before.id);
       return reply.code(before ? 200 : 201).send(fromRow(spec, after));
@@ -438,7 +463,9 @@ function createApi({ pool, engine, log = () => {}, cookieSecure = false, diag = 
       if (engine.running.has(src.id)) return reply.code(429).send({ error: 'busy', hint: 'the engine is collecting this source now; try again in a moment' });
       // a request that is not a plain read (POST with a body) may change something on the target: only when asked twice
       let cfg = {}; try { cfg = JSON.parse(src.config_json || '{}'); } catch { /* the adapter reports it */ }
-      if (src.source_type === 'http_check' && cfg.method && !['GET', 'HEAD'].includes(cfg.method) && !(req.body.confirm === true)) return reply.code(409).send({ error: 'confirm_required', method: cfg.method });
+      // the confirmation names the source as it was shown (its last save): a change in between asks again
+      const token = new Date(src.updated_utc).toISOString();
+      if (src.source_type === 'http_check' && cfg.method && !['GET', 'HEAD'].includes(cfg.method) && req.body.confirm !== token) return reply.code(409).send({ error: 'confirm_required', method: cfg.method, confirm: token });
       // audited before the target is touched: a test that ran always has its row, and a failed write stops it here
       await audit(req.user.login, 'probe', 'source', src.id, null, { method: cfg.method || null });
       // the browser left: stop the call. The request's own "close" has already fired once its body was read; the
@@ -457,11 +484,11 @@ function createApi({ pool, engine, log = () => {}, cookieSecure = false, diag = 
   app.get('/api/v1/admin/settings', { preHandler: admin }, async () => (await pool.request().query('SELECT * FROM setting')).recordset);
   app.put('/api/v1/admin/settings/:key', { preHandler: admin }, async (req, reply) => {
     const v = req.body && req.body.value;
-    const before = (await pool.request().input('k', sql.NVarChar(64), req.params.key).query('SELECT * FROM setting WHERE [key] = @k')).recordset[0];
-    if (!before) return reply.code(404).send({ error: 'unknown setting' });
     if (typeof v !== 'string' || !v.length || v.length > 400) throw new Invalid(['value must be a non-empty string']);
+    const known = (await pool.request().input('k', sql.NVarChar(64), req.params.key).query('SELECT [key] FROM setting WHERE [key] = @k')).recordset[0];
+    if (!known) return reply.code(404).send({ error: 'unknown setting' });
     // the database compares keys without case; every check below uses the key as stored, not as typed in the URL
-    const key = before.key;
+    const key = known.key;
     if (SYSTEM_SETTINGS.includes(key)) throw new Invalid([`${key} is managed by the system`]);
     const lim = SETTING_LIMITS[key];
     if ((lim || /_(s|days|hour_local|batch|max)$/.test(key)) && !/^\d+$/.test(v)) throw new Invalid(['value must be a whole number']);
@@ -469,11 +496,16 @@ function createApi({ pool, engine, log = () => {}, cookieSecure = false, diag = 
     const tx = new sql.Transaction(pool);
     await tx.begin();
     try {
+      const txReq = () => new sql.Request(tx);
+      if (!(await adminLock(txReq))) { await tx.rollback(); return reply.code(503).send({ error: 'busy', hint: 'another change is being saved; try again' }); }
+      // the value before, read in the transaction: the audit row has the value this save replaced
+      const before = (await txReq().input('k', sql.NVarChar(64), key).query('SELECT * FROM setting WITH (UPDLOCK) WHERE [key] = @k')).recordset[0];
+      if (req.body.expected_value != null && req.body.expected_value !== before.value) { await tx.rollback(); return reply.code(409).send({ error: 'conflict', current: { key, value: before.value } }); }
       await new sql.Request(tx).input('k', sql.NVarChar(64), key).input('v', sql.NVarChar(400), v).input('by', sql.NVarChar(64), req.user.login)
         .query('UPDATE setting SET value = @v, updated_by = @by, updated_utc = SYSUTCDATETIME() WHERE [key] = @k');
       await audit(req.user.login, 'update', 'setting', key, { value: before.value }, { value: v }, () => new sql.Request(tx));
       await tx.commit();
-    } catch (e) { await tx.rollback().catch(() => {}); throw e; }
+    } catch (e) { await tx.rollback().catch(() => {}); if (isBusy(e)) return reply.code(503).send({ error: 'busy', hint: 'the database is busy; try again' }); throw e; }
     return { key, value: v };
   });
   app.get('/api/v1/admin/audit', { preHandler: admin }, async () => (await pool.request().query('SELECT TOP (200) * FROM audit_log ORDER BY id DESC')).recordset);

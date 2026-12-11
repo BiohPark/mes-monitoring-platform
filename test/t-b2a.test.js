@@ -92,7 +92,7 @@ test('S-32: a switched-off source closes its alerts; saves refuse to overwrite a
   try {
     const c = await client(app.base);
     const cats = await catIds(c);
-    const src = await c.post('/api/v1/admin/sources', { source_type: 'http_check', name: 's32-http', interval_s: 1, timeout_ms: 1000, config_json: { url: `http://127.0.0.1:${port}/health` } });
+    const src = await c.post('/api/v1/admin/sources', { source_type: 'http_check', name: 's32-http', interval_s: 3600, timeout_ms: 1000, config_json: { url: `http://127.0.0.1:${port}/health` } });
     const t = await c.post('/api/v1/admin/targets', { name: 's32-t' });
     const s = await c.post('/api/v1/admin/signals', { name: 's32', category_id: cats.app, target_id: t.id, metric: 'up', source_id: src.id });
     await c.post('/api/v1/admin/policies', { signal_id: s.id, direction: 'low', red_on: 0, enter_n: 1, exit_n: 1 });
@@ -107,7 +107,7 @@ test('S-32: a switched-off source closes its alerts; saves refuse to overwrite a
     assert.strictEqual((await app.engine.runCycle({ force: true })).save_failed, 0);
     // back on: listed again, collected again, and red again opens a new alert
     await c.put(`/api/v1/admin/sources/${src.id}`, { enabled: true });
-    await app.engine.runCycle({ force: true });
+    await app.engine.runCycle();   // not forced: a source switched back on is collected at once, not an hour after its last run
     assert.ok((await c.get('/api/v1/signals')).some(x => x.id === s.id && x.state === 'red'));
     assert.ok((await c.get('/api/v1/alerts')).some(a => a.signal_id === s.id && a.status === 'open' && a.id !== open.id));
 
@@ -163,4 +163,50 @@ test('Least privilege on the new tables: insert and update, never delete', { ski
     await pool.request().query("INSERT maintenance_window (name, scope, kind, start_utc, end_utc, created_by) VALUES ('m', 'all', 'once', '2026-12-10T01:00:00', '2026-12-10T02:00:00', 't'); UPDATE maintenance_window SET enabled = 0");
     for (const tb of ['service_group', 'maintenance_window']) await refusedBy(pool, `DELETE FROM ${tb}`, 229);
   } finally { await pool.close(); await sa.close(); }
+});
+
+test('Review fixes: wall boards, rotations, saves that move forward, settings, readable tables, once windows in UTC', { skip: skipNoDb, timeout: 60e3 }, async () => {
+  const pool = await freshDb('b2a_r3');
+  const app = await startApp(pool);
+  try {
+    const c = await client(app.base);
+    // a wall account reads only its own board (and the boards its rotation shows)
+    await c.post('/api/v1/admin/users', { login: 'w9', role: 'wall', wall_board_uid: 't1-summary', password: 'wall-pass-12345' });
+    const w = await client(app.base, 'w9', 'wall-pass-12345');
+    assert.strictEqual((await w.get('/api/v1/me')).wall_board_uid, 't1-summary', 'the screen lands on the assigned board');
+    assert.deepStrictEqual((await w.get('/api/v1/boards')).map(b => b.uid), ['t1-summary']);
+    assert.strictEqual(await status(w.get('/api/v1/boards/t1-summary')), 200);
+    const other = await c.post('/api/v1/admin/boards', { uid: 'other-b', kind: 'board', title: 'o', definition_json: { widgets: [{ kind: 'signal_table' }] } });
+    assert.strictEqual(await status(w.get(`/api/v1/boards/${other.uid}`)), 403);
+    // rotations: not itself; a board a rotation shows stays a board
+    await c.post('/api/v1/admin/boards', { uid: 'rot-x', kind: 'rotation', title: 'r', definition_json: { boards: ['t1-summary'], interval_s: 30 } });
+    await assert.rejects(c.put('/api/v1/admin/boards/t1-summary', { kind: 'rotation', definition_json: { boards: [other.uid], interval_s: 30 } }), e => e.status === 400 && /rot-x shows this board/.test(e.message));
+    await assert.rejects(c.put(`/api/v1/admin/boards/${other.uid}`, { kind: 'rotation', definition_json: { boards: [other.uid], interval_s: 30 } }), e => e.status === 400 && /cannot show itself/.test(e.message));
+    // a save always moves updated_utc forward (a row last changed "later" than now, or in the same millisecond)
+    const t = await c.post('/api/v1/admin/targets', { name: 'fwd' });
+    await pool.request().query(`UPDATE target SET updated_utc = DATEADD(minute, 5, SYSUTCDATETIME()) WHERE id = ${t.id}`);
+    const was = (await c.get('/api/v1/admin/targets')).find(x => x.id === t.id).updated_utc;
+    const now2 = await c.put(`/api/v1/admin/targets/${t.id}`, { name: 'fwd2', expected_updated_utc: was });
+    assert.ok(new Date(now2.updated_utc) > new Date(was), 'later than the value the editor read');
+    // settings: the value replaced is read in the save; a stale editor is refused
+    await c.put('/api/v1/admin/settings/cycle_s', { value: '11' });
+    await assert.rejects(c.put('/api/v1/admin/settings/cycle_s', { value: '12', expected_value: '10' }), e => e.status === 409 && e.body.current.value === '11');
+    const aud = (await pool.request().query("SELECT TOP (1) before_json FROM audit_log WHERE entity = 'setting' AND entity_id = 'cycle_s' ORDER BY id DESC")).recordset[0];
+    assert.deepStrictEqual(JSON.parse(aud.before_json), { value: '10' });
+    // a one-time window given without an offset is UTC, whatever the server's zone
+    const mw = await c.post('/api/v1/admin/maintenance', { name: 'utc', scope: 'all', kind: 'once', start_utc: '2026-12-20T01:00:00', end_utc: '2026-12-20T02:00:00' });
+    assert.strictEqual(new Date(mw.start_utc).toISOString(), '2026-12-20T01:00:00.000Z');
+  } finally { await app.close(); await pool.close(); }
+});
+
+test('A table the runtime cannot read is a missing grant, not a 500 later', { skip: skipNoDb }, async () => {
+  const sa = await freshDb('b2a_sel');
+  const rt = await runtimeLogin('b2a_sel', 'ems_t_b2a_sel');
+  const pool = await rt.pool();
+  try {
+    const { runtimeObjectAccess } = require('../src/server/db');
+    assert.deepStrictEqual((await runtimeObjectAccess(pool)).missing, []);
+    await sa.request().query('DENY SELECT ON dbo.service_group TO ems_runtime');
+    assert.ok((await runtimeObjectAccess(pool)).missing.includes('service_group:SELECT'));
+  } finally { await sa.request().query('REVOKE SELECT ON dbo.service_group TO ems_runtime').catch(() => {}); await pool.close(); await sa.close(); }
 });

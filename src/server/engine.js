@@ -27,6 +27,9 @@ function createEngine({ pool, log = () => {}, now = () => new Date(), env = proc
   const aborts = new Map();    // source_id -> AbortController of that call (stop() cancels them)
   const deadlines = new Map(); // source_id -> its deadline timer (stop() clears those of calls it leaves behind)
   const lastRun = new Map();   // source_id -> ms
+  // a source switched off and on again starts fresh: collected at once, and a result of a call started before it was
+  // switched back on (it belongs to the time it was off) is dropped
+  const sourceOff = new Set(); const sourceOnAt = new Map();
   const pending = [];          // finished results in completion order, not yet evaluated (never overwritten)
   const health = { lastFullSaveMs: null, lastCycleMs: null, lastSaveFailures: 0, cycleS: 10 };   // in memory: answers even when the DB does not
   let timer = null; let stopped = true; let processStart = now(); let restartCount = 0; let selfSignalId = null;
@@ -187,6 +190,9 @@ function createEngine({ pool, log = () => {}, now = () => new Date(), env = proc
 
     // 1. which sources are due (only for enabled signals on enabled targets)
     const used = new Set(cfg.signals.filter(s => active(s) && s.source_id != null).map(s => s.source_id));
+    for (const s of cfg.sources.values()) {
+      if (!s.enabled) { sourceOff.add(s.id); lastRun.delete(s.id); } else if (sourceOff.delete(s.id)) sourceOnAt.set(s.id, nowMs);
+    }
     const setting = await settings(pool);
     if (stopRequested && !force) return { stopped: true };   // ... or while settings loaded
     const budget = budgetMs ?? Math.max(200, Number(setting.cycle_s || 10) * 500);
@@ -195,14 +201,17 @@ function createEngine({ pool, log = () => {}, now = () => new Date(), env = proc
     const due = [...cfg.sources.values()].filter(s => s.enabled && used.has(s.id) && !probing.has(s.id) && (force || nowMs - (lastRun.get(s.id) ?? -Infinity) >= s.interval_s * 1000));
     const all = due.map(src => {
       if (!running.has(src.id)) lastRun.set(src.id, nowMs);
-      return runSource(src).then(r => { pending.push({ ...r, source_id: src.id, ts_utc: now() }); });
+      return runSource(src).then(r => { pending.push({ ...r, source_id: src.id, started_ms: nowMs, ts_utc: now() }); });
     });
     let bt;
     if (!stopRequested) await Promise.race([Promise.all(all), new Promise(r => { bt = setTimeout(r, budget); cutBudget = r; })]);
     clearTimeout(bt); cutBudget = null;
     const batch = pending.splice(0);   // everything finished so far, in completion order (late ones from earlier cycles first)
     const bySource = new Map();
-    for (const r of batch) { if (!bySource.has(r.source_id)) bySource.set(r.source_id, []); bySource.get(r.source_id).push(r); }
+    for (const r of batch) {
+      if (r.started_ms < (sourceOnAt.get(r.source_id) ?? -Infinity)) continue;   // started before the source was switched back on
+      if (!bySource.has(r.source_id)) bySource.set(r.source_id, []); bySource.get(r.source_id).push(r);
+    }
     const ts = now();
     let targetFail = 0, collectorFail = 0, saveFailed = 0;
     const skipped = batch.filter(r => r.skipped).length;

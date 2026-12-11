@@ -87,6 +87,13 @@ async function runtimePrivileges(pool) {
 async function runtimeObjectAccess(pool, rules = grantRules()) {
   const missing = []; const denied = [];
   if ((await pool.request().query("SELECT HAS_PERMS_BY_NAME('dbo', 'SCHEMA', 'SELECT') AS ok")).recordset[0].ok !== 1) missing.push('dbo:SELECT');
+  // reading is granted on the schema, but a DENY on one table still takes it away: every table of ours must be readable
+  const ours = [...new Set(migrationFiles().flatMap(f => [...f.text.matchAll(/CREATE TABLE (?:dbo\.)?(\w+)/gi)].map(m => m[1])))];
+  if (ours.length) {
+    const rq = pool.request();
+    const q = ours.map((t, i) => { rq.input(`r${i}`, sql.NVarChar(200), `dbo.${t}`); return `SELECT ${i} AS i, HAS_PERMS_BY_NAME(@r${i}, 'OBJECT', 'SELECT') AS ok`; }).join(' UNION ALL ');
+    for (const row of (await rq.query(q)).recordset) if (row.ok !== 1) missing.push(`${ours[row.i]}:SELECT`);
+  }
   if (rules.length) {
     const req = pool.request();
     const rows = rules.map((r, i) => { req.input(`t${i}`, sql.NVarChar(200), `dbo.${r.table}`).input(`p${i}`, sql.NVarChar(32), r.perm); return `SELECT ${i} AS i, HAS_PERMS_BY_NAME(@t${i}, 'OBJECT', @p${i}) AS ok`; });

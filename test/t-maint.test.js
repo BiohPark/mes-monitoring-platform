@@ -59,6 +59,10 @@ test('a day of 23 or 25 hours, and zones beyond UTC+12', () => {
   assert.strictEqual(new Date(localToUtc(2026, 9, 27, 2, 30, ak)).toISOString(), '2026-09-26T14:30:00.000Z');
   // 2026-04-05 02:30 happens twice (03:00 NZDT -> 02:00 NZST): the first, NZDT (+13) = 13:30Z
   assert.strictEqual(new Date(localToUtc(2026, 4, 5, 2, 30, ak)).toISOString(), '2026-04-04T13:30:00.000Z');
+  // a 1440-minute window started the day before a 23-hour day reaches the day after it: Santiago, Sat 2026-09-05 23:30
+  // (-04, 03:30Z), Sunday has 23 hours, the window ends Mon 00:30 (-03) = 03:30Z on the 7th
+  const scl = weekly({ tz: 'America/Santiago', weekdays: 32, local_start: '23:30', duration_min: 1440 });
+  assert.deepStrictEqual(['2026-09-06T03:29', '2026-09-06T03:30', '2026-09-07T03:15', '2026-09-07T03:30'].map(x => inWindow(scl, at(`${x}:00Z`))), [false, true, true, false]);
   // Kiritimati (UTC+14), no clock changes
   assert.strictEqual(new Date(localToUtc(2026, 12, 10, 9, 0, 'Pacific/Kiritimati')).toISOString(), '2026-12-09T19:00:00.000Z');
 });
