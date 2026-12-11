@@ -152,8 +152,8 @@ jobs:
           node-version-file: .nvmrc
           cache: npm
       - run: npm ci
-      - name: Tools the SEA build calls
-        run: command -v unzip || { echo '::error::unzip not found on the runner'; exit 1; }
+      - name: Tools the SEA build calls (Windows' own tar.exe reads the Node zip)
+        run: test -x "$SYSTEMROOT/System32/tar.exe" || { echo '::error::System32 tar.exe not found on the runner'; exit 1; }
       - name: Build + SEA (license gate runs in both)
         run: npm run build && npm run sea:win
       - name: Runtime grants script is inside the executable

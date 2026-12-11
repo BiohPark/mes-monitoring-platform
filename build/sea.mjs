@@ -36,7 +36,13 @@ async function runtime() {
   const want = sums.split('\n').find(l => l.endsWith(`  ${archive}`))?.split(' ')[0];
   if (!want || want !== sha256(file)) { fs.rmSync(file); throw new Error(`checksum mismatch: ${archive}`); }
   const out = path.join(cache, archive.replace(/\.(zip|tar\.gz)$/, ''));
-  if (!fs.existsSync(out)) execFileSync(target === 'win-x64' ? 'unzip' : 'tar', target === 'win-x64' ? ['-q', file, '-d', cache] : ['-xzf', file, '-C', cache]);
+  if (!fs.existsSync(out)) {
+    if (target !== 'win-x64') execFileSync('tar', ['-xzf', file, '-C', cache]);
+    else if (process.platform === 'win32') {
+      // Windows' own bsdtar reads zip (the runner image no longer has unzip; Git Bash's GNU tar does not read zip)
+      execFileSync(path.join(process.env.SystemRoot || 'C:\\Windows', 'System32', 'tar.exe'), ['-xf', file, '-C', cache]);
+    } else execFileSync('unzip', ['-q', file, '-d', cache]);
+  }
   const bin = target === 'win-x64' ? path.join(out, 'node.exe') : path.join(out, 'bin', 'node');
   return { bin, license: path.join(out, 'LICENSE'), archive, archive_sha256: want };
 }
