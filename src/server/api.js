@@ -35,7 +35,7 @@ class Invalid extends Error { constructor(errors, fields = {}) { super('invalid'
 // "config.<path>: ..."; adapter checks name their configuration key first. A text that names no field the form has is
 // left out here (it is still in `errors`).
 const CONFIG_WORDS = { url: 'url', method: 'method', body: 'body', conditions: 'conditions', condition: 'conditions', a: 'conditions', values: 'values', value: 'values',
-  headers: 'headers', header: 'headers', auth: 'auth', 'auth.type': 'auth', server: 'server', port: 'port', database: 'database', trust_cert: 'trust_cert', user_env: 'user_env', 'query:': 'query', encrypt: 'encrypt' };
+  headers: 'headers', header: 'headers', auth: 'auth', 'auth.type': 'auth', server: 'server', port: 'port', database: 'database', trust_cert: 'trust_cert', user_env: 'user_env', password_env: 'password_env', 'query:': 'query', encrypt: 'encrypt' };
 const WORDS = { definition: 'definition_json', failure_overrides: 'failure_overrides_json', 'failure_overrides:': 'failure_overrides_json', 'scope_id:': 'scope_id', 'wall_board_uid:': 'wall_board_uid', a: 'start_utc', widget: 'definition_json' };
 function fieldsOf(cols, errs, config = null) {
   const out = {};
@@ -343,7 +343,8 @@ function createApi({ pool, engine, log = () => {}, cookieSecure = false, diag = 
         if (!(await exists('signal', o.signal_id, req))) errs.push('signal_id does not exist');
         if (!['high', 'low'].includes(o.direction)) errs.push('direction must be high or low');
         if (!['red', 'amber'].includes(o.target_fail_state)) errs.push('target_fail_state must be red or amber');
-        if (!isInt(o.enter_n, 1, 100) || !isInt(o.exit_n, 1, 100)) errs.push('enter_n and exit_n must be 1..100');
+        if (!isInt(o.enter_n, 1, 100)) errs.push('enter_n must be 1..100');
+        if (!isInt(o.exit_n, 1, 100)) errs.push('exit_n must be 1..100');
         if (!isInt(o.gray_escalate_s, 0, 7 * 86400)) errs.push('gray_escalate_s must be 0..604800');
         for (const k of ['amber_on', 'red_on']) if (o[k] != null && !Number.isFinite(o[k])) errs.push(`${k} must be a number or null`);
         if (o.amber_on != null && o.red_on != null && (o.direction === 'high' ? o.amber_on > o.red_on : o.amber_on < o.red_on)) errs.push('amber_on must come before red_on in the bad direction');
@@ -355,6 +356,7 @@ function createApi({ pool, engine, log = () => {}, cookieSecure = false, diag = 
         nameErr(o, errs, 64);
         if (!o.kind || typeof o.kind !== 'string' || o.kind.length > 16) errs.push('kind is required (at most 16 characters)');
         noSecretValues(o.config_json || {}, 'config', errs);
+        for (const [k, hi] of [['group_wait_s', 86400], ['group_interval_s', 86400], ['repeat_interval_s', 604800]]) if (!isInt(o[k], 0, hi)) errs.push(`${k} must be 0..${hi}`);
         if (o.enabled && o.kind !== 'log') errs.push('stage 1a: only the log channel may be enabled');
         if (o.kind === 'log') {   // the alert file: a name inside the log folder, rotated by size
           const c = o.config_json || {};
@@ -603,8 +605,12 @@ function createApi({ pool, engine, log = () => {}, cookieSecure = false, diag = 
     const sigs = (await pool.request().input('s', sql.Int, sourceId).query(`SELECT s.id, s.name, s.metric, st.hold_kind, p.direction, p.amber_on, p.red_on, p.inclusive, p.signal_id AS has_policy
       FROM signal s JOIN target t ON t.id = s.target_id LEFT JOIN rag_policy p ON p.signal_id = s.id LEFT JOIN signal_state st ON st.signal_id = s.id
       WHERE s.source_id = @s AND s.enabled = 1 AND t.enabled = 1 ORDER BY s.id`)).recordset;
-    return samples.map(x => (x.quality !== 'ok' || typeof x.value !== 'number' ? x : { ...x, would: sigs.filter(g => g.metric === x.metric).map(g => ({ signal_id: g.id, name: g.name,
-      state: rag.classifyValue(g.has_policy ? g : POLICY_DEFAULT, x.value), default: !g.has_policy, held: !!g.hold_kind })) }));
+    // the engine reads one sample per signal: a '*' sample (a failure of the whole collection) if there is one, otherwise
+    // the first that carries the signal's metric — only that one is judged here
+    if (samples.some(x => x.metric === '*')) return samples;
+    const first = new Set();
+    return samples.map(x => { const lead = !first.has(x.metric); first.add(x.metric); return (!lead || x.quality !== 'ok' || typeof x.value !== 'number' ? x : { ...x, would: sigs.filter(g => g.metric === x.metric).map(g => ({ signal_id: g.id, name: g.name,
+      state: rag.classifyValue(g.has_policy ? g : POLICY_DEFAULT, x.value), default: !g.has_policy, held: !!g.hold_kind })) }); });
   }
 
   // "Collect once now" for a draft that is not saved (the form of U3a): the same checks as a save, read-only requests
@@ -685,6 +691,9 @@ function createApi({ pool, engine, log = () => {}, cookieSecure = false, diag = 
     if (!b || typeof b !== 'object' || Array.isArray(b)) return reply.code(415).send({ error: 'json_body_required' });
     if (previewing) return reply.code(429).send({ error: 'busy', hint: 'one preview at a time' });
     previewing = true;
+    // listened to from the start: a browser that leaves during the first lookups starts no large read
+    let gone = false; let q = null;
+    reply.raw.on('close', () => { if (!reply.raw.writableFinished) { gone = true; try { if (q) q.cancel(); } catch { /* not started or already done */ } } });
     try {
       const sig = (await exists('signal', b.signal_id)) ? (await pool.request().input('id', sql.Int, Number(b.signal_id)).query('SELECT id, config_version FROM signal WHERE id = @id')).recordset[0] : null;
       if (!sig) throw new Invalid(['signal_id does not exist'], { signal_id: ['signal_id does not exist'] });
@@ -695,9 +704,8 @@ function createApi({ pool, engine, log = () => {}, cookieSecure = false, diag = 
       await ENTITIES.policies.check(draft, errs, null, req.user.login, { req: poolReq });
       if (errs.length) throw new Invalid(errs, fieldsOf(ENTITIES.policies.cols, errs));
       const to = new Date(); const from = new Date(to.getTime() - 86400e3);
-      const q = pool.request();
-      let gone = false;
-      reply.raw.on('close', () => { if (!reply.raw.writableFinished) { gone = true; try { q.cancel(); } catch { /* not started or already done */ } } });
+      if (gone) return reply;
+      q = pool.request();
       let rows;
       try {
         rows = (await q.input('id', sql.Int, sig.id).input('v', sql.Int, sig.config_version).input('from', sql.DateTime2(3), from).input('n', sql.Int, PREVIEW_ROWS + 1)

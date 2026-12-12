@@ -60,7 +60,8 @@ const ko = {
   'admin.hint': '지우기 대신 끄기',
   // administration forms (U3a)
   'role.admin': '관리자', 'role.operator': '교대자', 'role.viewer': '조회', 'role.wall': '전시',
-  'form.hint': '* 는 꼭 채울 칸. 지우기는 없고, 쓰지 않는 것은 끕니다.', 'form.required': '꼭 채워야 합니다', 'form.bad_time': '「2026-01-31 22:00」처럼 적어 주세요(없는 시각이면 안 됩니다)',
+  'form.hint': '* 는 꼭 채울 칸. 지우기는 없고, 쓰지 않는 것은 끕니다.', 'form.required': '꼭 채워야 합니다', 'form.bad_number': '숫자가 아닙니다', 'form.pairs_bad': '이름이 빈 줄이나 같은 이름이 두 번 있습니다',
+  'form.json_pending': 'JSON을 고치는 중입니다. 적용하거나 되돌린 뒤에 위 칸을 고칠 수 있습니다.', 'form.json_discard': 'JSON 고친 것 되돌리기', 'form.bad_time': '「2026-01-31 22:00」처럼 적어 주세요(없는 시각이면 안 됩니다)',
   'form.leave': '저장하지 않은 내용이 있습니다. 버리고 나갈까요?', 'form.advanced': '고급', 'form.apply_json': 'JSON 적용', 'form.json_hint': '적용하면 위 칸들이 이 내용으로 바뀝니다',
   'form.copy': '복제', 'form.copying': '복제: {k}', 'form.copy_suffix': ' (복사)', 'form.copy_title': '복제한 초안 — 꺼진 채로 저장됩니다',
   'form.conflict': '그사이 다른 사람이 이 항목을 저장했습니다. 지금 적은 내용은 그대로 두었습니다.', 'form.load_current': '저장된 값 불러오기(적은 내용은 버림)',

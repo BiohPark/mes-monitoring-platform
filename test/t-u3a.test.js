@@ -40,6 +40,13 @@ test('U3a: forms end to end — test collection, save, next cycle; field errors;
     await page.fill('#fld-name', 'e2e-http'); await page.fill('#fld-config_json-url', url); await page.fill('#fld-interval_s', '1');
     await page.click('[data-field="config_json.values"] button:text-is("줄 추가")');
     await page.fill('[data-field="config_json.values"] input >> nth=0', 'queue'); await page.fill('[data-field="config_json.values"] input >> nth=1', 'body.queue');
+    // the same name twice would lose one of the two rows: said, not saved
+    await page.click('[data-field="config_json.values"] button:text-is("줄 추가")');
+    await page.fill('[data-field="config_json.values"] input >> nth=2', 'queue'); await page.fill('[data-field="config_json.values"] input >> nth=3', 'body.other');
+    await save();
+    await seen('[data-field="config_json.values"] .err:text("같은 이름이 두 번")');
+    assert.strictEqual((await api('/api/v1/admin/sources')).length, 0);
+    await page.click('[data-field="config_json.values"] button[aria-label="이 줄 지우기"] >> nth=1');
     await page.click('button:text-is("지금 한 번 수집")');
     await seen('[data-testid=draft-test] .probe-result b:text-is("5")');
     assert.match(await page.innerText('[data-testid=draft-test]'), /queue/);
@@ -88,13 +95,13 @@ test('U3a: forms end to end — test collection, save, next cycle; field errors;
     assert.match(await page.innerText('[data-testid=draft-test] ul.would'), /이 값 하나만 보면\s*위험\s*e2e queue/);
 
     // --- what the form does not show is sent back as it was: no new meaning of the signals for a change of the name
-    const cfg = { url, x_note: { owner: 'line-a', n: [1, 2] }, conditions: [{ field: 'body.queue', op: '>=', value: '2', note: 'text operand' }, { field: 'status', op: '==', value: 200 }], values: { queue: 'body.queue' } };
+    const cfg = { url, x_note: { owner: 'line-a', n: [1, 2] }, conditions: [{ field: 'body.queue', op: '>=', value: '2', note: 'text operand' }, { field: 'status', op: '==', value: 200 }, { field: 'body.missing', op: '==', value: null }, { field: 'body.status', op: 'contains' }], values: { queue: 'body.queue' } };
     src = await c.put(`/api/v1/admin/sources/${src.id}`, { config_json: cfg, failure_overrides_json: { http_auth: 'target' } });
     const version = async () => (await api('/api/v1/admin/signals')).find(x => x.id === sig.id).config_version;
     const v0 = await version();
     await open('sources');
     await page.click('button[aria-label="고치기: e2e-http"]');
-    assert.deepStrictEqual(await page.locator('[data-field="config_json.conditions"] select[aria-label="값의 종류"]').evaluateAll(a => a.map(x => x.value)), ['text', 'number']);
+    assert.deepStrictEqual(await page.locator('[data-field="config_json.conditions"] select[aria-label="값의 종류"]').evaluateAll(a => a.map(x => x.value)), ['text', 'number', 'text', 'text']);
     await page.fill('#fld-name', 'e2e-http renamed'); await save(); await saved();
     src = (await api('/api/v1/admin/sources'))[0];
     assert.strictEqual(src.name, 'e2e-http renamed');
@@ -104,7 +111,8 @@ test('U3a: forms end to end — test collection, save, next cycle; field errors;
     // one operand edited: only that one changes, and keeps the type chosen for it
     await page.fill('[data-field="config_json.conditions"] input[aria-label="값"] >> nth=1', '201'); await save(); await saved();
     src = (await api('/api/v1/admin/sources'))[0];
-    assert.deepStrictEqual(src.config_json.conditions, [{ field: 'body.queue', op: '>=', value: '2', note: 'text operand' }, { field: 'status', op: '==', value: 201 }]);
+    assert.deepStrictEqual(src.config_json.conditions, [{ field: 'body.queue', op: '>=', value: '2', note: 'text operand' }, { field: 'status', op: '==', value: 201 }, { field: 'body.missing', op: '==', value: null }, { field: 'body.status', op: 'contains' }],
+      'the rows that were not edited keep their operand: null stays null, a missing one stays missing');
     assert.deepStrictEqual(src.config_json.x_note, cfg.x_note);
     assert.deepStrictEqual(Object.keys(src.config_json), Object.keys(cfg), 'an edited key stays where it was');
     await c.put(`/api/v1/admin/sources/${src.id}`, { config_json: { url, values: { queue: 'body.queue' } }, name: 'e2e-http' });
@@ -135,6 +143,7 @@ test('U3a: forms end to end — test collection, save, next cycle; field errors;
     await page.fill('#fld-name', 'typed');
     await page.click('details.adv > summary');
     await page.fill('textarea.json', '{ not json');
+    assert.strictEqual(await page.isDisabled('#fld-name'), true, 'while the JSON is being edited the fields wait: one of the two would overwrite the other');
     await save();
     await seen('.form-errors li:text-is("JSON 형식이 아닙니다")');
     assert.strictEqual(await val('#fld-name'), 'typed');
@@ -176,6 +185,12 @@ test('U3a: forms end to end — test collection, save, next cycle; field errors;
     await seen('[data-testid=preview-counts]');
     // saved: red at 3, enter 1 -> red at 8, 4 and 9: three times
     assert.match(await page.innerText('[data-testid=preview-counts]'), /주의로 0번 · 위험으로 3번 바뀜 — 저장된 기준으로는 0번 · 3번 \(값 10개\)/);
+    // half a number is not "no threshold": refused, nothing saved
+    await page.click('#fld-red_on'); await page.keyboard.press('ControlOrMeta+a'); await page.keyboard.type('-');
+    await save();
+    await seen('[data-field="red_on"] .err:text-is("숫자가 아닙니다")');
+    assert.strictEqual((await api('/api/v1/admin/policies')).find(x => x.signal_id === sig.id).red_on, 3);
+    await page.fill('#fld-red_on', '3');
     const y = k => page.getAttribute(`[data-testid=policy-preview] line[data-line=${k}]`, 'y1').then(Number);
     const y3 = await y('red');
     assert.strictEqual(await page.locator('[data-testid=policy-preview] line[data-line=amber]').count(), 0);
@@ -206,8 +221,12 @@ test('U3a: forms end to end — test collection, save, next cycle; field errors;
     await page.click('button:text-is("지금 한 번 수집")');
     await seen('button:text-is("수집하는 중…")');
     await page.click('nav a:text-is("요약")');
-    await sleep(300);
-    assert.strictEqual(await page.evaluate(() => window.__ems.fetches.size <= 2), true, 'only the summary\'s own requests can be in flight');
+    await seen('[data-testid=board-t1-summary]');
+    // the hanging test is the only request that could still be open: it is gone from the page and from the engine
+    let left = -1; for (let i = 0; i < 40 && left !== 0; i++) { await sleep(100); left = await page.evaluate(() => window.__ems.fetches.size); }
+    assert.strictEqual(left, 0, 'the request was cancelled');
+    for (let i = 0; i < 40 && app.engine.probingCount; i++) await sleep(100);
+    assert.strictEqual(app.engine.probingCount, 0, 'and the collection behind it');
     assert.strictEqual(await page.locator('[data-testid=draft-test]').count(), 0);
     fake.setMode('ok');
   } finally { await browser.close(); await app.close(); await fake.close(); await pool.close(); }
@@ -244,6 +263,19 @@ test('U3a: maintenance times are typed in the display time zone whatever the bro
     await page.locator('.form .ok').waitFor({ timeout: 10000 });
     w = (await c.get('/api/v1/admin/maintenance'))[0];
     assert.deepStrictEqual([w.reason, new Date(w.start_utc).toISOString()], ['pump swap', '2027-01-30T13:00:07.000Z']);
+    // the display zone is the one the server says (not a built-in one), and an hour that happens twice is its first
+    await c.put('/api/v1/admin/settings/display_tz', { value: 'Europe/Berlin' });
+    await page.goto('about:blank'); await page.goto(`${app.base}/#/summary`);
+    await page.locator('[data-testid=board-t1-summary]').waitFor({ timeout: 10000 });
+    await page.waitForFunction(() => window.__ems.fetches.size === 0);
+    await page.evaluate(() => { location.hash = '#/admin/maintenance'; });
+    await page.locator('[data-testid=admin-maintenance] table').waitFor({ timeout: 10000 });
+    await page.fill('#fld-name', 'autumn'); await page.fill('#fld-start_utc', '2026-10-25 02:30'); await page.fill('#fld-end_utc', '2026-10-25 04:00');
+    assert.strictEqual(await page.getAttribute('[data-field="start_utc"] [data-zone]', 'data-zone'), 'Europe/Berlin');
+    await page.click('button:text-is("저장")');
+    await page.locator('.form .ok').waitFor({ timeout: 10000 });
+    const au = (await c.get('/api/v1/admin/maintenance')).find(x => x.name === 'autumn');
+    assert.deepStrictEqual([new Date(au.start_utc).toISOString(), new Date(au.end_utc).toISOString()], ['2026-10-25T00:30:00.000Z', '2026-10-25T03:00:00.000Z']);
     // weekly: Monday and Wednesday are bits 1 and 4
     await page.click('button:text-is("새로")');
     await page.fill('#fld-name', 'weekly'); await page.selectOption('#fld-kind', 'weekly');

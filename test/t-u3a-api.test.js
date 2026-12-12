@@ -19,6 +19,9 @@ test('U3a API: a refused save names the fields; duplicates name the real key; ha
     assert.ok(b.errors.length >= 7 && b.fields.name[0] === 'name is required');
     b = await bad(c.post('/api/v1/admin/sources', { source_type: 'sql_scan', name: 's', config_json: { server: '', database: 'd', user_env: 'EMS_SRC_U', password_env: 'EMS_SRC_P', port: 70000, query: 'DELETE x' } }), 400);
     assert.deepStrictEqual(Object.keys(b.fields).sort(), ['config_json.port', 'config_json.query', 'config_json.server']);
+    b = await bad(c.post('/api/v1/admin/sources', { source_type: 'sql_scan', name: 's', config_json: { server: 'x', database: 'd', user_env: 'EMS_SRC_U', query: 'SELECT 1 AS v' } }), 400);
+    assert.deepStrictEqual(Object.keys(b.fields), ['config_json.password_env']);
+    assert.deepStrictEqual(Object.keys((await bad(c.post('/api/v1/admin/channels', { name: 'c2', kind: 'log', group_wait_s: null }), 400)).fields), ['group_wait_s'], 'not a database error');
     b = await bad(c.post('/api/v1/admin/targets', { name: 'x'.repeat(129) }), 400);
     assert.match(b.fields.name[0], /at most 128/);
     const t = await c.post('/api/v1/admin/targets', { name: 't1' });
@@ -32,6 +35,9 @@ test('U3a API: a refused save names the fields; duplicates name the real key; ha
     assert.deepStrictEqual(Object.keys((await bad(c.post('/api/v1/admin/policies', { signal_id: sig.id }), 400)).fields), ['signal_id']);
     b = await bad(c.post('/api/v1/admin/policies', { signal_id: 999999, enter_n: 0, direction: 'up' }), 400);
     assert.deepStrictEqual(Object.keys(b.fields).sort(), ['direction', 'enter_n', 'signal_id']);
+    assert.deepStrictEqual(Object.keys((await bad(c.post('/api/v1/admin/policies', { signal_id: 999999, exit_n: 0 }), 400)).fields).sort(), ['exit_n', 'signal_id']);
+    // a port saved as digits in text (rows from before the check) can still be saved
+    assert.strictEqual((await c.post('/api/v1/admin/sources', { source_type: 'sql_scan', name: 'text-port', config_json: { server: 'db', database: 'd', user_env: 'EMS_SRC_U', password_env: 'EMS_SRC_P', port: '1433', query: 'SELECT 1 AS v' } })).config_json.port, '1433');
     b = await bad(c.post('/api/v1/admin/maintenance', { name: 'w', kind: 'weekly', weekdays: 0, local_start: '25:00', duration_min: 0, tz: 'Nowhere/X', scope: 'target', scope_id: 12345 }), 400);
     assert.deepStrictEqual(Object.keys(b.fields).sort(), ['duration_min', 'local_start', 'scope_id', 'tz', 'weekdays']);
     b = await bad(c.post('/api/v1/admin/users', { login: 'bad login', role: 'x', password: 'short' }), 400);
@@ -61,11 +67,10 @@ test('U3a API: a test collection says what each value would be under the thresho
     const t1 = await c.post('/api/v1/admin/targets', { name: 't1' }); const t2 = await c.post('/api/v1/admin/targets', { name: 't2', enabled: false });
     const a = await c.post('/api/v1/admin/signals', { name: 'A', category_id: cats.app, target_id: t1.id, metric: 'queue', source_id: src.id });
     const noPolicy = await c.post('/api/v1/admin/signals', { name: 'B', category_id: cats.db, target_id: t1.id, metric: 'queue', source_id: src.id });
-    await c.post('/api/v1/admin/signals', { name: 'off', category_id: cats.infra || cats.app, target_id: t1.id, metric: 'queue2', source_id: src.id, enabled: false });
+    await c.post('/api/v1/admin/signals', { name: 'off', category_id: cats.os, target_id: t1.id, metric: 'queue', source_id: src.id, enabled: false });
     await c.post('/api/v1/admin/signals', { name: 'target off', category_id: cats.app, target_id: t2.id, metric: 'queue', source_id: src.id });
     await c.post('/api/v1/admin/signals', { name: 'other metric', category_id: cats.app, target_id: t1.id, metric: 'up', source_id: src.id });
     await c.post('/api/v1/admin/policies', { signal_id: a.id, direction: 'high', amber_on: 5, red_on: 50 });
-    fake.setQueue ? fake.setQueue(7) : null;
     const q = (await (await fetch(`http://127.0.0.1:${port}/health`)).json()).queue;
     const want = q >= 50 ? 'red' : q >= 5 ? 'amber' : 'green';
     const saved = await c.post(`/api/v1/admin/diagnostics/sources/${src.id}/probe`, {});
@@ -75,6 +80,13 @@ test('U3a API: a test collection says what each value would be under the thresho
     assert.deepStrictEqual(draft.samples.find(x => x.metric === 'queue').would.map(x => x.signal_id), [a.id, noPolicy.id]);
     const fresh = await c.post('/api/v1/admin/sources/test', { source_type: 'http_check', config_json: cfg });
     assert.ok(fresh.samples.every(x => x.would === undefined), 'a source that is not saved has no signals');
+    // two samples with one metric name (the HTTP status, and a body value given the same name): the engine reads the
+    // first, so only that one is judged
+    const two = await c.post('/api/v1/admin/sources', { source_type: 'http_check', name: 'two', interval_s: 3600, config_json: { url: cfg.url, values: { status: 'body.queue' } } });
+    const st = await c.post('/api/v1/admin/signals', { name: 'status', category_id: cats.app, target_id: t1.id, metric: 'status', source_id: two.id });
+    await c.post('/api/v1/admin/policies', { signal_id: st.id, red_on: 100 });
+    const both = (await c.post(`/api/v1/admin/diagnostics/sources/${two.id}/probe`, {})).samples.filter(x => x.metric === 'status');
+    assert.deepStrictEqual(both.map(x => [x.value, (x.would || []).map(w => w.state)]), [[200, ['red']], [q, []]]);
     // a failure has no value to judge
     const down = await c.post('/api/v1/admin/sources/test', { source_type: 'http_check', config_json: { url: 'http://127.0.0.1:1/' }, source_id: src.id });
     assert.ok(down.samples.every(x => x.quality !== 'ok' && x.would === undefined));

@@ -79,10 +79,13 @@ label.block { display: grid; gap: 4px; }
 .field .rows .row { margin-top: 0; margin-bottom: 6px; flex-wrap: wrap; } .field .rows .row input, .field .rows .row select { min-width: 0; flex: 1 1 90px; }
 .field .days { display: flex; flex-wrap: wrap; gap: 4px 12px; }
 .form-errors:focus { outline: 2px solid var(--focus); outline-offset: 2px; } .form-errors ul { margin: 0; padding-left: 18px; }
+fieldset.plain { border: 0; margin: 0; padding: 0; min-width: 0; }
 details.adv { margin: 12px 0; } details.adv > summary { cursor: pointer; color: var(--muted); }
 .probe-result ul.would { margin: 2px 0 6px; padding-left: 18px; list-style: none; }
 .preview .plot { display: block; width: 100%; height: 120px; color: var(--muted); border: 1px solid var(--line); }
-.preview .plot .th-amber { stroke: var(--st-amber-bg); stroke-width: 2; } .preview .plot .th-red { stroke: var(--st-red-bg); stroke-width: 2; }
+.preview .plot .th-amber { stroke: var(--st-amber-bg); stroke-width: 2; } .preview .plot .th-red { stroke: var(--err); stroke-width: 2; }
+.admin .form .row { flex-wrap: wrap; }
+@media print { .preview .plot .th-amber, .preview .plot .th-red { stroke: #000; } .preview .plot .th-red { stroke-width: 3; } }
 .admin .preview { grid-column: 2; } @media (max-width: 900px) { .admin .preview { grid-column: 1; } }
 .tabs { display: flex; gap: 6px 14px; flex-wrap: wrap; margin-bottom: 12px; }
 .tabs a { padding: 4px 2px; } .tabs a[aria-current] { color: var(--text); font-weight: 700; text-decoration-thickness: 3px; }

@@ -31,12 +31,14 @@ export const FORMS = {
     cols: [{ key: 'name', label: 'f.name' }, { key: 'source_type', label: 'f.source.type' }, { key: 'interval_s', label: 'f.source.interval', fmt: 'secs' }, { key: 'enabled', label: 'f.enabled', fmt: 'bool' }, { key: '@signals', label: 'f.used_by' }],
     fields: [
       { key: 'name', kind: 'text', label: 'f.name', required: true, max: 128, empty: '' },
-      { key: 'source_type', kind: 'select', label: 'f.source.type', options: [opt('http_check', 'o.http_check'), opt('sql_scan', 'o.sql_scan')], onlyNew: true },
+      { key: 'source_type', kind: 'select', label: 'f.source.type', options: [opt('http_check', 'o.http_check'), opt('sql_scan', 'o.sql_scan')], onlyNew: true,
+        resets: v => ({ config_json: v === 'http_check' ? { url: '' } : {} }) },   // another way of collecting: the settings of the old one mean nothing to it
       { key: 'enabled', kind: 'bool', label: 'f.enabled' },
       { key: 'interval_s', kind: 'int', label: 'f.source.interval', hint: 'h.source.interval', required: true, min: 1, max: 86400 },
       { key: 'timeout_ms', kind: 'int', label: 'f.source.timeout', hint: 'h.source.timeout', required: true, min: 100, max: 120000 },
       { key: 'config_json.url', kind: 'text', label: 'f.http.url', hint: 'h.http.url', required: true, showIf: http, empty: '' },
-      { key: 'config_json.method', kind: 'select', label: 'f.http.method', hint: 'h.http.method', none: 'o.method_default', options: [opt('GET', 'o.GET'), opt('HEAD', 'o.HEAD'), opt('POST', 'o.POST')], showIf: http },
+      { key: 'config_json.method', kind: 'select', label: 'f.http.method', hint: 'h.http.method', none: 'o.method_default', options: [opt('GET', 'o.GET'), opt('HEAD', 'o.HEAD'), opt('POST', 'o.POST')], showIf: http,
+        resets: v => (v === 'POST' ? {} : { 'config_json.body': undefined }) },   // only a POST has a body
       { key: 'config_json.body', kind: 'textarea', label: 'f.http.body', showIf: d => http(d) && !!d.config_json && d.config_json.method === 'POST' },
       { key: 'config_json.auth', kind: 'auth', label: 'f.http.auth', hint: 'h.env', showIf: http },
       { key: 'config_json.auth.user_env', kind: 'text', label: 'f.env.user', showIf: d => auth(d, 'basic') },
@@ -123,8 +125,8 @@ export const FORMS = {
       { key: 'config_json.file', kind: 'text', label: 'f.channel.file', hint: 'h.channel.file' },
       { key: 'config_json.max_bytes', kind: 'int', label: 'f.channel.max_bytes', hint: 'h.channel.max_bytes', min: 1048576, max: 1073741824 },
       { key: 'config_json.keep', kind: 'int', label: 'f.channel.keep', hint: 'h.channel.keep', min: 1, max: 50 },
-      { key: 'group_wait_s', kind: 'int', label: 'f.channel.group_wait', fold: true }, { key: 'group_interval_s', kind: 'int', label: 'f.channel.group_interval', fold: true },
-      { key: 'repeat_interval_s', kind: 'int', label: 'f.channel.repeat', fold: true },
+      { key: 'group_wait_s', kind: 'int', label: 'f.channel.group_wait', required: true, min: 0, max: 86400, fold: true }, { key: 'group_interval_s', kind: 'int', label: 'f.channel.group_interval', required: true, min: 0, max: 86400, fold: true },
+      { key: 'repeat_interval_s', kind: 'int', label: 'f.channel.repeat', required: true, min: 0, max: 604800, fold: true },
     ],
   },
   users: {

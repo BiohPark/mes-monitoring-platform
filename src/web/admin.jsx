@@ -46,13 +46,15 @@ export function ProbeResult({ r }) {
 }
 
 // --- controls that keep rows of their own while they are edited (a key being typed is not yet a key)
-function Pairs({ f, value, write, id, describedBy }) {
+function Pairs({ f, value, write, bad, id, describedBy, labelledBy }) {
   const [rows, setRows] = useState(() => Object.entries(value && typeof value === 'object' ? value : {}).map(([k, v]) => ({ k, v: String(v ?? '') })));
-  const put = next => { setRows(next); const o = {}; for (const r of next) if (r.k) o[r.k] = r.v; write(Object.keys(o).length ? o : emptyOf(f)); };
-  return <div className="rows" id={id} aria-describedby={describedBy}>
+  // a row without its name, or the same name twice, is not something to save quietly (one of the two would vanish)
+  const check = next => { const ks = next.filter(r => r.k || r.v).map(r => r.k); bad(ks.some(k => !k) || new Set(ks).size !== ks.length ? t('form.pairs_bad') : null); };
+  const put = next => { setRows(next); check(next); const o = {}; for (const r of next) if (r.k) o[r.k] = r.v; write(Object.keys(o).length ? o : emptyOf(f)); };
+  return <div className="rows" id={id} role="group" aria-labelledby={labelledBy} aria-describedby={describedBy}>
     {rows.map((r, i) => <div className="row" key={i}>
-      {f.keys ? <select aria-label={t(f.k)} value={r.k} onChange={e => put(rows.map((x, j) => (j === i ? { ...x, k: e.target.value } : x)))}><option value="">{t('o.choose')}</option>{f.keys.map(k => <option key={k} value={k}>{k}</option>)}</select>
-        : <input aria-label={t(f.k)} placeholder={t(f.k)} value={r.k} onChange={e => put(rows.map((x, j) => (j === i ? { ...x, k: e.target.value } : x)))} />}
+      {f.keys ? <select aria-label={t(f.k)} aria-describedby={describedBy} value={r.k} onChange={e => put(rows.map((x, j) => (j === i ? { ...x, k: e.target.value } : x)))}><option value="">{t('o.choose')}</option>{r.k && !f.keys.includes(r.k) ? <option value={r.k}>{r.k}</option> : null}{f.keys.map(k => <option key={k} value={k}>{k}</option>)}</select>
+        : <input aria-label={t(f.k)} aria-describedby={describedBy} placeholder={t(f.k)} value={r.k} onChange={e => put(rows.map((x, j) => (j === i ? { ...x, k: e.target.value } : x)))} />}
       <input aria-label={t(f.v)} placeholder={t(f.v)} value={r.v} onChange={e => put(rows.map((x, j) => (j === i ? { ...x, v: e.target.value } : x)))} />
       <button type="button" aria-label={t('form.remove_row')} onClick={() => put(rows.filter((x, j) => j !== i))}>×</button>
     </div>)}
@@ -61,13 +63,14 @@ function Pairs({ f, value, write, id, describedBy }) {
 }
 const typeOfValue = v => (typeof v === 'number' ? 'number' : typeof v === 'boolean' ? 'bool' : 'text');
 const typed = r => (r.type === 'number' && r.value.trim() !== '' && Number.isFinite(Number(r.value)) ? Number(r.value) : r.type === 'bool' ? r.value === 'true' : r.value);
-function Conditions({ f, value, write, id, describedBy }) {
+function Conditions({ f, value, write, bad, id, describedBy, labelledBy }) {
   const [rows, setRows] = useState(() => (Array.isArray(value) ? value : []).map(c => ({ orig: c, field: String(c.field ?? ''), op: String(c.op ?? '=='), value: String(c.value ?? ''), type: typeOfValue(c.value) })));
-  const put = next => { setRows(next); write(next.length ? next.map(r => ({ ...(r.orig && typeof r.orig === 'object' ? r.orig : {}), field: r.field, op: r.op, value: typed(r) })) : emptyOf(f)); };
-  const up = (i, patch) => put(rows.map((x, j) => (j === i ? { ...x, ...patch } : x)));
-  return <div className="rows" id={id} aria-describedby={describedBy}>
+  // a stored operand is written back as it is (null, a missing value, its type) until that row's value or type is edited
+  const put = next => { setRows(next); bad(next.some(r => (r.touched || !r.orig) && r.type === 'number' && !(r.value.trim() !== '' && Number.isFinite(Number(r.value)))) ? t('form.bad_number') : null); write(next.length ? next.map(r => ({ ...(r.orig && typeof r.orig === 'object' ? r.orig : {}), field: r.field, op: r.op, ...(r.touched || !r.orig ? { value: typed(r) } : {}) })) : emptyOf(f)); };
+  const up = (i, patch) => put(rows.map((x, j) => (j === i ? { ...x, ...patch, touched: x.touched || 'value' in patch || 'type' in patch } : x)));
+  return <div className="rows" id={id} role="group" aria-labelledby={labelledBy} aria-describedby={describedBy}>
     {rows.map((r, i) => <div className="row" key={i}>
-      <input aria-label={t('f.cond.field')} placeholder="body.status" value={r.field} onChange={e => up(i, { field: e.target.value })} />
+      <input aria-label={t('f.cond.field')} aria-describedby={describedBy} placeholder="body.status" value={r.field} onChange={e => up(i, { field: e.target.value })} />
       <select aria-label={t('f.cond.op')} value={r.op} onChange={e => up(i, { op: e.target.value })}>{OPS.map(o => <option key={o} value={o}>{o}</option>)}</select>
       <input aria-label={t('f.cond.value')} value={r.value} onChange={e => up(i, { value: e.target.value })} />
       <select aria-label={t('f.cond.type')} value={r.type} onChange={e => up(i, { type: e.target.value })}>{['number', 'text', 'bool'].map(k => <option key={k} value={k}>{t(`o.type_${k}`)}</option>)}</select>
@@ -77,17 +80,21 @@ function Conditions({ f, value, write, id, describedBy }) {
   </div>;
 }
 // a time typed as wall time of the display zone; written as UTC only when it is one (the form refuses to save otherwise)
+// One zone for what is shown, what is typed and the label: the display zone as it was when the input appeared (it
+// does not change under a text already on the screen).
 function ZonedTime({ value, write, bad, ...rest }) {
-  const [text, setText] = useState(() => wallOf(value));
-  return <input {...rest} value={text} placeholder="2026-01-31 22:00" onChange={e => {
+  const [zone] = useState(() => displayTz());
+  const [text, setText] = useState(() => wallOf(value, zone));
+  useEffect(() => () => bad(null), []);   // eslint-disable-line react-hooks/exhaustive-deps -- gone from the form: its complaint goes with it
+  return <><span className="muted hint" data-zone={zone}>{zone}</span><input {...rest} value={text} placeholder="2026-01-31 22:00" onChange={e => {
     const s = e.target.value; setText(s);
     if (s.trim() === '') { bad(null); write(null); return; }
-    const d = zonedToUtc(s);
+    const d = zonedToUtc(s, zone);
     if (d) { bad(null); write(d.toISOString()); } else bad(t('form.bad_time'));
-  }} />;
+  }} /></>;
 }
 
-function Field({ f, draft, set, errors, lists, spec, editing, secret, setSecret, setLocal }) {
+function Field({ f, draft, set, errors, lists, spec, editing, secret, setSecret, setLocal, bump }) {
   const v = getAt(draft, f.key); const id = fid(f.key);
   const errId = `${id}-err`; const hintId = `${id}-hint`;
   const bad = errors && errors.length > 0;
@@ -99,9 +106,12 @@ function Field({ f, draft, set, errors, lists, spec, editing, secret, setSecret,
   let control;
   if (f.kind === 'bool') control = <input type="checkbox" {...a11y} checked={!!v} onChange={e => write(e.target.checked)} />;
   else if (f.kind === 'int' || f.kind === 'float') control = <input type="number" inputMode={f.kind === 'int' ? 'numeric' : 'decimal'} step={f.kind === 'int' ? 1 : 'any'} min={f.min} max={f.max} {...a11y} value={v ?? ''}
-    onChange={e => write(e.target.value === '' || !Number.isFinite(Number(e.target.value)) ? emptyOf(f) : Number(e.target.value))} />;
+    onChange={e => {   // half a number ("-", "1e") reads as empty: that is not a wish to clear the field
+      if (e.target.validity && e.target.validity.badInput) { setLocal(f.key, t('form.bad_number')); return; }
+      setLocal(f.key, null); write(e.target.value === '' || !Number.isFinite(Number(e.target.value)) ? emptyOf(f) : Number(e.target.value));
+    }} />;
   else if (f.kind === 'textarea') control = <textarea {...a11y} className="short" spellCheck={false} value={v ?? ''} onChange={text} />;
-  else if (f.kind === 'select') control = <select {...a11y} disabled={locked} value={v ?? ''} onChange={e => { let d = e.target.value === '' ? emptyOf(f) : e.target.value; write(d); for (const k of f.clears || []) set(k, null); }}>
+  else if (f.kind === 'select') control = <select {...a11y} disabled={locked} value={v ?? ''} onChange={e => { let d = e.target.value === '' ? emptyOf(f) : e.target.value; write(d); for (const k of f.clears || []) set(k, null); if (f.resets) { for (const [k, x] of Object.entries(f.resets(d))) set(k, x); bump(); } }}>
     {f.none ? <option value="">{t(f.none)}</option> : null}{f.options.map(o => <option key={o.v} value={o.v}>{t(o.label)}</option>)}</select>;
   else if (f.kind === 'ref') {
     const name = typeof f.ref === 'function' ? f.ref(draft) : f.ref; const m = REF[name] || { value: 'id' };
@@ -112,15 +122,15 @@ function Field({ f, draft, set, errors, lists, spec, editing, secret, setSecret,
   } else if (f.kind === 'auth') control = <select {...a11y} value={(v && v.type) || ''} onChange={e => write(e.target.value === '' ? undefined : { type: e.target.value })}>
     <option value="">{t('o.auth_none')}</option><option value="basic">{t('o.auth_basic')}</option><option value="bearer">{t('o.auth_bearer')}</option></select>;
   else if (f.kind === 'datetime') control = <ZonedTime {...a11y} value={v} write={write} bad={m => setLocal(f.key, m)} />;
-  else if (f.kind === 'weekdays') control = <span className="days" id={id} role="group" aria-describedby={described}>{WEEKDAY_BITS.map((b, i) => <label key={b}><input type="checkbox" checked={!!((v || 0) & b)}
+  else if (f.kind === 'weekdays') control = <span className="days" id={id} role="group" aria-labelledby={`${id}-lbl`} aria-describedby={described}>{WEEKDAY_BITS.map((b, i) => <label key={b}><input type="checkbox" checked={!!((v || 0) & b)}
     onChange={e => { const n = e.target.checked ? (v || 0) | b : (v || 0) & ~b; write(n || null); }} /> {t(`day.${i}`)}</label>)}</span>;
-  else if (f.kind === 'pairs') control = <Pairs f={f} value={v} write={write} id={id} describedBy={described} />;
-  else if (f.kind === 'conditions') control = <Conditions f={f} value={v} write={write} id={id} describedBy={described} />;
-  else if (f.kind === 'password') control = <input type="password" autoComplete="new-password" {...a11y} value={secret} onChange={e => setSecret(e.target.value)} />;
+  else if (f.kind === 'pairs') control = <Pairs f={f} value={v} write={write} bad={m => setLocal(f.key, m)} id={id} describedBy={described} labelledBy={`${id}-lbl`} />;
+  else if (f.kind === 'conditions') control = <Conditions f={f} value={v} write={write} bad={m => setLocal(f.key, m)} id={id} describedBy={described} labelledBy={`${id}-lbl`} />;
+  else if (f.kind === 'password') control = <input type="password" autoComplete="new-password" {...a11y} value={secret} onChange={e => { bump(false); setSecret(e.target.value); }} />;
   else control = <input type="text" {...a11y} maxLength={f.max} readOnly={locked} value={v ?? ''} onChange={text} />;
   const grouped = ['weekdays', 'pairs', 'conditions'].includes(f.kind);
   return <div className={`field${f.kind === 'bool' ? ' check' : ''}`} data-field={f.key}>
-    {grouped ? <span className="lbl" id={`${id}-lbl`}>{t(f.label)}{f.required ? ' *' : ''}</span> : <label htmlFor={id}>{t(f.label)}{f.required ? ' *' : ''}{f.kind === 'datetime' ? ` (${displayTz()})` : ''}</label>}
+    {grouped ? <span className="lbl" id={`${id}-lbl`}>{t(f.label)}{f.required ? ' *' : ''}</span> : <label htmlFor={id}>{t(f.label)}{f.required ? ' *' : ''}</label>}
     {control}
     {f.hint ? <span className="muted hint" id={hintId}>{t(f.hint)}</span> : null}
     {bad ? <span className="err" id={errId}>{errors.join('\n')}</span> : null}
@@ -202,16 +212,19 @@ export function AdminTab({ tab }) {
   const [msg, setMsg] = useState(null); const [busy, setBusy] = useState(false); const [conflict, setConflict] = useState(null);
   const [advOpen, setAdvOpen] = useState(!spec.fields); const [focusTick, setFocusTick] = useState(0);
   const [probe, setProbe] = useState(null); const [probing, setProbing] = useState(false);
-  const mounted = useRef(true); const rev = useRef(0); const probeCtl = useRef(null); const formRef = useRef(null);
+  const mounted = useRef(true); const rev = useRef(0); const gen = useRef(0); const probeCtl = useRef(null); const formRef = useRef(null);
   useEffect(() => () => { mounted.current = false; if (probeCtl.current) probeCtl.current.abort(); }, []);
   useEffect(() => { if (r.error) setSummary([r.error.message]); }, [r.error]);
   const editing = base != null;
-  const dirty = clean == null || !same(draft, clean) || jsonText != null || secret !== '';
+  const dirty = clean == null || !same(draft, clean) || jsonText != null || secret !== '' || Object.keys(local).length > 0;   // (a text that is not yet a value is unsaved work too)
   useLeaveGuard(dirty);
-  const fields = useMemo(() => (spec.fields || []).filter(f => !f.showIf || f.showIf(draft)), [spec, draft]);
+  const fieldsFor = useCallback(d => (spec.fields || []).filter(f => !f.showIf || f.showIf(d)), [spec]);
+  const fields = useMemo(() => fieldsFor(draft), [fieldsFor, draft]);
+  const bump = useCallback((rows = true) => { rev.current++; if (rows) setEpoch(e => e + 1); }, []);   // rows: the row controls start over from the draft
   const set = useCallback((path, v) => { rev.current++; setDraft(d => setAt(d, path, v)); setMsg(null); }, []);
   const setLocal = useCallback((k, m) => setLocalState(s => { const n = { ...s }; if (m) n[k] = m; else delete n[k]; return n; }), []);
-  const start = (b, d, c) => { setBase(b); setDraft(d); setClean(c); setEpoch(e => e + 1); setJsonText(null); setSecret(''); setErrs({}); setSummary([]); setLocalState({}); setMsg(null); setConflict(null); setProbe(null); setAdvOpen(!spec.fields); };
+  // a new draft: whatever was asked for the one before (a save, a test collection) no longer belongs on the screen
+  const start = (b, d, c) => { gen.current++; if (probeCtl.current) probeCtl.current.abort(); setProbing(false); setBusy(false); setBase(b); setDraft(d); setClean(c); setEpoch(e => e + 1); setJsonText(null); setSecret(''); setErrs({}); setSummary([]); setLocalState({}); setMsg(null); setConflict(null); setProbe(null); setAdvOpen(!spec.fields); };
   const edit = x => { if (confirmDiscard()) { const d = stripManaged(x); start(x, d, d); } };
   const copy = x => {
     if (!confirmDiscard()) return;
@@ -222,7 +235,9 @@ export function AdminTab({ tab }) {
   const fresh = () => { if (confirmDiscard()) start(null, blank, blank); };
 
   // errors -> their fields; whatever has no control on the screen goes to the list above the form
-  const show = (byField, all) => {
+  // (list: the fields of the draft the errors are about — after JSON was applied, not the ones still on the screen)
+  const show = (byField, all, list = fields) => {
+    const fields = list;   // eslint-disable-line no-shadow
     const e = {}; const used = new Set();
     for (const [p, list] of Object.entries(byField || {})) {
       const f = fields.find(q => q.key === p) || fields.filter(q => p.startsWith(`${q.key}.`)).sort((a, b) => b.key.length - a.key.length)[0] || fields.find(q => q.key.startsWith(`${p}.`));
@@ -244,7 +259,7 @@ export function AdminTab({ tab }) {
     if (jsonText == null) return draft;
     let o; try { o = JSON.parse(jsonText); } catch { o = null; }
     if (!o || typeof o !== 'object' || Array.isArray(o)) { setSummary([t('admin.bad_json')]); setErrs({}); setAdvOpen(true); setFocusTick(n => n + 1); return null; }
-    const d = stripManaged(o); rev.current++; setDraft(d); setJsonText(null); setEpoch(e => e + 1);
+    const d = stripManaged(o); rev.current++; setDraft(d); setJsonText(null); setEpoch(e => e + 1); setLocalState({});
     return d;
   };
   const missing = d => {
@@ -259,25 +274,26 @@ export function AdminTab({ tab }) {
   const save = async () => {
     const d = current(); if (!d) return;
     const miss = missing(d);
-    if (Object.keys(miss).length) { setMsg(null); show(miss, []); return; }
+    if (Object.keys(miss).length) { setMsg(null); show(miss, [], fieldsFor(d)); return; }
     const body = { ...d };
     if (secret) body.password = secret;
     if (editing) { body.expected_updated_utc = base.updated_utc; if (base.version != null) body.expected_version = base.version; }
-    const at = rev.current;
+    const at = rev.current; const mine = gen.current;
     setBusy(true); setMsg(null); setConflict(null);
     try {
       const row = await api(editing ? `/api/v1/admin/${tab}/${encodeURIComponent(base[keyName])}` : `/api/v1/admin/${tab}`, { method: editing ? 'PUT' : 'POST', body: JSON.stringify(body) });
       if (!mounted.current) return;   // left the tab while saving: nothing more to do
+      if (gen.current !== mine) { r.reload(); return; }   // another row was opened meanwhile: this answer is not about it
       const saved = stripManaged(row);
-      setBase(row); setClean(saved); setSecret(''); setErrs({}); setSummary([]);
-      if (rev.current === at) { setDraft(saved); setEpoch(e => e + 1); }   // typed on while it was saving: that stays, and stays unsaved
+      setBase(row); setClean(saved); setErrs({}); setSummary([]);
+      if (rev.current === at) { setDraft(saved); setEpoch(e => e + 1); setSecret(''); setLocalState({}); }   // typed on while it was saving: that stays, and stays unsaved
       setMsg(t('admin.saved')); r.reload();
     } catch (e) {
-      if (!mounted.current) return;
-      if (e.status === 409 && e.body && e.body.current) { setConflict(e.body.current); setFocusTick(n => n + 1); }
-      else if (e.status === 400 && e.body && e.body.errors) show(e.body.fields, e.body.errors);
+      if (!mounted.current || gen.current !== mine) return;
+      if (e.status === 409 && e.body && e.body.current) { setErrs({}); setSummary([]); setConflict(e.body.current); setFocusTick(n => n + 1); }
+      else if (e.status === 400 && e.body && e.body.errors) show(e.body.fields, e.body.errors, fieldsFor(d));
       else { setErrs({}); setSummary([e.message]); setFocusTick(n => n + 1); }
-    } finally { if (mounted.current) setBusy(false); }
+    } finally { if (mounted.current && gen.current === mine) setBusy(false); }
   };
   const takeCurrent = () => { const d = stripManaged(conflict); start(conflict, d, d); r.reload(); };
 
@@ -294,7 +310,7 @@ export function AdminTab({ tab }) {
       if (!c.signal.aborted) setProbe({ ...out, cut: Number(d.timeout_ms) > 30000 });
     } catch (e) {
       if (c.signal.aborted) return;
-      if (e.status === 400 && e.body && e.body.errors) { show(e.body.fields, e.body.errors); setProbe({ error: t('form.test_invalid') }); }
+      if (e.status === 400 && e.body && e.body.errors) { show(e.body.fields, e.body.errors, fieldsFor(d)); setProbe({ error: t('form.test_invalid') }); }
       else setProbe({ error: e.status === 422 ? (d.source_type === 'sql_scan' && e.body && e.body.hint ? t('form.test_422_sql', { hint: e.body.hint }) : t('form.test_422_http')) : e.status === 429 ? t('form.test_busy') : e.message });
     } finally { if (!c.signal.aborted) setProbing(false); }
   };
@@ -332,10 +348,13 @@ export function AdminTab({ tab }) {
         {summary.length ? <ul className="err">{summary.map((m, i) => <li key={i}>{m}</li>)}</ul> : null}
         {conflict ? <p className="err">{t('form.conflict')} <button type="button" onClick={takeCurrent}>{t('form.load_current')}</button></p> : null}
       </div>
-      {fields.filter(f => !f.fold).map(f => <Field key={`${f.key}#${epoch}`} f={f} draft={draft} set={set} errors={errs[f.key] || (local[f.key] ? [local[f.key]] : null)} lists={lists} spec={spec} editing={editing} secret={secret} setSecret={setSecret} setLocal={setLocal} />)}
+      {jsonText != null ? <p className="warn" data-testid="json-pending">{t('form.json_pending')} <button type="button" onClick={() => setJsonText(null)}>{t('form.json_discard')}</button></p> : null}
+      <fieldset className="plain" disabled={jsonText != null}>
+      {fields.filter(f => !f.fold).map(f => <Field key={`${f.key}#${epoch}`} f={f} draft={draft} set={set} errors={errs[f.key] || (local[f.key] ? [local[f.key]] : null)} lists={lists} spec={spec} editing={editing} secret={secret} setSecret={setSecret} setLocal={setLocal} bump={bump} />)}
+      </fieldset>
       <OffNote tab={tab} base={base} draft={draft} lists={lists} />
       {spec.json === false && !folded.length ? null : <details className="adv" open={advOpen} onToggle={e => setAdvOpen(e.currentTarget.open)}><summary>{t('form.advanced')}</summary>
-        {folded.map(f => <Field key={`${f.key}#${epoch}`} f={f} draft={draft} set={set} errors={errs[f.key]} lists={lists} spec={spec} editing={editing} secret={secret} setSecret={setSecret} setLocal={setLocal} />)}
+        <fieldset className="plain" disabled={jsonText != null}>{folded.map(f => <Field key={`${f.key}#${epoch}`} f={f} draft={draft} set={set} errors={errs[f.key] || (local[f.key] ? [local[f.key]] : null)} lists={lists} spec={spec} editing={editing} secret={secret} setSecret={setSecret} setLocal={setLocal} bump={bump} />)}</fieldset>
         {spec.json === false ? null : <><label className="block">{t('admin.json')}<textarea className="json" value={view} spellCheck={false} onChange={e => { rev.current++; setJsonText(e.target.value); setMsg(null); }} /></label>
           <div className="row"><button type="button" disabled={jsonText == null} onClick={() => { if (current()) { setErrs({}); setSummary([]); } }}>{t('form.apply_json')}</button><span className="muted">{t('form.json_hint')}</span></div></>}
       </details>}
@@ -345,6 +364,6 @@ export function AdminTab({ tab }) {
       <div role="status">{msg ? <p className="ok">{msg}</p> : null}
         {spec.test ? <div data-testid="draft-test">{probe ? <><ProbeResult r={probe} />{probe.cut ? <p className="muted">{t('form.test_cut')}</p> : null}</> : null}</div> : null}</div>
     </section>
-    {spec.preview && lists.ready ? <PolicyPreview signalId={draft.signal_id ?? null} draft={draft} /> : null}
+    {spec.preview && lists.ready ? <PolicyPreview key={`${draft.signal_id ?? ''}:${base ? base.version : ''}`} signalId={draft.signal_id ?? null} draft={draft} /> : null}
   </div>;
 }

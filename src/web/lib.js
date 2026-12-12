@@ -128,7 +128,9 @@ export function zonedToUtc(text, zone = tz) {
   const guess = Date.UTC(+m[1], +m[2] - 1, +m[3], +m[4], +m[5]);
   const off = ms => { const p = wallParts(ms, zone); return Date.UTC(+p.year, +p.month - 1, +p.day, +p.hour, +p.minute, +p.second) - Math.floor(ms / 1000) * 1000; };
   const want = `${m[1]}-${m[2]}-${m[3]} ${m[4]}:${m[5]}`;
-  const c = [...new Set([guess - off(guess), guess - off(guess - off(guess)), guess - off(guess - 3600e3), guess - off(guess + 3600e3)])].filter(x => wallOf(x, zone) === want).sort((a, b) => a - b);
+  // every offset the zone has around that day (a clock change is at most a day away from one of the probes), each tried
+  // and read back: the earliest that shows the wanted wall time
+  const c = [...new Set([-86400e3, -3600e3, 0, 3600e3, 86400e3].map(d => guess - off(guess + d)))].filter(x => wallOf(x, zone) === want).sort((a, b) => a - b);
   return c.length ? new Date(c[0]) : null;
 }
 export const hhmm = d => fmt(d, { hour: '2-digit', minute: '2-digit' });

@@ -55,8 +55,10 @@ function validate(cfg) {
   const errs = [];
   if (!cfg.server || typeof cfg.server !== 'string') errs.push('server is required');
   if (!cfg.database || typeof cfg.database !== 'string') errs.push('database is required');
-  if (cfg.port != null && !(Number.isInteger(cfg.port) && cfg.port >= 1 && cfg.port <= 65535)) errs.push('port must be 1..65535');
-  if (!cfg.user_env || !cfg.password_env) errs.push('user_env and password_env (environment variable names) are required');
+  // (a port saved as text of digits still collects: the collector reads it as a number)
+  if (cfg.port != null && !((Number.isInteger(cfg.port) || (typeof cfg.port === 'string' && /^\d{1,5}$/.test(cfg.port))) && Number(cfg.port) >= 1 && Number(cfg.port) <= 65535)) errs.push('port must be 1..65535');
+  if (!cfg.user_env) errs.push('user_env (an environment variable name) is required');
+  if (!cfg.password_env) errs.push('password_env (an environment variable name) is required');
   errs.push(...envErrors(cfg));
   const g = guard(cfg.query);
   if (g) errs.push(`query: ${g}`);
