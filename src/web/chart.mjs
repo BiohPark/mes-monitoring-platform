@@ -90,9 +90,10 @@ export function failMarks(points, step, from, to, w) {
 // no row or a row without any sample — but not an hour that has only just begun, nor the part of an hour before `from`
 // (the hourly answer starts at the first whole hour). Every span is inside [from, end).
 export function noSampleSpans(points, step, staleS, from, end) {
-  const out = []; const limit = Math.max(1, staleS || 0) * 1000;
+  const out = []; const limit = (staleS > 0 ? staleS : 300) * 1000;
   if (!(end > from)) return out;
   if (step === 'raw') {
+    if (!(staleS > 0)) return out;   // stale_after_s 0 = the signal has no staleness rule: no silence is called a gap
     let last = from;
     for (const p of points) { const t = Math.min(ms(p.t), end); if (t - last > limit) out.push([last, t]); last = Math.max(last, t); }
     if (end - last > limit) out.push([last, end]);

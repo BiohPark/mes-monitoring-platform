@@ -93,7 +93,7 @@ test('U1b: values, thresholds, state band, sample gaps; ranges; refresh keeps th
     await page.route('**/api/v1/signals/*/series*', async r => { calls++; if (fail) return r.fulfill({ status: 500, contentType: 'application/json', body: '{"error":"x"}' }); while (hold) await sleep(50); return r.continue().catch(() => {}); });
     await pool.request().input('s', sql.Int, a.id).input('t', sql.DateTime2(3), at(Date.now() - 5e3)).query('INSERT sample_raw (signal_id, observed_utc, generation, config_version, value, quality) VALUES (@s, @t, 1, 1, 55, 0)');
     const before = calls;
-    await page.clock.fastForward(61e3);   // the 30 s refresh fires; the window has moved by a minute, so the request is a new address
+    await page.clock.fastForward(31e3);   // the 30 s refresh fires once (not far enough for the request time limit of 10 s to pass as well)
     for (let i = 0; i < 100 && calls === before; i++) await sleep(50);
     assert.ok(calls > before, 'the refresh asked again');
     await sleep(300);
@@ -101,15 +101,15 @@ test('U1b: values, thresholds, state band, sample gaps; ranges; refresh keeps th
     hold = false;
     await page.waitForFunction(n => Number(document.querySelector('[data-testid=chart]').dataset.points) === n, raw.length + 1, { timeout: 10000 }).catch(async () => assert.fail(`not replaced: ${(await drawn()).points}`));
     fail = true;
-    await page.clock.fastForward(61e3); await seen('[data-testid=chart-stale]');
+    await page.clock.fastForward(31e3); await seen('[data-testid=chart-stale]');
     assert.ok((await drawn()).lineLen > 200, 'a failed refresh keeps the picture and says so');
     fail = false;
     // a refresh of which only the states fail: the pair on the screen stays one window (values and band of the same answer)
-    await page.clock.fastForward(61e3); await page.waitForFunction(() => !document.querySelector('[data-testid=chart-stale]'), null, { timeout: 10000 });
+    await page.clock.fastForward(31e3); await page.waitForFunction(() => !document.querySelector('[data-testid=chart-stale]'), null, { timeout: 10000 });
     const pair = await drawn();
     await page.route('**/api/v1/signals/*/states*', r => r.fulfill({ status: 500, contentType: 'application/json', body: '{"error":"x"}' }));
     await pool.request().input('s', sql.Int, a.id).input('t', sql.DateTime2(3), at(Date.now() - 2e3)).query('INSERT sample_raw (signal_id, observed_utc, generation, config_version, value, quality) VALUES (@s, @t, 1, 1, 56, 0)');
-    await page.clock.fastForward(61e3); await seen('[data-testid=chart-stale]');
+    await page.clock.fastForward(31e3); await seen('[data-testid=chart-stale]');
     const kept = await drawn();
     assert.deepStrictEqual([kept.points, kept.band], [pair.points, pair.band], 'new values are not drawn against the earlier band');
     await page.unroute('**/api/v1/signals/*/states*');
@@ -144,6 +144,7 @@ test('U1b: values, thresholds, state band, sample gaps; ranges; refresh keeps th
     await sleep(300);
     const narrow = await drawn(); const sw = await page.evaluate(() => ({ sw: document.documentElement.scrollWidth, cw: document.documentElement.clientWidth }));
     assert.ok(sw.sw <= sw.cw, `no page-wide scroll (${sw.sw} > ${sw.cw})`);
+    assert.ok(narrow.plotW <= 320, `the chart fits its box (${narrow.plotW})`);
     assert.ok(narrow.elements < 400 && narrow.minmax > 500, `${narrow.elements} elements for ${narrow.points} points`);
     await page.setViewportSize({ width: 1280, height: 800 });
 

@@ -84,7 +84,7 @@ function useWidth() {
   const ref = useRef(null); const [w, setW] = useState(720);
   useEffect(() => {
     const el = ref.current; if (!el) return undefined;
-    const fit = () => setW(Math.max(320, Math.min(1600, Math.floor(el.clientWidth))));
+    const fit = () => setW(Math.max(240, Math.min(1600, Math.floor(el.clientWidth))));
     fit();
     const ro = new ResizeObserver(fit); ro.observe(el);
     return () => ro.disconnect();
@@ -117,7 +117,8 @@ export function SignalChart({ win, range }) {
   const marks = drawable ? C.failMarks(points, meta.step, from, to, w) : [];
   const tk = C.ticks(from, to, tz, Math.max(3, Math.min(8, Math.floor(w / 90))));
   const closed = meta.closed_before_utc ? Date.parse(meta.closed_before_utc) : null;
-  const provX = hourly && closed != null && closed < end ? Math.max(0, C.xOf(closed, from, to, w)) : null;
+  // nothing closed yet (a new database): every hour is provisional
+  const provX = hourly && end > from && (closed == null ? points.some(p => p.provisional) : closed < end) ? (closed == null ? 0 : Math.max(0, C.xOf(closed, from, to, w))) : null;
   const items = hourly ? cols : points;
   const tOf = hourly ? (c => (c.t0 + c.t1) / 2) : (p => Date.parse(p.t));
   const sel = pick != null && items[pick] ? items[pick] : null;
@@ -166,7 +167,7 @@ export function SignalChart({ win, range }) {
         {dom && <path d={C.linePath(runs, from, to, w, dom, PH)} className="ln" data-testid="chart-line" />}
         {dots && <path d={dots} className="dot" data-testid="chart-dots" />}
         {dom && dom.lines.map(l => <g key={l.kind} data-testid={`chart-th-${l.kind}`}><line x1={0} x2={w} y1={C.yOf(l.value, dom, PH)} y2={C.yOf(l.value, dom, PH)} className={`th th-${l.kind}`} />
-          <text x={w - 4} y={C.yOf(l.value, dom, PH) - 4} textAnchor="end" className="th-text">{t(`chart.th.${l.kind}`, { v: num(l.value) })}</text></g>)}
+          <text x={w - 4} y={C.yOf(l.value, dom, PH) < 14 ? C.yOf(l.value, dom, PH) + 13 : C.yOf(l.value, dom, PH) - 4} textAnchor="end" className="th-text">{t(`chart.th.${l.kind}`, { v: num(l.value) })}</text></g>)}
         {tri && <path d={tri} className="mark-tf" data-testid="chart-tf" />}
         {cross && <path d={cross} className="mark-cf" data-testid="chart-cf" />}
         {selX != null && <line x1={selX} x2={selX} y1={-TOP} y2={PH} className="cursor" />}
@@ -183,13 +184,13 @@ export function SignalChart({ win, range }) {
     {win.bandError && !band && <p className="warn">{t('chart.band_failed')}</p>}
     {band && band.meta.truncated && <p className="warn" data-testid="chart-truncated">{t('chart.truncated', { n: band.changes.length })}</p>}
     {meta.earlier_version_in_range && <p className="warn" data-testid="chart-earlier">{t('chart.earlier')}</p>}
-    <ul className="legend" data-testid="chart-legend">
+    {drawable && <ul className="legend" data-testid="chart-legend">
       {used.map(k => <li key={k}><Swatch k={k} /> {stateWord(k)}</li>)}
       {gaps.length > 0 && <li><Swatch k="gap" /> {stateWord('gap')}</li>}
       {tri && <li><svg className="swatch" viewBox="0 0 12 12" width="12" height="12" aria-hidden="true"><path d="M2 11L10 11L6 3Z" className="mark-tf" /></svg> {t('col.target_fail')}</li>}
       {cross && <li><svg className="swatch" viewBox="0 0 12 12" width="12" height="12" aria-hidden="true"><path d="M2 2l8 8m0 -8l-8 8" className="mark-cf" /></svg> {t('col.collector_fail')}</li>}
       {provX != null && <li><svg className="swatch" viewBox="0 0 18 12" width="18" height="12" aria-hidden="true"><rect width="18" height="12" className="prov edge" /></svg> {t('chart.prov')}</li>}
-    </ul>
+    </ul>}
     <p className="muted">{t('chart.band_note')}</p>
     {pol && (rule('amber') || rule('red')) && <p className="muted" data-testid="chart-rule">{t('chart.rule_now')} {[rule('amber'), rule('red')].filter(Boolean).join(' · ')}
       {dom && dom.off.map(o => ` · ${t(`chart.off.${o.side}`, { name: t(`state.${o.kind}`), v: num(o.value) })}`)}</p>}

@@ -77,6 +77,7 @@ test('chart: time without samples is laid over the band, except where the band s
   assert.deepStrictEqual(c.noSampleSpans(raw, 'raw', 300, T0, T0 + HOUR), [[T0 + 2 * MIN, T0 + 30 * MIN], [T0 + 31 * MIN, T0 + HOUR]]);
   assert.deepStrictEqual(c.noSampleSpans([], 'raw', 300, T0, T0 + HOUR), [[T0, T0 + HOUR]]);
   assert.deepStrictEqual(c.noSampleSpans(raw, 'raw', 300, T0, T0 + 33 * MIN), [[T0 + 2 * MIN, T0 + 30 * MIN]], 'two quiet minutes at the end are not a gap yet');
+  assert.deepStrictEqual(c.noSampleSpans(raw, 'raw', 0, T0, T0 + HOUR), [], 'a signal without a staleness rule (0) has no gaps by silence');
   const hours = [{ t: iso(T0), ok: 5, tf: 0, cf: 0 }, { t: iso(T0 + HOUR), ok: 0, tf: 0, cf: 0 }, { t: iso(T0 + 3 * HOUR), ok: 0, tf: 2, cf: 0 }];
   assert.deepStrictEqual(c.noSampleSpans(hours, 'hour', 300, T0, T0 + 4 * HOUR + MIN), [[T0 + HOUR, T0 + 3 * HOUR]], 'an empty row and a missing row; failures are samples; the hour that just began is not counted');
   assert.deepStrictEqual(c.noSampleSpans([{ t: iso(T0 + HOUR), ok: 1, tf: 0, cf: 0 }], 'hour', 300, T0 + 30 * MIN, T0 + 3 * HOUR), [[T0 + 2 * HOUR, T0 + 3 * HOUR]], 'the part of an hour before from is not called a gap (the answer starts at a whole hour)');
