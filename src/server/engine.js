@@ -51,10 +51,14 @@ function createEngine({ pool, log = () => {}, now = () => new Date(), env = proc
   // this one says which kept results a signal still needs (also for a signal with no state row yet).
   const passed = new Map();
   const after = (r, c) => !c || r.gen > c.gen || (r.gen === c.gen && r.seq > c.seq);
+  const heldOpens = new Map();    // signal id -> alert_open notes of a backlog that is only partly applied (sent, or dropped, when it has caught up)
+  const lateDone = new Map();     // signal id -> Map(ms -> late rows this engine knows it committed), so a retry counts only rows of the attempt in doubt
+  const uncertain = new Set();    // signals whose last transaction ended on a lost connection: its commit may or may not have happened
   const offPending = new Set();   // signals seen switched off whose reset (state, alerts) has not been committed yet
   let lastGood = null;         // the last configuration, settings and open alert keys read: what collection runs on while the store is down
   let downSince = null;        // ms of the first cycle that could not reach the store
   let superseded = false;
+  let lastBufferMax = 10000;   // buffer_max as last read
   let reachable = true;        // whether this cycle read the store (a result that finishes while it could not is deferred from birth)
   // what an outage cost, for the audit trail: opened by the first failed cycle or the first loss, frozen when everything
   // kept has been applied, written once (its id makes a second write a no-op), cleared when the write is known
@@ -131,6 +135,9 @@ function createEngine({ pool, log = () => {}, now = () => new Date(), env = proc
   const perf = createPerf();
   const RETRY = new Set([1205, 1222]); const RETRY_CODES = new Set(['ETIMEOUT', 'ESOCKET', 'ECONNRESET', 'EWRITER_BUSY']);
   const lockish = e => RETRY.has(e.number) || e.code === 'EWRITER_BUSY';
+  // the send, then its record on the alert row — the record through inTx like every write of the engine (an engine that
+  // has been replaced records nothing; its send in that instant is the one notification that may come twice)
+  const deliver = note => alerts.deliver(note, fn => inTx(req => fn(req)));
   async function inTx(fn) {
     for (let attempt = 0; ; attempt++) {
       const tx = new sql.Transaction(pool);
@@ -163,7 +170,7 @@ function createEngine({ pool, log = () => {}, now = () => new Date(), env = proc
         await new Promise(r => setTimeout(r, 100 + Math.random() * 200));
         continue;
       }
-      if (!superseded) for (const n of notes) await alerts.deliver(n).catch(e => log({ event: 'alert_delivery_failed', alert_id: String(n.id), code: e.code || e.name }));
+      if (!superseded) for (const n of notes) await deliver(n).catch(e => log({ event: 'alert_delivery_failed', alert_id: String(n.id), code: e.code || e.name }));
       return out;
     }
   }
@@ -272,16 +279,20 @@ function createEngine({ pool, log = () => {}, now = () => new Date(), env = proc
   // lateSeen (a retried transaction only): late rows an earlier attempt may have committed before its answer was lost,
   // as a count per time — each one found there is taken as written instead of written again. (A late-only batch moves
   // no cursor when the signal has no state yet, so the rows themselves are the mark.)
-  async function lateSeenOf(req, signal) {
+  async function lateSeenOf(req, signal, from) {
     const m = new Map();
-    for (const r of (await req().input('s', sql.Int, signal.id).input('g', sql.Int, generation).query('SELECT observed_utc, COUNT(*) AS n FROM late_samples WHERE signal_id = @s AND generation = @g GROUP BY observed_utc')).recordset) m.set(r.observed_utc.getTime(), r.n);
+    for (const r of (await req().input('s', sql.Int, signal.id).input('g', sql.Int, generation).input('f', sql.DateTime2(3), from)
+      .query('SELECT observed_utc, COUNT(*) AS n FROM late_samples WHERE signal_id = @s AND generation = @g AND observed_utc >= @f GROUP BY observed_utc')).recordset) m.set(r.observed_utc.getTime(), r.n);
+    const mine = lateDone.get(signal.id);
+    if (mine) for (const [ms, n] of mine) { if (ms < new Date(from).getTime()) mine.delete(ms); else if (m.has(ms)) m.set(ms, Math.max(0, m.get(ms) - n)); }
     return m;
   }
-  async function insertSample(req, signal, sample, closedBefore, lateSeen = null) {
+  async function insertSample(req, signal, sample, closedBefore, lateSeen = null, onLate = null) {
     const at = new Date(sample.ts_utc); const h = new Date(Math.floor(at.getTime() / HOUR) * HOUR);
     const r = req().input('s', sql.Int, signal.id).input('o', sql.DateTime2(3), at).input('g', sql.Int, generation).input('v', sql.Int, signal.config_version ?? 1)
       .input('val', sql.Float, sample.value).input('q', sql.TinyInt, QUALITY[sample.quality]).input('r', sql.VarChar(64), sample.reason_code || null).input('h', sql.DateTime2(0), h);
     const late = async () => {
+      if (onLate) onLate(at.getTime());
       const seen = lateSeen ? lateSeen.get(at.getTime()) || 0 : 0;
       if (seen > 0) { lateSeen.set(at.getTime(), seen - 1); return 'late'; }
       await r.query('INSERT late_samples (signal_id, observed_utc, generation, config_version, value, quality, reason_code) VALUES (@s, @o, @g, @v, @val, @q, @r)');
@@ -305,9 +316,16 @@ function createEngine({ pool, log = () => {}, now = () => new Date(), env = proc
 
   // is the store back? One cheap statement, waited for at most aliveMs (a dead route answers nothing for the whole
   // request timeout; the cycle must not wait that long before it collects)
+  let ping = null;   // one probe at a time: a dead route must not fill the pool with waiting probes
   async function alive() {
-    let t;
-    const ok = await Promise.race([pool.request().query('SELECT 1 AS x').then(() => true, () => false), new Promise(r => { t = setTimeout(() => r(false), aliveMs); })]);
+    if (!ping) {
+      const req = pool.request();
+      const p = req.query('SELECT 1 AS x').then(() => true, () => false);
+      ping = { p, req };
+      p.finally(() => { if (ping && ping.p === p) ping = null; });
+    }
+    const cur = ping; let t;
+    const ok = await Promise.race([cur.p, new Promise(r => { t = setTimeout(() => { try { cur.req.cancel(); } catch { /* not started yet */ } r(false); }, aliveMs); })]);
     clearTimeout(t);
     return ok;
   }
@@ -319,11 +337,11 @@ function createEngine({ pool, log = () => {}, now = () => new Date(), env = proc
       const id = `${generation}:${c.since_ms}`;
       const after = JSON.stringify({ from_utc: new Date(c.since_ms).toISOString(), to_utc: new Date(c.to_ms).toISOString(), store_down: c.down, replayed_results: c.replayed, dropped_results: c.dropped_results, rejected: c.rejected });
       try {
-        await pool.request().input('id', sql.NVarChar(64), id).input('a', sql.NVarChar(sql.MAX), after)
-          .query("IF NOT EXISTS (SELECT 1 FROM audit_log WHERE entity = 'engine' AND action = 'store_outage' AND entity_id = @id) INSERT audit_log (actor, action, entity, entity_id, after_json) VALUES ('system', 'store_outage', 'engine', @id, @a)");
+        await inTx(req => req().input('id', sql.NVarChar(64), id).input('a', sql.NVarChar(sql.MAX), after)
+          .query("IF NOT EXISTS (SELECT 1 FROM audit_log WHERE entity = 'engine' AND action = 'store_outage' AND entity_id = @id) INSERT audit_log (actor, action, entity, entity_id, after_json) VALUES ('system', 'store_outage', 'engine', @id, @a)"));
         closed.shift();
         log({ event: 'store_outage_recorded', store_down: c.down, replayed: c.replayed, dropped: c.dropped_results, rejected: c.rejected });
-      } catch (e) { log({ event: 'store_outage_record_failed', code: e.code || e.name }); return; }
+      } catch (e) { if (e.code === 'ESUPERSEDED') throw e; log({ event: 'store_outage_record_failed', code: e.code || e.name }); return; }
     }
   }
 
@@ -354,7 +372,6 @@ function createEngine({ pool, log = () => {}, now = () => new Date(), env = proc
     }
     // back after an outage: the locks may have been lost meanwhile (a migration, another platform) — nothing is written
     // until main says they are ours again
-    if (got && downSince != null && fence && !(await Promise.resolve().then(fence).catch(() => false))) { got = null; log({ event: 'store_back_fenced' }); }
     if (!got && !lastGood) throw Object.assign(new Error('the store is unreachable and no configuration was read yet'), { code: 'ESTOREDOWN' });
     if (got) lastGood = got;
     reachable = !!got;
@@ -381,7 +398,7 @@ function createEngine({ pool, log = () => {}, now = () => new Date(), env = proc
     const all = due.map(src => {
       if (!running.has(src.id)) lastRun.set(src.id, nowMs);
       // deferred from birth when it finishes while the store is down (whichever cycle picks it up)
-      return runSource(src).then(r => { pending.push({ ...r, source_id: src.id, started_ms: nowMs, keys: keysAtStart, gen: generation, seq: ++resultSeq, ts_utc: now(), deferred: !reachable }); });
+      return runSource(src).then(r => { pending.push({ ...r, source_id: src.id, started_ms: nowMs, keys: keysAtStart, gen: generation, seq: ++resultSeq, ts_utc: now(), deferred: !reachable }); if (!reachable && lastBufferMax === 0) { pending.pop(); openIncident(Date.now()).dropped_results++; log({ event: 'buffer_dropped', count: 1, reason: 'overflow' }); } });
     });
     let bt;
     if (!stopRequested) await Promise.race([Promise.all(all), new Promise(r => { bt = setTimeout(r, budget); cutBudget = r; })]);
@@ -389,25 +406,27 @@ function createEngine({ pool, log = () => {}, now = () => new Date(), env = proc
     // the snapshot: everything finished so far, in completion order (kept ones from earlier cycles first). A result that
     // finishes after this line belongs to the next cycle — nothing below looks at it, removes it or counts it.
     const batch = pending.slice();
-    const bufferMax = Math.max(0, Number(setting.buffer_max ?? 10000) || 0);
+    const bufferMax = Math.max(0, Number(setting.buffer_max ?? 10000) || 0); lastBufferMax = bufferMax;
     // settle(needed): the results of the snapshot some signal still needs stay for the next cycle (deferred), the others
     // leave the queue; what is kept beyond buffer_max goes, oldest first, and is counted
     const settle = needed => {
-      const snap = new Set(batch); let replayed = 0;
-      for (let i = pending.length - 1; i >= 0; i--) {
-        const r = pending[i];
-        if (!snap.has(r) || needed(r)) continue;
-        if (r.deferred) replayed++;
-        pending.splice(i, 1);
+      const snap = new Set(batch); let replayed = 0; let kept = 0;
+      const rest = [];
+      for (const r of pending) {
+        if (!snap.has(r)) { rest.push(r); continue; }           // finished after the snapshot: the next cycle's
+        if (needed(r)) { r.deferred = true; kept++; rest.push(r); } else if (r.deferred && !r.rejected) replayed++;
       }
-      let over = 0;
-      const kept = pending.filter(r => snap.has(r));
-      for (const r of kept) r.deferred = true;
-      for (const r of kept.slice(0, Math.max(0, kept.length - bufferMax))) { pending.splice(pending.indexOf(r), 1); over++; }
+      let over = Math.max(0, kept - bufferMax);
+      const dropped = over;
+      pending.length = 0;
+      for (const r of rest) { if (over > 0 && snap.has(r)) { over--; continue; } pending.push(r); }   // one pass, oldest first
       if (incident) incident.replayed += replayed;
-      if (over) { openIncident(nowMs).dropped_results += over; log({ event: 'buffer_dropped', count: over, reason: 'overflow' }); }
-      return over;
+      if (dropped) { openIncident(nowMs).dropped_results += dropped; log({ event: 'buffer_dropped', count: dropped, reason: 'overflow' }); }
+      return dropped;
     };
+    // back after an outage: the locks may have been lost meanwhile (a migration, another platform). Asked here, right
+    // before the first write, not before the collection — nothing is written until main says they are ours again
+    if (got && downSince != null && fence && !(await Promise.resolve().then(fence).catch(() => false))) { got = null; log({ event: 'store_back_fenced' }); }
     if (!got) {   // collection only: nothing is evaluated or saved; health says so, the results wait
       if (downSince == null) { downSince = nowMs; openIncident(nowMs).down = true; log({ event: 'store_down', held: batch.length }); }
       settle(() => true);
@@ -420,12 +439,12 @@ function createEngine({ pool, log = () => {}, now = () => new Date(), env = proc
     // how a signal's transaction ended when it did not commit: tried = the results it went through (at most REPLAY_MAX)
     const noteFail = (s, e, tried, more) => {
       if (e.code === 'ESUPERSEDED') throw e;
-      if (storeDown(e)) { down = true; unfinished.add(s.id); return; }
+      if (storeDown(e)) { down = true; unfinished.add(s.id); uncertain.add(s.id); return; }
       if (lockish(e)) { unfinished.add(s.id); return; }   // retries used up on a lock: not lost, tried again next cycle
       // anything else will fail the same way again: this signal lets the results it tried go (counted); others still get
       // them, and what it did not reach yet stays
       const last = tried && tried[tried.length - 1];
-      if (last) { passed.set(s.id, { gen: last.gen, seq: last.seq }); openIncident(nowMs).rejected += tried.length; log({ event: 'buffer_dropped', count: tried.length, reason: 'rejected', signal_id: s.id }); }
+      if (last) { for (const r of tried) r.rejected = true; passed.set(s.id, { gen: last.gen, seq: last.seq }); openIncident(nowMs).rejected += tried.length; log({ event: 'buffer_dropped', count: tried.length, reason: 'rejected', signal_id: s.id }); }
       if (more) unfinished.add(s.id);
     };
     const bySource = new Map();
@@ -448,11 +467,12 @@ function createEngine({ pool, log = () => {}, now = () => new Date(), env = proc
       const wins = s.hold_reason ? [] : activeFor(cfg.windows, s, ts.getTime()).map(w => ({ id: w.id, start: startOf(w, ts.getTime()) })).sort((a, b) => a.start - b.start || a.id - b.id);
       const heldBy = s.hold_reason ? 'hold' : wins.length ? 'maintenance' : null;
       const windowId = heldBy === 'maintenance' ? wins[0].id : null;
-      if (down) { unfinished.add(s.id); continue; }
+      if (down) { unfinished.add(s.id); if (!active(s)) offPending.add(s.id); continue; }
       if (!active(s)) {   // switched off: no collection, no notification; open alerts close and the state starts over when back on
         const why = !s.enabled ? 'signal_disabled' : !s.target_enabled ? 'target_disabled' : 'source_disabled';
         const toGray = prev && !(prev.state === 'gray' && prev.gray_kind === 'unknown' && prev.last_reason_code === why && !prev.hold_kind);
         if (!toGray && !openKeys.has(s.id)) continue;
+        offPending.add(s.id);   // until its reset is committed
         try {
           await inTx(async (req, notes) => {
             // decided again under the lock: switched back on while this cycle waited -> nothing to do here
@@ -477,8 +497,8 @@ function createEngine({ pool, log = () => {}, now = () => new Date(), env = proc
       const att = { cut: all.length > mine.length };   // counted by the attempt that commits
       try {
         const next = await inTx(async (req, notes, attempt) => {
-          att.tf = 0; att.cf = 0; att.disc = 0;
-          const lateSeen = attempt > 0 ? await lateSeenOf(req, s) : null;
+          att.tf = 0; att.cf = 0; att.disc = 0; att.late = [];
+          const lateSeen = (attempt > 0 || uncertain.has(s.id)) && mine.length ? await lateSeenOf(req, s, mine[0].ts_utc) : null;
           // S-29, under the storage writer lock: the signal still means what this cycle read (else its results are
           // dropped and it waits for the next cycle), and the state is read again (a retried transaction sees what an
           // earlier attempt committed)
@@ -495,12 +515,6 @@ function createEngine({ pool, log = () => {}, now = () => new Date(), env = proc
           // same target and metric, new meaning (unit, source configuration): the alert of the old meaning ends too
           if (keyChanged && !openOld && openNow.length) await alerts.closeFor(req, s, 'config_changed', ts, quiet);
           // raw: what the samples say. Outside a hold it is the shown state; under one, the raw_* columns
-          // it was seen switched off, but that reset never committed, and it is on again: end what the old state holds now
-          // (alerts, consecutive counts), as the committed reset would have
-          if (offPending.has(s.id) && base) {
-            await alerts.closeFor(req, s, 'signal_disabled', ts, quiet);
-            base = { ...base, pending_state: null, pending_count: 0, raw_pending_state: null, raw_pending_count: 0 };
-          }
           let raw = rawOf(base);
           const rawTr = [];
           let cursor = null;
@@ -515,6 +529,14 @@ function createEngine({ pool, log = () => {}, now = () => new Date(), env = proc
           const step = r => { raw = r.next; if (r.transition) rawTr.push(r.transition); };
           let notBefore = keyChanged ? ts.getTime() : -Infinity;   // transitions stay in time order
           if (raw && rag.isOff(raw)) { step(rag.forceGray(raw, 'unknown', 'switched_on', ts)); notBefore = ts.getTime(); }   // back on: the off time ends here
+          // seen switched off, but that reset never committed, and it is on again: what the committed reset and the
+          // switch back on would have done — the old alerts end, the state starts over as unknown from now
+          else if (offPending.has(s.id) && raw) {
+            await alerts.closeFor(req, s, 'signal_disabled', ts, quiet);
+            const r0 = rag.forceGray(raw, 'unknown', 'switched_on', ts);
+            step({ next: { ...r0.next, since_utc: ts, pending_state: null, pending_count: 0 }, transition: r0.transition || (raw.state === 'gray' ? null : undefined) });
+            notBefore = ts.getTime();
+          }
           const src = s.source_id != null ? cfg.sources.get(s.source_id) : null;
           if (!src || !src.enabled || !adapters.has(src.source_type)) step(rag.forceGray(raw, 'unknown', 'not_collectable', ts));
           else {
@@ -540,14 +562,18 @@ function createEngine({ pool, log = () => {}, now = () => new Date(), env = proc
                 }
                 // recorded under a hold too (C13: a hold stops only what is shown); a late sample is kept, not evaluated:
                 // its time is in a closed hour whose shown history is final
-                if (await insertSample(req, s, sample, closedBefore, lateSeen) === 'late') continue;
+                if (await insertSample(req, s, sample, closedBefore, lateSeen, ms => att.late.push(ms)) === 'late') continue;
                 const atEval = at.getTime() < notBefore ? new Date(notBefore) : at;
                 const n0 = rawTr.length;
-                // a silence longer than stale_after_s before this result (kept results span cycles in which nothing was
-                // judged): the consecutive counts end there, as the stale check of those cycles would have ended them
+                // a result kept through an outage, after a silence longer than stale_after_s (plus one collection
+                // interval: a live cycle judges staleness after the fresh sample, so a signal collected less often than
+                // its stale rule is never stale while samples keep coming): the cycles in between judged nothing, so the
+                // consecutive counts end there, as their stale check would have ended them. Never in a closed hour.
                 const prevAt = raw && raw.last_sample_utc ? new Date(raw.last_sample_utc).getTime() : null;
-                if (s.stale_after_s > 0 && prevAt != null && atEval.getTime() - prevAt > s.stale_after_s * 1000 && !(raw.state === 'gray' && raw.last_reason_code === 'stale')) {
-                  step(rag.forceGray(raw, 'unknown', 'stale', new Date(Math.max(notBefore === -Infinity ? 0 : notBefore, prevAt + s.stale_after_s * 1000))));
+                if (r.deferred && s.stale_after_s > 0 && prevAt != null && atEval.getTime() - prevAt > (s.stale_after_s + src.interval_s) * 1000 && !(raw.state === 'gray' && raw.last_reason_code === 'stale')) {
+                  // (nor before the state's last change: the history stays in time order)
+                  const staleAt = Math.min(atEval.getTime(), Math.max(notBefore === -Infinity ? 0 : notBefore, closedBefore ? closedBefore.getTime() : 0, raw.since_utc ? new Date(raw.since_utc).getTime() : 0, prevAt + s.stale_after_s * 1000));
+                  step(rag.forceGray(raw, 'unknown', 'stale', new Date(staleAt)));
                 }
                 step(rag.evaluate(policy, raw, { ...sample, ts_utc: atEval }, atEval));
                 if (r.deferred) for (let i = n0; i < rawTr.length; i++) rawTr[i].deferred = true;
@@ -569,12 +595,19 @@ function createEngine({ pool, log = () => {}, now = () => new Date(), env = proc
               if (tr.deferred) for (let i = n0; i < notes.length; i++) notes[i].deferred = true;
             }
             // results kept through an outage: an alert that opened and closed again within them is history, not news —
-            // neither is sent. One still open is sent once, marked late.
-            const gone = new Set(notes.filter(n => n.payload.kind === 'alert_resolved').map(n => String(n.id)));
-            for (let i = notes.length - 1; i >= 0; i--) {
-              const n = notes[i];
-              if (n.deferred && n.payload.kind === 'alert_open' && gone.has(String(n.id))) { notes.splice(notes.findIndex(x => x.payload.kind === 'alert_resolved' && String(x.id) === String(n.id)), 1); notes.splice(notes.indexOf(n), 1); i = notes.length; } else if (n.deferred && n.payload.kind === 'alert_open') n.payload.late = true;
+            // neither is sent. One still open when the signal has caught up is sent once, marked late; while a backlog is
+            // only partly applied its opens wait (the rest may close them).
+            const closedNow = new Set(notes.filter(n => n.payload.kind === 'alert_resolved').map(n => String(n.id)));
+            const dropBoth = id => { for (let i = notes.length - 1; i >= 0; i--) if (String(notes[i].id) === id) notes.splice(i, 1); };
+            let carry = [];
+            for (const n of heldOpens.get(s.id) || []) { if (closedNow.has(String(n.id))) dropBoth(String(n.id)); else carry.push(n); }
+            for (const n of notes.filter(x => x.deferred && x.payload.kind === 'alert_open')) {
+              if (closedNow.has(String(n.id))) dropBoth(String(n.id));
+              else if (att.cut) { notes.splice(notes.indexOf(n), 1); carry.push(n); }
+              else n.payload.late = true;
             }
+            if (!att.cut) { for (const n of carry) { n.payload.late = true; notes.push(n); } carry = []; }
+            att.carry = carry;
             if (!sameState(base, raw)) await saveState(req, s.id, raw);
             return raw;
           }
@@ -612,7 +645,9 @@ function createEngine({ pool, log = () => {}, now = () => new Date(), env = proc
           return shown;
         });
         targetFail += att.tf; collectorFail += att.cf; discarded += att.disc;
-        offPending.delete(s.id);
+        offPending.delete(s.id); uncertain.delete(s.id);
+        if (att.late && att.late.length) { const m = lateDone.get(s.id) || new Map(); for (const ms of att.late) m.set(ms, (m.get(ms) || 0) + 1); lateDone.set(s.id, m); }
+        if (att.carry && att.carry.length) heldOpens.set(s.id, att.carry); else if (att.carry || !att.cut) heldOpens.delete(s.id);
         if (mine.length) { const last = mine[mine.length - 1]; passed.set(s.id, { gen: last.gen, seq: last.seq }); }
         // a state built on part of a backlog is not the current one: not judged for escalation, and the signal is not done
         if (att.cut) unfinished.add(s.id); else if (next) evalStates.push({ signal: s, policy, state: next });
@@ -627,7 +662,8 @@ function createEngine({ pool, log = () => {}, now = () => new Date(), env = proc
     if (!down && !superseded) try {
       const unsent = (await pool.request().query(`SELECT a.id, a.dedup_key, a.reason_code, a.opened_utc, s.name AS signal, t.name AS target, s.metric FROM alert a
         JOIN signal s ON s.id = a.signal_id JOIN target t ON t.id = s.target_id WHERE a.status = 'open' AND a.notify_count = 0 AND a.last_channel_result IS NULL`)).recordset;
-      for (const a of unsent) await alerts.deliver({ id: a.id, payload: { kind: 'alert_open', at_utc: a.opened_utc, alert_id: String(a.id), dedup_key: a.dedup_key, signal: a.signal, target: a.target, metric: a.metric, state: 'red', reason_code: a.reason_code, late: true } });
+      const waitingOpens = new Set([...heldOpens.values()].flat().map(n => String(n.id)));   // a backlog still being applied may close these
+      for (const a of unsent) if (!waitingOpens.has(String(a.id))) await deliver({ id: a.id, payload: { kind: 'alert_open', at_utc: a.opened_utc, alert_id: String(a.id), dedup_key: a.dedup_key, signal: a.signal, target: a.target, metric: a.metric, state: 'red', reason_code: a.reason_code, late: true } });
     } catch (e) { log({ event: 'alert_resend_failed', code: e.code || e.name }); }
 
     // 3. heartbeat (before the self signal, so a heartbeat that cannot be written also turns the platform Red)
@@ -652,17 +688,19 @@ function createEngine({ pool, log = () => {}, now = () => new Date(), env = proc
     // (not while a signal is still catching up: the count of escalated signals is not complete, a recovery would be early)
     else if (!unfinished.size || saveFailed) try { await inTx(async (req, notes) => { const sp = (await req().input('id', sql.Int, selfSignalId).query('SELECT * FROM signal_state WITH (UPDLOCK, ROWLOCK) WHERE signal_id = @id')).recordset[0] || null; return apply(req, notes, selfSig, sp, rag.evaluate(SELF_POLICY, sp, selfSample, ts)); }); } catch (e) { if (e.code === 'ESUPERSEDED') throw e; saveFailed++; if (storeDown(e)) down = true; log({ event: 'self_save_failed', code: e.code || e.name }); }
     // S-02: what stays for the next cycle — the results of sources with a signal that is not done
-    const waiting = cfg.signals.filter(x => unfinished.has(x.id) && x.source_id != null);
-    settle(r => waiting.some(x => x.source_id === r.source_id && after(r, passed.get(x.id)) && r.started_ms >= (sigOnAt.get(x.id) ?? -Infinity)));
+    const waiting = cfg.signals.filter(x => unfinished.has(x.id) && x.source_id != null && active(x));   // a switched-off signal needs no results
+    settle(r => r.started_ms >= (sourceOnAt.get(r.source_id) ?? -Infinity) && waiting.some(x => x.source_id === r.source_id && after(r, passed.get(x.id)) && r.started_ms >= (sigOnAt.get(x.id) ?? -Infinity)));
     const held = pending.filter(r => r.deferred).length;
     if (down) { if (downSince == null) { downSince = nowMs; openIncident(nowMs).down = true; log({ event: 'store_down', held }); } }
     else if (downSince != null) { log({ event: 'store_back', down_s: Math.round((nowMs - downSince) / 1000), held }); downSince = null; }
     // the incident ends when nothing is waiting any more: its figures are frozen then and written to the audit trail
     if (incident && !down && !held) { closed.push({ ...incident, to_ms: nowMs }); incident = null; }
+    // (rows that cannot be written do not pile up: beyond 20 the two oldest become one, totals kept)
+    while (closed.length > 20) { const [x, y] = closed.splice(0, 2); closed.unshift({ since_ms: x.since_ms, to_ms: y.to_ms, down: x.down || y.down, replayed: x.replayed + y.replayed, dropped_results: x.dropped_results + y.dropped_results, rejected: x.rejected + y.rejected }); }
     if (!down) await recordIncidents();
     // health: a cycle counts as saved only when every signal, the self signal and the heartbeat were written — and no
     // signal is still working through kept results
-    health.lastCycleMs = Date.now(); health.lastSaveFailures = saveFailed;
+    health.lastCycleMs = Date.now(); health.lastSaveFailures = Math.max(saveFailed, unfinished.size ? 1 : 0);   // catching up is not "ok"
     if (!saveFailed && !unfinished.size) health.lastFullSaveMs = health.lastCycleMs;
     // capacity: at the first cycle, then once an hour — after health is recorded, at most 5 s: a slow size query never
     // makes a cycle that saved everything look stale. Not part of the platform's health (an alarm, not a failure)
@@ -779,7 +817,7 @@ function createEngine({ pool, log = () => {}, now = () => new Date(), env = proc
     return { ms: Date.now() - t0, timed_out: got === null, samples };
   }
 
-  return { startup, start, stop, runCycle, health, sourceStats, perf, probe, get generation() { return generation; }, get probingCount() { return probing.size; }, get pendingCount() { return pending.length; }, get stopped() { return stopped; }, get stopping() { return stopRequested; }, get superseded() { return superseded; }, get storeDownSince() { return downSince; }, ensureSelfSignal, alerts, get selfSignalId() { return selfSignalId; }, get capSignalId() { return capSignalId; }, get restartCount() { return restartCount; }, get processStart() { return processStart; }, running };
+  return { startup, start, stop, runCycle, health, sourceStats, perf, probe, get generation() { return generation; }, get probingCount() { return probing.size; }, get pendingCount() { return pending.length; }, get stopped() { return stopped; }, get stopping() { return stopRequested; }, get superseded() { return superseded; }, owns: () => inTx(async () => true).then(() => true, () => false), get storeDownSince() { return downSince; }, ensureSelfSignal, alerts, get selfSignalId() { return selfSignalId; }, get capSignalId() { return capSignalId; }, get restartCount() { return restartCount; }, get processStart() { return processStart; }, running };
 }
 
 module.exports = { createEngine, settings, DEFAULT_POLICY };

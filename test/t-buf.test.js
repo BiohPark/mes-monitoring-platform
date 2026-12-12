@@ -130,7 +130,8 @@ test('T-BUF: outage and return — nothing missing, own times, in order; an aler
     assert.strictEqual(quick.store_down, true);
     assert.ok(Date.now() - t2 < 1700, `a cycle against a dead route took ${Date.now() - t2} ms (probe 800 ms, connection timeout 2000 ms)`);
     await t.px.up();
-    await t.cyc();
+    // (a probe still waiting on the dead route is not doubled: the store counts as back once that one has ended)
+    for (let i = 0; i < 8 && (await t.cyc()).store_down; i++) await sleep(400);
     assert.strictEqual(t.engine.health.buffer.held, 0);
 
     // an outage the target does not come back from: the alert is still open afterwards and is sent once, marked late
@@ -186,14 +187,13 @@ test('T-BUF: buffer_max — oldest dropped and counted, 0 keeps nothing but save
     assert.deepStrictEqual([t.engine.health.buffer.held, t.engine.health.buffer.dropped_results], [3, 2]);
     assert.strictEqual(t.events.filter(e => e.event === 'buffer_dropped' && e.reason === 'overflow').reduce((n, e) => n + e.count, 0), 2);
     await t.px.up();
-    // the audit write loses its answer once: the row is there, and it is not written again
-    const realReq = t.pool.request.bind(t.pool); let lost = 0;
-    t.pool.request = () => { const r = realReq(); const query = r.query.bind(r); r.query = async text => { const out = await query(text); if (/store_outage/.test(text) && !lost++) throw DOWN(); return out; }; return r; };
-    await t.cyc();
+    // the audit write commits but loses its answer: the retry finds the row and writes no second one
+    const query = sql.Request.prototype.query; const commit = sql.Transaction.prototype.commit; let armed = false; let lost = 0;
+    sql.Request.prototype.query = function (text, ...rest) { if (typeof text === 'string' && /store_outage/.test(text)) armed = true; return query.call(this, text, ...rest); };
+    sql.Transaction.prototype.commit = async function () { const out = await commit.call(this); if (armed && !lost) { lost++; armed = false; throw DOWN(); } return out; };
+    try { await t.cyc(); } finally { sql.Request.prototype.query = query; sql.Transaction.prototype.commit = commit; }
     assert.strictEqual(lost, 1);
-    assert.ok(t.events.some(e => e.event === 'store_outage_record_failed'));
     await t.cyc();
-    t.pool.request = realReq;
     const rows = await t.raws(a.ids[0]);
     assert.strictEqual(rows.length, before + 3 + 2, 'the three newest kept results, and the two cycles since');
     assert.ok(rows[before].observed_utc > marks[1], 'the two oldest are the ones that went');
@@ -281,6 +281,9 @@ test('T-BUF: the store goes before a result leaves the queue, or in the middle o
     await t.direct.request().query(`UPDATE signal SET enabled = 1 WHERE id = ${s2.ids[0]}`);
     await t.cyc();
     assert.deepStrictEqual((await openOf()).map(x => [x.status, x.resolved_reason]), [['resolved', 'signal_disabled']], 'the old alert ended although the signal is on again');
+    assert.strictEqual((await one(t.direct, `SELECT state FROM signal_state WHERE signal_id = ${s2.ids[0]}`)).state, 'gray', 'and its state started over');
+    await t.cyc(); await t.cyc(); await t.cyc();
+    assert.deepStrictEqual((await openOf()).map(x => x.status).sort(), ['open', 'resolved'], 'still failing: Red again after three in a row, with a new alert');
   } finally { await t.close(); }
 });
 
@@ -304,6 +307,7 @@ test('T-BUF: a long backlog goes in parts; a signal switched off and on does not
     assert.strictEqual(await n(a.ids[0]), u0 + 500, 'the first part');
     assert.deepStrictEqual([p1.unfinished, p1.save_failed], [1, 0]);
     assert.strictEqual(t.engine.health.lastFullSaveMs, fullSave, 'a cycle that is still catching up is not a full save');
+    assert.ok(t.engine.health.lastSaveFailures >= 1, 'and health is degraded, not ok');
     assert.strictEqual(t.engine.health.buffer.held, 21, 'what the signal has not reached yet (with this cycle\'s result)');
     await t.cyc();
     assert.strictEqual(await n(a.ids[0]), u0 + 522);
@@ -334,19 +338,44 @@ test('T-BUF: a long backlog goes in parts; a signal switched off and on does not
     assert.strictEqual((await q(t.direct, `SELECT 1 AS x FROM alert WHERE signal_id = ${c.ids[0]}`)).length, 0, 'no alert for what happened under the hold');
     await t.direct.request().query(`UPDATE signal SET enabled = 0 WHERE id = ${c.ids[0]}`);
 
+    // an alert that opens at the end of the first part and closes in the second is still "came and went": nothing is sent
+    const e = await t.mk('e');
+    await t.cyc(); await t.cyc();
+    await t.px.down();
+    for (let i = 0; i < 497; i++) await t.cyc();
+    e.f.setMode('down500');
+    for (let i = 0; i < 3; i++) await t.cyc();
+    e.f.setMode('ok');
+    for (let i = 0; i < 5; i++) await t.cyc();
+    await t.px.up();
+    await t.cyc();
+    assert.deepStrictEqual((await q(t.direct, `SELECT status FROM alert WHERE signal_id = ${e.ids[0]}`)).map(x => x.status), ['open'], 'opened by the last result of the first part');
+    assert.strictEqual(t.notes().filter(n => n.signal === 'e-up').length, 0, 'not sent while the rest of the backlog waits (not by the sweep for unsent alerts either)');
+    await t.cyc();
+    assert.deepStrictEqual((await q(t.direct, `SELECT status FROM alert WHERE signal_id = ${e.ids[0]}`)).map(x => x.status), ['resolved']);
+    assert.strictEqual(t.notes().filter(n => n.signal === 'e-up').length, 0, 'it came and went within the backlog');
+    await t.direct.request().query(`UPDATE signal SET enabled = 0 WHERE id = ${e.ids[0]}`);
+
     // two failures with a silence longer than stale_after_s between them are not two in a row (enter_n 3 needs three)
     const b = await t.mk('b', ['up'], '1');
     await t.cyc(); await t.cyc();
     await t.px.down();
     b.f.setMode('down500');
     await t.cyc(); await t.cyc();
-    await sleep(1300);
+    await sleep(2300);   // longer than stale_after_s (1) plus one collection interval (1)
     await t.cyc();
     b.f.setMode('ok');
     await t.px.up();
     await t.cyc();
     assert.strictEqual((await q(t.direct, `SELECT 1 AS x FROM alert WHERE signal_id = ${b.ids[0]}`)).length, 0, 'no alert from failures that were not consecutive');
     assert.ok((await t.trs(b.ids[0])).some(x => x.reason_code === 'stale'), 'the silence is in the history');
+
+    // ... and only for kept results: a live signal collected less often than its stale rule still becomes Green
+    // (the stale check of a cycle comes after its fresh sample)
+    const d = await t.mk('d', ['up'], '1');
+    for (let i = 0; i < 3; i++) { await t.cyc(); await sleep(2150); }   // each silence longer than the rule plus an interval
+    await t.cyc();
+    assert.strictEqual((await one(t.direct, `SELECT state FROM signal_state WHERE signal_id = ${d.ids[0]}`)).state, 'green');
   } finally { await t.close(); }
 });
 
@@ -398,13 +427,21 @@ test('T-BUF: results for closed hours are kept as late samples once, even with n
     try { await t.cyc(); } finally { sql.Transaction.prototype.commit = commit; }
     assert.ok(lost);
     assert.strictEqual(await late(), 1, 'the retry after the lost answer added nothing');
+    // ... and when the retry cannot even start (the store is gone): the next cycle still does not write it again
+    const begin = sql.Transaction.prototype.begin; let lost2 = false;
+    sql.Transaction.prototype.commit = async function () { const r = await commit.call(this); if (!lost2) { lost2 = true; throw DOWN(); } return r; };
+    sql.Transaction.prototype.begin = async function (...args) { if (lost2) throw DOWN(); return begin.apply(this, args); };
+    try { await t.cyc(); } finally { sql.Transaction.prototype.commit = commit; sql.Transaction.prototype.begin = begin; }
+    assert.strictEqual(await late(), 2, 'committed, answer lost, retry failed');
+    await t.cyc();
+    assert.strictEqual(await late(), 3, 'the kept result was found written; only the new one was added');
     await t.px.down();
     await t.cyc(); await t.cyc();
     await t.px.up();
     await t.cyc();
-    assert.strictEqual(await late(), 4);
+    assert.strictEqual(await late(), 6);
     await t.cyc();
-    assert.strictEqual(await late(), 5, 'kept results are not looked at again');
+    assert.strictEqual(await late(), 7, 'kept results are not looked at again');
     assert.strictEqual((await t.raws(a.ids[0])).length, 0);
   } finally { await t.close(); }
 });
@@ -416,16 +453,20 @@ test('A changed target starts from nothing: not the old Gray age, not the old sa
     const cat = (await one(t.direct, "SELECT id FROM signal_category WHERE code = 'app'")).id;
     const t1 = (await one(t.direct, "INSERT target (name) OUTPUT inserted.id VALUES (N'old')")).id;
     const t2 = (await one(t.direct, "INSERT target (name) OUTPUT inserted.id VALUES (N'new')")).id;
-    const sid = (await one(t.direct, `INSERT signal (name, category_id, target_id, metric) OUTPUT inserted.id VALUES (N'k', ${cat}, ${t1}, 'v')`)).id;   // no source: unknown Gray
+    const src = await t.mk('k');
+    src.f.setMode('auth');   // credentials refused: collected, but unknown Gray
+    const sid = src.ids[0];
+    await t.direct.request().query(`UPDATE signal SET target_id = ${t1} WHERE id = ${sid}`);
     await t.cyc();
-    const st0 = await one(t.direct, `SELECT state, since_utc FROM signal_state WHERE signal_id = ${sid}`);
+    const st0 = await one(t.direct, `SELECT state, since_utc, last_sample_utc FROM signal_state WHERE signal_id = ${sid}`);
     assert.deepStrictEqual([st0.state, st0.since_utc.getTime()], ['gray', clock]);
+    assert.ok(st0.last_sample_utc, 'it has samples');
     clock += 2 * 3600e3;
-    await t.direct.request().query(`UPDATE signal SET target_id = ${t2} WHERE id = ${sid}`);
+    await t.direct.request().query(`UPDATE signal SET target_id = ${t2}, source_id = NULL WHERE id = ${sid}`);   // and nothing collects it yet: no fresh sample in the cycle of the change
     const r = await t.cyc();
-    const st1 = await one(t.direct, `SELECT since_utc, last_sample_utc FROM signal_state WHERE signal_id = ${sid}`);
+    const st1 = await one(t.direct, `SELECT since_utc, last_sample_utc, last_ok_utc FROM signal_state WHERE signal_id = ${sid}`);
     assert.strictEqual(st1.since_utc.getTime(), clock, 'the new target has been unknown since now, not for two hours');
-    assert.strictEqual(st1.last_sample_utc, null);
+    assert.deepStrictEqual([st1.last_sample_utc, st1.last_ok_utc], [null, null], 'the old target\'s sample times are gone');
     assert.strictEqual(r.escalated, 0, 'and is not escalated at once');
   } finally { await t.close(); }
 });
@@ -464,5 +505,43 @@ test('The platform signal does not recover while a signal is still catching up; 
     try { await t.cyc(); } finally { sql.Transaction.prototype.commit = commit; }
     assert.ok(commits >= 3);
     assert.strictEqual(await hb(), n0 + 1);
+  } finally { await t.close(); }
+});
+
+test('T-BUF: a result that finishes after the cycle took its snapshot is the next cycle\'s — not cleaned away, stored once', { skip: skipNoDb, timeout: 120e3 }, async () => {
+  const t = await setup('buf_snap', { engine: { budgetMs: 2700 } });
+  try {
+    const slow = await t.mk('slow'); const fast = await t.mk('fast');
+    slow.f.setMode('slow');   // answers after 3 s: past the 2.7 s the cycle waits
+    await t.direct.request().query(`UPDATE source SET timeout_ms = 8000 WHERE id = ${slow.src}`);
+    // the cycle's transactions are slowed down so that the slow answer arrives while they run, before the cleanup
+    const begin = sql.Transaction.prototype.begin;
+    sql.Transaction.prototype.begin = async function (...args) { await sleep(250); return begin.apply(this, args); };
+    try { await t.cyc(); } finally { sql.Transaction.prototype.begin = begin; }
+    assert.strictEqual((await t.raws(fast.ids[0])).length, 1);
+    assert.strictEqual((await t.raws(slow.ids[0])).length, 0);
+    assert.strictEqual(slow.f.hits, 1);
+    assert.strictEqual(t.engine.pendingCount, 1, 'the late answer is waiting, untouched by the cleanup of the cycle it missed');
+    slow.f.setMode('hang');   // the next collection of it will not finish in time either
+    await t.direct.request().query(`UPDATE source SET timeout_ms = 500 WHERE id = ${slow.src}`);
+    await t.cyc();
+    const rows = await t.raws(slow.ids[0]);
+    assert.ok(rows.length >= 1 && rows[0].quality === 0, 'stored by the next cycle');
+    await t.cyc();
+    assert.strictEqual((await t.raws(slow.ids[0])).filter(r => r.quality === 0).length, 1, 'once');
+
+    // buffer_max 0: an answer that arrives after the snapshot of a cycle without the store is not kept either
+    await sleep(900);
+    await t.direct.request().query("UPDATE setting SET value = '0' WHERE [key] = 'buffer_max'");
+    await t.direct.request().query(`UPDATE source SET timeout_ms = 8000 WHERE id = ${slow.src}`);
+    slow.f.setMode('ok');
+    await t.cyc();
+    slow.f.setMode('slow');
+    await t.px.down();
+    await t.cyc();
+    await sleep(600);   // the slow answer has arrived by now
+    assert.strictEqual(t.engine.pendingCount, 0);
+    assert.ok(t.engine.health.buffer.dropped_results >= 2, 'counted');
+    await t.px.up();
   } finally { await t.close(); }
 });

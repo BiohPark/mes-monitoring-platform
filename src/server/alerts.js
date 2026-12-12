@@ -31,11 +31,12 @@ function createAlerts({ pool, logDir, log = () => {} }) {
   }
 
   // Delivery after the database writes are committed: send, then record the channel result (best effort).
-  async function deliver(note) {
+  // run: how the record is written (the engine passes its fenced transaction; default: the pool)
+  async function deliver(note, run = fn => fn(() => pool.request())) {
     const result = await notify(note.payload);
     const counted = note.payload.kind === 'alert_open' ? ', last_notified_utc = @t, notify_count = notify_count + 1' : '';
-    await pool.request().input('id', sql.BigInt, note.id).input('t', sql.DateTime2(3), new Date()).input('res', sql.NVarChar(200), result)
-      .query(`UPDATE alert SET last_channel_result = @res${counted} WHERE id = @id`).catch(e => log({ event: 'alert_result_save_failed', code: e.code || e.name }));
+    await run(req => req().input('id', sql.BigInt, note.id).input('t', sql.DateTime2(3), new Date()).input('res', sql.NVarChar(200), result)
+      .query(`UPDATE alert SET last_channel_result = @res${counted} WHERE id = @id`)).catch(e => log({ event: 'alert_result_save_failed', code: e.code || e.name }));
     return result;
   }
 

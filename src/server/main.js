@@ -9,7 +9,7 @@
 // finish their writes, collections still in flight are cancelled, then the process ends on its own (exit 0).
 const path = require('node:path');
 const t0 = process.hrtime.bigint();
-const { sql, dbConfig, connect, migrate, holdRuntimeLock, platformAlive, markStopped, checkSchema, runtimePrivileges, runtimeObjectAccess, migrationFiles } = require('./db');
+const { sql, storeDown, dbConfig, connect, migrate, holdRuntimeLock, platformAlive, markStopped, checkSchema, runtimePrivileges, runtimeObjectAccess, migrationFiles } = require('./db');
 const { createEngine, settings } = require('./engine');
 const { createApi } = require('./api');
 const { createLogger } = require('./logger');
@@ -131,7 +131,7 @@ async function main() {
     clearTimeout(mt); mt = null; clearTimeout(lt); lt = null;
     const closing = app ? app.close().catch(() => {}) : null;
     const dropped = engine ? await engine.stop() : null;
-    if (engine && pool && !/lock_lost|superseded/.test(reason) && !engine.superseded) await markStopped(pool).catch(e => log({ event: 'stop_mark_failed', code: e.code || e.name }));   // an upgrade right after this is not blocked (not after a lost lock: another platform may be running)
+    if (engine && pool && !/lock_lost|superseded|schema/.test(reason) && await engine.owns()) await markStopped(pool).catch(e => log({ event: 'stop_mark_failed', code: e.code || e.name }));   // an upgrade right after this is not blocked (not after a lost lock: another platform may be running)
     await mRun;   // a maintenance run in progress finishes its batch
     await closing;
     if (pool) await pool.close().catch(() => {});
@@ -193,15 +193,22 @@ async function main() {
     // the schema lock must stay ours: lost (a migration got in after a reconnect) or retaken onto a changed schema -> stop,
     // exit 3. One check at a time, shared by the timer and by the engine before its first write after a storage outage:
     // a retaken lock counts only once the schema has been checked again.
-    let lockChain = Promise.resolve();
+    let lockChain = Promise.resolve(); let needSchema = false;
     const checkLock = () => {
       const p = lockChain.then(async () => {
         const st = await lock.check();
         lockState = { state: st, at_utc: new Date().toISOString() };
         if (stopping) return { ok: false };   // a stop closed the lock under the check: not a lost lock
-        const bad = st === 'lost' ? 'schema_lock_lost' : st === 'lost_instance' ? 'instance_lock_lost' : st === 'retaken' ? await schemaOk().then(() => null, e => e.event || 'schema_check_failed') : null;
+        // retaken locks count only after the schema was checked again; a check the database dropped out of is tried
+        // again next time (not a refusal: the engine keeps collecting meanwhile)
+        if (st === 'retaken') needSchema = true;
+        let bad = st === 'lost' ? 'schema_lock_lost' : st === 'lost_instance' ? 'instance_lock_lost' : null;
+        if (!bad && needSchema && (st === 'held' || st === 'retaken')) {
+          const r = await schemaOk().then(() => null, e => (e instanceof Refused ? e.event || 'schema_check_failed' : storeDown(e) ? 'again' : 'schema_check_failed'));
+          if (r === 'again') return { ok: false };
+          bad = r; if (!bad) { needSchema = false; log({ event: 'lock_retaken' }); }
+        }
         if (stopping) return { ok: false };   // a stop came during the schema check: it ends with its own exit code
-        if (st === 'retaken' && !bad) log({ event: 'lock_retaken' });
         if (bad) { log({ event: bad }); process.exitCode = EXIT.schema; shutdown(bad).then(() => { process.exitCode = EXIT.schema; }); return { ok: false, bad }; }
         return { ok: st === 'held' || st === 'retaken' };   // unreachable: not yet ours to write under
       });

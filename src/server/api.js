@@ -555,7 +555,12 @@ function createApi({ pool, engine, log = () => {}, cookieSecure = false, diag = 
       if (!a) errs.push(`source_type must be one of ${[...adapters.keys()].join(', ')}`);
       const cfg = b.config_json;
       if (cfg == null || typeof cfg !== 'object' || Array.isArray(cfg)) errs.push('config_json must be an object');
-      else { noSecretValues(cfg, 'config', errs); if (a) errs.push(...a.validate(cfg)); }
+      else {
+        // read-only first: a request that could change something is named as that (422), whatever else is wrong with it
+        const ro = a && a.readOnly ? a.readOnly(cfg) : null;
+        if (ro) return reply.code(422).send({ error: 'read_only_required', hint: ro });
+        noSecretValues(cfg, 'config', errs); if (a) errs.push(...a.validate(cfg));
+      }
       const lim = { timeout_ms: b.timeout_ms ?? 5000, max_rows: b.max_rows ?? 100, max_bytes: b.max_bytes ?? 1048576 };
       if (!isInt(lim.timeout_ms, 100, 30000)) errs.push('timeout_ms must be 100..30000');
       if (!isInt(lim.max_rows, 1, 100000)) errs.push('max_rows must be 1..100000');
@@ -577,10 +582,9 @@ function createApi({ pool, engine, log = () => {}, cookieSecure = false, diag = 
         }
       }
       if (errs.length) return reply.code(400).send({ error: 'validation', details: errs });
-      const ro = a.readOnly ? a.readOnly(cfg) : 'this source type has no read-only rule';
-      if (ro) return reply.code(422).send({ error: 'read_only_required', hint: ro });
+      if (!a.readOnly) return reply.code(422).send({ error: 'read_only_required', hint: 'this source type has no read-only rule' });
       // audited before the target is touched; the configuration itself is not copied into the trail
-      await audit(req.user.login, 'test', 'source_draft', null, null, { source_type: b.source_type, method: cfg.method || null });
+      await audit(req.user.login, 'test', 'source_draft', null, null, { source_type: b.source_type, method: b.source_type === 'http_check' && typeof cfg.method === 'string' ? cfg.method : null });
       const gone = new AbortController(); reply.raw.on('close', () => { if (!reply.raw.writableFinished) gone.abort(); });
       const r = await engine.probe({ id: -1, source_type: b.source_type, config_json: JSON.stringify(cfg), ...lim }, { signal: gone.signal });
       if (r.busy) return reply.code(429).send({ error: 'busy', hint: 'one source test at a time' });

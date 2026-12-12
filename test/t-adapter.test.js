@@ -9,13 +9,14 @@ const path = require('node:path');
 const { adapters } = require('../src/server/collectors');
 const sqlc = require('../src/server/collectors/sql');
 const { isReason } = require('../src/server/reasons');
+const { makeClassifier } = require('../src/server/classify');
 const { skipNoDb, freshDb, startApp, client, ensureReader, sql, sleep } = require('./helpers');
 const { createFakeTarget } = require('../tools/fake-target');
 
 const QUALITY = ['ok', 'target_fail', 'collector_fail'];
 const SECRET = 'contract-secret-value-9a';
 const ctx = (env, extra = {}) => ({ env, timeout_ms: 3000, max_rows: 100, max_bytes: 65536, ...extra });
-const MALFORMED = [null, undefined, [], 'text', 5, {}, { conditions: 5 }, { conditions: [null] }, { values: [] }, { values: { a: 1 } }, { headers: null, auth: 3 }, { url: 7, query: {} }, { conditions: [{ field: 'status', op: 'toString' }] }];
+const MALFORMED = [{ conditions: [{ field: { toString: 1 }, op: { toString: 1 } }], method: { toString: 1 } }, null, undefined, [], 'text', 5, {}, { conditions: 5 }, { conditions: [null] }, { values: [] }, { values: { a: 1 } }, { headers: null, auth: 3 }, { url: 7, query: {} }, { conditions: [{ field: 'status', op: 'toString' }] }];
 
 function shape(out, label) {
   assert.ok(Array.isArray(out) && out.length > 0, `${label}: a non-empty list`);
@@ -101,6 +102,9 @@ test('T-ADAPTER: validators, result shape, reasons, secrets, limits, deadline an
       const literals = new Set([...src.matchAll(/'((?:http|sql|plat|secret)_[a-z0-9_]+)'/g)].map(m => m[1]));
       assert.ok(literals.size > 3);
       for (const r of literals) assert.ok(isReason(r) || /_env$/.test(r) || adapters.has(r), `${type}: reason ${r} is not in failure_class_map or the platform's list`);
+      // ... and the classifier keeps it (a reason it does not know is recorded as 'unclassified' and the cause is lost)
+      const classify = makeClassifier((await lockDb.request().query('SELECT * FROM failure_class_map')).recordset);
+      for (const r of literals) if (!/_env$/.test(r) && !adapters.has(r)) assert.strictEqual(classify(type, r, null, null).reason_code, r, `${type}: ${r} is classified as itself`);
     }
     await sleep(300);
     // the cancelled query is gone from the server
@@ -110,8 +114,8 @@ test('T-ADAPTER: validators, result shape, reasons, secrets, limits, deadline an
 });
 
 test('SQL statement guard: comments and strings cannot hide each other; sequences, open quotes', () => {
-  const ok = ['select 1', 'SELECT a FROM t -- note\n', "select 'a''b; delete', [in]]to] from t", 'with c as (select 1 a) select a from c;', 'select "insert" from t', "select '--' as dash, v from t", 'select 1 /* outer /* inner */ still a comment */'];
-  const no = ["select '--' ; delete from t", "select 1 /* ' */ ; drop table t --'", "select 1 -- ' \n; delete from t --'", 'select next value for dbo.seq', 'SELECT NEXT  VALUE\nFOR s', "select 'open", 'select [open', 'select 1 /* open', 'select 1 /* a /* b */ ; delete from t', 'select * into x from t', '', null, {}, 'exec sp_who'];
+  const ok = ['select iif(a > 1, 1, 0) v from t', 'select case when x = 1 then 1 end v from t', 'select [while], [send] from t', 'select 1', 'SELECT a FROM t -- note\n', "select 'a''b; delete', [in]]to] from t", 'with c as (select 1 a) select a from c;', 'select "insert" from t', "select '--' as dash, v from t", 'select 1 /* outer /* inner */ still a comment */'];
+  const no = ['SELECT 1 RECEIVE TOP(1) * FROM q', 'select 1 while 1=1 select 1', 'SELECT 1 CHECKPOINT', "SELECT 1 WRITETEXT t.c 0x01 'x'", 'SELECT 1 DISABLE TRIGGER ALL ON DATABASE', 'select 1 -- note\rdelete from t', "select '--' ; delete from t", "select 1 /* ' */ ; drop table t --'", "select 1 -- ' \n; delete from t --'", 'select next value for dbo.seq', 'SELECT NEXT  VALUE\nFOR s', "select 'open", 'select [open', 'select 1 /* open', 'select 1 /* a /* b */ ; delete from t', 'select * into x from t', '', null, {}, 'exec sp_who'];
   for (const q of ok) assert.strictEqual(sqlc.guard(q), null, q);
   // a measured SQL value: numbers, numeric text, bit — never an empty string, text, a date or binary (C4)
   for (const [v, want] of [[5, 5], ['7.5', 7.5], [' 3 ', 3], [true, 1], [false, 0], [10n, 10], ['', null], ['  ', null], ['n/a', null], [null, null], [undefined, null], [new Date(), null], [Buffer.from('1'), null], [NaN, null], ['1e999', null], [{}, null]]) assert.strictEqual(sqlc.numberOf(v), want, String(v));
@@ -134,11 +138,13 @@ test('Collect once now (draft): read-only only, refused before anything is sent;
     // a request that could change something: refused, nothing sent, nothing audited
     let e = await fails({ source_type: 'http_check', config_json: { url, method: 'POST', body: '{}' } });
     assert.deepStrictEqual([e.status, e.body.error], [422, 'read_only_required']);
-    for (const q of ['DELETE FROM t', 'SELECT 1; DELETE FROM t', 'SELECT NEXT VALUE FOR s', "SELECT 1 /* ' */ ; DROP TABLE t --'"]) {
+    e = await fails({ source_type: 'http_check', config_json: { url, method: 'PUT' } });
+    assert.deepStrictEqual([e.status, e.body.error], [422, 'read_only_required'], 'a method the collector would not even accept is still named as not read-only');
+    for (const q of ['DELETE FROM t', 'SELECT 1; DELETE FROM t', 'SELECT NEXT VALUE FOR s', "SELECT 1 /* ' */ ; DROP TABLE t --'", 'SELECT 1 -- x\rDELETE FROM t']) {
       e = await fails({ source_type: 'sql_scan', config_json: { ...db, query: q } });
-      assert.strictEqual(e.status, 400, q);
+      assert.deepStrictEqual([e.status, e.body.error], [422, 'read_only_required'], q);
     }
-    for (const body of [{ source_type: 'nope', config_json: {} }, { source_type: 'http_check' }, { source_type: 'http_check', config_json: [] }, { source_type: 'http_check', config_json: { url, conditions: [null] } },
+    for (const body of [{ source_type: 'nope', config_json: {} }, { source_type: 'http_check' }, { source_type: 'http_check', config_json: [] }, { source_type: 'http_check', config_json: { url, conditions: [null] } }, { source_type: 'http_check', config_json: { url, conditions: [{ field: { toString: 1 }, op: { toString: 1 }, value: 1 }] } }, { source_type: 'sql_scan', config_json: { ...db, query: '' } }, { source_type: 'http_check', config_json: { url, method: { toString: 1 } } },
       { source_type: 'http_check', config_json: { url }, timeout_ms: 60000 }, { source_type: 'http_check', config_json: { url }, category: 'nope' }, { source_type: 'http_check', config_json: { url, auth: { type: 'bearer', token_env: 'EMS_DB_PASSWORD' } } },
       { source_type: 'http_check', config_json: { url }, failure_overrides_json: { http_5xx: 'collector' } }]) {
       e = await fails(body);

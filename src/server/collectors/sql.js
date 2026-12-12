@@ -5,7 +5,7 @@ const sql = require('mssql');
 const iconv = require('iconv-lite');
 const { envErrors, readEnv } = require('./creds');
 
-const DENY = /\b(insert|update|delete|merge|exec|execute|drop|alter|create|truncate|grant|revoke|deny|dbcc|backup|restore|shutdown|kill|openrowset|opendatasource|openquery|bulk|waitfor|use|declare|set|into|reconfigure)\b|\bxp_|\bsp_|\bnext\s+value\s+for\b/i;
+const DENY = /\b(insert|update|delete|merge|exec|execute|drop|alter|create|truncate|grant|revoke|deny|dbcc|backup|restore|shutdown|kill|openrowset|opendatasource|openquery|bulk|waitfor|use|declare|set|into|reconfigure|writetext|updatetext|receive|send|checkpoint|disable|enable|while|goto|raiserror|throw|revert|openxml|begin|commit|rollback|save|print|readtext|lineno|return|if)\b|\bxp_|\bsp_|\bnext\s+value\s+for\b/i;
 
 // One pass over the text, as the server reads it: a comment marker inside a string is text and a quote inside a comment
 // is comment, so neither can hide the other. Strings become '', quoted names [x], comments a space (block comments nest
@@ -14,7 +14,7 @@ function plain(query) {
   const q = String(query ?? ''); let out = ''; let i = 0;
   while (i < q.length) {
     const c = q[i]; const d = q[i + 1];
-    if (c === '-' && d === '-') { const e = q.indexOf('\n', i); i = e < 0 ? q.length : e; out += ' '; continue; }
+    if (c === '-' && d === '-') { while (i < q.length && q[i] !== '\n' && q[i] !== '\r') i++; out += ' '; continue; }   // a line comment ends at CR or LF
     if (c === '/' && d === '*') {
       let depth = 1; i += 2;
       while (i < q.length && depth) { if (q[i] === '/' && q[i + 1] === '*') { depth++; i += 2; } else if (q[i] === '*' && q[i + 1] === '/') { depth--; i += 2; } else i++; }
@@ -64,7 +64,8 @@ function validate(cfg) {
   return errs;
 }
 // the read-only rule of a test collection (a draft is run only when this is null)
-const readOnly = cfg => (isObj(cfg) ? guard(cfg.query) : 'config must be an object');
+// (null for a configuration that is not well formed: validation names that)
+const readOnly = cfg => (isObj(cfg) && typeof cfg.query === 'string' && cfg.query.trim() ? guard(cfg.query) : null);
 
 function failReason(e) {
   const n = e && (e.number || (e.originalError && e.originalError.number) || (e.originalError && e.originalError.info && e.originalError.info.number));

@@ -252,8 +252,10 @@ const DOWN_NUMBERS = new Set([4060, 942, 6005, 233, 10053, 10054, 10060]);   // 
 function storeDown(e) {
   for (const x of [e, e && e.originalError, ...((e && e.precedingErrors) || [])]) {
     if (!x) continue;
-    if (x.code === 'ELOGIN' && !DOWN_NUMBERS.has(x.number)) continue;
-    if (DOWN_CODES.has(x.code) || DOWN_NUMBERS.has(x.number) || (x.name === 'ConnectionError' && x.code !== 'ELOGIN')) return true;
+    const num = x.number ?? (x.info && x.info.number) ?? (x.originalError && x.originalError.info && x.originalError.info.number);   // a refused login carries the server's number in info
+    if (DOWN_NUMBERS.has(num)) return true;
+    if (x.code === 'ELOGIN') continue;
+    if (DOWN_CODES.has(x.code) || x.name === 'ConnectionError') return true;
   }
   return false;
 }

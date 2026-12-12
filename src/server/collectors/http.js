@@ -22,8 +22,9 @@ function validate(cfg) {
   if (cfg.conditions != null && !Array.isArray(cfg.conditions)) errs.push('conditions must be a list');
   else for (const c of cfg.conditions || []) {
     if (!isObj(c)) { errs.push('a condition must be an object with field, op and value'); continue; }
-    if (typeof c.field !== 'string' || !FIELD.test(c.field)) errs.push(`condition field "${c.field}" is not status, response_ms or body.<path>`);
-    if (typeof c.op !== 'string' || !Object.hasOwn(OPS, c.op)) errs.push(`condition op "${c.op}" is not one of ${Object.keys(OPS).join(' ')}`);
+    if (typeof c.field !== 'string') errs.push('condition field must be status, response_ms or body.<path>');
+    else if (!FIELD.test(c.field)) errs.push(`condition field "${c.field.slice(0, 80)}" is not status, response_ms or body.<path>`);
+    if (typeof c.op !== 'string' || !Object.hasOwn(OPS, c.op)) errs.push(`condition op is not one of ${Object.keys(OPS).join(' ')}`);
   }
   if (cfg.values != null && !isObj(cfg.values)) errs.push('values must be an object');
   else for (const [m, f] of Object.entries(cfg.values || {})) if (typeof f !== 'string' || !/^body(\.[A-Za-z0-9_]+)+$/.test(f)) errs.push(`value "${m}" must point at body.<path>`);
@@ -42,7 +43,8 @@ function validate(cfg) {
   return errs;
 }
 // the read-only rule of a test collection: only requests that ask and change nothing
-const readOnly = cfg => (!isObj(cfg) ? 'config must be an object' : !cfg.method || cfg.method === 'GET' || cfg.method === 'HEAD' ? null : `method ${String(cfg.method).slice(0, 16)} is not GET or HEAD`);
+// (null for a configuration that is not well formed: validation names that)
+const readOnly = cfg => (isObj(cfg) && typeof cfg.method === 'string' && cfg.method !== 'GET' && cfg.method !== 'HEAD' ? `method ${cfg.method.slice(0, 16)} is not GET or HEAD` : null);
 
 const pick = (obj, dotted) => dotted.split('.').slice(1).reduce((o, k) => (o == null ? undefined : o[k]), obj);
 
