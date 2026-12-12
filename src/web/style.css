@@ -69,6 +69,21 @@ label.block { display: grid; gap: 4px; }
 .row { display: flex; gap: 8px; margin-top: 8px; }
 .admin { display: grid; grid-template-columns: minmax(0, 1fr) 420px; gap: 16px; }
 .admin textarea { width: 100%; min-height: 360px; font-family: ui-monospace, Consolas, monospace; font-size: 13px; }
+/* administration forms (U3a). A switched-off row is dimmed by colour, never by opacity (contrast holds). */
+.admin textarea.short { min-height: 96px; }
+.admin tr.off td { color: var(--muted); } .admin tr[aria-current] td:first-child { font-weight: 700; }
+.admin td.acts { white-space: nowrap; } .admin td.acts button + button { margin-left: 6px; }
+.field { display: grid; gap: 4px; margin: 10px 0; } .field > input:not([type=checkbox]), .field > select, .field > textarea { width: 100%; }
+.field.check { grid-template-columns: auto 1fr; align-items: center; column-gap: 8px; } .field.check > label { order: 2; } .field.check > .hint, .field.check > .err { grid-column: 1 / -1; order: 3; }
+.field .hint { font-size: 12px; } .field [aria-invalid=true] { border-color: var(--err); outline: 1px solid var(--err); }
+.field .rows .row { margin-top: 0; margin-bottom: 6px; flex-wrap: wrap; } .field .rows .row input, .field .rows .row select { min-width: 0; flex: 1 1 90px; }
+.field .days { display: flex; flex-wrap: wrap; gap: 4px 12px; }
+.form-errors:focus { outline: 2px solid var(--focus); outline-offset: 2px; } .form-errors ul { margin: 0; padding-left: 18px; }
+details.adv { margin: 12px 0; } details.adv > summary { cursor: pointer; color: var(--muted); }
+.probe-result ul.would { margin: 2px 0 6px; padding-left: 18px; list-style: none; }
+.preview .plot { display: block; width: 100%; height: 120px; color: var(--muted); border: 1px solid var(--line); }
+.preview .plot .th-amber { stroke: var(--st-amber-bg); stroke-width: 2; } .preview .plot .th-red { stroke: var(--st-red-bg); stroke-width: 2; }
+.admin .preview { grid-column: 2; } @media (max-width: 900px) { .admin .preview { grid-column: 1; } }
 .tabs { display: flex; gap: 6px 14px; flex-wrap: wrap; margin-bottom: 12px; }
 .tabs a { padding: 4px 2px; } .tabs a[aria-current] { color: var(--text); font-weight: 700; text-decoration-thickness: 3px; }
 @media (max-width: 900px) { .admin { grid-template-columns: minmax(0, 1fr); } .grid > * { grid-column: 1 / -1 !important; } }

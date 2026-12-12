@@ -19,6 +19,8 @@ test('Strings: no Hangul outside strings.js, every t() key exists', () => {
     const hangul = src.split('\n').map((l, i) => [i + 1, l]).filter(([, l]) => /[가-힣]/.test(l.replace(/\/\/.*$/, '')));
     assert.deepStrictEqual(hangul.map(([n]) => `${f}:${n}`), [], 'text belongs in strings.js');
     for (const m of src.matchAll(/\bt\('([\w.]+)'/g)) assert.ok(keys.has(m[1]), `${f}: missing key ${m[1]}`);
+    // the form descriptions name their labels, hints and option texts as keys (shown through t(f.label) and the like)
+    if (f === 'forms.js') for (const m of src.matchAll(/'((?:f|h|o|role)\.[\w.]+)'/g)) assert.ok(keys.has(m[1]), `${f}: missing key ${m[1]}`);
   }
 });
 
@@ -155,7 +157,7 @@ test('U1a: URL state, keyboard, contrast, reflow, roles, late answers, daily tab
     await page.evaluate(() => { location.hash = '#/signals'; }); await seen('[data-testid=signals-count]');
     check(await measure(), 'signals');
     await page.evaluate(() => { location.hash = '#/admin/users'; }); await seen('[data-testid=admin-users] table');
-    await page.fill('textarea', '{ not json'); await page.click('button:text-is("저장")'); await seen('.err');
+    await page.click('button:text-is("저장")'); await seen('.field .err');   // an empty form: the required fields say so
     check(await measure(), 'admin with an error');
     await page.emulateMedia({ media: 'print' });
     check(await measure(), 'admin on paper');

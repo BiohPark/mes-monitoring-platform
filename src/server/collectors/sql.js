@@ -55,6 +55,7 @@ function validate(cfg) {
   const errs = [];
   if (!cfg.server || typeof cfg.server !== 'string') errs.push('server is required');
   if (!cfg.database || typeof cfg.database !== 'string') errs.push('database is required');
+  if (cfg.port != null && !(Number.isInteger(cfg.port) && cfg.port >= 1 && cfg.port <= 65535)) errs.push('port must be 1..65535');
   if (!cfg.user_env || !cfg.password_env) errs.push('user_env and password_env (environment variable names) are required');
   errs.push(...envErrors(cfg));
   const g = guard(cfg.query);

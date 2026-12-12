@@ -5,6 +5,7 @@ import { api, useApi, go, href, full, dur, displayTz } from './lib';
 import { Page, StateBadge, stateKey, Loading } from './ui';
 import { SignalTable } from './board';
 import { useWindow, rangeOf, RangeTabs, SignalChart } from './signal';
+import { AdminTab, ProbeResult } from './admin';
 
 const STATES = ['red', 'amber', 'green', 'gray', 'hold'];
 
@@ -122,37 +123,6 @@ export function Admin({ tab }) {
     {tab === 'diagnostics' ? <Diagnostics /> : <AdminTab key={tab} tab={tab} />}
   </Page>;
 }
-function AdminTab({ tab }) {
-  const r = useApi(`/api/v1/admin/${tab}`, 0);
-  const [text, setText] = useState('{}'); const [editKey, setEditKey] = useState(null); const [msg, setMsg] = useState(null);
-  const mounted = useRef(true);
-  useEffect(() => () => { mounted.current = false; }, []);
-  useEffect(() => { if (r.error) setMsg({ err: true, text: r.error.message }); }, [r.error]);
-  const rows = r.data || [];
-  const keyOf = x => (tab === 'boards' ? x.uid : x.id);
-  const save = async () => {
-    let body;
-    try { body = JSON.parse(text); } catch { setMsg({ err: true, text: t('admin.bad_json') }); return; }
-    try {
-      await api(editKey == null ? `/api/v1/admin/${tab}` : `/api/v1/admin/${tab}/${encodeURIComponent(editKey)}`, { method: editKey == null ? 'POST' : 'PUT', body: JSON.stringify(body) });
-      if (mounted.current) { setMsg({ err: false, text: t('admin.saved') }); r.reload(); }   // left the tab while saving: nothing more to do
-    } catch (e) { if (mounted.current) setMsg({ err: true, text: e.message }); }
-  };
-  const cols = rows[0] ? Object.keys(rows[0]).filter(k => !/json$/.test(k)).slice(0, 8) : [];
-  return <div className="admin" data-testid={`admin-${tab}`}>
-    <section className="widget">{!r.data ? <Loading /> : <table><thead><tr>{cols.map(c => <th key={c} scope="col">{c}</th>)}<th scope="col"><span className="sr-only">{t('admin.edit')}</span></th></tr></thead><tbody>
-      {rows.map(x => <tr key={keyOf(x)}>{cols.map(c => <td key={c}>{String(x[c] ?? '')}</td>)}<td><button type="button" aria-label={t('admin.editing', { k: x.login || x.name || x.uid || x.id })} onClick={() => { setEditKey(keyOf(x)); const { id, uid, ...rest } = x; setText(JSON.stringify(tab === 'boards' ? x : rest, null, 2)); setMsg(null); }}>{t('admin.edit')}</button></td></tr>)}
-    </tbody></table>}</section>
-    <section className="widget">
-      <h2>{editKey == null ? t('admin.new') : t('admin.editing', { k: editKey })} — {t('admin.hint')}</h2>
-      <label className="block">{t('admin.json')}<textarea value={text} onChange={e => setText(e.target.value)} spellCheck={false} /></label>
-      <div className="row"><button type="button" onClick={save}>{t('admin.save')}</button><button type="button" onClick={() => { setEditKey(null); setText('{}'); setMsg(null); }}>{t('admin.reset')}</button></div>
-      <div role="status">{msg && !msg.err ? <p className="ok">{msg.text}</p> : null}</div>
-      <div role="alert">{msg && msg.err ? <p className="err">{msg.text}</p> : null}</div>
-    </section>
-  </div>;
-}
-
 // --- diagnostics (D1): the full view for this screen; 「공유용 복사」 copies the share text (safe fields only) for support
 const num0 = v => (v == null ? t('common.none') : String(v));
 const bytes = v => (v == null ? t('common.none') : `${Math.round(v / 1048576)} MB`);
@@ -225,7 +195,7 @@ function Diagnostics() {
       {(x.sources || []).map(s => { const st = s.stats; const p = probes[s.id]; return <tr key={s.id}><td>{s.id}</td><td>{s.type}{s.enabled ? '' : ` (${t('diag.off')})`}</td><td>{s.name}<br /><span className="muted">{s.host || ''}</span></td>
         <td>{st ? t('diag.stats', { runs: st.runs, fails: st.fails, last: st.last_reason || st.last_quality || '-', ms: st.last_ms ?? '-' }) : t('common.none')}</td>
         <td><button type="button" disabled={busy != null} onClick={() => probe(s.id)}>{t('diag.probe')}</button>
-          {p && <div data-testid={`probe-${s.id}`}>{p.error ? <span className="err">{p.error}</span> : p.samples.map((q, i) => <div key={i}><code>{q.metric} {q.quality}{q.reason_code ? ` ${q.reason_code}` : ''}{q.value != null ? ` = ${q.value}` : ''}</code></div>)}{p.ms != null && <span className="muted">{p.ms} ms</span>}</div>}</td></tr>; })}
+          {p && <div data-testid={`probe-${s.id}`}><ProbeResult r={p} /></div>}</td></tr>; })}
     </tbody></table></div></section>
     <section className="widget"><h2>{t('diag.events')}</h2><div className="scroll"><table><tbody>{(x.events || []).slice().reverse().map((ev, i) => <tr key={i}><td>{full(ev.at)}</td><td><code>{ev.event}</code></td><td><code>{JSON.stringify(Object.fromEntries(Object.entries(ev).filter(([k]) => k !== 'at' && k !== 'event')))}</code></td></tr>)}</tbody></table></div></section>
   </div>;

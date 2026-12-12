@@ -69,7 +69,7 @@ test('Diagnostics: full view, share text without site data, one source collected
     // one source now: the result, nothing saved
     const before = await counts(pool);
     const ok = await c.post(`/api/v1/admin/diagnostics/sources/${sUp.id}/probe`, {});
-    assert.deepStrictEqual(ok.samples.find(x => x.metric === 'up'), { metric: 'up', quality: 'ok', reason_code: null, value: 1 });
+    { const { would, ...up } = ok.samples.find(x => x.metric === 'up'); assert.deepStrictEqual(up, { metric: 'up', quality: 'ok', reason_code: null, value: 1 }); assert.ok(Array.isArray(would) && would.every(w => ['green', 'amber', 'red'].includes(w.state)), 'what the value would be, per signal (U3a)'); }
     assert.strictEqual(ok.samples.find(x => x.metric === 'status').value, 200);
     const bad = await c.post(`/api/v1/admin/diagnostics/sources/${sDown.id}/probe`, {});
     assert.strictEqual(bad.samples[0].reason_code, 'http_5xx');
@@ -106,7 +106,7 @@ test('Diagnostics: full view, share text without site data, one source collected
     await c.put(`/api/v1/admin/sources/${sPost.id}`, { timeout_ms: 3001 });
     await assert.rejects(c.post(`/api/v1/admin/diagnostics/sources/${sPost.id}/probe`, { confirm: token }), e => e.status === 409 && !!(token = e.body.confirm));
     const posted = await c.post(`/api/v1/admin/diagnostics/sources/${sPost.id}/probe`, { confirm: token });
-    assert.deepStrictEqual(posted.samples.find(x => x.metric === 'up'), { metric: 'up', quality: 'ok', reason_code: null, value: 1 }, 'the POST was sent and answered');
+    { const { would, ...up } = posted.samples.find(x => x.metric === 'up'); assert.deepStrictEqual(up, { metric: 'up', quality: 'ok', reason_code: null, value: 1 }, 'the POST was sent and answered'); }
     // a test needs a JSON body: a form or a bodiless request from another page on the same host is refused
     const bare = await fetch(`${app.base}/api/v1/admin/diagnostics/sources/${sUp.id}/probe`, { method: 'POST', headers: { cookie: await cookieOf(app.base) } });
     assert.strictEqual(bare.status, 415);

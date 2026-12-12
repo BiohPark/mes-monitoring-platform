@@ -1,0 +1,170 @@
+// What the administration forms show (U3a): per entity the table columns, the fields of the form and what a new draft
+// starts with. A field's key is a path into the row ("config_json.url"); the form writes only the paths its controls
+// were used on — everything else of the row, known to this file or not, is sent back as it was read.
+//   kind: text | textarea | int | float | bool | select | ref | datetime | weekdays | pairs | conditions | auth | password
+//   empty: what an emptied control writes — 'null', 'omit' (the key is removed) or '' (default: omit inside a JSON
+//          column, null otherwise)
+//   label / hint: keys of strings.js
+// Weekdays are a bit mask, Monday first: Mon 1, Tue 2, Wed 4, Thu 8, Fri 16, Sat 32, Sun 64 (maintenance.js).
+export const WEEKDAY_BITS = [1, 2, 4, 8, 16, 32, 64];
+export const HTTP_HEADERS = ['accept', 'accept-language', 'cache-control', 'user-agent', 'x-request-id'];
+export const OPS = ['==', '!=', '<', '<=', '>', '>=', 'contains'];
+
+// never part of a draft: the row's identity, its concurrency tokens and what the server computes
+export const MANAGED = ['id', 'updated_utc', 'created_utc', 'version', 'config_version', 'created_by', 'updated_by', 'secret_env_names', 'origin', 'expected_updated_utc', 'expected_version', 'pw_hash', 'password'];
+
+const http = d => d.source_type === 'http_check';
+const sqls = d => d.source_type === 'sql_scan';
+const auth = (d, type) => http(d) && !!d.config_json && !!d.config_json.auth && d.config_json.auth.type === type;
+const opt = (v, label) => ({ v, label });
+
+export const FORMS = {
+  targets: {
+    name: 'name', copy: true, blank: { name: '', kind: 'system', enabled: true },
+    cols: [{ key: 'name', label: 'f.name' }, { key: 'kind', label: 'f.target.kind' }, { key: 'enabled', label: 'f.enabled', fmt: 'bool' }, { key: '@signals', label: 'f.used_by' }],
+    fields: [{ key: 'name', kind: 'text', label: 'f.name', required: true, max: 128, empty: '' }, { key: 'kind', kind: 'text', label: 'f.target.kind', hint: 'h.target.kind', max: 32, empty: '' },
+      { key: 'enabled', kind: 'bool', label: 'f.enabled' }],
+  },
+  sources: {
+    name: 'name', copy: true, test: true,
+    blank: { source_type: 'http_check', name: '', enabled: true, interval_s: 60, timeout_ms: 5000, max_rows: 100, max_bytes: 1048576, config_json: { url: '' } },
+    cols: [{ key: 'name', label: 'f.name' }, { key: 'source_type', label: 'f.source.type' }, { key: 'interval_s', label: 'f.source.interval', fmt: 'secs' }, { key: 'enabled', label: 'f.enabled', fmt: 'bool' }, { key: '@signals', label: 'f.used_by' }],
+    fields: [
+      { key: 'name', kind: 'text', label: 'f.name', required: true, max: 128, empty: '' },
+      { key: 'source_type', kind: 'select', label: 'f.source.type', options: [opt('http_check', 'o.http_check'), opt('sql_scan', 'o.sql_scan')], onlyNew: true },
+      { key: 'enabled', kind: 'bool', label: 'f.enabled' },
+      { key: 'interval_s', kind: 'int', label: 'f.source.interval', hint: 'h.source.interval', required: true, min: 1, max: 86400 },
+      { key: 'timeout_ms', kind: 'int', label: 'f.source.timeout', hint: 'h.source.timeout', required: true, min: 100, max: 120000 },
+      { key: 'config_json.url', kind: 'text', label: 'f.http.url', hint: 'h.http.url', required: true, showIf: http, empty: '' },
+      { key: 'config_json.method', kind: 'select', label: 'f.http.method', hint: 'h.http.method', none: 'o.method_default', options: [opt('GET', 'o.GET'), opt('HEAD', 'o.HEAD'), opt('POST', 'o.POST')], showIf: http },
+      { key: 'config_json.body', kind: 'textarea', label: 'f.http.body', showIf: d => http(d) && !!d.config_json && d.config_json.method === 'POST' },
+      { key: 'config_json.auth', kind: 'auth', label: 'f.http.auth', hint: 'h.env', showIf: http },
+      { key: 'config_json.auth.user_env', kind: 'text', label: 'f.env.user', showIf: d => auth(d, 'basic') },
+      { key: 'config_json.auth.password_env', kind: 'text', label: 'f.env.password', showIf: d => auth(d, 'basic') },
+      { key: 'config_json.auth.token_env', kind: 'text', label: 'f.env.token', showIf: d => auth(d, 'bearer') },
+      { key: 'config_json.conditions', kind: 'conditions', label: 'f.http.conditions', hint: 'h.http.conditions', showIf: http },
+      { key: 'config_json.values', kind: 'pairs', label: 'f.http.values', hint: 'h.http.values', k: 'f.pair.metric', v: 'f.pair.path', showIf: http },
+      { key: 'config_json.headers', kind: 'pairs', label: 'f.http.headers', hint: 'h.http.headers', k: 'f.pair.header', v: 'f.pair.value', keys: HTTP_HEADERS, showIf: http },
+      { key: 'config_json.server', kind: 'text', label: 'f.sql.server', required: true, showIf: sqls, empty: '' },
+      { key: 'config_json.port', kind: 'int', label: 'f.sql.port', hint: 'h.sql.port', min: 1, max: 65535, showIf: sqls },
+      { key: 'config_json.database', kind: 'text', label: 'f.sql.database', required: true, showIf: sqls, empty: '' },
+      { key: 'config_json.user_env', kind: 'text', label: 'f.env.user', hint: 'h.env', required: true, showIf: sqls, empty: '' },
+      { key: 'config_json.password_env', kind: 'text', label: 'f.env.password', required: true, showIf: sqls, empty: '' },
+      { key: 'config_json.trust_cert', kind: 'bool', label: 'f.sql.trust_cert', hint: 'h.sql.trust_cert', showIf: sqls, empty: 'omit' },
+      { key: 'config_json.query', kind: 'textarea', label: 'f.sql.query', hint: 'h.sql.query', required: true, showIf: sqls, empty: '' },
+      { key: 'config_json.values', kind: 'pairs', label: 'f.sql.values', hint: 'h.sql.values', k: 'f.pair.metric', v: 'f.pair.column', showIf: sqls },
+      { key: 'max_rows', kind: 'int', label: 'f.source.max_rows', required: true, min: 1, max: 100000, fold: true },
+      { key: 'max_bytes', kind: 'int', label: 'f.source.max_bytes', required: true, min: 1024, max: 16777216, fold: true },
+    ],
+  },
+  signals: {
+    name: 'name', copy: true, system: true, blank: { name: '', category_id: null, target_id: null, source_id: null, metric: '', unit: null, stale_after_s: 300, service_group_id: null, hold_reason: null, enabled: true },
+    cols: [{ key: 'name', label: 'f.name' }, { key: 'target_id', label: 'f.signal.target', ref: 'targets' }, { key: 'metric', label: 'f.signal.metric' }, { key: 'source_id', label: 'f.signal.source', ref: 'sources' },
+      { key: 'enabled', label: 'f.enabled', fmt: 'bool' }, { key: '@policy', label: 'f.signal.policy' }],
+    fields: [
+      { key: 'name', kind: 'text', label: 'f.name', required: true, max: 128, empty: '' },
+      { key: 'category_id', kind: 'ref', label: 'f.signal.category', ref: 'categories', required: true },
+      { key: 'target_id', kind: 'ref', label: 'f.signal.target', ref: 'targets', required: true },
+      { key: 'source_id', kind: 'ref', label: 'f.signal.source', hint: 'h.signal.source', ref: 'sources', none: 'o.none' },
+      { key: 'metric', kind: 'text', label: 'f.signal.metric', hint: 'h.signal.metric', required: true, max: 64, empty: '' },
+      { key: 'unit', kind: 'text', label: 'f.signal.unit', max: 16 },
+      { key: 'stale_after_s', kind: 'int', label: 'f.signal.stale', hint: 'h.signal.stale', required: true, min: 0, max: 604800 },
+      { key: 'service_group_id', kind: 'ref', label: 'f.signal.group', ref: 'service_groups', none: 'o.none' },
+      { key: 'hold_reason', kind: 'text', label: 'f.signal.hold', hint: 'h.signal.hold' },
+      { key: 'enabled', kind: 'bool', label: 'f.enabled' },
+    ],
+  },
+  policies: {
+    name: 'signal_id', preview: true, system: true, blank: { signal_id: null, direction: 'high', amber_on: null, red_on: null, inclusive: true, enter_n: 3, exit_n: 2, target_fail_state: 'red', gray_escalate_s: 900 },
+    cols: [{ key: 'signal_id', label: 'f.policy.signal', ref: 'signals' }, { key: 'direction', label: 'f.policy.direction', opt: true }, { key: 'amber_on', label: 'f.policy.amber' }, { key: 'red_on', label: 'f.policy.red' },
+      { key: 'enter_n', label: 'f.policy.enter' }, { key: 'exit_n', label: 'f.policy.exit' }],
+    fields: [
+      { key: 'signal_id', kind: 'ref', label: 'f.policy.signal', ref: 'signals', required: true, onlyNew: true, free: 'policies' },
+      { key: 'direction', kind: 'select', label: 'f.policy.direction', options: [opt('high', 'o.high'), opt('low', 'o.low')] },
+      { key: 'amber_on', kind: 'float', label: 'f.policy.amber', hint: 'h.policy.none' },
+      { key: 'red_on', kind: 'float', label: 'f.policy.red', hint: 'h.policy.none' },
+      { key: 'inclusive', kind: 'bool', label: 'f.policy.inclusive' },
+      { key: 'enter_n', kind: 'int', label: 'f.policy.enter', hint: 'h.policy.enter', required: true, min: 1, max: 100 },
+      { key: 'exit_n', kind: 'int', label: 'f.policy.exit', hint: 'h.policy.exit', required: true, min: 1, max: 100 },
+      { key: 'target_fail_state', kind: 'select', label: 'f.policy.target_fail', options: [opt('red', 'o.red'), opt('amber', 'o.amber')] },
+      { key: 'gray_escalate_s', kind: 'int', label: 'f.policy.escalate', hint: 'h.policy.escalate', required: true, min: 0, max: 604800 },
+    ],
+  },
+  service_groups: {
+    name: 'name', copy: true, blank: { name: '', enabled: true },
+    cols: [{ key: 'name', label: 'f.name' }, { key: 'enabled', label: 'f.enabled', fmt: 'bool' }],
+    fields: [{ key: 'name', kind: 'text', label: 'f.name', required: true, max: 128, empty: '' }, { key: 'enabled', kind: 'bool', label: 'f.enabled' }],
+  },
+  maintenance: {
+    name: 'name', copy: true, blank: { name: '', reason: null, scope: 'all', scope_id: null, kind: 'once', start_utc: null, end_utc: null, weekdays: null, local_start: null, duration_min: null, tz: 'Asia/Seoul', enabled: true },
+    cols: [{ key: 'name', label: 'f.name' }, { key: 'scope', label: 'f.mw.scope', opt: true }, { key: 'kind', label: 'f.mw.kind', opt: true }, { key: 'enabled', label: 'f.enabled', fmt: 'bool' }],
+    fields: [
+      { key: 'name', kind: 'text', label: 'f.name', required: true, max: 128, empty: '' },
+      { key: 'reason', kind: 'text', label: 'f.mw.reason', max: 400 },
+      { key: 'scope', kind: 'select', label: 'f.mw.scope', options: [opt('all', 'o.all'), opt('service_group', 'o.service_group'), opt('target', 'o.target'), opt('signal', 'o.signal')], clears: ['scope_id'] },
+      { key: 'scope_id', kind: 'ref', label: 'f.mw.scope_id', ref: d => ({ service_group: 'service_groups', target: 'targets', signal: 'signals' })[d.scope], required: true, showIf: d => d.scope !== 'all' },
+      { key: 'kind', kind: 'select', label: 'f.mw.kind', options: [opt('once', 'o.once'), opt('weekly', 'o.weekly')] },
+      { key: 'start_utc', kind: 'datetime', label: 'f.mw.start', hint: 'h.mw.time', required: true, showIf: d => d.kind === 'once' },
+      { key: 'end_utc', kind: 'datetime', label: 'f.mw.end', hint: 'h.mw.time', required: true, showIf: d => d.kind === 'once' },
+      { key: 'weekdays', kind: 'weekdays', label: 'f.mw.weekdays', required: true, showIf: d => d.kind === 'weekly' },
+      { key: 'local_start', kind: 'text', label: 'f.mw.local_start', hint: 'h.mw.local_start', required: true, showIf: d => d.kind === 'weekly' },
+      { key: 'duration_min', kind: 'int', label: 'f.mw.duration', required: true, min: 1, max: 1440, showIf: d => d.kind === 'weekly' },
+      { key: 'tz', kind: 'text', label: 'f.mw.tz', hint: 'h.mw.tz', required: true, showIf: d => d.kind === 'weekly', empty: '' },
+      { key: 'enabled', kind: 'bool', label: 'f.enabled' },
+    ],
+  },
+  channels: {
+    name: 'name', copy: true, blank: { name: '', kind: 'log', config_json: {}, enabled: false, group_wait_s: 30, group_interval_s: 300, repeat_interval_s: 14400 },
+    cols: [{ key: 'name', label: 'f.name' }, { key: 'kind', label: 'f.channel.kind' }, { key: 'enabled', label: 'f.enabled', fmt: 'bool' }],
+    fields: [
+      { key: 'name', kind: 'text', label: 'f.name', required: true, max: 64, empty: '' },
+      { key: 'kind', kind: 'select', label: 'f.channel.kind', options: [opt('log', 'o.log')], onlyNew: true },
+      { key: 'enabled', kind: 'bool', label: 'f.enabled' },
+      { key: 'config_json.file', kind: 'text', label: 'f.channel.file', hint: 'h.channel.file' },
+      { key: 'config_json.max_bytes', kind: 'int', label: 'f.channel.max_bytes', hint: 'h.channel.max_bytes', min: 1048576, max: 1073741824 },
+      { key: 'config_json.keep', kind: 'int', label: 'f.channel.keep', hint: 'h.channel.keep', min: 1, max: 50 },
+      { key: 'group_wait_s', kind: 'int', label: 'f.channel.group_wait', fold: true }, { key: 'group_interval_s', kind: 'int', label: 'f.channel.group_interval', fold: true },
+      { key: 'repeat_interval_s', kind: 'int', label: 'f.channel.repeat', fold: true },
+    ],
+  },
+  users: {
+    name: 'login', json: false, blank: { login: '', role: 'viewer', disabled: false, wall_board_uid: null },
+    cols: [{ key: 'login', label: 'f.user.login' }, { key: 'role', label: 'f.user.role', opt: true }, { key: 'disabled', label: 'f.user.disabled', fmt: 'yes' }],
+    fields: [
+      { key: 'login', kind: 'text', label: 'f.user.login', required: true, max: 64, empty: '' },
+      { key: 'role', kind: 'select', label: 'f.user.role', options: [opt('admin', 'role.admin'), opt('operator', 'role.operator'), opt('viewer', 'role.viewer'), opt('wall', 'role.wall')] },
+      { key: 'wall_board_uid', kind: 'ref', label: 'f.user.wall_board', ref: 'boards', none: 'o.wall_default', showIf: d => d.role === 'wall' },
+      { key: 'password', kind: 'password', label: 'f.user.password', hint: 'h.user.password' },
+      { key: 'disabled', kind: 'bool', label: 'f.user.disabled' },
+    ],
+  },
+  // boards are edited as JSON (their own editor comes with the change history, U3b)
+  boards: { name: 'uid', key: 'uid', blank: { uid: '', kind: 'board', title: '', definition_json: { widgets: [] }, enabled: true },
+    cols: [{ key: 'uid', label: 'f.board.uid' }, { key: 'title', label: 'f.board.title' }, { key: 'kind', label: 'f.board.kind' }, { key: 'enabled', label: 'f.enabled', fmt: 'bool' }], fields: null },
+};
+
+// the lists a tab needs for its references, its "used by" column and the switch-off sentence
+export const NEEDS = { targets: ['signals', 'sources'], sources: ['signals', 'targets'], signals: ['categories', 'targets', 'sources', 'service_groups', 'policies'], policies: ['signals', 'targets', 'categories'],
+  maintenance: ['service_groups', 'targets', 'signals'], users: ['boards'], service_groups: [], channels: [], boards: [] };
+export const REF = { boards: { value: 'uid', label: 'title' }, categories: { value: 'id', label: 'name' } };
+
+// --- paths
+export const getAt = (o, path) => path.split('.').reduce((x, k) => (x == null ? undefined : x[k]), o);
+// a copy of `o` with `path` set (or, v === undefined, removed); objects on the way are copied, never changed in place,
+// and their other keys keep their order
+export function setAt(o, path, v) {
+  const [k, ...rest] = path.split('.');
+  const base = o != null && typeof o === 'object' && !Array.isArray(o) ? { ...o } : {};
+  if (!rest.length) { if (v === undefined) delete base[k]; else base[k] = v; return base; }
+  base[k] = setAt(base[k], rest.join('.'), v);
+  return base;
+}
+export const emptyOf = f => (f.empty === 'omit' ? undefined : f.empty === '' ? '' : f.empty === 'null' ? null : f.key.includes('.') ? undefined : null);
+export const stripManaged = row => Object.fromEntries(Object.entries(row || {}).filter(([k]) => !MANAGED.includes(k)));
+// the engine's rule for "this signal is evaluated" (engine.js active())
+export const activeSignal = (s, lists) => {
+  const tg = (lists.targets || []).find(x => x.id === s.target_id); const src = s.source_id == null ? null : (lists.sources || []).find(x => x.id === s.source_id);
+  return !!s.enabled && !!tg && !!tg.enabled && (s.source_id == null || (!!src && !!src.enabled));
+};
+// the platform's own signals: the engine does not read their rows
+export const systemSignal = (s, lists) => ['self', 'capacity_pct'].includes(s.metric) && ((lists.targets || []).find(x => x.id === s.target_id) || {}).name === 'platform';

@@ -14,6 +14,7 @@ const { readAsset, typeOf, inSea } = require('./assets');
 const { probeHost } = require('./hostcheck');
 const { daily, writerLock, SYSTEM_SIGNAL } = require('./retention');
 const reads = require('./reads');
+const POLICY_DEFAULT = { direction: 'high', amber_on: null, red_on: null, inclusive: true, enter_n: 3, exit_n: 2, target_fail_state: 'red', gray_escalate_s: 900 };   // as the engine's (engine.js DEFAULT_POLICY)
 
 const SESSION_MS = 12 * 3600 * 1000;
 const FAILS_SWEEP = 500; const FAILS_MAX = 5000;   // failed-login memory: swept past 500 names, never more than 5 000
@@ -28,7 +29,33 @@ const SETTING_LIMITS = {
 const SYSTEM_SETTINGS = ['finalized_before_utc', 'finalize_pending_utc', 'engine_generation', 'last_purge_local_date', 'stopped_utc'];
 const SECRETISH = /(pass(word)?|pwd|secret|token|api[_-]?key|credential)$/i;
 
-class Invalid extends Error { constructor(errors) { super('invalid'); this.errors = errors; } }
+class Invalid extends Error { constructor(errors, fields = {}) { super('invalid'); this.errors = errors; this.fields = fields; } }
+
+// Which form field an error text is about (U3a): { <path>: [text, ...] }. The checks write "<field> ..." or
+// "config.<path>: ..."; adapter checks name their configuration key first. A text that names no field the form has is
+// left out here (it is still in `errors`).
+const CONFIG_WORDS = { url: 'url', method: 'method', body: 'body', conditions: 'conditions', condition: 'conditions', a: 'conditions', values: 'values', value: 'values',
+  headers: 'headers', header: 'headers', auth: 'auth', 'auth.type': 'auth', server: 'server', port: 'port', database: 'database', trust_cert: 'trust_cert', user_env: 'user_env', 'query:': 'query', encrypt: 'encrypt' };
+const WORDS = { definition: 'definition_json', failure_overrides: 'failure_overrides_json', 'failure_overrides:': 'failure_overrides_json', 'scope_id:': 'scope_id', 'wall_board_uid:': 'wall_board_uid', a: 'start_utc', widget: 'definition_json' };
+function fieldsOf(cols, errs, config = null) {
+  const out = {};
+  const add = (k, m) => { (out[k] = out[k] || []).push(m); };
+  for (const m of errs) {
+    const cfg = /^config\.([A-Za-z0-9_.]+)/.exec(m);
+    if (cfg) { add(`config_json.${cfg[1].replace(/\.$/, '')}`, m); continue; }
+    const w = m.split(/[\s.]/)[0]; const w2 = m.split(/\s/)[0];
+    if (w in cols || w === 'password') add(w, m);
+    else if (Object.hasOwn(WORDS, w2) && WORDS[w2] in cols) add(WORDS[w2], m);
+    else if (Object.hasOwn(WORDS, w) && WORDS[w] in cols) add(WORDS[w], m);
+    else if (config && Object.hasOwn(CONFIG_WORDS, w2)) add(`${config}.${CONFIG_WORDS[w2]}`, m);
+    else if (config && Object.hasOwn(CONFIG_WORDS, w)) add(`${config}.${CONFIG_WORDS[w]}`, m);
+  }
+  return out;
+}
+// a unique key was violated: which one, said so that the form can point at it
+const DUPLICATE = { signal: ['metric', 'a signal with this category, target and metric already exists'], rag_policy: ['signal_id', 'this signal already has a policy (edit that one)'],
+  app_user: ['login', 'login already exists'], board: ['uid', 'uid already exists'] };
+const duplicate = table => { const [f, m] = DUPLICATE[table] || ['name', 'name already exists']; return new Invalid([m], { [f]: [m] }); };
 
 function noSecretValues(obj, where, errs) {
   const walk = (o, p) => {
@@ -78,7 +105,7 @@ function createApi({ pool, engine, log = () => {}, cookieSecure = false, diag = 
   const anyRole = need(null); const admin = need(['admin']);
 
   app.setErrorHandler((e, req, reply) => {
-    if (e instanceof Invalid) return reply.code(400).send({ error: 'invalid', errors: e.errors });
+    if (e instanceof Invalid) return reply.code(400).send({ error: 'invalid', errors: e.errors, fields: e.fields });
     if (e.validation) return reply.code(400).send({ error: 'invalid', errors: [e.message] });
     if (e.statusCode && e.statusCode < 500) return reply.code(e.statusCode).send({ error: e.code || 'bad request' });
     log({ event: 'api_error', route: req.routeOptions && req.routeOptions.url, code: e.code || e.name, number: e.number });
@@ -268,13 +295,15 @@ function createApi({ pool, engine, log = () => {}, cookieSecure = false, diag = 
   async function exists(table, id, req = poolReq) { return (typeof id === 'number' || /^\d+$/.test(String(id))) && isInt(Number(id), 1, 2147483647) && (await req().input('id', sql.Int, Number(id)).query(`SELECT 1 AS x FROM ${table} WHERE id = @id`)).recordset.length === 1; }
   const validTz = z => { try { new Intl.DateTimeFormat('en', { timeZone: z }); return typeof z === 'string' && z.length <= 64; } catch { return false; } };
 
+  // a name: required, and no longer than its column (said here, not by a truncation error from the database)
+  const nameErr = (o, errs, max = 128) => { if (!o.name || typeof o.name !== 'string') errs.push('name is required'); else if (o.name.length > max) errs.push(`name must be at most ${max} characters`); };
   const ENTITIES = {
     targets: { table: 'target', cols: { name: 'str', kind: 'str', enabled: 'bit' },
-      async check(o, errs) { if (!o.name) errs.push('name is required'); } },
+      async check(o, errs, before) { nameErr(o, errs); if (!o.kind || typeof o.kind !== 'string') o.kind = before ? before.kind : 'system'; else if (o.kind.length > 32) errs.push('kind must be at most 32 characters'); } },
     sources: { table: 'source', cols: { source_type: 'str', path: 'str', name: 'str', config_json: 'json', failure_overrides_json: 'json', secret_env_names: 'str', interval_s: 'int', timeout_ms: 'int', max_rows: 'int', max_bytes: 'int', enabled: 'bit' },
       defaults: { path: 'agentless', interval_s: 60, timeout_ms: 5000, max_rows: 100, max_bytes: 1048576, enabled: true, config_json: {} },
       async check(o, errs, before, actor, { req }) {
-        if (!o.name) errs.push('name is required');
+        nameErr(o, errs);
         const a = adapters.get(o.source_type);
         if (!a) errs.push(`source_type must be one of ${[...adapters.keys()].join(', ')}`);
         if (!['agentless', 'installed'].includes(o.path)) errs.push('path must be agentless or installed');
@@ -299,7 +328,7 @@ function createApi({ pool, engine, log = () => {}, cookieSecure = false, diag = 
     signals: { table: 'signal', cols: { name: 'str', category_id: 'int', target_id: 'int', metric: 'str', source_id: 'int', stale_after_s: 'int', hold_reason: 'str', enabled: 'bit', unit: 'str', service_group_id: 'int', config_version: 'int' },
       defaults: { stale_after_s: 300, enabled: true, source_id: null, hold_reason: null, unit: null, service_group_id: null },
       async check(o, errs, before, actor, { req }) {
-        if (!o.name) errs.push('name is required');
+        nameErr(o, errs);
         if (!/^[A-Za-z0-9_.]{1,64}$/.test(o.metric || '')) errs.push('metric must be letters, digits, _ or .');
         if (!(await exists('signal_category', o.category_id, req))) errs.push('category_id does not exist');
         if (!(await exists('target', o.target_id, req))) errs.push('target_id does not exist');
@@ -323,7 +352,8 @@ function createApi({ pool, engine, log = () => {}, cookieSecure = false, diag = 
     channels: { table: 'channel', cols: { name: 'str', kind: 'str', config_json: 'json', enabled: 'bit', group_wait_s: 'int', group_interval_s: 'int', repeat_interval_s: 'int' },
       defaults: { config_json: {}, enabled: false, group_wait_s: 30, group_interval_s: 300, repeat_interval_s: 14400 },
       async check(o, errs) {
-        if (!o.name || !o.kind) errs.push('name and kind are required');
+        nameErr(o, errs, 64);
+        if (!o.kind || typeof o.kind !== 'string' || o.kind.length > 16) errs.push('kind is required (at most 16 characters)');
         noSecretValues(o.config_json || {}, 'config', errs);
         if (o.enabled && o.kind !== 'log') errs.push('stage 1a: only the log channel may be enabled');
         if (o.kind === 'log') {   // the alert file: a name inside the log folder, rotated by size
@@ -457,13 +487,15 @@ function createApi({ pool, engine, log = () => {}, cookieSecure = false, diag = 
           if (stale) { await tx.rollback(); return reply.code(409).send({ error: 'conflict', current: fromRow(spec, before) }); }
         }
         const o = before ? { ...fromRow({ ...spec, hidden: [] }, before) } : { ...(spec.defaults || {}) };
-        for (const [c, v] of Object.entries(body)) if ((c in spec.cols && c !== 'config_version') || c === 'password') o[c] = v;
+        // (a hidden column — the password hash — is never taken from a request: only `password` sets it; nor are the
+        // version counters, which the checks keep)
+        for (const [c, v] of Object.entries(body)) if ((c in spec.cols && c !== 'config_version' && c !== 'version' && !(spec.hidden || []).includes(c)) || c === 'password') o[c] = v;
         // the signal's meaning: a new version when what it measures changes (thresholds do not count)
         if (spec.table === 'signal' && before && ['target_id', 'metric', 'source_id', 'unit'].some(c => String(o[c] ?? '') !== String(before[c] ?? ''))) o.config_version = before.config_version + 1;   // "7" and 7 are the same target
         if (before && key === 'uid') o.uid = before.uid;
         const errs = [];
         await spec.check(o, errs, before, req.user.login, { req: txReq, pwHash });
-        if (errs.length) throw new Invalid(errs);
+        if (errs.length) throw new Invalid(errs, fieldsOf(spec.cols, errs, 'config_json' in spec.cols ? 'config_json' : null));
         const cols = Object.keys(spec.cols).filter(c => c in o && !(key === 'id' && c === 'id'));
         const r = txReq();
         for (const c of cols) {
@@ -476,13 +508,13 @@ function createApi({ pool, engine, log = () => {}, cookieSecure = false, diag = 
         if (before) {
           r.input('k', keyType, before[key]);
           await r.query(`UPDATE ${spec.table} SET ${cols.filter(c => c !== key).map(c => `[${c}] = @${c}`).join(', ')}, updated_utc = ${NEXT_UPDATED} WHERE ${key} = @k`).catch(e => {
-            if (e.number === 2627 || e.number === 2601) throw new Invalid(['already exists (unique name or key)']);
+            if (e.number === 2627 || e.number === 2601) throw duplicate(spec.table);
             throw e;
           });
           id = before[key];
         } else {
           const ins = await r.query(`INSERT ${spec.table} (${cols.map(c => `[${c}]`).join(', ')}) OUTPUT inserted.${key} AS k VALUES (${cols.map(c => `@${c}`).join(', ')})`).catch(e => {
-            if (e.number === 2627 || e.number === 2601) throw new Invalid(['already exists (unique name or key)']);
+            if (e.number === 2627 || e.number === 2601) throw duplicate(spec.table);
             throw e;
           });
           id = ins.recordset[0].k;
@@ -557,11 +589,23 @@ function createApi({ pool, engine, log = () => {}, cookieSecure = false, diag = 
       const gone = new AbortController(); reply.raw.on('close', () => { if (!reply.raw.writableFinished) gone.abort(); });
       const r = await engine.probe(src, { signal: gone.signal, before: () => audit(req.user.login, 'probe', 'source', src.id, null, { method: cfg.method || null }) });
       if (r.busy) return reply.code(429).send({ error: 'busy', hint: 'this source is still being tested or collected' });
-      const out = { source_id: src.id, ms: r.ms, timed_out: !!r.timed_out, samples: r.samples.map(x => ({ metric: x.metric, quality: x.quality, reason_code: x.reason_code || null, value: x.value ?? null })) };
+      const out = { source_id: src.id, ms: r.ms, timed_out: !!r.timed_out, samples: await withWould(src.id, r.samples.map(x => ({ metric: x.metric, quality: x.quality, reason_code: x.reason_code || null, value: x.value ?? null }))) };
       log({ event: 'probe_done', ms: out.ms, count: out.samples.length, reason: (out.samples.find(x => x.quality !== 'ok') || {}).reason_code || null });
       return out;
     } finally { probing = false; }
   });
+
+  // What one collected value would be by itself under each signal's thresholds (U3a): for the signals of a saved
+  // source that the engine evaluates (signal and target switched on) and whose metric the sample carries. One sample's
+  // threshold class only — the consecutive-N rule, holds and staleness are the engine's. default: no policy saved (the
+  // engine's default applies); held: the signal is shown as held now.
+  async function withWould(sourceId, samples) {
+    const sigs = (await pool.request().input('s', sql.Int, sourceId).query(`SELECT s.id, s.name, s.metric, st.hold_kind, p.direction, p.amber_on, p.red_on, p.inclusive, p.signal_id AS has_policy
+      FROM signal s JOIN target t ON t.id = s.target_id LEFT JOIN rag_policy p ON p.signal_id = s.id LEFT JOIN signal_state st ON st.signal_id = s.id
+      WHERE s.source_id = @s AND s.enabled = 1 AND t.enabled = 1 ORDER BY s.id`)).recordset;
+    return samples.map(x => (x.quality !== 'ok' || typeof x.value !== 'number' ? x : { ...x, would: sigs.filter(g => g.metric === x.metric).map(g => ({ signal_id: g.id, name: g.name,
+      state: rag.classifyValue(g.has_policy ? g : POLICY_DEFAULT, x.value), default: !g.has_policy, held: !!g.hold_kind })) }));
+  }
 
   // "Collect once now" for a draft that is not saved (the form of U3a): the same checks as a save, read-only requests
   // only (refused before anything is sent), the engine's deadline and cancel, nothing stored. One test at a time, shared
@@ -585,6 +629,12 @@ function createApi({ pool, engine, log = () => {}, cookieSecure = false, diag = 
         if (ro) return reply.code(422).send({ error: 'read_only_required', hint: ro });
         noSecretValues(cfg, 'config', errs); if (a) errs.push(...a.validate(cfg));
       }
+      // the saved source this draft is an edit of: the test runs under its id (the cycle does not collect it meanwhile)
+      let sid = -1;
+      if (b.source_id != null) {
+        if (!(await exists('source', b.source_id))) errs.push('source_id does not exist'); else sid = Number(b.source_id);
+        if (sid > 0 && engine.running.has(sid)) return reply.code(429).send({ error: 'busy', hint: 'the engine is collecting this source now; try again in a moment' });
+      }
       const lim = { timeout_ms: b.timeout_ms ?? 5000, max_rows: b.max_rows ?? 100, max_bytes: b.max_bytes ?? 1048576 };
       if (!isInt(lim.timeout_ms, 100, 30000)) errs.push('timeout_ms must be 100..30000');
       if (!isInt(lim.max_rows, 1, 100000)) errs.push('max_rows must be 1..100000');
@@ -605,12 +655,12 @@ function createApi({ pool, engine, log = () => {}, cookieSecure = false, diag = 
           if (cls !== 'target' && cls !== 'collector') errs.push(`failure_overrides: ${reason} must be target or collector`);
         }
       }
-      if (errs.length) return reply.code(400).send({ error: 'validation', details: errs });
+      if (errs.length) return reply.code(400).send({ error: 'validation', details: errs, errors: errs, fields: fieldsOf(ENTITIES.sources.cols, errs, 'config_json') });
       if (!a.readOnly) return reply.code(422).send({ error: 'read_only_required', hint: 'this source type has no read-only rule' });
       if (!engine.gateFree) return reply.code(429).send({ error: 'busy', hint: 'every collection place is taken; try again in a moment' });
       // audited the same way; the configuration itself is not copied into the trail
       const gone = new AbortController(); reply.raw.on('close', () => { if (!reply.raw.writableFinished) gone.abort(); });
-      const r = await engine.probe({ id: -1, source_type: b.source_type, config_json: JSON.stringify(cfg), ...lim }, { signal: gone.signal, before: () => audit(req.user.login, 'test', 'source_draft', null, null, { source_type: b.source_type, method: b.source_type === 'http_check' && typeof cfg.method === 'string' ? cfg.method : null }) });
+      const r = await engine.probe({ id: sid, source_type: b.source_type, config_json: JSON.stringify(cfg), ...lim }, { signal: gone.signal, before: () => audit(req.user.login, 'test', 'source_draft', null, null, { source_type: b.source_type, method: b.source_type === 'http_check' && typeof cfg.method === 'string' ? cfg.method : null }) });
       if (r.busy) return reply.code(429).send({ error: 'busy', hint: 'one source test at a time' });
       const classify = makeClassifier(fcm);
       const samples = r.samples.map(x => {
@@ -619,8 +669,58 @@ function createApi({ pool, engine, log = () => {}, cookieSecure = false, diag = 
       });
       log({ event: 'draft_test_done', ms: r.ms, count: samples.length, reason: (samples.find(x => x.quality !== 'ok') || {}).reason_code || null });
       reply.header('cache-control', 'no-store');
-      return { ms: r.ms, timed_out: !!r.timed_out, classified_for: category ? category.code : null, samples };
+      return { ms: r.ms, timed_out: !!r.timed_out, classified_for: category ? category.code : null, samples: sid > 0 ? await withWould(sid, samples) : samples };
     } finally { probing = false; }
+  });
+
+  // Policy preview (U3a): the signal's collected values of the last 24 hours, judged again from "unknown" with the
+  // draft thresholds and with the saved ones (or the engine's default) — how often each would have turned amber and
+  // red. Samples only: holds, staleness and switched-off periods are not replayed. Reads only, nothing is written.
+  // One at a time for the whole platform (a replay is a large read on the pool the engine writes with); the query is
+  // cancelled when the browser goes away and the place is kept until it has really ended.
+  const PREVIEW_ROWS = 20000; const PREVIEW_POINTS = 2000; const PREVIEW_KEYS = ['direction', 'amber_on', 'red_on', 'inclusive', 'enter_n', 'exit_n', 'target_fail_state', 'gray_escalate_s'];
+  let previewing = false;
+  app.post('/api/v1/admin/policies/preview', { preValidation: admin }, async (req, reply) => {
+    const b = req.body;
+    if (!b || typeof b !== 'object' || Array.isArray(b)) return reply.code(415).send({ error: 'json_body_required' });
+    if (previewing) return reply.code(429).send({ error: 'busy', hint: 'one preview at a time' });
+    previewing = true;
+    try {
+      const sig = (await exists('signal', b.signal_id)) ? (await pool.request().input('id', sql.Int, Number(b.signal_id)).query('SELECT id, config_version FROM signal WHERE id = @id')).recordset[0] : null;
+      if (!sig) throw new Invalid(['signal_id does not exist'], { signal_id: ['signal_id does not exist'] });
+      const savedRow = (await pool.request().input('id', sql.Int, sig.id).query('SELECT * FROM rag_policy WHERE signal_id = @id')).recordset[0] || null;
+      const draft = { ...(savedRow || ENTITIES.policies.defaults), signal_id: sig.id };
+      for (const k of PREVIEW_KEYS) if (k in b) draft[k] = b[k];
+      const errs = [];
+      await ENTITIES.policies.check(draft, errs, null, req.user.login, { req: poolReq });
+      if (errs.length) throw new Invalid(errs, fieldsOf(ENTITIES.policies.cols, errs));
+      const to = new Date(); const from = new Date(to.getTime() - 86400e3);
+      const q = pool.request();
+      let gone = false;
+      reply.raw.on('close', () => { if (!reply.raw.writableFinished) { gone = true; try { q.cancel(); } catch { /* not started or already done */ } } });
+      let rows;
+      try {
+        rows = (await q.input('id', sql.Int, sig.id).input('v', sql.Int, sig.config_version).input('from', sql.DateTime2(3), from).input('n', sql.Int, PREVIEW_ROWS + 1)
+          .query('SELECT TOP (@n) observed_utc, value, quality FROM sample_raw WHERE signal_id = @id AND config_version = @v AND observed_utc >= @from ORDER BY observed_utc DESC, ingest_seq DESC')).recordset;
+      } catch (e) { if (gone) return reply; throw e; }
+      const truncated = rows.length > PREVIEW_ROWS;
+      rows = rows.slice(0, PREVIEW_ROWS).reverse();   // oldest first, as they were evaluated
+      const Q = ['ok', 'target_fail', 'collector_fail'];
+      const count = policy => {
+        let st = null; const n = { amber: 0, red: 0 };
+        for (const r of rows) {
+          const out = rag.evaluate(policy, st, { ts_utc: r.observed_utc, value: r.quality === 0 ? r.value : null, quality: Q[r.quality], reason_code: null }, r.observed_utc);
+          if (out.transition && out.transition.to_state in n) n[out.transition.to_state]++;
+          st = out.next;
+        }
+        return n;
+      };
+      const step = Math.max(1, Math.ceil(rows.length / PREVIEW_POINTS));
+      reply.header('cache-control', 'no-store');
+      return { signal_id: sig.id, config_version: sig.config_version, from_utc: rows.length && truncated ? rows[0].observed_utc : from, to_utc: to, samples: rows.length, truncated,
+        baseline: savedRow ? 'saved' : 'default', draft: count(draft), current: count(savedRow || POLICY_DEFAULT),
+        points: rows.filter((r, i) => i % step === 0).map(r => [new Date(r.observed_utc).getTime(), r.quality === 0 ? r.value : null]) };
+    } finally { previewing = false; }
   });
 
   app.get('/api/v1/admin/categories', { preHandler: admin }, async () => (await pool.request().query('SELECT * FROM signal_category ORDER BY sort')).recordset);

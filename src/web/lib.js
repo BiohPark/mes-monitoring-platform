@@ -68,9 +68,33 @@ export function href(parts, query = {}) {
   const qs = new URLSearchParams(Object.entries(query).filter(([, v]) => v != null && v !== '')).toString();
   return `#/${parts.map(encodeURIComponent).join('/')}${qs ? `?${qs}` : ''}`;
 }
+// --- unsaved work (U3a): a screen with an edit in progress registers a guard; leaving it asks first. One question for
+// every way out the app controls: a link to another screen, go(), logout, replacing the draft. (The browser's own back
+// button is not intercepted; closing the tab is asked by the browser itself.)
+let guard = null;   // () => true while there is something to lose
+export function setGuard(fn) { guard = fn; }
+export function confirmDiscard() { return !guard || !guard() || window.confirm(t('form.leave')); }
+function onLinkClick(e) {
+  if (e.defaultPrevented || e.button !== 0 || e.metaKey || e.ctrlKey || e.shiftKey || e.altKey) return;
+  const a = e.target.closest && e.target.closest('a[href^="#/"]');
+  if (!a || a.getAttribute('href') === location.hash || a.target === '_blank') return;
+  if (!confirmDiscard()) e.preventDefault();
+}
+const onUnload = e => { if (guard && guard()) { e.preventDefault(); e.returnValue = ''; } };
+// installed only while a guard exists (and removed with it): no listener is left behind by a screen that is gone
+export function useLeaveGuard(dirty) {
+  const ref = useRef(dirty); ref.current = dirty;
+  useEffect(() => {
+    setGuard(() => ref.current);
+    document.addEventListener('click', onLinkClick, true); window.addEventListener('beforeunload', onUnload);
+    return () => { setGuard(null); document.removeEventListener('click', onLinkClick, true); window.removeEventListener('beforeunload', onUnload); };
+  }, []);
+}
+
 // push: a new screen or a deliberate choice (back returns to it); replace: aliases, role redirects, filters as you type
 export function go(h, { replace = false } = {}) {
   if (h === location.hash) return;
+  if (!replace && !confirmDiscard()) return;   // (a redirect is never asked about)
   history[replace ? 'replaceState' : 'pushState'](null, '', h);
   notify();
 }
@@ -92,6 +116,20 @@ function fmt(d, opts) {
   const k = tz + JSON.stringify(opts);
   if (!fmts.has(k)) fmts.set(k, new Intl.DateTimeFormat('ko-KR', { timeZone: tz, hour12: false, ...opts }));
   return fmts.get(k).format(new Date(d));
+}
+// wall time in a zone <-> UTC, for typed times (U3a). wallOf: 'YYYY-MM-DD HH:MM'. zonedToUtc: a Date, or null when the
+// text is not a time or names a wall time that does not exist in the zone (skipped by a clock change); a wall time that
+// happens twice is the first of the two.
+const wallParts = (ms, zone) => Object.fromEntries(new Intl.DateTimeFormat('en-CA', { timeZone: zone, hourCycle: 'h23', year: 'numeric', month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit', second: '2-digit' }).formatToParts(new Date(ms)).map(p => [p.type, p.value]));
+export function wallOf(d, zone = tz) { if (d == null || Number.isNaN(new Date(d).getTime())) return ''; const p = wallParts(new Date(d).getTime(), zone); return `${p.year}-${p.month}-${p.day} ${p.hour}:${p.minute}`; }
+export function zonedToUtc(text, zone = tz) {
+  const m = /^\s*(\d{4})-(\d\d)-(\d\d)[ T](\d\d):(\d\d)\s*$/.exec(String(text ?? ''));
+  if (!m) return null;
+  const guess = Date.UTC(+m[1], +m[2] - 1, +m[3], +m[4], +m[5]);
+  const off = ms => { const p = wallParts(ms, zone); return Date.UTC(+p.year, +p.month - 1, +p.day, +p.hour, +p.minute, +p.second) - Math.floor(ms / 1000) * 1000; };
+  const want = `${m[1]}-${m[2]}-${m[3]} ${m[4]}:${m[5]}`;
+  const c = [...new Set([guess - off(guess), guess - off(guess - off(guess)), guess - off(guess - 3600e3), guess - off(guess + 3600e3)])].filter(x => wallOf(x, zone) === want).sort((a, b) => a - b);
+  return c.length ? new Date(c[0]) : null;
 }
 export const hhmm = d => fmt(d, { hour: '2-digit', minute: '2-digit' });
 export const full = d => fmt(d, { year: 'numeric', month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit', second: '2-digit' });

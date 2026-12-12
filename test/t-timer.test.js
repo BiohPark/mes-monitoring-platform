@@ -43,6 +43,13 @@ test('T-TIMER: no timer, fetch, DOM node, listener or memory left behind by any 
       await visit(`#/signals/${sig.id}`, '[data-testid=signal-head]'); await seen('[data-testid=periods]'); await seen('[data-testid=daily], main p:text-is("일별 집계가 아직 없습니다(한 시간이 끝난 뒤 생깁니다).")');
       await visit('#/alerts?status=all', '[data-testid=alerts], main p:text-is("알림이 없습니다.")');
       await visit('#/wall/t-rot', '[data-testid=wall] .tiles');
+      // the forms (U3a): an edit in progress arms the leave guard, a chosen signal starts a preview — both are left behind
+      // mid-way (the address is changed directly, so nothing asks) and must leave no listener, request or timer
+      await visit('#/admin/sources', '[data-testid=admin-sources] table');
+      await page.click('button[aria-label="고치기: timer-http"]'); await page.fill('#fld-name', 'timer-http edited');
+      await visit('#/admin/policies', '[data-testid=admin-policies] table');
+      await page.locator(`#fld-signal_id option[value="${sig.id}"]`).waitFor({ state: 'attached', timeout: 10000 });
+      await page.selectOption('#fld-signal_id', String(sig.id)); await seen('[data-testid=policy-preview]');
       await visit('#/admin/users', '[data-testid=admin-users] table');
     };
 

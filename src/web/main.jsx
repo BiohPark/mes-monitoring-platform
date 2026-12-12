@@ -2,7 +2,7 @@
 import { createRoot } from 'react-dom/client';
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { t } from './strings';
-import { api, go, href, useRoute, useInterval } from './lib';
+import { api, go, href, useRoute, useInterval, confirmDiscard } from './lib';
 import { Page } from './ui';
 import { SummaryProvider, Board, Wall } from './board';
 import { Signals, Signal, Alerts, Admin, ADMIN_TABS } from './pages';
@@ -82,7 +82,7 @@ function App() {
   if (me === undefined) return null;
   if (!me) return <Login expired={expired} onDone={u => { setExpired(false); setMe(u); }} />;
   if (!r || r.redirect) return null;
-  const logout = () => api('/api/v1/logout', { method: 'POST' }).finally(() => { setExpired(false); setMe(null); });
+  const logout = () => confirmDiscard() && api('/api/v1/logout', { method: 'POST' }).finally(() => { setExpired(false); setMe(null); });
   if (r.wall) return <SummaryProvider><main id="main" className="wall-main" tabIndex={-1}><Page title={t('page.wall')}><Wall key={r.wall} uid={r.wall} exit={me.role !== 'wall'} /></Page></main></SummaryProvider>;
   const cur = route.parts[0] || 'summary';
   // the current admin tab stays when 관리 is clicked again (an alias would remount the form and lose an edit)
@@ -92,7 +92,7 @@ function App() {
     <nav aria-label={t('nav.main')}><b>{t('app.name')}</b>
       {link('summary', t('nav.summary'))}{link('signals', t('nav.signals'))}{link('alerts', t('nav.alerts'))}
       <a href={href(['wall', 'wall-rotate'])}>{t('nav.wall')}</a>{me.role === 'admin' && link('admin', t('nav.admin'))}
-      <span className="grow" /><span className="muted">{t('nav.user', { login: me.login, role: me.role })}</span><button type="button" onClick={logout}>{t('nav.logout')}</button></nav>
+      <span className="grow" /><span className="muted">{t('nav.user', { login: me.login, role: t(`role.${me.role}`) })}</span><button type="button" onClick={logout}>{t('nav.logout')}</button></nav>
     <main id="main" tabIndex={-1}>{r.page}</main>
   </SummaryProvider>;
 }
