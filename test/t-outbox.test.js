@@ -101,13 +101,13 @@ test('T-OUTBOX: the row is written with the alert; sent once with its notificati
 
     // one pass at a time: two calls while a slow send runs send each row once
     const d = t.engine.alerts.send; let sends = 0;
-    t.engine.alerts.send = async (ch, n) => { sends++; await sleep(150); return d(ch, n); };
+    const during = [];
+    t.engine.alerts.send = async (ch, n) => { sends++; during.push(t.engine.outbox.drain(), t.engine.outbox.drain()); await sleep(150); return d(ch, n); };   // two more calls while this send runs
     c.f.setMode('down500');
-    await t.cyc(); await t.cyc();
-    const last = t.cyc();
-    await sleep(20);
-    await Promise.all([t.engine.outbox.drain(), t.engine.outbox.drain(), last]);
+    await t.cyc(); await t.cyc(); await t.cyc();
+    await Promise.all(during);
     t.engine.alerts.send = d;
+    assert.strictEqual(during.length, 2, 'the calls overlapped the send');
     assert.strictEqual(sends, 1);
     assert.strictEqual(t.lines().filter(n => n.signal === 'c').length, 1);
   } finally { await t.close(); }
@@ -151,6 +151,20 @@ test('T-OUTBOX: a failing channel is retried with back-off, counted once; newer 
     t.clock += 700e3; await t.cyc();
     assert.deepStrictEqual((await t.rows(a.id)).slice(-2).map(x => [x.kind, x.state, x.last_result]), [['alert_open', 'skipped', 'obsolete'], ['alert_resolved', 'skipped', 'obsolete']]);
     assert.strictEqual(t.lines().length, before, 'an alert nobody was told about is not announced as over');
+
+    // a row that waited out a long stop untried is not given up unseen: it gets its attempt
+    await t.green(b);
+    await t.pool.request().query(`UPDATE signal SET enabled = 0 WHERE id = ${a.id}`);
+    b.f.setMode('down500');
+    await t.cyc(); await t.cyc();
+    t.engine.outbox.drain = async () => {};   // the process ends before the queue is worked through
+    await t.cyc();
+    assert.deepStrictEqual((await t.rows(b.id)).slice(-1).map(x => [x.state, x.attempts]), [['pending', 0]]);
+    await t.engine.stop();
+    t.clock += 30 * 3600e3;
+    t.engine = await t.mkEngine();
+    assert.deepStrictEqual((await t.rows(b.id)).slice(-1).map(x => [x.state, x.attempts]), [['sent', 1]], 'sent at the next start, 30 hours later');
+    await t.green(b);
 
     // given up after 24 hours, and said so; the alert keeps the outcome
     restore = t.breakSend(t.engine, () => true);

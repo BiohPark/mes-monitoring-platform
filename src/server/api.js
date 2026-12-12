@@ -7,6 +7,7 @@ const { collect: collectDiagnostics, shareText } = require('./diagnostics');
 const { hashPassword, verifyPassword } = require('./auth');
 const { adapters } = require('./collectors');
 const { makeClassifier } = require('./classify');
+const { fileNameOk } = require('./alertlog');
 const rag = require('./rag');
 const { readAsset, typeOf, inSea } = require('./assets');
 const { probeHost } = require('./hostcheck');
@@ -44,7 +45,7 @@ const isInt = (v, lo, hi) => Number.isInteger(v) && v >= lo && v <= hi;
 // numeric route ids are checked before the handler: "abc", "-1", "1.5" or out of range is 400, never a SQL type error (500)
 const idParam = (name, max = 2147483647) => ({ params: { type: 'object', required: [name], properties: { [name]: { type: 'integer', minimum: 1, maximum: max } } } });
 
-function createApi({ pool, engine, log = () => {}, cookieSecure = false, diag = {} }) {
+function createApi({ pool, engine, log = () => {}, cookieSecure = false, diag = {}, failsSweep = FAILS_SWEEP, failsMax = FAILS_MAX }) {
   const app = Fastify({ logger: false, bodyLimit: 1048576 });
   const sessions = new Map();
   const fails = new Map();
@@ -109,18 +110,21 @@ function createApi({ pool, engine, log = () => {}, cookieSecure = false, diag = 
     if (typeof login !== 'string' || typeof password !== 'string') return reply.code(400).send({ error: 'login and password required' });
     // a login name is at most 64 characters (the column): anything longer is not an account and is not remembered
     if (!login || login.length > 64 || password.length > 1024) return reply.code(401).send({ error: 'wrong login or password' });
-    const f = fails.get(login);
+    // the name as the database compares it (no case, no trailing blanks): Admin, ADMIN and 'admin ' are one account
+    const who = login.trimEnd().toLowerCase();
+    const f = fails.get(who);
     if (f && f.count >= 5 && Date.now() - f.at < 60000) return reply.code(429).send({ error: 'too many attempts, wait a minute' });
     const u = (await pool.request().input('l', sql.NVarChar(64), login).query('SELECT id, login, pw_hash, role, disabled, wall_board_uid FROM app_user WHERE login = @l')).recordset[0];
     const ok = u && !u.disabled && (await verifyPassword(password, u.pw_hash));
     if (!ok) {
-      fails.set(login, { count: (f && Date.now() - f.at < 60000 ? f.count : 0) + 1, at: Date.now() });
-      // the map holds only the last minute: entries older than that mean nothing and are swept (bounded, FAILS_MAX)
-      if (fails.size > FAILS_SWEEP) { const cut = Date.now() - 60000; for (const [k, v] of fails) if (v.at < cut) fails.delete(k); while (fails.size > FAILS_MAX) fails.delete(fails.keys().next().value); }
+      // the map holds the last minute only: older entries mean nothing and are swept. When it is full all the same, a new
+      // name is simply not remembered — a name that is being throttled is never pushed out to make room
+      if (fails.size > failsSweep) { const cut = Date.now() - 60000; for (const [k, v] of fails) if (v.at < cut) fails.delete(k); }
+      if (fails.has(who) || fails.size < failsMax) fails.set(who, { count: (f && Date.now() - f.at < 60000 ? f.count : 0) + 1, at: Date.now() });
       await audit(login.slice(0, 64), 'login_failed', 'app_user', null, null, null);
       return reply.code(401).send({ error: 'wrong login or password' });
     }
-    fails.delete(login);
+    fails.delete(who);
     const sid = crypto.randomBytes(32).toString('base64url');
     sessions.set(sid, { userId: u.id, pwHash: u.pw_hash, expires: Date.now() + SESSION_MS });
     await audit(u.login, 'login', 'app_user', u.id, null, null);
@@ -318,7 +322,8 @@ function createApi({ pool, engine, log = () => {}, cookieSecure = false, diag = 
         if (o.enabled && o.kind !== 'log') errs.push('stage 1a: only the log channel may be enabled');
         if (o.kind === 'log') {   // the alert file: a name inside the log folder, rotated by size
           const c = o.config_json || {};
-          if (c.file != null && (typeof c.file !== 'string' || !/^[A-Za-z0-9._-]{1,64}$/.test(c.file) || c.file.startsWith('.'))) errs.push('config.file must be a file name (letters, digits, . _ -), not a path');
+          if (typeof c !== 'object' || Array.isArray(c)) errs.push('config must be an object');
+          if (c.file != null && !fileNameOk(c.file)) errs.push('config.file must be a file name (letters, digits, . _ -): not a path, not ems.log, not a device name');
           if (c.max_bytes != null && !isInt(c.max_bytes, 1048576, 1073741824)) errs.push('config.max_bytes must be 1048576..1073741824');
           if (c.keep != null && !isInt(c.keep, 1, 50)) errs.push('config.keep must be 1..50');
         }
@@ -657,7 +662,7 @@ function createApi({ pool, engine, log = () => {}, cookieSecure = false, diag = 
     return reply.type(typeOf(name)).send(buf);
   });
 
-  return { app, summary, sessions };
+  return { app, summary, sessions, fails };
 }
 
 module.exports = { createApi, WIDGETS, SETTING_LIMITS };

@@ -29,8 +29,9 @@ function createOutbox({ pool, send, channels, inTx, log = () => {}, now = () => 
     if (!a) return done('skipped', 'obsolete');
     if (row.kind === 'alert_open') { if (a.status !== 'open' || a.hold_kind) return done('skipped', 'obsolete'); }
     else if (a.notify_count === 0) return done('skipped', 'obsolete');   // a resolved whose open reached no channel says nothing to anyone
-    if (at.getTime() - new Date(row.created_utc).getTime() > GIVE_UP_MS) { log({ event: 'notify_gave_up', alert_id: String(row.alert_id), kind: row.kind, attempts: row.attempts }); return done('failed', (row.last_result || 'gave_up').slice(0, 200)); }
     if (!chans.length) return done('skipped', 'no_channel');
+    // given up only after it was tried: a row that waited out a long stop still gets its attempt
+    if (row.attempts > 0 && at.getTime() - new Date(row.created_utc).getTime() > GIVE_UP_MS) { log({ event: 'notify_gave_up', alert_id: String(row.alert_id), kind: row.kind, attempts: row.attempts }); return done('failed', (row.last_result || 'gave_up').slice(0, 200)); }
     const had = new Set(String(row.sent_channels || '').split(',').filter(Boolean));
     let payload;
     try { payload = { ...JSON.parse(row.payload_json), notification_id: String(row.id) }; } catch { return done('failed', 'bad_payload'); }
@@ -46,8 +47,9 @@ function createOutbox({ pool, send, channels, inTx, log = () => {}, now = () => 
     const result = results.join(',').slice(0, 200) || 'ok';
     const sent = [...had].join(',').slice(0, 400);
     const first = !String(row.sent_channels || '') && had.size > 0;   // it has gone out now, to at least one channel
-    if (all) return done('sent', result, { sent, first });
-    return done('pending', result, { sent, first, next: new Date(at.getTime() + backoffMs(row.attempts)) });
+    const after = now();   // the retry is counted from the end of the attempt (a slow failure must not eat its own back-off)
+    if (all) return record(row, { state: 'sent', result, at: after, sent, first });
+    return record(row, { state: 'pending', result, at: after, sent, first, next: new Date(after.getTime() + backoffMs(row.attempts)) });
   }
 
   // one transaction: the row and the alert. An open counts on the alert once, when it first reaches a channel (`first`);
@@ -89,11 +91,13 @@ function createOutbox({ pool, send, channels, inTx, log = () => {}, now = () => 
   function drain() {
     if (running) { again = true; return running; }
     running = (async () => {
-      do {
-        again = false;
-        try { while (usable() && await pass()) { /* next batch */ } } catch (e) { if (e.code !== 'ESUPERSEDED') log({ event: 'outbox_drain_failed', code: e.code || e.name }); }
-      } while (again && usable());
-    })().finally(() => { running = null; });
+      try {
+        do {
+          again = false;
+          try { while (usable() && await pass()) { /* next batch */ } } catch (e) { if (e.code !== 'ESUPERSEDED') log({ event: 'outbox_drain_failed', code: e.code || e.name }); }
+        } while (again && usable());
+      } finally { running = null; }   // cleared before the promise settles: a call made right after starts its own pass
+    })();
     return running;
   }
 

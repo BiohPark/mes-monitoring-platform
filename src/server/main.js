@@ -217,7 +217,7 @@ async function main() {
     };
     // another engine started on this database while this one could not reach it: stop, exit 3, and do not mark a clean stop
     const onSuperseded = () => { process.exitCode = EXIT.schema; shutdown('engine_superseded').then(() => { process.exitCode = EXIT.schema; }); };
-    engine = createEngine({ pool, log, env, logDir, fence: () => checkLock().then(r => r.ok, () => false), onSuperseded });
+    engine = createEngine({ pool, log, env, logDir, stopping: () => !!stopping, fence: () => checkLock().then(r => r.ok, () => false), onSuperseded });
     await engine.startup();
     if (stopping) return;
     engine.start();

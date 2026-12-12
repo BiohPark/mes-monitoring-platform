@@ -5,7 +5,7 @@ const assert = require('node:assert');
 const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
-const { createAlertLog, settingsOf } = require('../src/server/alertlog');
+const { createAlertLog, settingsOf, fileNameOk } = require('../src/server/alertlog');
 
 const MIB = 1048576;
 const lines = f => (fs.existsSync(f) ? fs.readFileSync(f, 'utf8').split('\n').filter(Boolean) : []);
@@ -79,4 +79,40 @@ test('alert file: a live file that cannot be renamed costs no old file, however 
   assert.deepStrictEqual(lines(f).map(l => JSON.parse(l).n), [11]);
   assert.deepStrictEqual(old(), [[10], [3, 4, 5, 6, 7, 8, 9]]);
   assert.ok(!fs.existsSync(`${f}.rotating`));
+});
+
+test('alert file: an old file held open costs one step of history at most, and the staging file is finished at the next write', async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'ems-alog-'));
+  const f = path.join(dir, 'alerts.log');
+  let held = null;
+  const io = { ...fs.promises, rename: async (a, b) => { if (held && a === held) throw Object.assign(new Error('busy'), { code: 'EBUSY' }); return fs.promises.rename(a, b); } };
+  const append = createAlertLog({ logDir: dir, io });
+  const cfg = { max_bytes: MIB, keep: 3 };
+  const big = n => JSON.stringify({ n, pad: 'x'.repeat(MIB) });
+  const read = p => lines(p).map(l => JSON.parse(l).n);
+  for (let n = 1; n <= 4; n++) await append(cfg, big(n));   // 1 | 2 | 3 | 4: every number taken
+  assert.deepStrictEqual([read(`${f}.1`), read(`${f}.2`), read(`${f}.3`)], [[3], [2], [1]]);
+  held = `${f}.1`;   // a reader holds the newest old file
+  for (let n = 5; n <= 12; n++) await append(cfg, big(n));
+  // the oldest went once (it was its turn); after that nothing more is removed however often the rotation is retried
+  assert.deepStrictEqual([read(`${f}.1`), read(`${f}.3`)], [[3], [2]]);
+  assert.ok(!fs.existsSync(`${f}.2`), 'the free number waits for the held file');
+  assert.deepStrictEqual(read(`${f}.rotating`), [4], 'the file moved aside is kept');
+  assert.deepStrictEqual(read(f), [5, 6, 7, 8, 9, 10, 11, 12], 'and every line since is in the live file');
+  held = null;
+  await append(cfg, big(13));
+  assert.ok(!fs.existsSync(`${f}.rotating`));
+  assert.deepStrictEqual([read(f), read(`${f}.1`), read(`${f}.2`), read(`${f}.3`)], [[13], [5, 6, 7, 8, 9, 10, 11, 12], [4], [3]], 'finished in order when the reader let go: only the oldest (2) made room');
+  // a staging file left by a run that died is finished at the next write, not a whole file later
+  fs.renameSync(f, `${f}.rotating`);
+  await append(cfg, JSON.stringify({ n: 14 }));
+  assert.ok(!fs.existsSync(`${f}.rotating`));
+  assert.deepStrictEqual([read(f), read(`${f}.1`)], [[14], [13]]);
+});
+
+test('alert file: names that are not a plain file in the log folder are refused', () => {
+  for (const n of ['alerts.log', 'site-1.alerts', 'a.b_c-d']) assert.ok(fileNameOk(n), n);
+  for (const n of ['ems.log', 'EMS.LOG', 'ems.log.1', 'x.rotating', 'NUL', 'nul.log', 'CON', 'com1', 'LPT9.txt', 'trailing.', '.hidden', '..', 'a/b', 'a\\b', '', 'x'.repeat(65), null, 5]) assert.ok(!fileNameOk(n), String(n));
+  assert.strictEqual(settingsOf({ file: 'ems.log' }).file, 'alerts.log');
+  assert.strictEqual(settingsOf({ file: 'NUL' }).file, 'alerts.log');
 });

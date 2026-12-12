@@ -34,7 +34,7 @@ async function settings(pool) {
 // result is queued and evaluated by a later cycle, so it never delays the others.
 // fence: asked once before the first write after a storage outage — the runtime locks are still ours and the schema is
 // the one we checked (main.js). onSuperseded: another engine started on this database (its generation is newer).
-function createEngine({ pool, log = () => {}, now = () => new Date(), env = process.env, logDir, graceMs = 2000, budgetMs = null, fence = null, onSuperseded = null, aliveMs = 3000 }) {
+function createEngine({ pool, log = () => {}, now = () => new Date(), env = process.env, logDir, graceMs = 2000, budgetMs = null, fence = null, onSuperseded = null, aliveMs = 3000, stopping = () => false }) {
   const alerts = createAlerts({ pool, logDir, log });
   const running = new Map();   // source_id -> promise still in flight
   const aborts = new Map();    // source_id -> AbortController of that call (stop() cancels them)
@@ -175,10 +175,16 @@ function createEngine({ pool, log = () => {}, now = () => new Date(), env = proc
     }
   }
 
-  const outbox = createOutbox({ pool, send: (ch, p) => alerts.send(ch, p), channels: () => alerts.channels(), inTx, log, now, usable: () => !superseded && !stopRequested });
+  const outbox = createOutbox({ pool, send: (ch, p) => alerts.send(ch, p), channels: () => alerts.channels(), inTx, log, now, usable: () => !superseded && !stopRequested && !stopping() });   // stopping(): the process is asked to stop (also while it is still starting)
   // An open alert that was never notified and has nothing queued: its open was being held back for a backlog when the
   // process died (the queue row is otherwise written with the alert). Once at start; last_channel_result NULL keeps out
   // every alert whose notification already ended one way or another (their rows may have been purged since).
+  // open alerts of one signal that were never notified and have no notification queued, as notes
+  async function bareOpens(req, s) {
+    return (await req().input('s', sql.Int, s.id).query(`SELECT a.id, a.dedup_key, a.reason_code, a.opened_utc FROM alert a
+      WHERE a.signal_id = @s AND a.status = 'open' AND a.notify_count = 0 AND a.last_channel_result IS NULL AND NOT EXISTS (SELECT 1 FROM notify_outbox o WHERE o.alert_id = a.id AND o.kind = 'alert_open')`)).recordset
+      .map(a => ({ id: a.id, payload: { kind: 'alert_open', at_utc: a.opened_utc, alert_id: String(a.id), dedup_key: a.dedup_key, signal: s.name, target: s.target_name, metric: s.metric, state: 'red', reason_code: a.reason_code, late: true } }));
+  }
   async function requeueBare() {
     const bare = (await pool.request().query(`SELECT a.id, a.dedup_key, a.reason_code, a.opened_utc, s.name AS signal, t.name AS target, s.metric FROM alert a
       JOIN signal s ON s.id = a.signal_id JOIN target t ON t.id = s.target_id
@@ -645,12 +651,19 @@ function createEngine({ pool, log = () => {}, now = () => new Date(), env = proc
             const dropBoth = id => { for (let i = notes.length - 1; i >= 0; i--) if (String(notes[i].id) === id) notes.splice(i, 1); };
             let carry = [];
             for (const n of heldOpens.get(s.id) || []) { if (closedNow.has(String(n.id))) dropBoth(String(n.id)); else carry.push(n); }
+            // an open of this signal that has nothing queued and is not known here: it was opened by a transaction whose
+            // commit happened but whose answer was lost (this run is its retry and no longer sees the transition), so
+            // the note it carried is gone — taken up again from the alert itself
+            if (attempt > 0 || uncertain.has(s.id) || mine.some(r => r.deferred)) {
+              const known = new Set([...notes, ...carry].map(n => String(n.id)));
+              for (const a of await bareOpens(req, s)) if (!known.has(String(a.id)) && !closedNow.has(String(a.id))) carry.push(Object.assign(a, { deferred: true }));
+            }
             for (const n of notes.filter(x => x.deferred && x.payload.kind === 'alert_open')) {
               if (closedNow.has(String(n.id))) dropBoth(String(n.id));
               else if (att.cut) { notes.splice(notes.indexOf(n), 1); carry.push(n); }
               else n.payload.late = true;
             }
-            if (!att.cut) { for (const n of carry) { n.payload.late = true; notes.push(n); } carry = []; }
+            if (!att.cut) { for (const n of carry) { n.payload.late = true; if (!notes.includes(n)) notes.push(n); } carry = []; }
             att.carry = carry;
             if (!sameState(base, raw)) await saveState(req, s.id, raw);
             return raw;
@@ -859,11 +872,12 @@ function createEngine({ pool, log = () => {}, now = () => new Date(), env = proc
     const stopWait = new Promise(res => ac.signal.addEventListener('abort', () => setTimeout(() => res(null), graceMs).unref(), { once: true }));
     const got = await Promise.race([call, deadline, stopWait]);
     clearTimeout(t);
+    if (got === null) { abandoned++; call.finally(() => { abandoned--; }); }   // nobody waits for it any more, but it keeps its place
     const samples = got === null || got === 'error' || !Array.isArray(got) ? [{ metric: '*', value: null, quality: 'collector_fail', reason_code: 'plat_adapter_error' }] : got;
     return { ms: Date.now() - t0, timed_out: got === null, samples };
   }
 
-  return { startup, start, stop, runCycle, health, sourceStats, perf, probe, get generation() { return generation; }, get probingCount() { return probing.size; }, get gateFree() { return gate.running < gate.max && gate.queued === 0; }, get pendingCount() { return pending.length; }, get stopped() { return stopped; }, get stopping() { return stopRequested; }, get superseded() { return superseded; }, owns: () => inTx(async () => true).then(() => true, () => false), get storeDownSince() { return downSince; }, ensureSelfSignal, alerts, outbox, get selfSignalId() { return selfSignalId; }, get capSignalId() { return capSignalId; }, get restartCount() { return restartCount; }, get processStart() { return processStart; }, running };
+  return { startup, start, stop, runCycle, health, sourceStats, perf, probe, get generation() { return generation; }, get probingCount() { return probing.size; }, get gateFree() { return !stopRequested && gate.running < gate.max && gate.queued === 0; }, get pendingKeys() { return pending.map(r => r.keys.size); }, get pendingCount() { return pending.length; }, get stopped() { return stopped; }, get stopping() { return stopRequested; }, get superseded() { return superseded; }, owns: () => inTx(async () => true).then(() => true, () => false), get storeDownSince() { return downSince; }, ensureSelfSignal, alerts, outbox, get selfSignalId() { return selfSignalId; }, get capSignalId() { return capSignalId; }, get restartCount() { return restartCount; }, get processStart() { return processStart; }, running };
 }
 
 module.exports = { createEngine, settings, DEFAULT_POLICY };

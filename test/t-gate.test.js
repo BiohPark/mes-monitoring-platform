@@ -71,6 +71,9 @@ test('gate: first come first served, never over the limit, stale or closed waite
   assert.strictEqual(await late, null, 'closing ends the line');
   assert.strictEqual(await g.acquire(), null);
   assert.strictEqual(g.tryAcquire(), null);
+  const free = createGate(2);
+  assert.strictEqual(await free.acquire(() => false), null, 'a caller that is already stale gets no place, even when one is free');
+  assert.strictEqual(free.running, 0);
   b(); rd();
   g.open(); g.setMax(1);
   const x = await g.acquire();
@@ -152,6 +155,14 @@ test('T-GATE: waiting counts as running; a call that never ends keeps its place;
     ctl.release.deaf();
     await sleep(100);
     assert.strictEqual(ctl.calls.b2, b2calls + 1, 'the place came back when the call really ended');
+
+    // a source test whose adapter ignores the cancel: it keeps its place too, and that is visible
+    const pr = await t.engine.probe({ id: -2, source_type: 't_gate', config_json: '{"n":"pdeaf","block":true,"deaf":true}', timeout_ms: 200, max_rows: 1, max_bytes: 1024 });
+    assert.strictEqual(pr.timed_out, true);
+    assert.deepStrictEqual([t.engine.health.gate.running, t.engine.health.gate.abandoned, t.engine.gateFree], [1, 1, false]);
+    ctl.release.pdeaf();
+    await sleep(50);
+    assert.deepStrictEqual([t.engine.health.gate.running, t.engine.health.gate.abandoned], [0, 0]);
 
     // stop: what waits in line is not started and leaves no failure
     await t.pool.request().query(`UPDATE source SET config_json = '{"n":"hold","block":true}', timeout_ms = 20000, updated_utc = DATEADD(second, 4, SYSUTCDATETIME()) WHERE id = ${a.src}`);

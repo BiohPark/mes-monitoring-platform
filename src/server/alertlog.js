@@ -10,32 +10,38 @@ const fsp = fs.promises;
 
 const DEFAULTS = { file: 'alerts.log', max_bytes: 10 * 1048576, keep: 5 };
 const LIMITS = { max_bytes: [1048576, 1073741824], keep: [1, 50] };
+// a name inside the log folder: no path, not the platform's own log, no staging name, nothing Windows treats as a device
+const fileNameOk = n => typeof n === 'string' && /^[A-Za-z0-9._-]{1,64}$/.test(n) && !n.startsWith('.') && !n.endsWith('.')
+  && !/^ems\.log(\.|$)/i.test(n) && !/\.rotating$/i.test(n) && !/^(con|prn|aux|nul|com[0-9]|lpt[0-9])(\.|$)/i.test(n);
 const intIn = (v, [lo, hi], d) => (Number.isInteger(v) && v >= lo && v <= hi ? v : d);
 // what a channel row means (a row written around the API still gets sane values)
 function settingsOf(cfg) {
   const c = cfg && typeof cfg === 'object' ? cfg : {};
-  const ok = n => typeof n === 'string' && /^[A-Za-z0-9._-]{1,64}$/.test(n) && !n.startsWith('.');
+  const ok = fileNameOk;
   const base = path.win32.basename(String(c.file || ''));   // the last part, whichever separator was used
   const name = ok(c.file) ? c.file : ok(base) ? base : DEFAULTS.file;
   return { file: name, max_bytes: intIn(c.max_bytes, LIMITS.max_bytes, DEFAULTS.max_bytes), keep: intIn(c.keep, LIMITS.keep, DEFAULTS.keep) };
 }
 
 // The live file is moved aside first (alerts.log -> alerts.log.rotating). Only when that worked are the old files
-// shifted: a live file that cannot be renamed fails here before anything is removed, however often it is tried.
-// A staging file left by a run that died in between is finished first.
-async function rotate(file, keep, io = fsp) {
-  const staging = `${file}.rotating`;
-  const exists = async p => { try { await io.stat(p); return true; } catch (e) { if (e.code === 'ENOENT') return false; throw e; } };
-  const shiftIn = async () => {
-    await io.rm(`${file}.${keep}`, { force: true });
-    for (let i = keep - 1; i >= 1; i--) {
-      try { await io.rename(`${file}.${i}`, `${file}.${i + 1}`); } catch (e) { if (e.code !== 'ENOENT') throw e; }
-    }
-    await io.rename(staging, `${file}.1`);
-  };
-  if (await exists(staging)) await shiftIn();
-  await io.rename(file, staging);
-  await shiftIn();
+// shifted: a live file that cannot be renamed fails here before anything is touched, however often it is tried.
+// Shifting stops at the first free number, so a retry after a failure half way (an old file held open) moves only what
+// still has to move — the oldest file is removed once, when every number is taken, never again on a retry.
+// A staging file left behind (a failure half way, a run that died) is finished first, at the next write.
+const exists = async (io, p) => { try { await io.stat(p); return true; } catch (e) { if (e.code === 'ENOENT') return false; throw e; } };
+async function shiftIn(file, keep, io) {
+  let gap = 1;
+  while (gap <= keep && await exists(io, `${file}.${gap}`)) gap++;
+  if (gap > keep) { await io.rm(`${file}.${keep}`, { force: true }); gap = keep; }
+  for (let i = gap - 1; i >= 1; i--) await io.rename(`${file}.${i}`, `${file}.${i + 1}`);
+  await io.rename(`${file}.rotating`, `${file}.1`);
+}
+// full: the live file has reached its size (otherwise only a staging file left behind is finished)
+async function rotate(file, keep, io = fsp, full = true) {
+  if (await exists(io, `${file}.rotating`)) await shiftIn(file, keep, io);
+  if (!full) return;
+  await io.rename(file, `${file}.rotating`);
+  await shiftIn(file, keep, io);
 }
 
 // createAlertLog({ logDir, log, io, now }) -> append(cfg, line): resolves when the line is in the file. One writer at a
@@ -48,8 +54,9 @@ function createAlertLog({ logDir, log = () => {}, io = fsp, now = () => Date.now
     await io.mkdir(logDir, { recursive: true });
     let size = 0;
     try { size = (await io.stat(file)).size; } catch (e) { if (e.code !== 'ENOENT') throw e; }
-    if (size >= c.max_bytes) {
-      try { await rotate(file, c.keep, io); } catch (e) {
+    const full = size >= c.max_bytes;
+    if (full || await exists(io, `${file}.rotating`).catch(() => false)) {
+      try { await rotate(file, c.keep, io, full); } catch (e) {
         if (now() - warned >= 60000) { warned = now(); log({ event: 'alert_log_rotate_failed', code: e.code || e.name }); }
       }
     }
@@ -57,4 +64,4 @@ function createAlertLog({ logDir, log = () => {}, io = fsp, now = () => Date.now
   };
 }
 
-module.exports = { createAlertLog, settingsOf, rotate, DEFAULTS, LIMITS };
+module.exports = { createAlertLog, settingsOf, rotate, fileNameOk, DEFAULTS, LIMITS };

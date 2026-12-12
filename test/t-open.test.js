@@ -87,7 +87,7 @@ test('T-OPEN: role change, disable and password change reach existing sessions',
 
 test('Login: a name longer than an account can be is refused without being remembered or audited; the throttle still works', { skip: skipNoDb }, async () => {
   const pool = await freshDb('open_login');
-  const app = await startApp(pool);
+  const app = await startApp(pool, { api: { failsSweep: 10, failsMax: 20 } });
   try {
     const post = body => fetch(`${app.base}/api/v1/login`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) });
     const audits = async () => (await pool.request().query("SELECT COUNT(*) AS n FROM audit_log WHERE action = 'login_failed'")).recordset[0].n;
@@ -97,8 +97,11 @@ test('Login: a name longer than an account can be is refused without being remem
     for (let i = 0; i < 5; i++) assert.strictEqual((await post({ login: 'nobody', password: 'wrong' })).status, 401);
     assert.strictEqual((await post({ login: 'nobody', password: 'wrong' })).status, 429, 'five failures in a minute: wait');
     assert.strictEqual(await audits(), 5);
-    // many different names do not grow the memory without bound: the server keeps answering
-    const many = await Promise.all(Array.from({ length: 40 }, (_, i) => post({ login: `n${i}`, password: 'w' })));
-    assert.ok(many.every(r => r.status === 401));
+    // the same account whatever its case or trailing blanks (as the database compares names)
+    for (const login of ['NOBODY', 'Nobody ', 'nobody  ']) assert.strictEqual((await post({ login, password: 'wrong' })).status, 429, login);
+    // many different names: the memory stays bounded, and the name being throttled is not pushed out to make room
+    for (let i = 0; i < 60; i++) assert.strictEqual((await post({ login: `n${i}`, password: 'w' })).status, 401);
+    assert.ok(app.fails.size <= 20, `remembered ${app.fails.size} names`);
+    assert.strictEqual((await post({ login: 'nobody', password: 'wrong' })).status, 429, 'still throttled after 60 other names');
   } finally { await app.close(); await pool.close(); }
 });

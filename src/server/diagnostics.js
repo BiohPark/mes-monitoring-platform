@@ -104,13 +104,14 @@ async function perfFacts(pool) {
   });
   out.late_24h = await step(async () => (await pool.request().query('SELECT COUNT(*) AS n FROM late_samples WHERE received_utc >= DATEADD(hour, -24, SYSUTCDATETIME())')).recordset[0].n);
   // notifications (S-34): waiting to be sent and for how long, given up or skipped in the last day
+  // (times written by the platform are compared with the platform's clock, like the heartbeat age — not the server's)
   out.outbox = await step(async () => {
-    const r = (await pool.request().query(`SELECT
+    const r = (await pool.request().input('since', sql.DateTime2(3), new Date(Date.now() - 24 * 3600e3)).query(`SELECT
         (SELECT COUNT(*) FROM notify_outbox WHERE state = 'pending') AS pending,
-        (SELECT DATEDIFF(second, MIN(created_utc), SYSUTCDATETIME()) FROM notify_outbox WHERE state = 'pending') AS oldest_pending_s,
-        (SELECT COUNT(*) FROM notify_outbox WHERE state = 'failed' AND done_utc >= DATEADD(hour, -24, SYSUTCDATETIME())) AS failed_24h,
-        (SELECT COUNT(*) FROM notify_outbox WHERE state = 'skipped' AND done_utc >= DATEADD(hour, -24, SYSUTCDATETIME())) AS skipped_24h`)).recordset[0];
-    return { pending: r.pending, oldest_pending_s: r.oldest_pending_s, failed_24h: r.failed_24h, skipped_24h: r.skipped_24h };
+        (SELECT MIN(created_utc) FROM notify_outbox WHERE state = 'pending') AS oldest,
+        (SELECT COUNT(*) FROM notify_outbox WHERE state = 'failed' AND done_utc >= @since) AS failed_24h,
+        (SELECT COUNT(*) FROM notify_outbox WHERE state = 'skipped' AND done_utc >= @since) AS skipped_24h`)).recordset[0];
+    return { pending: r.pending, oldest_pending_s: r.oldest ? Math.max(0, Math.round((Date.now() - new Date(r.oldest).getTime()) / 1000)) : null, failed_24h: r.failed_24h, skipped_24h: r.skipped_24h };
   });
   return out;
 }

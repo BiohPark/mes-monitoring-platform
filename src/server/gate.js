@@ -18,7 +18,7 @@ function createGate(max = 8) {
   return {
     acquire(valid) {
       if (closed) return Promise.resolve(null);
-      if (running < max && !queue.length) return Promise.resolve(grant());
+      if (running < max && !queue.length) return Promise.resolve(valid && !valid() ? null : grant());
       return new Promise(resolve => { queue.push({ resolve, valid }); });
     },
     tryAcquire() { return !closed && running < max && !queue.length ? grant() : null; },

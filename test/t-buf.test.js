@@ -560,15 +560,39 @@ test('T-BUF: a stop does not start working through a backlog; a kept result hold
     // the stop arrives while the first signal's transaction of the catch-up cycle is running
     const begin = sql.Transaction.prototype.begin; let slowed = 0;
     sql.Transaction.prototype.begin = async function (...args) { if (!slowed++) await sleep(400); return begin.apply(this, args); };
-    let out;
+    assert.ok(t.engine.pendingKeys.length === 8 && t.engine.pendingKeys.every(k => k === 1), 'each kept result holds the keys of its own source\'s signals, not of every signal');
     try {
       const cycle = t.engine.runCycle();
       await sleep(150);
-      out = await t.engine.stop();
-      await cycle;
+      const stopping = t.engine.stop();
+      await cycle; await stopping;
     } finally { sql.Transaction.prototype.begin = begin; }
     const n = [(await t.raws(a.ids[0])).length, (await t.raws(b.ids[0])).length].sort();
     assert.deepStrictEqual(n, [1, 5], 'the transaction in progress finished; the other backlog was not started');
-    assert.ok(out.pending_dropped >= 4, `and is reported as dropped by the stop (${out.pending_dropped})`);
+    assert.ok(t.engine.pendingCount >= 4, `and is still waiting, to be reported as dropped by the stop (${t.engine.pendingCount})`);
+  } finally { await t.close(); }
+});
+
+test('T-BUF: an open held back for a backlog survives a commit whose answer was lost', { skip: skipNoDb, timeout: 180e3 }, async () => {
+  const t = await setup('buf_carry');
+  try {
+    const a = await t.mk('a');
+    await t.cyc(); await t.cyc();
+    await t.px.down();
+    a.f.setMode('down500');
+    for (let i = 0; i < 505; i++) await t.cyc();   // Red from the third on, and still Red at the end
+    await t.px.up();
+    // the first part commits (the alert is open, its notification held back for the rest) — and the answer is lost
+    const commit = sql.Transaction.prototype.commit; let lost = false;
+    sql.Transaction.prototype.commit = async function () { const r = await commit.call(this); if (!lost) { lost = true; throw DOWN(); } return r; };
+    try { await t.cyc(); } finally { sql.Transaction.prototype.commit = commit; }
+    assert.ok(lost);
+    assert.deepStrictEqual((await q(t.direct, `SELECT status, notify_count FROM alert WHERE signal_id = ${a.ids[0]}`)).map(x => [x.status, x.notify_count]), [['open', 0]]);
+    assert.deepStrictEqual(t.notes(), [], 'nothing yet: the backlog is only partly applied');
+    await t.cyc();
+    const open = t.notes().filter(n => n.kind === 'alert_open');
+    assert.deepStrictEqual(open.map(n => [n.signal, n.late]), [['a-up', true]], 'sent once the signal has caught up, although the retry no longer saw the transition');
+    await t.cyc();
+    assert.strictEqual(t.notes().filter(n => n.kind === 'alert_open').length, 1);
   } finally { await t.close(); }
 });
