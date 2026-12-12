@@ -32,6 +32,9 @@ function createFakeTarget() {
       case 'gzipbig': res.writeHead(200, { 'content-type': 'application/json', 'content-encoding': 'gzip' }); return res.end(zlib.gzipSync(JSON.stringify({ status: 'UP', pad: '0'.repeat(4 * 1048576) })));   // a few kB on the wire
       case 'truncated': res.writeHead(200, { 'content-type': 'application/json', 'content-length': 1000 }); res.write('{"status":"UP"'); return setTimeout(() => res.destroy(), 50);
       case 'slowbody': res.writeHead(200, { 'content-type': 'application/json' }); res.write('{"status":'); return setTimeout(() => res.end('"UP"}'), 3000);
+      case 'rawdeflate': res.writeHead(200, { 'content-type': 'application/json', 'content-encoding': 'deflate' }); return res.end(zlib.deflateRawSync(JSON.stringify({ status: 'UP', queue })));   // a bare deflate stream, as some servers send
+      case 'badgzip': res.writeHead(200, { 'content-type': 'application/json', 'content-encoding': 'gzip' }); res.write('{"status":"UP",'); return setTimeout(() => res.end('"queue":5}'), 30);   // says gzip, is not; in two packets
+      case 'gzipfit': res.writeHead(200, { 'content-type': 'application/json', 'content-encoding': 'gzip' }); return res.end(zlib.gzipSync(JSON.stringify({ status: 'UP', pad: require('node:crypto').randomBytes(495).toString('hex') }), { level: 0 }));   // ~1 000 bytes decoded, more on the wire
       case 'nocontent': res.writeHead(204); return res.end();
       case 'redirect': if (req.url === '/moved') return send(200, '{"status":"MOVED"}'); res.writeHead(302, { location: '/moved' }); return res.end();
       case 'slow': return setTimeout(() => send(200, JSON.stringify({ status: 'UP', queue })), 3000);

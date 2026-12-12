@@ -96,7 +96,8 @@ function verdict(d, { now = Date.now() } = {}) {
   }
   if (host && host.os_tz && set.display_tz && host.os_tz !== set.display_tz) add('info', 'tz_differs');
   // the storage server's certificate is not checked: a note on this machine, a warning when the server is another one
-  if (d.config && d.config.db_cert === 'not_verified') add('warn', 'db_cert_not_verified'); else if (d.config && d.config.trust_cert) add('info', 'trust_cert');
+  if (d.config && (d.config.db_cert === 'conflict' || d.config.db_cert === 'unreadable')) add('fail', 'db_cert_config');
+  else if (d.config && d.config.db_cert === 'not_verified') add('warn', 'db_cert_not_verified'); else if (d.config && d.config.trust_cert) add('info', 'trust_cert');
   // HTTP collection is allowed nowhere
   if (typeof set.http_allow === 'string' && set.http_allow.trim() === '') add('info', 'http_allow_empty');
   const rank = { fail: 0, warn: 1, info: 2 };

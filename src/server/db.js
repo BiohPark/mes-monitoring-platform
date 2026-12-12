@@ -37,8 +37,9 @@ function dbConfig(env = process.env) {
     pool: { max: 10, min: 0 }, connectionTimeout: 8000, requestTimeout: 30000,
   };
 }
-// 'verified' (a CA file) | 'local' (this machine: nothing leaves it) | 'not_verified' (another server, certificate not checked)
-const dbCertState = (env = process.env) => (env.EMS_DB_CA_FILE ? 'verified' : env.EMS_DB_TRUST_CERT !== '1' ? 'verified' : LOCAL_DB.test(env.EMS_DB_SERVER || '127.0.0.1') ? 'local' : 'not_verified');
+// 'verified' (a CA file, or the default check) | 'local' (this machine: nothing leaves it) | 'not_verified' (another server, certificate not checked)
+// 'conflict' / 'unreadable': certificate settings the platform refuses to start with
+const dbCertState = (env = process.env) => (env.EMS_DB_CA_FILE && env.EMS_DB_TRUST_CERT === '1' ? 'conflict' : env.EMS_DB_CA_FILE ? (() => { try { dbConfig(env); return 'verified'; } catch { return 'unreadable'; } })() : env.EMS_DB_TRUST_CERT !== '1' ? 'verified' : LOCAL_DB.test(env.EMS_DB_SERVER || '127.0.0.1') ? 'local' : 'not_verified');
 
 // signal: an AbortSignal that ends the retry loop (a stop request while the database is still unreachable).
 async function connect(cfg, { retries = Infinity, waitMs = 5000, log = () => {}, signal } = {}) {

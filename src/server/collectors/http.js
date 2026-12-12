@@ -10,6 +10,7 @@ const net = require('node:net');
 const tls = require('node:tls');
 const dns = require('node:dns');
 const zlib = require('node:zlib');
+const { Transform } = require('node:stream');
 const { envErrors, readEnv } = require('./creds');
 const { DEFAULT_ALLOW, parsePolicy, denied, normalize } = require('./dest');
 
@@ -30,6 +31,7 @@ function validate(cfg) {
     const u = new URL(cfg.url);
     if (!/^https?:$/.test(u.protocol)) errs.push('url must be http or https');
     if (u.username || u.password) errs.push('url must not carry credentials');
+    if (u.port === '0') errs.push('url port 0 is not a port');
     // an address that no setting can allow is refused at once (what http_allow allows is decided when collecting)
     const host = u.hostname.replace(/^\[|\]$/g, '');
     if (net.isIP(host) && denied(parsePolicy('0.0.0.0/0,::/0'), host)) errs.push('url points at an address that is never collected (unspecified, link-local, multicast or reserved)');
@@ -69,7 +71,7 @@ function failReason(e) {
   if (e && (e.name === 'TimeoutError' || e.name === 'AbortError')) return 'http_timeout';
   const c = (e && e.cause && e.cause.code) || (e && e.code) || '';
   if (c === 'EMS_DEST_DENIED') return 'http_dest_denied';
-  if (c === 'ECONNREFUSED' || c === 'ECONNRESET' || c === 'EHOSTUNREACH' || c === 'ENETUNREACH' || c === 'UND_ERR_SOCKET' || c === 'EPIPE' || c === 'ECONNABORTED' || c === 'EADDRNOTAVAIL') return 'http_conn_refused';
+  if (c === 'ECONNREFUSED' || c === 'ECONNRESET' || c === 'EHOSTUNREACH' || c === 'ENETUNREACH' || c === 'UND_ERR_SOCKET' || c === 'EPIPE' || c === 'ECONNABORTED' || c === 'EADDRNOTAVAIL' || c === 'EAFNOSUPPORT') return 'http_conn_refused';
   if (c === 'UND_ERR_CONNECT_TIMEOUT' || c === 'UND_ERR_HEADERS_TIMEOUT' || c === 'UND_ERR_BODY_TIMEOUT' || c === 'ETIMEDOUT') return 'http_timeout';
   if (c === 'ENOTFOUND' || c === 'EAI_AGAIN') return 'http_dns';
   if (/CERT|TLS|SSL|SELF_SIGNED|UNABLE_TO_VERIFY/.test(c)) return 'http_tls';
@@ -115,17 +117,26 @@ async function addressesOf(host, policy, lookup = dns.promises.lookup) {
   return list.map(a => normalize(a).ip);
 }
 
-// the decoders of a Content-Encoding (the last applied first); an encoding we do not know leaves the body as it is
-function decoders(header) {
-  const out = [];
-  for (const tok of String(header || '').toLowerCase().split(',').map(x => x.trim()).filter(Boolean).reverse()) {
-    if (tok === 'identity') continue;
-    if (tok === 'gzip' || tok === 'x-gzip') out.push(zlib.createGunzip({ chunkSize: 16384 }));
-    else if (tok === 'deflate') out.push(zlib.createInflate({ chunkSize: 16384 }));
-    else if (tok === 'br') out.push(zlib.createBrotliDecompress({ chunkSize: 16384 }));
-    else return [];
+// "deflate" on the wire is either a zlib stream (RFC 1950) or, from some servers, a bare deflate stream (RFC 1951):
+// decided by the first two bytes, as browsers do
+class Inflate extends Transform {
+  constructor() { super(); this.inner = null; }
+  _start(chunk) {
+    const zlibHeader = chunk.length >= 2 && (chunk[0] & 0x0f) === 0x08 && ((chunk[0] << 8) | chunk[1]) % 31 === 0;
+    this.inner = zlibHeader ? zlib.createInflate({ chunkSize: 16384 }) : zlib.createInflateRaw({ chunkSize: 16384 });
+    this.inner.on('data', c => this.push(c));
+    this.inner.on('error', e => this.destroy(e));
   }
-  return out;
+  _transform(chunk, enc, cb) { if (!this.inner) this._start(chunk); this.inner.write(chunk, cb); }
+  _flush(cb) { if (!this.inner) return cb(); this.inner.once('end', () => cb()); this.inner.end(); }
+  _destroy(e, cb) { if (this.inner) this.inner.destroy(); cb(e); }
+}
+// the decoders of a Content-Encoding (the last applied first); an encoding we do not know — or more layers than anyone
+// sends — leaves the body as it is. Nothing is created before every token is known.
+function decoders(header) {
+  const toks = String(header || '').toLowerCase().split(',').map(x => x.trim()).filter(x => x && x !== 'identity').reverse();
+  if (toks.length > 3 || toks.some(t => !['gzip', 'x-gzip', 'deflate', 'br'].includes(t))) return [];
+  return toks.map(t => (t === 'deflate' ? new Inflate() : t === 'br' ? zlib.createBrotliDecompress({ chunkSize: 16384 }) : zlib.createGunzip({ chunkSize: 16384 })));
 }
 
 // One request to one checked address. Resolves { status, text } | { status, tooLarge } | { status, failed: true }
@@ -135,43 +146,51 @@ function requestOnce(u, ip, { method, headers, body, maxBytes, connectMs }, stat
   return new Promise((resolve, reject) => {
     const secure = u.protocol === 'https:';
     const host = u.hostname.replace(/^\[|\]$/g, '');
-    const port = Number(u.port) || (secure ? 443 : 80);
-    // our own socket to the checked address: no agent pool, no environment proxy, no second name lookup. For TLS the
-    // certificate is still checked against the name the URL gave (or the address, when the URL is one).
-    const socket = secure ? tls.connect({ host: ip, port, servername: net.isIP(host) ? undefined : host, ALPNProtocols: ['http/1.1'] }) : net.connect({ host: ip, port });
-    const agent = new (secure ? https : http).Agent({ keepAlive: false, maxSockets: 1 });
-    agent.createConnection = () => socket;
-    const streams = [socket]; const ct0 = { t: null };
-    const kill = () => { clearTimeout(ct0.t); for (const x of streams) { try { x.destroy(); } catch { /* gone */ } } try { agent.destroy(); } catch { /* gone */ } };
-    state.kill = kill;
-    let settled = false;
+    const port = u.port !== '' ? Number(u.port) : (secure ? 443 : 80);
+    const streams = []; let ct = null; let settled = false;
+    const kill = () => { clearTimeout(ct); for (const x of streams) { try { x.destroy(); } catch { /* gone */ } } try { agent.destroy(); } catch { /* gone */ } if (!settled) { settled = true; reject(err('ABORT_ERR', 'AbortError')); } };
     // the conclusion first, the teardown after: destroying a stream fires its own error and abort events, which must not
-    // replace the conclusion that caused the teardown
-    const end = (fn, v) => { if (settled) return; settled = true; if (!state.done) fn(v); kill(); };
+    // replace the conclusion that caused the teardown. (When the deadline has already decided, the caller ignores this.)
+    const end = (fn, v) => { if (settled) return; settled = true; fn(v); kill(); };
+    state.kill = kill;
+    // our own socket to the checked address: no agent pool, no environment proxy, no second name lookup. For TLS the
+    // certificate is still checked against the name the URL gave (or the address, when the URL is one). The socket is
+    // opened only when Node asks for it — after the request and its headers were accepted — and listened to from birth.
+    const agent = new (secure ? https : http).Agent({ keepAlive: false, maxSockets: 1 });
+    agent.createConnection = () => {
+      const socket = secure ? tls.connect({ host: ip, port, servername: net.isIP(host) ? undefined : host, ALPNProtocols: ['http/1.1'] }) : net.connect({ host: ip, port });
+      streams.push(socket);
+      socket.on('error', e => { clearTimeout(ct); end(reject, e); });
+      // connectMs: how long this address may take to accept the connection when another one could still be tried
+      if (connectMs) ct = setTimeout(() => end(reject, Object.assign(err('ETIMEDOUT', 'TimeoutError'), { connecting: true })), connectMs);
+      socket.once(secure ? 'secureConnect' : 'connect', () => clearTimeout(ct));
+      return socket;
+    };
     let req;
     try {
       req = (secure ? https : http).request(u, { agent, method, headers: { ...headers, ...(body != null ? { 'content-type': 'text/plain;charset=UTF-8', 'content-length': Buffer.byteLength(body, 'utf8') } : {}) } });
-    } catch (e) { kill(); return reject(Object.assign(e, { code: e.code && /^ERR_/.test(e.code) ? 'ERR_REQUEST' : e.code })); }   // a header Node refuses: not a failure of the target
+    } catch (e) { return end(reject, Object.assign(e, { code: e.code && /^ERR_/.test(e.code) ? 'ERR_REQUEST' : e.code })); }   // a header Node refuses: nothing was opened, not a failure of the target
     streams.push(req);
-    // connectMs: how long this address may take to accept the connection when another one could still be tried
-    const ct = ct0.t = connectMs ? setTimeout(() => end(reject, Object.assign(err('ETIMEDOUT', 'TimeoutError'), { connecting: true })), connectMs) : null;
-    socket.once(secure ? 'secureConnect' : 'connect', () => clearTimeout(ct));
-    socket.on('error', e => { clearTimeout(ct); end(reject, e); });
     req.on('error', e => { end(reject, e); });
     req.on('response', res => {
       streams.push(res);
+      res.on('error', e => { end(reject, e); });   // from here on: tearing down mid-answer must never be an unheard error
       const status = res.statusCode;
-      if (status >= 400) { return end(resolve, { status, failed: true }); }   // the status decides first, whatever the body
+      if (status >= 400) return end(resolve, { status, failed: true });   // the status decides first, whatever the body
       if (method === 'HEAD' || status === 204 || status === 304) { res.resume(); return end(resolve, { status, text: '' }); }
       const chain = decoders(res.headers['content-encoding']);
       for (const d of chain) streams.push(d);
       const chunks = []; let wire = 0; let n = 0; let cut = false;
       const tooLarge = () => { if (cut) return; cut = true; end(resolve, { status, tooLarge: true }); };
-      res.on('data', c => { wire += c.length; if (wire > maxBytes) tooLarge(); });   // what came over the wire counts too (a compressed flood)
-      res.on('error', e => { end(reject, e); });
-      res.on('aborted', () => { end(reject, err('ECONNRESET')); });           // the connection went mid-body: a failure of the target, as before
+      // the limit is on the decoded body; what comes over the wire is bounded too (a compressed flood), with room for
+      // the framing of a body that just fits
+      const wireMax = chain.length ? maxBytes + 65536 : maxBytes;
+      res.on('data', c => { wire += c.length; if (wire > wireMax) tooLarge(); });
+      res.on('aborted', () => { end(reject, err('ECONNRESET')); });   // the connection went mid-body: a failure of the target, as before
       let out = res;
-      for (const d of chain) { d.on('error', () => { end(reject, res.complete ? err('ERR_CONTENT_DECODING') : err('ECONNRESET')); }); out = out.pipe(d); }
+      // a stream that ends early is the connection's failure; anything else the decoder refuses is a body that is not
+      // what its header says (the same answer however the bytes were split into packets)
+      for (const d of chain) { d.on('error', e => { end(reject, e && e.code === 'Z_BUF_ERROR' && !res.complete ? err('ECONNRESET') : err('ERR_CONTENT_DECODING')); }); out = out.pipe(d); }
       out.on('data', c => { n += c.length; if (n > maxBytes) return tooLarge(); chunks.push(c); });
       out.on('end', () => { end(resolve, { status, text: Buffer.concat(chunks).toString('utf8') }); });
     });
@@ -183,7 +202,8 @@ function requestOnce(u, ip, { method, headers, body, maxBytes, connectMs }, stat
 // -> { status, text | tooLarge | failed } or throws: TimeoutError / AbortError / EMS_DEST_DENIED / a transport error.
 async function exchange(cfg, ctx, headers) {
   const u = new URL(cfg.url);
-  if (!/^https?:$/.test(u.protocol) || u.username || u.password) throw err('ERR_REQUEST');   // a row written around the API
+  if (!/^https?:$/.test(u.protocol) || u.username || u.password || u.port === '0') throw err('ERR_REQUEST');   // a row written around the API
+  if (ctx.signal && ctx.signal.aborted) throw err('ABORT_ERR', 'AbortError');   // cancelled before it began: not even a name lookup
   const policy = parsePolicy(ctx.http_allow ?? DEFAULT_ALLOW);   // ?? : an empty setting means "nothing", not the default
   const state = { done: false, kill: () => {} };
   let stop;
@@ -193,10 +213,11 @@ async function exchange(cfg, ctx, headers) {
   const onAbort = () => stop(err('ABORT_ERR', 'AbortError'));
   if (ctx.signal) { if (ctx.signal.aborted) onAbort(); else ctx.signal.addEventListener('abort', onAbort, { once: true }); }
   const method = cfg.method || 'GET';
+  const t0 = Date.now();   // the shares below are of what is left of the whole deadline, the name lookup included
   const work = (async () => {
     const host = u.hostname.replace(/^\[|\]$/g, '');
     const ips = await addressesOf(host, policy, ctx.lookup);
-    let last = null; const t0 = Date.now();
+    let last = null;
     for (let i = 0; i < ips.length; i++) {   // one after the other: the next address only when this one could not be reached at all
       if (state.done) break;
       // while another address is left, this one gets its share of the remaining time to accept the connection

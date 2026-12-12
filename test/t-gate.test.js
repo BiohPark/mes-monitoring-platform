@@ -22,6 +22,7 @@ const T_GATE = {
   async collect(cfg, ctx) {
     ctl.calls[cfg.n] = (ctl.calls[cfg.n] || 0) + 1;
     ctl.active++; ctl.peak = Math.max(ctl.peak, ctl.active);
+    ctl.allow = ctl.allow || {}; ctl.allow[cfg.n] = ctx.http_allow;
     try {
       if (cfg.ms) await sleep(cfg.ms);
       if (cfg.block) await new Promise(res => { ctl.release[cfg.n] = res; if (!cfg.deaf && ctx.signal) ctx.signal.addEventListener('abort', () => res(), { once: true }); });
@@ -198,5 +199,23 @@ test('T-GATE: a save by an administrator keeps a waiting call from starting on w
     ctl.release.a();
     await sleep(100);
     assert.strictEqual(ctl.calls.b, 1, 'collected by the next cycle, which read again');
+  } finally { await t.close(); adapters.delete('t_gate'); }
+});
+
+test('T-GATE: a call that waited in line runs on the destination policy read last, not the one of the cycle that queued it', { skip: skipNoDb, timeout: 60e3 }, async () => {
+  register(T_GATE); reset(); ctl.allow = {};
+  const t = await setup('gate_allow', { budgetMs: 150 });
+  try {
+    await t.setMax(1);
+    await t.mk('a', { block: true }, 20000);
+    await t.mk('b', {}, 2000);
+    await t.cyc();   // a runs, b waits
+    assert.deepStrictEqual([ctl.allow.a, ctl.calls.b], ['loopback,private', undefined]);
+    await t.pool.request().query("UPDATE setting SET value = '10.9.8.0/24' WHERE [key] = 'http_allow'");
+    await t.cyc();   // the change is read while b still waits
+    ctl.release.a();
+    await sleep(100);
+    assert.strictEqual(ctl.calls.b, 1);
+    assert.strictEqual(ctl.allow.b, '10.9.8.0/24', 'the policy that was withdrawn meanwhile is not used');
   } finally { await t.close(); adapters.delete('t_gate'); }
 });

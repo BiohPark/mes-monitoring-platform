@@ -59,6 +59,12 @@ test('HTTP destination: only allowed addresses, judged after the name is resolve
     // a row written around the API: no credentials in the URL, no other protocol
     assert.deepStrictEqual(why(await httpc.collect({ url: `http://u:p@127.0.0.1:${port}/health` }, ctx())), ['collector_fail', 'http_request_error']);
     assert.deepStrictEqual(why(await httpc.collect({ url: `ftp://127.0.0.1:${port}/health` }, ctx())), ['collector_fail', 'http_request_error']);
+    assert.deepStrictEqual(why(await httpc.collect({ url: 'http://127.0.0.1:0/health' }, ctx())), ['collector_fail', 'http_request_error'], 'port 0 is not quietly port 80');
+    assert.ok(httpc.validate({ url: 'http://127.0.0.1:0/health' }).some(e => /port 0/.test(e)));
+    // cancelled before it began: not even the name is looked up
+    const gone = new AbortController(); gone.abort(); lookups = 0;
+    assert.deepStrictEqual(why(await httpc.collect({ url: named }, ctx({ signal: gone.signal, lookup: lookup(['127.0.0.1']) }))), ['target_fail', 'http_timeout']);
+    assert.strictEqual(lookups, 0);
     // every request on its own connection
     const c0 = f.connections;
     for (let i = 0; i < 3; i++) await httpc.collect({ url }, ctx());
@@ -73,7 +79,7 @@ test('HTTP transport: what the collector did before still holds — encodings, l
   const url = `http://127.0.0.1:${port}/health`;
   const q = { values: { queue: 'body.queue' } };
   try {
-    for (const mode of ['gzip', 'br', 'deflate', 'oddenc']) {
+    for (const mode of ['gzip', 'br', 'deflate', 'rawdeflate', 'oddenc']) {
       f.setMode(mode);
       assert.strictEqual(val(await httpc.collect({ url, ...q }, ctx()), 'queue'), 5, `${mode}: the body is read`);
     }
@@ -85,6 +91,12 @@ test('HTTP transport: what the collector did before still holds — encodings, l
     assert.deepStrictEqual(why(await httpc.collect({ url }, ctx({ max_bytes: 65536 }))), ['collector_fail', 'http_too_large']);
     f.setMode('big');
     assert.deepStrictEqual(why(await httpc.collect({ url }, ctx({ max_bytes: 4096 }))), ['collector_fail', 'http_too_large']);
+    // ... so a body that fits after decoding is read although its framing makes it larger on the wire
+    f.setMode('gzipfit');
+    assert.deepStrictEqual(why(await httpc.collect({ url }, ctx({ max_bytes: 1024 }))), ['ok', null]);
+    // a body that is not what its header says is not the target failing — and the answer does not depend on how the bytes were split
+    f.setMode('badgzip');
+    assert.deepStrictEqual(why(await httpc.collect({ url, ...q }, ctx())), ['collector_fail', 'http_request_error']);
     f.setMode('big500');
     assert.deepStrictEqual(why(await httpc.collect({ url }, ctx({ max_bytes: 4096 }))), ['target_fail', 'http_5xx'], 'the status decides first');
     // answers without a body
@@ -135,9 +147,22 @@ test('HTTP transport: TLS is verified against the name; an environment proxy is 
   const proxy = net.createServer(s => { proxied++; s.destroy(); });
   await new Promise(r => proxy.listen(0, '127.0.0.1', r));
   try {
-    // a certificate nobody vouches for: refused, on the name as well as on the address
+    // a certificate nobody vouches for: refused
     assert.deepStrictEqual(why(await httpc.collect({ url: `https://localhost:${server.address().port}/` }, ctx())), ['target_fail', 'http_tls']);
-    assert.deepStrictEqual(why(await httpc.collect({ url: `https://127.0.0.1:${server.address().port}/` }, ctx())), ['target_fail', 'http_tls']);
+    // the same certificate trusted (a process started with it as an extra CA): accepted under the name it carries —
+    // and still refused under the address, and under another name that resolves to the same address
+    const tlsCode = `const h = require(${JSON.stringify(path.join(__dirname, '../src/server/collectors/http'))}); const c = x => ({ env: {}, timeout_ms: 3000, max_bytes: 65536, ...x });
+      const w = o => { const s = o.find(x => x.metric === '*'); return s ? s.reason_code : 'ok'; };
+      (async () => { const out = [];
+        out.push(w(await h.collect({ url: 'https://localhost:${server.address().port}/' }, c())));
+        out.push(w(await h.collect({ url: 'https://127.0.0.1:${server.address().port}/' }, c())));
+        out.push(w(await h.collect({ url: 'https://other.test:${server.address().port}/' }, c({ lookup: async () => [{ address: '127.0.0.1', family: 4 }] }))));
+        console.log(JSON.stringify(out)); })();`;
+    const tlsOut = await new Promise((res, rej) => {
+      const p = spawn(process.execPath, ['-e', tlsCode], { env: { ...process.env, NODE_EXTRA_CA_CERTS: path.join(dir, 'c.pem') } });
+      let o = ''; p.stdout.on('data', d => { o += d; }); p.on('exit', c => (c === 0 ? res(o) : rej(new Error(`exit ${c}`))));
+    });
+    assert.deepStrictEqual(JSON.parse(tlsOut), ['ok', 'http_tls', 'http_tls'], 'the certificate is checked against the name the URL gave, not against the address that was dialled');
     // the same collector in a process told to use a proxy: the proxy sees nothing, the target is asked directly
     const code = `require(${JSON.stringify(path.join(__dirname, '../src/server/collectors/http'))}).collect({ url: 'http://127.0.0.1:${port}/health' }, { env: {}, timeout_ms: 3000, max_bytes: 65536 }).then(o => { console.log(JSON.stringify(o.map(x => x.quality))); })`;
     const out = await new Promise((res, rej) => {
@@ -184,6 +209,8 @@ test('Storage certificate settings: a CA file is read and handed to the driver; 
   assert.deepStrictEqual(['.', '(local)', '(LOCAL)', 'localhost', 'db1'].map(s => dbConfig({ ...base, EMS_DB_SERVER: s }).server), ['localhost', 'localhost', 'localhost', 'localhost', 'db1']);
   // what diagnostics says about the certificate
   const st = (server, extra = {}) => dbCertState({ EMS_DB_SERVER: server, ...extra });
+  assert.deepStrictEqual([st('db1', { EMS_DB_CA_FILE: ca, EMS_DB_TRUST_CERT: '1' }), st('db1', { EMS_DB_CA_FILE: path.join(dir, 'missing.pem') })], ['conflict', 'unreadable']);
+  assert.ok(verdict({ config: { db_cert: 'conflict' } }).some(x => x.code === 'db_cert_config' && x.level === 'fail'));
   assert.deepStrictEqual([st('db1'), st('db1', { EMS_DB_TRUST_CERT: '1' }), st('127.0.0.1', { EMS_DB_TRUST_CERT: '1' }), st('LOCALHOST', { EMS_DB_TRUST_CERT: '1' }), st('.', { EMS_DB_TRUST_CERT: '1' }), st(undefined, { EMS_DB_TRUST_CERT: '1' }), st('db1', { EMS_DB_CA_FILE: ca })],
     ['verified', 'not_verified', 'local', 'local', 'local', 'local', 'verified']);
   const v = d => verdict(d).map(x => x.code);

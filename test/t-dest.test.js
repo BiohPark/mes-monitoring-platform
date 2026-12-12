@@ -30,7 +30,11 @@ test('destination policy: addresses and ranges; empty allows nothing; always-ref
   ]);
   check('0.0.0.0/0,::/0', [['8.8.8.8', null], ['2001:db8::1', null], ['169.254.169.254', 'refused'], ['::ffff:169.254.169.254', 'refused'], ['64:ff9b::a9fe:a9fe', 'refused'], ['fe80::1', 'refused'], ['::', 'refused'], ['224.0.0.1', 'refused']]);
   check('LOOPBACK, Private', [['127.0.0.1', null], ['10.1.1.1', null]]);
-  for (const bad of ['example.com', '*.lan', '10.0.0.0/33', '10.0.0.0/8/1', 'fe80::1%eth0', '::1/129', '10.0.0', 'loopback private', '10.0.0.0/-1', '10.0.0.0/x']) assert.strictEqual(parsePolicy(bad).errors.length, 1, bad);
+  // an IPv6 range never lets an IPv4 address in (and the other way round), whatever form the address is written in
+  check('::/0', [['2001:db8::1', null], ['8.8.8.8', 'not_listed'], ['10.0.0.1', 'not_listed'], ['::ffff:8.8.8.8', 'not_listed'], ['64:ff9b::808:808', 'not_listed'], ['::ffff:0:169.254.169.254', 'refused'], ['::ffff:0:10.0.0.1', 'refused']]);
+  check('0.0.0.0/0', [['8.8.8.8', null], ['::ffff:8.8.8.8', null], ['2001:db8::1', 'not_listed'], ['::1', 'not_listed']]);
+  check('  ', [['127.0.0.1', 'not_listed']]);
+  for (const bad of [',', 'loopback,,private', 'loopback,', 'example.com', '*.lan', '10.0.0.0/33', '10.0.0.0/8/1', 'fe80::1%eth0', '::1/129', '10.0.0', 'loopback private', '10.0.0.0/-1', '10.0.0.0/x']) assert.ok(parsePolicy(bad).errors.length >= 1, bad);
   assert.deepStrictEqual(normalize('::ffff:1.2.3.4'), { ip: '1.2.3.4', family: 'ipv4' });
   assert.deepStrictEqual(normalize('[2001:db8::1]'), { ip: '2001:db8:0:0:0:0:0:1', family: 'ipv6' });
 });

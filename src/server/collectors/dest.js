@@ -15,7 +15,7 @@ const KEYWORDS = {
 const ALWAYS = new net.BlockList();
 for (const [a, p, f] of [['0.0.0.0', 8, 'ipv4'], ['169.254.0.0', 16, 'ipv4'], ['224.0.0.0', 4, 'ipv4'], ['240.0.0.0', 4, 'ipv4'],
   ['fe80::', 10, 'ipv6'], ['fec0::', 10, 'ipv6'], ['ff00::', 8, 'ipv6'], ['64:ff9b:1::', 48, 'ipv6'], ['2002::', 16, 'ipv6'], ['2001::', 32, 'ipv6'],
-  ['fd00:ec2::254', 128, 'ipv6']]) ALWAYS.addSubnet(a, p, f);
+  ['fd00:ec2::254', 128, 'ipv6'], ['::ffff:0:0:0', 96, 'ipv6']]) ALWAYS.addSubnet(a, p, f);
 
 // an IPv6 address as 8 numbers (handles :: and a dotted IPv4 tail); null when it is not one
 function groups(addr) {
@@ -51,20 +51,23 @@ function normalize(addr) {
   return { ip: g.map(n => n.toString(16)).join(':'), family: 'ipv6' };
 }
 
-// -> { list: BlockList of what is allowed, errors: [..] }. An empty text allows nothing.
+// -> { list: { ipv4, ipv6 } of what is allowed, errors: [..] }. An empty text allows nothing.
+// One list per family: a BlockList matches an IPv4 address against IPv6 ranges that cover its mapped form, so an IPv6
+// entry such as ::/0 in a shared list would allow every IPv4 address as well.
 function parsePolicy(text) {
-  const list = new net.BlockList(); const errors = [];
-  for (const raw of String(text ?? '').split(',')) {
+  const list = { ipv4: new net.BlockList(), ipv6: new net.BlockList() }; const errors = [];
+  if (String(text ?? '').trim() === '') return { list, errors };
+  for (const raw of String(text).split(',')) {
     const e = raw.trim().toLowerCase();
-    if (!e) continue;
-    if (Object.hasOwn(KEYWORDS, e)) { for (const [a, p, f] of KEYWORDS[e]) list.addSubnet(a, p, f); continue; }
+    if (!e) { errors.push('an empty entry (two commas in a row, or one at an end)'); continue; }
+    if (Object.hasOwn(KEYWORDS, e)) { for (const [a, p, f] of KEYWORDS[e]) list[f].addSubnet(a, p, f); continue; }
     const [addr, prefix, more] = e.split('/');
     const fam = net.isIPv4(addr) ? 'ipv4' : net.isIPv6(addr) && !addr.includes('%') ? 'ipv6' : null;
     if (!fam || more !== undefined) { errors.push(`"${raw.trim().slice(0, 60)}" is not loopback, private, an address or address/prefix`); continue; }
-    if (prefix === undefined) { list.addAddress(addr, fam); continue; }
+    if (prefix === undefined) { list[fam].addAddress(addr, fam); continue; }
     const p = Number(prefix);
     if (!/^\d{1,3}$/.test(prefix) || p > (fam === 'ipv4' ? 32 : 128)) { errors.push(`"${raw.trim().slice(0, 60)}": the prefix must be 0..${fam === 'ipv4' ? 32 : 128}`); continue; }
-    list.addSubnet(addr, p, fam);
+    list[fam].addSubnet(addr, p, fam);
   }
   return { list, errors };
 }
@@ -74,7 +77,7 @@ function denied(policy, addr) {
   const n = normalize(addr);
   if (!n) return 'refused';
   if (n.ip === '255.255.255.255' || ALWAYS.check(n.ip, n.family)) return 'refused';
-  return policy.list.check(n.ip, n.family) ? null : 'not_listed';
+  return policy.list[n.family].check(n.ip, n.family) ? null : 'not_listed';
 }
 
 module.exports = { DEFAULT_ALLOW, parsePolicy, denied, normalize };

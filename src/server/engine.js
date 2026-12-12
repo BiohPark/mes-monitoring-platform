@@ -247,7 +247,7 @@ function createEngine({ pool, log = () => {}, now = () => new Date(), env = proc
     try { cfg = JSON.parse(src.config_json || '{}'); } catch { return Promise.resolve({ samples: FAIL('plat_internal') }); }
     const ac = new AbortController();
     aborts.set(src.id, ac);
-    const ctx = { env, timeout_ms: src.timeout_ms, max_rows: src.max_rows, max_bytes: src.max_bytes, signal: ac.signal, http_allow: allowNow };
+    const ctx = { env, timeout_ms: src.timeout_ms, max_rows: src.max_rows, max_bytes: src.max_bytes, signal: ac.signal };
     // (a place given in the instant a stop begins is handed straight back)
     const place = gate.acquire(() => !stopRequested && !ac.signal.aborted && sameSource(src)).then(release => { if (release && stopRequested) { release(); return null; } return release; });
     let t0 = null;
@@ -255,6 +255,7 @@ function createEngine({ pool, log = () => {}, now = () => new Date(), env = proc
     const p = place.then(release => {
       if (!release) return null;
       t0 = Date.now(); started.add(src.id);
+      ctx.http_allow = allowNow;   // the destination policy as read last — now, not when the call joined the line
       return Promise.resolve().then(() => adapter.collect(cfg, ctx)).finally(release);
     });
     running.set(src.id, p);
@@ -879,16 +880,19 @@ function createEngine({ pool, log = () => {}, now = () => new Date(), env = proc
     const release = gate.tryAcquire();   // a test does not wait in line: no free place (or a stop) -> busy
     if (!release) return { busy: true };
     const ac = new AbortController();
-    if (signal) signal.addEventListener('abort', () => ac.abort(), { once: true });
+    const onGone = () => ac.abort();
+    if (signal) { if (signal.aborted) ac.abort(); else signal.addEventListener('abort', onGone, { once: true }); }
     if (stopRequested) ac.abort();   // a stop is under way (not merely a never-started engine)
     probing.set(src.id, ac);   // reserved before the first await below: a cycle starting meanwhile leaves this source alone
     // the destination policy as it is saved now (a test right after a change, or before the first cycle, must not run on
     // an older one); when the store cannot be read, the last one read
     const allow = await settings(pool).then(x => x.http_allow, () => allowNow);
+    // cancelled meanwhile (the browser left, a stop began): nothing is started
+    if (ac.signal.aborted) { release(); if (probing.get(src.id) === ac) probing.delete(src.id); if (signal) signal.removeEventListener('abort', onGone); return { ms: 0, timed_out: false, samples: FAIL('plat_adapter_error') }; }
     const t0 = Date.now(); let t;
     const deadline = new Promise(res => { t = setTimeout(() => { ac.abort(); res(null); }, src.timeout_ms + graceMs); });
     const call = Promise.resolve().then(() => adapter.collect(cfg, { env, timeout_ms: src.timeout_ms, max_rows: src.max_rows, max_bytes: src.max_bytes, signal: ac.signal, http_allow: allow })).catch(() => 'error').finally(release);
-    call.finally(() => { if (probing.get(src.id) === ac) probing.delete(src.id); });   // held until the call ends, even past the deadline
+    call.finally(() => { if (probing.get(src.id) === ac) probing.delete(src.id); if (signal) signal.removeEventListener('abort', onGone); });   // held until the call ends, even past the deadline
     const stopWait = new Promise(res => ac.signal.addEventListener('abort', () => setTimeout(() => res(null), graceMs).unref(), { once: true }));
     const got = await Promise.race([call, deadline, stopWait]);
     clearTimeout(t);
