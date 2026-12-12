@@ -79,7 +79,8 @@ function failReason(e) {
 }
 
 function headersFor(cfg, env) {
-  const h = { 'user-agent': 'ems-monitor', accept: '*/*', 'accept-encoding': 'gzip' };
+  // (accept-language and sec-fetch-mode: what the collector sent before it had its own transport)
+  const h = { 'user-agent': 'ems-monitor', accept: '*/*', 'accept-language': '*', 'sec-fetch-mode': 'cors', 'accept-encoding': 'gzip' };
   for (const [k, v] of Object.entries(cfg.headers || {})) {   // a row written around the API still only gets allowed headers
     if (HEADERS.includes(k.toLowerCase()) && typeof v === 'string' && v.length <= HEADER_MAX && !/[\r\n]/.test(v)) h[k.toLowerCase()] = v;
   }
@@ -108,9 +109,22 @@ const err = (code, name = 'Error') => Object.assign(new Error(code), { code, nam
 
 // The addresses a host name stands for, every one of them checked: -> [ip, ...] or throws EMS_DEST_DENIED.
 // lookup is replaceable for tests.
-async function addressesOf(host, policy, lookup = dns.promises.lookup) {
+// A name lookup of the operating system cannot be cancelled and runs on Node's few worker threads: at most LOOKUPS at a
+// time, the others wait their turn (a caller whose deadline passed meanwhile — wanted() false — starts none). The
+// place is given back when the lookup has really ended.
+const LOOKUPS = 3; let lookupsOut = 0; const lookupLine = [];
+const lookupTurn = () => (lookupsOut < LOOKUPS ? (lookupsOut++, Promise.resolve()) : new Promise(r => lookupLine.push(r)));
+const lookupDone = () => { const next = lookupLine.shift(); if (next) next(); else lookupsOut--; };
+async function resolveAll(host, lookup, wanted) {
+  await lookupTurn();
+  try {
+    if (!wanted()) throw err('ABORT_ERR', 'AbortError');
+    return await lookup(host, { all: true, verbatim: true });
+  } finally { lookupDone(); }
+}
+async function addressesOf(host, policy, lookup = dns.promises.lookup, wanted = () => true) {
   const literal = net.isIP(host);
-  const list = literal ? [host] : (await lookup(host, { all: true, verbatim: true })).map(x => x.address);
+  const list = literal ? [host] : (await resolveAll(host, lookup, wanted)).map(x => x.address);
   if (!list.length) throw err('ENOTFOUND');
   for (const a of list) if (denied(policy, a)) throw err('EMS_DEST_DENIED');
   // connect to the address in the form it was judged in (an IPv4 address written inside IPv6 is dialled as IPv4)
@@ -120,15 +134,24 @@ async function addressesOf(host, policy, lookup = dns.promises.lookup) {
 // "deflate" on the wire is either a zlib stream (RFC 1950) or, from some servers, a bare deflate stream (RFC 1951):
 // decided by the first two bytes, as browsers do
 class Inflate extends Transform {
-  constructor() { super(); this.inner = null; }
+  constructor() { super(); this.inner = null; this.head = Buffer.alloc(0); }
   _start(chunk) {
     const zlibHeader = chunk.length >= 2 && (chunk[0] & 0x0f) === 0x08 && ((chunk[0] << 8) | chunk[1]) % 31 === 0;
     this.inner = zlibHeader ? zlib.createInflate({ chunkSize: 16384 }) : zlib.createInflateRaw({ chunkSize: 16384 });
     this.inner.on('data', c => this.push(c));
     this.inner.on('error', e => this.destroy(e));
   }
-  _transform(chunk, enc, cb) { if (!this.inner) this._start(chunk); this.inner.write(chunk, cb); }
-  _flush(cb) { if (!this.inner) return cb(); this.inner.once('end', () => cb()); this.inner.end(); }
+  // (the two bytes may come in separate chunks: nothing is decided on one)
+  _transform(chunk, enc, cb) {
+    if (this.inner) return this.inner.write(chunk, cb);
+    this.head = Buffer.concat([this.head, chunk]);
+    if (this.head.length < 2) return cb();
+    this._start(this.head); this.inner.write(this.head, cb);
+  }
+  _flush(cb) {
+    if (!this.inner) { if (!this.head.length) return cb(); this._start(this.head); this.inner.write(this.head); }
+    this.inner.once('end', () => cb()); this.inner.end();
+  }
   _destroy(e, cb) { if (this.inner) this.inner.destroy(); cb(e); }
 }
 // the decoders of a Content-Encoding (the last applied first); an encoding we do not know — or more layers than anyone
@@ -154,11 +177,12 @@ function requestOnce(u, ip, { method, headers, body, maxBytes, connectMs }, stat
     const end = (fn, v) => { if (settled) return; settled = true; fn(v); kill(); };
     state.kill = kill;
     // our own socket to the checked address: no agent pool, no environment proxy, no second name lookup. For TLS the
-    // certificate is still checked against the name the URL gave (or the address, when the URL is one). The socket is
+    // certificate is still checked against what the URL gave — its name, or its address as written there (not the form
+    // that is dialled, when an IPv4 address came inside an IPv6 one). The socket is
     // opened only when Node asks for it — after the request and its headers were accepted — and listened to from birth.
     const agent = new (secure ? https : http).Agent({ keepAlive: false, maxSockets: 1 });
     agent.createConnection = () => {
-      const socket = secure ? tls.connect({ host: ip, port, servername: net.isIP(host) ? undefined : host, ALPNProtocols: ['http/1.1'] }) : net.connect({ host: ip, port });
+      const socket = secure ? tls.connect({ host: ip, port, servername: net.isIP(host) ? undefined : host, ALPNProtocols: ['http/1.1'], checkServerIdentity: (h, cert) => tls.checkServerIdentity(host, cert) }) : net.connect({ host: ip, port });
       streams.push(socket);
       socket.on('error', e => { clearTimeout(ct); end(reject, e); });
       // connectMs: how long this address may take to accept the connection when another one could still be tried
@@ -172,12 +196,14 @@ function requestOnce(u, ip, { method, headers, body, maxBytes, connectMs }, stat
     } catch (e) { return end(reject, Object.assign(e, { code: e.code && /^ERR_/.test(e.code) ? 'ERR_REQUEST' : e.code })); }   // a header Node refuses: nothing was opened, not a failure of the target
     streams.push(req);
     req.on('error', e => { end(reject, e); });
+    // an answer that switches protocols was not asked for: the exchange is broken, now (not at the deadline)
+    req.on('upgrade', (res, socket) => { streams.push(socket); end(reject, err('ECONNRESET')); });
     req.on('response', res => {
       streams.push(res);
       res.on('error', e => { end(reject, e); });   // from here on: tearing down mid-answer must never be an unheard error
       const status = res.statusCode;
       if (status >= 400) return end(resolve, { status, failed: true });   // the status decides first, whatever the body
-      if (method === 'HEAD' || status === 204 || status === 304) { res.resume(); return end(resolve, { status, text: '' }); }
+      if (method === 'HEAD' || status === 204 || status === 205 || status === 304) { res.resume(); return end(resolve, { status, text: '' }); }
       const chain = decoders(res.headers['content-encoding']);
       for (const d of chain) streams.push(d);
       const chunks = []; let wire = 0; let n = 0; let cut = false;
@@ -216,12 +242,12 @@ async function exchange(cfg, ctx, headers) {
   const t0 = Date.now();   // the shares below are of what is left of the whole deadline, the name lookup included
   const work = (async () => {
     const host = u.hostname.replace(/^\[|\]$/g, '');
-    const ips = await addressesOf(host, policy, ctx.lookup);
+    const ips = await addressesOf(host, policy, ctx.lookup, () => !state.done);
     let last = null;
     for (let i = 0; i < ips.length; i++) {   // one after the other: the next address only when this one could not be reached at all
       if (state.done) break;
       // while another address is left, this one gets its share of the remaining time to accept the connection
-      const left = ips.length - i; const connectMs = left > 1 ? Math.max(100, Math.floor((ctx.timeout_ms - (Date.now() - t0)) / left)) : 0;
+      const left = ips.length - i; const connectMs = left > 1 ? Math.max(1, Math.floor((ctx.timeout_ms - (Date.now() - t0)) / left)) : 0;
       try { return await requestOnce(u, ips[i], { method, headers, body: method === 'POST' ? String(cfg.body ?? '') : null, maxBytes: ctx.max_bytes, connectMs }, state); } catch (e) {
         last = e;
         if (!e.connecting && !['ECONNREFUSED', 'EHOSTUNREACH', 'ENETUNREACH', 'EADDRNOTAVAIL', 'EAFNOSUPPORT'].includes(e.code)) throw e;
@@ -271,4 +297,4 @@ async function collect(cfg, ctx) {
   return out;
 }
 
-module.exports = { type: 'http_check', validate, collect, readOnly, failReason, numberOf, addressesOf, HEADERS };
+module.exports = { type: 'http_check', validate, collect, readOnly, failReason, numberOf, addressesOf, HEADERS, Inflate };

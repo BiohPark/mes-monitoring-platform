@@ -187,6 +187,12 @@ test('SQL collection is always encrypted: switching it off is refused when saved
     assert.strictEqual(conns, 0, 'not connected');
     assert.deepStrictEqual(sqlc.validate({ ...cfg, encrypt: true, trust_cert: true }), []);
     assert.deepStrictEqual(sqlc.validate(cfg), []);
+    // what the driver is told, for a configuration that is accepted (with or without the field)
+    const mssql = require('mssql'); const Pool = mssql.ConnectionPool; const seen = [];
+    mssql.ConnectionPool = function (c) { seen.push(c.options.encrypt); return new Pool(c); };
+    try { for (const c of [cfg, { ...cfg, encrypt: true }]) await sqlc.collect(c, ctx({ env: { EMS_SRC_U: 'u', EMS_SRC_P: 'p' }, timeout_ms: 1000 })); } finally { mssql.ConnectionPool = Pool; }
+    assert.deepStrictEqual(seen, [true, true]);
+    assert.strictEqual(conns, 2);
   } finally { await new Promise(r => srv.close(r)); }
 });
 
@@ -213,6 +219,9 @@ test('Storage certificate settings: a CA file is read and handed to the driver; 
   assert.ok(verdict({ config: { db_cert: 'conflict' } }).some(x => x.code === 'db_cert_config' && x.level === 'fail'));
   assert.deepStrictEqual([st('db1'), st('db1', { EMS_DB_TRUST_CERT: '1' }), st('127.0.0.1', { EMS_DB_TRUST_CERT: '1' }), st('LOCALHOST', { EMS_DB_TRUST_CERT: '1' }), st('.', { EMS_DB_TRUST_CERT: '1' }), st(undefined, { EMS_DB_TRUST_CERT: '1' }), st('db1', { EMS_DB_CA_FILE: ca })],
     ['verified', 'not_verified', 'local', 'local', 'local', 'local', 'verified']);
+  // a named instance or a port after the machine name is still this machine
+  assert.deepStrictEqual(['localhost\\SQLEXPRESS', '.\\SQLEXPRESS', '127.0.0.1,1433', 'db1\\X'].map(s => st(s, { EMS_DB_TRUST_CERT: '1' })), ['local', 'local', 'local', 'not_verified']);
+  assert.strictEqual(dbConfig({ ...base, EMS_DB_SERVER: '.\\SQLEXPRESS' }).server, 'localhost\\SQLEXPRESS');
   const v = d => verdict(d).map(x => x.code);
   assert.ok(v({ config: { trust_cert: true, db_cert: 'not_verified' } }).includes('db_cert_not_verified'));
   assert.ok(v({ config: { trust_cert: true, db_cert: 'local' } }).includes('trust_cert'));
@@ -274,4 +283,42 @@ test('http_allow: saved through the settings API (empty allowed, entries checked
     await far.wait('db_connect_failed', 30000);
     await far.kill();
   } finally { for (const p of children) await p.kill(); await f.close(); await app.close(); await pool.close(); }
+});
+
+test('HTTP transport: an unasked protocol switch fails at once; 205 has no body; deflate split after one byte; name lookups are bounded', async () => {
+  const zlib = require('node:zlib');
+  const answers = { '/101': 'HTTP/1.1 101 Switching Protocols\r\nUpgrade: x\r\nConnection: Upgrade\r\n\r\n', '/205': 'HTTP/1.1 205 Reset Content\r\n\r\n' };
+  const socks = new Set();
+  const srv = net.createServer(s => { socks.add(s); s.on('error', () => {}); s.once('data', d => { const p = String(d).split(' ')[1]; s.write(answers[p]); }); });   // left open
+  await new Promise(r => srv.listen(0, '127.0.0.1', r));
+  const base = `http://127.0.0.1:${srv.address().port}`;
+  try {
+    let t0 = Date.now();
+    assert.deepStrictEqual(why(await httpc.collect({ url: `${base}/101` }, ctx({ timeout_ms: 3000 }))), ['target_fail', 'http_conn_refused']);
+    assert.ok(Date.now() - t0 < 1500, 'not at the deadline');
+    t0 = Date.now();
+    assert.deepStrictEqual(why(await httpc.collect({ url: `${base}/205` }, ctx({ timeout_ms: 3000 }))), ['ok', null]);
+    assert.ok(Date.now() - t0 < 1500, 'a 205 is not waited on for a body');
+  } finally { for (const s of socks) s.destroy(); await new Promise(r => srv.close(r)); }
+
+  // a zlib-wrapped deflate body whose first chunk is one byte
+  const packed = zlib.deflateSync(Buffer.from('{"status":"UP"}'));
+  const out = await new Promise((res, rej) => { const i = new httpc.Inflate(); const got = []; i.on('data', c => got.push(c)); i.on('end', () => res(Buffer.concat(got).toString())); i.on('error', rej); i.write(packed.subarray(0, 1)); i.end(packed.subarray(1)); });
+  assert.strictEqual(out, '{"status":"UP"}');
+  const one = await new Promise((res, rej) => { const i = new httpc.Inflate(); const got = []; i.on('data', c => got.push(c)); i.on('end', () => res(Buffer.concat(got).toString())); i.on('error', rej); i.end(zlib.deflateRawSync(Buffer.from('raw'))); });
+  assert.strictEqual(one, 'raw');
+
+  // three lookups that do not come back hold the three places; a fourth caller starts none, and its deadline still holds
+  const hung = []; let started = 0;
+  const never = () => { started++; return new Promise(r => hung.push(r)); };
+  const slow = [1, 2, 3].map(() => httpc.collect({ url: 'http://slow.test/' }, ctx({ timeout_ms: 150, lookup: never })));
+  assert.deepStrictEqual((await Promise.all(slow)).map(o => why(o)[1]), ['http_timeout', 'http_timeout', 'http_timeout']);
+  assert.strictEqual(started, 3);
+  assert.deepStrictEqual(why(await httpc.collect({ url: 'http://slow.test/' }, ctx({ timeout_ms: 150, lookup: never })))[1], 'http_timeout');
+  assert.strictEqual(started, 3, 'no fourth lookup while three are still out');
+  for (const r of hung) r([]);
+  await sleep(50);
+  assert.strictEqual(started, 3, 'a caller that gave up starts no lookup when its turn comes');
+  const f = createFakeTarget(); const port = await f.listen();
+  try { assert.deepStrictEqual(why(await httpc.collect({ url: `http://svc.test:${port}/health` }, ctx({ lookup: async () => [{ address: '127.0.0.1', family: 4 }] }))), ['ok', null], 'the places came back'); } finally { await f.close(); }
 });

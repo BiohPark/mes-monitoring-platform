@@ -46,6 +46,8 @@ function normalize(addr) {
   if (!g) return null;
   if (g.slice(0, 5).every(n => n === 0) && g[5] === 0xffff) return { ip: v4of(g[6], g[7]), family: 'ipv4' };
   if (g[0] === 0x64 && g[1] === 0xff9b && g.slice(2, 6).every(n => n === 0)) return { ip: v4of(g[6], g[7]), family: 'ipv4' };
+  // ISATAP (interface id 0:5efe:a.b.c.d or 200:5efe:a.b.c.d): a tunnel to the IPv4 address inside, whatever the prefix
+  if ((g[4] === 0 || g[4] === 0x200) && g[5] === 0x5efe) return null;
   // ::a.b.c.d (IPv4-compatible, deprecated) and anything else in ::/96 except ::1 — and :: itself
   if (g.slice(0, 6).every(n => n === 0) && !(g[6] === 0 && g[7] === 1)) return null;
   return { ip: g.map(n => n.toString(16)).join(':'), family: 'ipv6' };
@@ -64,6 +66,8 @@ function parsePolicy(text) {
     const [addr, prefix, more] = e.split('/');
     const fam = net.isIPv4(addr) ? 'ipv4' : net.isIPv6(addr) && !addr.includes('%') ? 'ipv6' : null;
     if (!fam || more !== undefined) { errors.push(`"${raw.trim().slice(0, 60)}" is not loopback, private, an address or address/prefix`); continue; }
+    // an IPv4 address written inside IPv6 is judged as that IPv4 address: such an entry would never match anything
+    if (fam === 'ipv6' && (normalize(addr) || {}).family === 'ipv4') { errors.push(`"${raw.trim().slice(0, 60)}": write the IPv4 address or range itself`); continue; }
     if (prefix === undefined) { list[fam].addAddress(addr, fam); continue; }
     const p = Number(prefix);
     if (!/^\d{1,3}$/.test(prefix) || p > (fam === 'ipv4' ? 32 : 128)) { errors.push(`"${raw.trim().slice(0, 60)}": the prefix must be 0..${fam === 'ipv4' ? 32 : 128}`); continue; }

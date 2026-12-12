@@ -34,7 +34,13 @@ test('destination policy: addresses and ranges; empty allows nothing; always-ref
   check('::/0', [['2001:db8::1', null], ['8.8.8.8', 'not_listed'], ['10.0.0.1', 'not_listed'], ['::ffff:8.8.8.8', 'not_listed'], ['64:ff9b::808:808', 'not_listed'], ['::ffff:0:169.254.169.254', 'refused'], ['::ffff:0:10.0.0.1', 'refused']]);
   check('0.0.0.0/0', [['8.8.8.8', null], ['::ffff:8.8.8.8', null], ['2001:db8::1', 'not_listed'], ['::1', 'not_listed']]);
   check('  ', [['127.0.0.1', 'not_listed']]);
-  for (const bad of [',', 'loopback,,private', 'loopback,', 'example.com', '*.lan', '10.0.0.0/33', '10.0.0.0/8/1', 'fe80::1%eth0', '::1/129', '10.0.0', 'loopback private', '10.0.0.0/-1', '10.0.0.0/x']) assert.ok(parsePolicy(bad).errors.length >= 1, bad);
+  for (const bad of [',', 'loopback,,private', 'loopback,', 'example.com', '*.lan', '10.0.0.0/33', '10.0.0.0/8/1', 'fe80::1%eth0', '::1/129', '10.0.0', 'loopback private', '10.0.0.0/-1', '10.0.0.0/x', '::ffff:10.0.0.1', '::ffff:0:0/96', '64:ff9b::/96']) assert.ok(parsePolicy(bad).errors.length >= 1, bad);
   assert.deepStrictEqual(normalize('::ffff:1.2.3.4'), { ip: '1.2.3.4', family: 'ipv4' });
   assert.deepStrictEqual(normalize('[2001:db8::1]'), { ip: '2001:db8:0:0:0:0:0:1', family: 'ipv6' });
+});
+
+test('destination: an ISATAP address (an IPv4 tunnel endpoint inside a private IPv6 prefix) is refused', () => {
+  const p = parsePolicy('loopback,private,::/0');
+  for (const a of ['fd00::5efe:8.8.8.8', 'fd00::200:5efe:1.2.3.4', 'fd12:3456::0:5efe:10.0.0.1']) assert.strictEqual(denied(p, a), 'refused', a);
+  assert.strictEqual(denied(p, 'fd00::5eff:1'), null);
 });

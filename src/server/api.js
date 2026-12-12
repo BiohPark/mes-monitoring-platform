@@ -551,12 +551,11 @@ function createApi({ pool, engine, log = () => {}, cookieSecure = false, diag = 
       const token = `${src.id}@${new Date(src.updated_utc).toISOString()}`;
       if (src.source_type === 'http_check' && cfg.method && !['GET', 'HEAD'].includes(cfg.method) && req.body.confirm !== token) return reply.code(409).send({ error: 'confirm_required', method: cfg.method, confirm: token });
       if (!engine.gateFree) return reply.code(429).send({ error: 'busy', hint: 'every collection place is taken; try again in a moment' });   // before the audit row: a test that cannot start leaves none
-      // audited before the target is touched: a test that ran always has its row, and a failed write stops it here
-      await audit(req.user.login, 'probe', 'source', src.id, null, { method: cfg.method || null });
+      // audited (by the engine's `before`, once the test has its place) before the target is touched: a test that ran always has its row, a failed write stops it, and one that found no place leaves none
       // the browser left: stop the call. The request's own "close" has already fired once its body was read; the
       // response's "close" before it finished is the client going away
       const gone = new AbortController(); reply.raw.on('close', () => { if (!reply.raw.writableFinished) gone.abort(); });
-      const r = await engine.probe(src, { signal: gone.signal });
+      const r = await engine.probe(src, { signal: gone.signal, before: () => audit(req.user.login, 'probe', 'source', src.id, null, { method: cfg.method || null }) });
       if (r.busy) return reply.code(429).send({ error: 'busy', hint: 'this source is still being tested or collected' });
       const out = { source_id: src.id, ms: r.ms, timed_out: !!r.timed_out, samples: r.samples.map(x => ({ metric: x.metric, quality: x.quality, reason_code: x.reason_code || null, value: x.value ?? null })) };
       log({ event: 'probe_done', ms: out.ms, count: out.samples.length, reason: (out.samples.find(x => x.quality !== 'ok') || {}).reason_code || null });
@@ -609,10 +608,9 @@ function createApi({ pool, engine, log = () => {}, cookieSecure = false, diag = 
       if (errs.length) return reply.code(400).send({ error: 'validation', details: errs });
       if (!a.readOnly) return reply.code(422).send({ error: 'read_only_required', hint: 'this source type has no read-only rule' });
       if (!engine.gateFree) return reply.code(429).send({ error: 'busy', hint: 'every collection place is taken; try again in a moment' });
-      // audited before the target is touched; the configuration itself is not copied into the trail
-      await audit(req.user.login, 'test', 'source_draft', null, null, { source_type: b.source_type, method: b.source_type === 'http_check' && typeof cfg.method === 'string' ? cfg.method : null });
+      // audited the same way; the configuration itself is not copied into the trail
       const gone = new AbortController(); reply.raw.on('close', () => { if (!reply.raw.writableFinished) gone.abort(); });
-      const r = await engine.probe({ id: -1, source_type: b.source_type, config_json: JSON.stringify(cfg), ...lim }, { signal: gone.signal });
+      const r = await engine.probe({ id: -1, source_type: b.source_type, config_json: JSON.stringify(cfg), ...lim }, { signal: gone.signal, before: () => audit(req.user.login, 'test', 'source_draft', null, null, { source_type: b.source_type, method: b.source_type === 'http_check' && typeof cfg.method === 'string' ? cfg.method : null }) });
       if (r.busy) return reply.code(429).send({ error: 'busy', hint: 'one source test at a time' });
       const classify = makeClassifier(fcm);
       const samples = r.samples.map(x => {

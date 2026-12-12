@@ -15,6 +15,8 @@ try { sea = require('node:sea'); if (!sea.isSea()) sea = null; } catch { sea = n
 // Both together is a mistake (trusting switches the check off): refused. Throws { code } for main to turn into a start
 // refusal: db_cert_config_conflict, db_ca_file_unreadable.
 const LOCAL_DB = /^(localhost|127(\.\d{1,3}){3}|::1|\[::1\]|\.|\(local\))$/i;
+// the machine in a server setting: without a named instance (host\instance) or a port (host,1433)
+const hostOf = s => String(s).split('\\')[0].split(',')[0].trim();
 function dbConfig(env = process.env) {
   const trust = env.EMS_DB_TRUST_CERT === '1';
   const options = { encrypt: true, trustServerCertificate: trust };
@@ -31,7 +33,7 @@ function dbConfig(env = process.env) {
   }
   const server = env.EMS_DB_SERVER || '127.0.0.1';
   return {
-    server: /^(\.|\(local\))$/i.test(server) ? 'localhost' : server, port: Number(env.EMS_DB_PORT || 1433), database: env.EMS_DB_NAME || 'ems',
+    server: server.replace(/^(\.|\(local\))(?=\\|$)/i, 'localhost'), port: Number(env.EMS_DB_PORT || 1433), database: env.EMS_DB_NAME || 'ems',
     user: env.EMS_DB_USER, password: env.EMS_DB_PASSWORD,
     options,
     pool: { max: 10, min: 0 }, connectionTimeout: 8000, requestTimeout: 30000,
@@ -39,7 +41,7 @@ function dbConfig(env = process.env) {
 }
 // 'verified' (a CA file, or the default check) | 'local' (this machine: nothing leaves it) | 'not_verified' (another server, certificate not checked)
 // 'conflict' / 'unreadable': certificate settings the platform refuses to start with
-const dbCertState = (env = process.env) => (env.EMS_DB_CA_FILE && env.EMS_DB_TRUST_CERT === '1' ? 'conflict' : env.EMS_DB_CA_FILE ? (() => { try { dbConfig(env); return 'verified'; } catch { return 'unreadable'; } })() : env.EMS_DB_TRUST_CERT !== '1' ? 'verified' : LOCAL_DB.test(env.EMS_DB_SERVER || '127.0.0.1') ? 'local' : 'not_verified');
+const dbCertState = (env = process.env) => (env.EMS_DB_CA_FILE && env.EMS_DB_TRUST_CERT === '1' ? 'conflict' : env.EMS_DB_CA_FILE ? (() => { try { dbConfig(env); return 'verified'; } catch { return 'unreadable'; } })() : env.EMS_DB_TRUST_CERT !== '1' ? 'verified' : LOCAL_DB.test(hostOf(env.EMS_DB_SERVER || '127.0.0.1')) ? 'local' : 'not_verified');
 
 // signal: an AbortSignal that ends the retry loop (a stop request while the database is still unreachable).
 async function connect(cfg, { retries = Infinity, waitMs = 5000, log = () => {}, signal } = {}) {

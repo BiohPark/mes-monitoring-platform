@@ -232,7 +232,7 @@ function createEngine({ pool, log = () => {}, now = () => new Date(), env = proc
   let cfgEpoch = 0; let loadedEpoch = 0;
   const started = new Set();   // sources whose adapter call has begun (the others in `running` wait in line)
   const sameSource = src => { const cur = sourcesNow.get(src.id); return cfgEpoch === loadedEpoch && !!cur && !!cur.enabled && usedNow.has(src.id) && new Date(cur.updated_utc).getTime() === new Date(src.updated_utc).getTime(); };
-  let allowNow;                 // http_allow as last read (undefined before the first read: the adapter's default)
+  let allowNow = '';            // http_allow as last read ('' — nothing — before the first read and when the row is missing)
   let abandoned = 0;            // calls the engine stopped waiting for whose adapter has not returned (they keep their place)
   let starvedAt = -Infinity;
   const FAIL = code => [{ metric: '*', value: null, quality: 'collector_fail', reason_code: code }];
@@ -425,7 +425,11 @@ function createEngine({ pool, log = () => {}, now = () => new Date(), env = proc
       try {
         const c = await loadConfig();
         if (selfSignalId == null) await ensureSelfSignal();
-        got = { cfg: c, setting: await settings(pool), openKeys: await alerts.openKeys() };
+        const st = await settings(pool);
+        // at once: a policy that was read counts even when the rest of this read fails (a withdrawn destination is not
+        // dialled on the snapshot from before)
+        allowNow = typeof st.http_allow === 'string' ? st.http_allow : '';
+        got = { cfg: c, setting: st, openKeys: await alerts.openKeys() };
       } catch (e) { if (!storeDown(e) || !lastGood) throw e; }
     }
     // back after an outage: the locks may have been lost meanwhile (a migration, another platform) — nothing is written
@@ -436,7 +440,7 @@ function createEngine({ pool, log = () => {}, now = () => new Date(), env = proc
     loadedEpoch = got ? epoch0 : cfgEpoch;
     const { cfg, setting } = got || lastGood;
     health.cycleS = Math.max(1, Number(setting.cycle_s) || 10);
-    if (got) { allowNow = setting.http_allow; sourcesNow = cfg.sources; usedNow = new Set(cfg.signals.filter(x => active(x) && x.source_id != null).map(x => x.source_id)); const cm = Number(setting.collect_max); gate.setMax(Number.isInteger(cm) && cm >= 1 && cm <= 64 ? cm : 8); }
+    if (got) { sourcesNow = cfg.sources; usedNow = new Set(cfg.signals.filter(x => active(x) && x.source_id != null).map(x => x.source_id)); const cm = Number(setting.collect_max); gate.setMax(Number.isInteger(cm) && cm >= 1 && cm <= 64 ? cm : 8); }
     // every place taken by calls that do not end (an adapter ignoring its cancel) while others wait: say so
     if (gate.queued > 0 && abandoned > 0 && gate.running >= gate.max && Date.now() - starvedAt > 60000) { starvedAt = Date.now(); log({ event: 'collect_gate_starved', max: gate.max, running: gate.running, queued: gate.queued, abandoned }); }
     if (stopRequested && !force) return { stopped: true };   // a stop came while configuration loaded: read and start nothing more
@@ -798,7 +802,7 @@ function createEngine({ pool, log = () => {}, now = () => new Date(), env = proc
     processStart = now();
     await ensureSelfSignal();
     const s = await settings(pool);
-    allowNow = s.http_allow;
+    allowNow = typeof s.http_allow === 'string' ? s.http_allow : '';
     const last = (await pool.request().query('SELECT TOP (1) at_utc, restart_count FROM heartbeat ORDER BY id DESC')).recordset[0];
     restartCount = last ? last.restart_count + 1 : 0;
     // generation: one atomic step per start, never reused (a start that dies before its first heartbeat still used one)
@@ -871,7 +875,9 @@ function createEngine({ pool, log = () => {}, now = () => new Date(), env = proc
   // diagnostics: collect one source now with its saved settings, outside the cycle — nothing is saved. The same adapter,
   // deadline and cancel as a cycle; not counted in the statistics and not registered as running.
   const probing = new Map();   // source id -> AbortController of a diagnostics test, until its adapter call has settled
-  async function probe(src, { signal } = {}) {
+  // before(): awaited once the test has its place and is about to call the adapter (the audit row: a test that could
+  // not start leaves none); when it throws, nothing is called.
+  async function probe(src, { signal, before } = {}) {
     if (probing.has(src.id) || running.has(src.id)) return { busy: true };
     const adapter = adapters.get(src.source_type);
     if (!adapter) return { ms: 0, samples: [{ metric: '*', value: null, quality: 'collector_fail', reason_code: 'plat_adapter_error' }] };
@@ -884,11 +890,23 @@ function createEngine({ pool, log = () => {}, now = () => new Date(), env = proc
     if (signal) { if (signal.aborted) ac.abort(); else signal.addEventListener('abort', onGone, { once: true }); }
     if (stopRequested) ac.abort();   // a stop is under way (not merely a never-started engine)
     probing.set(src.id, ac);   // reserved before the first await below: a cycle starting meanwhile leaves this source alone
-    // the destination policy as it is saved now (a test right after a change, or before the first cycle, must not run on
-    // an older one); when the store cannot be read, the last one read
-    const allow = await settings(pool).then(x => x.http_allow, () => allowNow);
-    // cancelled meanwhile (the browser left, a stop began): nothing is started
-    if (ac.signal.aborted) { release(); if (probing.get(src.id) === ac) probing.delete(src.id); if (signal) signal.removeEventListener('abort', onGone); return { ms: 0, timed_out: false, samples: FAIL('plat_adapter_error') }; }
+    const drop = () => { release(); if (probing.get(src.id) === ac) probing.delete(src.id); if (signal) signal.removeEventListener('abort', onGone); };
+    const not = code => ({ ms: 0, timed_out: false, samples: FAIL(code) });
+    if (ac.signal.aborted) { drop(); return not('plat_adapter_error'); }
+    // HTTP: the destination policy as it is saved now (a test right after a change, or before the first cycle, must not
+    // run on an older one). When it cannot be read nothing is dialled — never on a policy read earlier. The read is
+    // under the test's own time limit and cancel; other source types need none.
+    let allow;
+    if (src.source_type === 'http_check') {
+      let pt;
+      const cut = new Promise(res => { pt = setTimeout(() => res(null), src.timeout_ms); ac.signal.addEventListener('abort', () => res(null), { once: true }); });
+      const read = await Promise.race([settings(pool).then(x => ({ v: x.http_allow }), () => null), cut]);
+      clearTimeout(pt);
+      if (ac.signal.aborted) { drop(); return not('plat_adapter_error'); }   // cancelled meanwhile (the browser left, a stop began)
+      if (!read || typeof read.v !== 'string') { drop(); return not('plat_internal'); }
+      allow = read.v;
+    }
+    if (before) { try { await before(); } catch (e) { drop(); throw e; } }
     const t0 = Date.now(); let t;
     const deadline = new Promise(res => { t = setTimeout(() => { ac.abort(); res(null); }, src.timeout_ms + graceMs); });
     const call = Promise.resolve().then(() => adapter.collect(cfg, { env, timeout_ms: src.timeout_ms, max_rows: src.max_rows, max_bytes: src.max_bytes, signal: ac.signal, http_allow: allow })).catch(() => 'error').finally(release);

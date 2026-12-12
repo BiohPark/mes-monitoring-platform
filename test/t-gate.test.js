@@ -125,6 +125,9 @@ test('T-GATE: waiting counts as running; a call that never ends keeps its place;
     // a source test does not join the line
     assert.deepStrictEqual(await t.engine.probe({ id: -1, source_type: 't_gate', config_json: '{"n":"p"}', timeout_ms: 1000, max_rows: 1, max_bytes: 1024 }), { busy: true });
     assert.strictEqual(ctl.calls.p, undefined);
+    let audited = 0;
+    assert.deepStrictEqual(await t.engine.probe({ id: -1, source_type: 't_gate', config_json: '{"n":"p"}', timeout_ms: 1000, max_rows: 1, max_bytes: 1024 }, { before: () => { audited++; } }), { busy: true });
+    assert.strictEqual(audited, 0, 'a test that got no place leaves no audit row');
     // due again while it still waits: counted, but no failure sample — no call of it has started
     await t.cyc();
     assert.deepStrictEqual(await t.raws(b.id), []);
@@ -218,4 +221,27 @@ test('T-GATE: a call that waited in line runs on the destination policy read las
     assert.strictEqual(ctl.calls.b, 1);
     assert.strictEqual(ctl.allow.b, '10.9.8.0/24', 'the policy that was withdrawn meanwhile is not used');
   } finally { await t.close(); adapters.delete('t_gate'); }
+});
+
+test('T-GATE: an HTTP source test that cannot read the destination policy dials nothing (never an older policy)', { skip: skipNoDb, timeout: 60e3 }, async () => {
+  const { createFakeTarget } = require('../tools/fake-target');
+  const t = await setup('gate_policy');
+  const f = createFakeTarget(); const port = await f.listen();
+  try {
+    const row = { id: -1, source_type: 'http_check', config_json: JSON.stringify({ url: `http://127.0.0.1:${port}/health` }), timeout_ms: 1000, max_rows: 1, max_bytes: 65536 };
+    await t.cyc();   // the engine has read "loopback,private"
+    let audited = 0;
+    assert.strictEqual((await t.engine.probe(row, { before: () => { audited++; } })).samples[0].quality, 'ok');
+    assert.deepStrictEqual([f.hits, audited], [1, 1]);
+    const real = t.pool.request.bind(t.pool);
+    t.pool.request = () => { const r = real(); const q = r.query.bind(r); r.query = (text, ...a) => (/FROM setting$/.test(text) ? Promise.reject(Object.assign(new Error('deadlocked'), { number: 1205 })) : q(text, ...a)); return r; };
+    let out;
+    try { out = await t.engine.probe(row, { before: () => { audited++; } }); } finally { t.pool.request = real; }
+    assert.deepStrictEqual(out.samples.map(x => [x.quality, x.reason_code]), [['collector_fail', 'plat_internal']]);
+    assert.deepStrictEqual([f.hits, audited, t.engine.probingCount, t.engine.gateFree], [1, 1, 0, true], 'nothing dialled, nothing audited, place given back');
+    // the row is gone (a damaged database): nothing is allowed, in a test and in a cycle
+    await t.pool.request().query("DELETE setting WHERE [key] = 'http_allow'");
+    assert.strictEqual((await t.engine.probe(row)).samples[0].reason_code, 'plat_internal');
+    assert.strictEqual(f.hits, 1);
+  } finally { await f.close(); await t.close(); }
 });
