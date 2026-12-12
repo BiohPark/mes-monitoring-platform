@@ -37,11 +37,20 @@ test('chart: 720 hours on 320 pixels keep the spike; an empty hour breaks the me
   const pts = Array.from({ length: 720 }, (_, i) => ({ t: iso(T0 + i * HOUR), min: 1, max: i === 333 ? 999 : 2, avg: 1.5, ok: 60, tf: i === 10 ? 1 : 0, cf: 0, provisional: i === 719 }));
   pts[400] = { ...pts[400], min: null, max: null, avg: null, ok: 0 };
   const cols = c.hourCols(pts, T0, T0 + 720 * HOUR, 320);
-  assert.ok(cols.length <= 320, `${cols.length} columns`);
+  assert.ok(cols.length <= 322, `${cols.length} columns (one per pixel, plus the split around the empty hour)`);
   assert.strictEqual(Math.max(...cols.map(x => x.max)), 999, 'the one-hour spike is still the maximum of its column');
   assert.ok(cols[cols.length - 1].provisional && Math.abs(cols[cols.length - 1].x1 - 320) < 1e-6);
   const few = c.hourCols(pts.slice(0, 3), T0 + 0.5 * HOUR, T0 + 2.5 * HOUR, 200);
   assert.deepStrictEqual(few.map(x => [x.x0, x.x1]), [[0, 50], [50, 150], [150, 200]], 'clipped to the axis, each over [t, t + 1 h)');
+  // merged columns: the mean is weighted by the samples, and an empty hour is never merged away
+  const wm = c.hourCols([{ t: iso(T0), min: 1, max: 1, avg: 1, ok: 1, tf: 0, cf: 0 }, { t: iso(T0 + HOUR), min: 5, max: 5, avg: 5, ok: 3, tf: 0, cf: 0 }, { t: iso(T0 + 2 * HOUR), min: null, max: null, avg: null, ok: 0, tf: 2, cf: 0 },
+    { t: iso(T0 + 3 * HOUR), min: 9, max: 9, avg: 9, ok: 1, tf: 0, cf: 0 }], T0, T0 + 4 * HOUR, 2);
+  assert.deepStrictEqual(wm.map(x => [x.avg, x.ok, x.tf]), [[4, 4, 0], [null, 0, 2], [9, 1, 0]], '(1 + 5 x 3) / 4; the failures-only hour keeps its own column');
+  assert.deepStrictEqual(c.hourRuns(wm).map(r => r.length), [1, 1], 'and the mean line does not cross it');
+  assert.deepStrictEqual(c.hourRuns(cols).map(r => r.length).length, 2, '720 hours on 320 columns: still broken at the empty hour');
+  // an hour partly on the axis has its failure mark in the part that is on it
+  assert.deepStrictEqual(c.failMarks([{ t: iso(T0), tf: 1, cf: 0 }, { t: iso(T0 - HOUR), tf: 1, cf: 0 }], 'hour', T0, T0 + 20 * MIN, 20), [{ col: 10, tf: true, cf: false }]);
+  assert.strictEqual(c.containing(wm, T0 + 2.5 * HOUR).ok, 0); assert.strictEqual(c.containing(wm, T0 + 5 * HOUR), null);
   const gap = c.hourCols(pts.slice(398, 403), T0 + 398 * HOUR, T0 + 403 * HOUR, 500);
   assert.deepStrictEqual(c.hourRuns(gap).map(r => r.length), [2, 2]);
   const missing = c.hourRuns(c.hourCols([pts[0], pts[1], pts[3]], T0, T0 + 4 * HOUR, 400));
@@ -70,6 +79,8 @@ test('chart: time without samples is laid over the band, except where the band s
   assert.deepStrictEqual(c.noSampleSpans(raw, 'raw', 300, T0, T0 + 33 * MIN), [[T0 + 2 * MIN, T0 + 30 * MIN]], 'two quiet minutes at the end are not a gap yet');
   const hours = [{ t: iso(T0), ok: 5, tf: 0, cf: 0 }, { t: iso(T0 + HOUR), ok: 0, tf: 0, cf: 0 }, { t: iso(T0 + 3 * HOUR), ok: 0, tf: 2, cf: 0 }];
   assert.deepStrictEqual(c.noSampleSpans(hours, 'hour', 300, T0, T0 + 4 * HOUR + MIN), [[T0 + HOUR, T0 + 3 * HOUR]], 'an empty row and a missing row; failures are samples; the hour that just began is not counted');
+  assert.deepStrictEqual(c.noSampleSpans([{ t: iso(T0 + HOUR), ok: 1, tf: 0, cf: 0 }], 'hour', 300, T0 + 30 * MIN, T0 + 3 * HOUR), [[T0 + 2 * HOUR, T0 + 3 * HOUR]], 'the part of an hour before from is not called a gap (the answer starts at a whole hour)');
+  assert.deepStrictEqual(c.noSampleSpans([{ t: iso(T0 + 50 * MIN), v: 1, q: 'ok' }], 'raw', 300, T0, T0 + 40 * MIN), [[T0, T0 + 40 * MIN]], 'a sample after the end does not stretch a gap past it');
   const band = [{ x0: 0, x1: 20, key: 'green' }, { x0: 20, x1: 40, key: 'hold' }, { x0: 40, x1: 60, key: 'green' }];
   assert.deepStrictEqual(c.gapCols([[T0 + 10 * MIN, T0 + 50 * MIN]], band, T0, T0 + HOUR, 60), [{ x0: 10, x1: 20, key: 'gap' }, { x0: 40, x1: 50, key: 'gap' }]);
 });

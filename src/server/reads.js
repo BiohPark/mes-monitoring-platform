@@ -91,7 +91,7 @@ async function series(pool, id, q) {
     }
   }
   // values of an earlier meaning in the range are not drawn; the screen says so instead of showing a silent hole
-  const earlier = v > 1 && (await bind(pool.request()).query(`SELECT CASE WHEN EXISTS (SELECT 1 FROM sample_hourly WHERE signal_id = @s AND config_version < @v AND hour_utc >= @f AND hour_utc < @t)
+  const earlier = v > 1 && (await bind(pool.request()).query(`SELECT CASE WHEN EXISTS (SELECT 1 FROM sample_hourly WHERE signal_id = @s AND config_version < @v AND hour_utc >= @f AND hour_utc < @t AND ok_count + target_fail_count + collector_fail_count > 0)
     OR EXISTS (SELECT 1 FROM sample_raw WHERE signal_id = @s AND config_version < @v AND observed_utc >= @f AND observed_utc < @t) THEN 1 ELSE 0 END AS e`)).recordset[0].e === 1;
   return { meta: { step, from: from.toISOString(), to: to.toISOString(), display_tz: tz, config_version: v, closed_before_utc: bnd ? bnd.toISOString() : null, points: points.length,
     earlier_version_in_range: earlier,
@@ -117,7 +117,8 @@ async function states(pool, id, q) {
     WHERE signal_id = @s AND kind = 'shown' AND at_utc >= @f AND at_utc < @e ORDER BY at_utc DESC, id DESC`)).recordset : [];
   const truncated = rows.length > STATE_CAP;
   const changes = rows.slice(0, STATE_CAP).reverse().map(shape);
-  const st = truncated ? null : (await bind(pool.request()).query(`SELECT TOP (1) id, at_utc, to_state, gray_kind, reason_code, value FROM state_transition
+  // a range that begins after now has no state yet: nothing is answered ahead of the database's clock
+  const st = truncated || !(end > from) ? null : (await bind(pool.request()).query(`SELECT TOP (1) id, at_utc, to_state, gray_kind, reason_code, value FROM state_transition
     WHERE signal_id = @s AND kind = 'shown' AND at_utc < @f ORDER BY at_utc DESC, id DESC`)).recordset[0];
   return { meta: { from: from.toISOString(), to: to.toISOString(), as_of_utc: asOf.toISOString(), truncated, changes: changes.length },
     start: st ? { state: st.to_state, gray_kind: st.gray_kind, key: keyOf(st.to_state, st.gray_kind, st.reason_code), reason_code: st.reason_code, since_utc: st.at_utc } : null, changes };

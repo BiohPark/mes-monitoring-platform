@@ -9,6 +9,8 @@ export const RANGE_KEYS = Object.keys(C.RANGES);
 export const rangeOf = q => (RANGE_KEYS.includes(q.range) ? q.range : '24h');
 const iso = ms => new Date(ms).toISOString();
 const num = v => (v == null ? t('common.none') : String(Math.round(v * 1000) / 1000));
+const compact = new Intl.NumberFormat('en', { notation: 'compact', maximumSignificantDigits: 4 });
+const axisNum = v => (Math.abs(v) >= 100000 ? compact.format(v) : String(Math.round(v * 100) / 100));   // fits the left margin
 
 // One timer computes the window and starts both requests (series, states) for it; both answers are applied together,
 // each with the window it was asked for, so a picture is always drawn on its own axis. A refresh that fails keeps the
@@ -30,13 +32,18 @@ export function useWindow(id, range) {
       if (ctl.signal.aborted) return;
       const refused = [s, b].some(x => x.error && (x.error.status === 401 || x.error.status === 403));
       setSt(prev => {
-        const old = prev.key === key && !refused ? prev : {};
-        return { key, series: s.data || old.series || null, band: b.data || old.band || null, seriesError: s.error || null, bandError: b.error || null,
-          at: s.data ? Date.now() : old.at || null, missing: !!(s.error && s.error.status === 404) };
+        const err = { seriesError: s.error || null, bandError: b.error || null, missing: !!(s.error && s.error.status === 404) };
+        if (refused) return { key, ...err };
+        // the pair is replaced only as a pair (one window); after a partial failure the earlier pair stays as it was.
+        // Without an earlier pair the values are shown alone, without a band
+        if (s.data && b.data) return { key, series: s.data, band: b.data, at: Date.now(), ...err, seriesError: null, bandError: null };
+        if (prev.key === key && prev.series) return { ...prev, ...err };
+        return { key, series: s.data || null, band: null, at: s.data ? Date.now() : null, ...err };
       });
     });
   }, [id, range, key]);
-  useEffect(() => { const r = run.current; load(); return () => { r.seq++; r.busy = false; if (r.ctl) r.ctl.abort(); }; }, [load]);
+  // leaving a range forgets its picture: coming back starts empty, not with what was drawn before
+  useEffect(() => { const r = run.current; load(); return () => { r.seq++; r.busy = false; if (r.ctl) r.ctl.abort(); setSt({ key: null }); }; }, [load]);
   useInterval(load, C.REFRESH_MS[range], [load]);
   return st.key === key ? st : { key };
 }
@@ -55,7 +62,8 @@ const PATS = {
   unknown: <path d="M0 3 H6" strokeWidth="1.4" fill="none" />,
   hold: <path d="M3 0 V6" strokeWidth="1.4" fill="none" />,
   disabled: <path d="M1 1 L5 5 M5 1 L1 5" strokeWidth="1" fill="none" />,
-  none: null,
+  none: <circle cx="3" cy="3" r="0.8" />,
+  cut: <path d="M0 6 L6 0" strokeWidth="1" fill="none" />,
   gap: <path d="M0 0 L6 6 M6 0 L0 6" strokeWidth="1.2" fill="none" />,
 };
 const STATE_KEYS = Object.keys(PATS);
@@ -68,7 +76,7 @@ const Swatch = ({ k }) => <svg className="swatch" viewBox="0 0 18 12" width="18"
 
 function keyAt(band, tms) {
   if (!band || tms < Date.parse(band.meta.from) || tms >= Math.min(Date.parse(band.meta.to), Date.parse(band.meta.as_of_utc))) return null;
-  let k = band.start ? band.start.key : 'none';
+  let k = band.start ? band.start.key : band.meta.truncated ? 'cut' : 'none';
   for (const ch of band.changes) { if (Date.parse(ch.at_utc) > tms) break; k = ch.key; }
   return k;
 }
@@ -103,7 +111,8 @@ export function SignalChart({ win, range }) {
   const cols = hourly ? C.hourCols(points, from, to, w) : [];
   const runs = hourly ? C.hourRuns(cols) : meta.step === 'raw' ? C.rawRuns(points, stale) : [];
   const dom = drawable ? C.yDomain(hourly ? cols.flatMap(c => [c.min, c.max]) : points.map(p => (p.q === 'ok' ? p.v : null)), meta.policy) : null;
-  const rects = band ? C.stateCols(band.start, band.changes, from, to, asOf, w) : [];
+  // a truncated answer left the earlier changes out: that part is "left out", not "no record"
+  const rects = band ? C.stateCols(band.start || (band.meta.truncated ? { key: 'cut' } : null), band.changes, from, to, asOf, w) : [];
   const gaps = drawable ? C.gapCols(C.noSampleSpans(points, meta.step, stale, from, end), rects, from, to, w) : [];
   const marks = drawable ? C.failMarks(points, meta.step, from, to, w) : [];
   const tk = C.ticks(from, to, tz, Math.max(3, Math.min(8, Math.floor(w / 90))));
@@ -116,7 +125,7 @@ export function SignalChart({ win, range }) {
   const onMove = e => {
     const box = e.currentTarget.getBoundingClientRect();
     const tms = from + ((e.clientX - box.left) / box.width) * (to - from);
-    const hit = C.nearest(items, tms, tOf);
+    const hit = hourly ? C.containing(cols, tms) : C.nearest(items, tms, tOf);
     setPick(hit ? items.indexOf(hit) : null);
   };
   const onKey = e => {
@@ -130,7 +139,10 @@ export function SignalChart({ win, range }) {
   const label = t('chart.aria', { range: t(`chart.range.${range}`), n: points.length, min: num(vmin), max: num(vmax) });
   const used = [...new Set(rects.map(r => r.key))].sort((a, b) => C.STATE_ORDER.indexOf(a) - C.STATE_ORDER.indexOf(b));
   const pol = meta.policy;
-  const polIn = pol && Date.parse(pol.updated_utc) > from && Date.parse(pol.updated_utc) < to;
+  const polIn = pol && Date.parse(pol.updated_utc) >= from && Date.parse(pol.updated_utc) < to;
+  const fails = points.some(p => (hourly ? p.tf + p.cf > 0 : p.q !== 'ok'));
+  const colT = c => from + (c / w) * (to - from);
+  const gapText = gaps.slice(-4).map(g => `${full(colT(g.x0))} ~ ${full(Math.min(colT(g.x1), end))}`).join(', ');
   const rule = k => (pol && typeof pol[`${k}_on`] === 'number' ? t(`chart.rule.${pol.direction === 'low' ? 'low' : 'high'}${pol.inclusive ? '' : '_x'}`, { v: num(pol[`${k}_on`]), unit, state: t(`state.${k}`) }) : null);
   const tri = marks.filter(m => m.tf).map(m => `M${m.col + 0.5 - 4} ${PH}L${m.col + 0.5 + 4} ${PH}L${m.col + 0.5} ${PH - 8}Z`).join('');
   const cross = marks.filter(m => m.cf).map(m => `M${m.col - 3} ${PH - 17}l7 7m0 -7l-7 7`).join('');
@@ -149,7 +161,7 @@ export function SignalChart({ win, range }) {
         <rect x={0} y={0} width={w} height={PH} className="frame" />
         {provX != null && <rect x={provX} y={0} width={Math.max(0, C.xOf(end, from, to, w) - provX)} height={PH} className="prov" data-testid="chart-prov" />}
         {tk.map(x => <g key={x.t} transform={`translate(${C.xOf(x.t, from, to, w)} 0)`}><line y1={0} y2={PH} className="grid-line" /><text y={PH + 15} textAnchor="middle">{x.label}</text></g>)}
-        {dom && [dom.hi, (dom.hi + dom.lo) / 2, dom.lo].map((v, i) => <text key={i} x={-6} y={i === 0 ? 10 : i === 1 ? PH / 2 + 4 : PH - 2} textAnchor="end">{num(Math.round(v * 100) / 100)}</text>)}
+        {dom && [dom.hi, (dom.hi + dom.lo) / 2, dom.lo].map((v, i) => <text key={i} x={-6} y={i === 0 ? 10 : i === 1 ? PH / 2 + 4 : PH - 2} textAnchor="end">{axisNum(v)}</text>)}
         {dom && hourly && <path d={C.bandPath(cols, dom, PH)} className="hb" data-testid="chart-minmax" />}
         {dom && <path d={C.linePath(runs, from, to, w, dom, PH)} className="ln" data-testid="chart-line" />}
         {dots && <path d={dots} className="dot" data-testid="chart-dots" />}
@@ -165,8 +177,9 @@ export function SignalChart({ win, range }) {
       ? t('chart.read.hour', { from: full(sel.t0), to: full(sel.t1), min: num(sel.min), avg: num(sel.avg), max: num(sel.max), unit, ok: sel.ok, fail: sel.tf + sel.cf })
       : t(`chart.read.${sel.q}`, { at: full(sel.t), v: num(sel.v), unit })) : t('chart.read.hint')}
       {sel && keyAt(band, tOf(sel)) ? ` · ${stateWord(keyAt(band, tOf(sel)))}` : ''}</p>
-    {drawable && !points.length && <p data-testid="chart-empty">{t('chart.empty')}</p>}
-    {drawable && points.length > 0 && !dom && <p data-testid="chart-novalue">{t('chart.no_value')}</p>}
+    {drawable && !dom && !fails && <p data-testid="chart-empty">{t('chart.empty')}</p>}
+    {drawable && !dom && fails && <p data-testid="chart-novalue">{t('chart.no_value')}</p>}
+    {gaps.length > 0 && <p data-testid="chart-gaps">{t('chart.gaps', { n: gaps.length, list: gapText })}</p>}
     {win.bandError && !band && <p className="warn">{t('chart.band_failed')}</p>}
     {band && band.meta.truncated && <p className="warn" data-testid="chart-truncated">{t('chart.truncated', { n: band.changes.length })}</p>}
     {meta.earlier_version_in_range && <p className="warn" data-testid="chart-earlier">{t('chart.earlier')}</p>}
@@ -179,8 +192,8 @@ export function SignalChart({ win, range }) {
     </ul>
     <p className="muted">{t('chart.band_note')}</p>
     {pol && (rule('amber') || rule('red')) && <p className="muted" data-testid="chart-rule">{t('chart.rule_now')} {[rule('amber'), rule('red')].filter(Boolean).join(' · ')}
-      {dom && dom.off.map(o => ` · ${t(`chart.off.${o.side}`, { name: t(`state.${o.kind}`), v: num(o.value) })}`)}
-      {polIn ? ` · ${t('chart.rule_saved', { at: full(pol.updated_utc) })}` : ''}</p>}
+      {dom && dom.off.map(o => ` · ${t(`chart.off.${o.side}`, { name: t(`state.${o.kind}`), v: num(o.value) })}`)}</p>}
+    {polIn && <p className="muted" data-testid="chart-rule-saved">{t('chart.rule_saved', { at: full(pol.updated_utc) })}</p>}
     {points.length > 0 && <details data-testid="chart-samples"><summary>{t('chart.samples', { n: Math.min(100, points.length), total: points.length })}</summary>
       <table><thead><tr>{(hourly || meta.step === 'day' ? ['time', 'min', 'avg', 'max', 'count', 'target_fail', 'collector_fail'] : ['time', 'value', 'status_q']).map(c => <th key={c} scope="col">{t(`col.${c}`)}</th>)}</tr></thead>
         <tbody>{points.slice(-100).reverse().map((p, i) => <tr key={i}>{meta.step === 'raw'

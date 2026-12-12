@@ -133,11 +133,14 @@ test('T-CONTRACT v0.2: states through a range, series meta (signal, thresholds, 
     const none = await c.get(`${S}?from=2026-11-01T00:00:00Z&to=2026-11-02T00:00:00Z`);
     assert.deepStrictEqual([none.start, none.changes], [null, []], 'before the first record: no state, not a guess');
     // nothing after the database's now; a range wholly in the future is empty
-    const fut = await c.get(`${S}?from=2026-12-01T05:30:00Z&to=2990-01-01T00:00:00Z`.replace('2990-01-01', new Date(Date.now() + 86400e3).toISOString().slice(0, 10)));
-    assert.ok(Date.parse(fut.meta.as_of_utc) <= Date.now() + 5000 && Date.parse(fut.meta.as_of_utc) < Date.parse(fut.meta.to));
-    assert.deepStrictEqual(fut.changes.map(x => x.key), ['green']);
-    const t1 = new Date(Date.now() + 3600e3).toISOString(); const t2 = new Date(Date.now() + 7200e3).toISOString();
-    assert.deepStrictEqual((await c.get(`${S}?from=${t1}&to=${t2}`)).changes, []);
+    const dbNow = new Date((await q(pool, 'SELECT SYSUTCDATETIME() AS n'))[0].n).getTime(); const rel = ms => new Date(dbNow + ms).toISOString();
+    await pool.request().query(`INSERT state_transition (signal_id, from_state, to_state, at_utc, kind) VALUES (${sid}, 'green', 'amber', '${rel(-1800e3)}', 'shown'), (${sid}, 'amber', 'red', '${rel(1800e3)}', 'shown')`);
+    const fut = await c.get(`${S}?from=${rel(-3600e3)}&to=${rel(86400e3)}`);
+    assert.ok(Date.parse(fut.meta.as_of_utc) >= dbNow && Date.parse(fut.meta.as_of_utc) < Date.parse(fut.meta.to));
+    assert.deepStrictEqual([fut.start.key, fut.changes.map(x => x.key)], ['green', ['amber']], 'a change dated after now is not answered');
+    const ahead = await c.get(`${S}?from=${rel(3600e3)}&to=${rel(7200e3)}`);
+    assert.deepStrictEqual([ahead.start, ahead.changes], [null, []], 'a range wholly after now: no state, also not the one dated before its start');
+    await pool.request().query(`DELETE state_transition WHERE signal_id = ${sid} AND at_utc > '2026-12-02'`);
     // 2 000 fit; 2 001: the latest 2 000, truncated, and no made-up start
     const cap = await signal(pool, 'cap');
     const fill = n => pool.request().query(`WITH n AS (SELECT TOP (${n}) ROW_NUMBER() OVER (ORDER BY (SELECT NULL)) AS i FROM sys.all_objects a CROSS JOIN sys.all_objects b)
@@ -169,6 +172,8 @@ test('T-CONTRACT v0.2: states through a range, series meta (signal, thresholds, 
     assert.deepStrictEqual([m1.policy.direction, m1.policy.amber_on, m1.policy.red_on, m1.policy.inclusive, typeof m1.policy.updated_utc], ['low', 20, 5, false, 'string']);
     assert.deepStrictEqual([m1.earlier_version_in_range, m1.signal.enabled, m1.signal.unit, m1.points], [true, false, 'ms', 0]);
     assert.strictEqual((await c.get(`/api/v1/signals/${sid}/series?from=2026-12-01T03:00:00Z&to=2026-12-01T06:00:00Z`)).meta.earlier_version_in_range, false, 'only when the range holds such values');
+    await pool.request().query(`UPDATE sample_hourly SET ok_count = 0, value_sum = NULL, value_min = NULL, value_max = NULL, green_s = 3600 WHERE signal_id = ${sid} AND config_version = 1`);
+    assert.strictEqual((await c.get(R)).meta.earlier_version_in_range, false, 'a row that only carries state seconds is not earlier data');
   } finally { await app.close(); await pool.close(); }
 });
 

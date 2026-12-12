@@ -13,6 +13,7 @@ test('U1b: values, thresholds, state band, sample gaps; ranges; refresh keeps th
   const pool = await freshDb('u1b');
   const app = await startApp(pool);   // the engine is not started: the data stays as written here
   const browser = await launch();
+  let hold = false; let page;
   try {
     const c = await client(app.base);
     const cats = await catIds(c);
@@ -49,7 +50,7 @@ test('U1b: values, thresholds, state band, sample gaps; ranges; refresh keeps th
         (${b.id}, 'gray', 'red', NULL, '${at(now - 20 * MIN).toISOString()}', NULL, 'shown');
       UPDATE signal SET enabled = 0 WHERE id = ${off.id}`);
 
-    const page = await loggedInPage(browser, app.base, 'admin', ADMIN_PW);
+    page = await loggedInPage(browser, app.base, 'admin', ADMIN_PW);
     await page.clock.install();
     const seen = (sel, timeout = 10000) => page.locator(sel).first().waitFor({ timeout });
     const hash = () => page.evaluate(() => location.hash);
@@ -88,7 +89,7 @@ test('U1b: values, thresholds, state band, sample gaps; ranges; refresh keeps th
     assert.strictEqual(await page.locator('[data-testid=range] a[aria-current]').innerText(), '1시간');
 
     // --- 3. a refresh keeps the picture while the new answers are on their way, then replaces it; a failed one says so
-    let hold = true; let fail = false; let calls = 0;
+    hold = true; let fail = false; let calls = 0;
     await page.route('**/api/v1/signals/*/series*', async r => { calls++; if (fail) return r.fulfill({ status: 500, contentType: 'application/json', body: '{"error":"x"}' }); while (hold) await sleep(50); return r.continue().catch(() => {}); });
     await pool.request().input('s', sql.Int, a.id).input('t', sql.DateTime2(3), at(Date.now() - 5e3)).query('INSERT sample_raw (signal_id, observed_utc, generation, config_version, value, quality) VALUES (@s, @t, 1, 1, 55, 0)');
     const before = calls;
@@ -103,6 +104,15 @@ test('U1b: values, thresholds, state band, sample gaps; ranges; refresh keeps th
     await page.clock.fastForward(61e3); await seen('[data-testid=chart-stale]');
     assert.ok((await drawn()).lineLen > 200, 'a failed refresh keeps the picture and says so');
     fail = false;
+    // a refresh of which only the states fail: the pair on the screen stays one window (values and band of the same answer)
+    await page.clock.fastForward(61e3); await page.waitForFunction(() => !document.querySelector('[data-testid=chart-stale]'), null, { timeout: 10000 });
+    const pair = await drawn();
+    await page.route('**/api/v1/signals/*/states*', r => r.fulfill({ status: 500, contentType: 'application/json', body: '{"error":"x"}' }));
+    await pool.request().input('s', sql.Int, a.id).input('t', sql.DateTime2(3), at(Date.now() - 2e3)).query('INSERT sample_raw (signal_id, observed_utc, generation, config_version, value, quality) VALUES (@s, @t, 1, 1, 56, 0)');
+    await page.clock.fastForward(61e3); await seen('[data-testid=chart-stale]');
+    const kept = await drawn();
+    assert.deepStrictEqual([kept.points, kept.band], [pair.points, pair.band], 'new values are not drawn against the earlier band');
+    await page.unroute('**/api/v1/signals/*/states*');
 
     // --- 4. another range starts empty (no picture of the hour under the 30-day heading); a late answer for the range
     //        you left never lands; going straight to another signal shows only that signal
@@ -110,6 +120,9 @@ test('U1b: values, thresholds, state band, sample gaps; ranges; refresh keeps th
     await page.click('[data-testid=range] a:text-is("30일")');
     await seen('[data-testid=chart] [role=status]');
     assert.strictEqual(await page.locator('svg.plot').count(), 0, 'no earlier picture under a new range');
+    // back to the hour while the 30-day answer is still out: empty again, not the picture that was there before
+    await page.goBack(); await sleep(200);
+    assert.deepStrictEqual([await hash(), await page.locator('svg.plot').count()], [`#/signals/${a.id}?range=1h`, 0]);
     await page.evaluate(h => { location.hash = h; }, `#/signals/${b.id}?range=1h`);
     await sleep(200); assert.strictEqual(await page.locator('svg.plot').count(), 0);
     hold = false;
@@ -145,5 +158,5 @@ test('U1b: values, thresholds, state band, sample gaps; ranges; refresh keeps th
     }
     await sleep(200);
     assert.deepStrictEqual(await page.evaluate(() => window.__ems.fetches.size), 0, 'nothing left in flight');
-  } finally { await browser.close(); await app.close(); await pool.close(); }
+  } finally { hold = false; await browser.close(); await app.close(); await pool.close(); }
 });

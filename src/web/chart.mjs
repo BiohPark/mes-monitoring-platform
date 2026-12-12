@@ -4,7 +4,7 @@
 export const HOUR = 3600e3;
 export const DAY = 24 * HOUR;
 // one pixel column can hold several states: the worst is drawn (the order of the board's roll-up, then the quiet ones)
-export const STATE_ORDER = ['red', 'unknown', 'amber', 'hold', 'disabled', 'green', 'none'];
+export const STATE_ORDER = ['red', 'unknown', 'amber', 'hold', 'disabled', 'green', 'cut', 'none'];
 const ms = t => (typeof t === 'number' ? t : Date.parse(t));
 export const xOf = (t, from, to, w) => ((t - from) / (to - from)) * w;
 
@@ -41,7 +41,8 @@ export function rawRuns(points, staleS) {
 }
 
 // --- hourly points: each is the hour [t, t + 1 h). More hours than pixels: hours sharing a column are merged
-// (lowest min, highest max, mean weighted by the number of good samples), so a spike is never averaged away.
+// (lowest min, highest max, mean weighted by the number of good samples), so a spike is never averaged away. An hour
+// without values is never merged with one that has them: the hole stays a hole in the mean line.
 export function hourCols(points, from, to, w) {
   const cols = [];
   const perCol = points.length > w;
@@ -50,7 +51,7 @@ export function hourCols(points, from, to, w) {
     if (!(t1 > t0)) continue;
     const c = { t0, t1, min: p.ok ? p.min : null, max: p.ok ? p.max : null, sum: p.ok ? p.avg * p.ok : 0, ok: p.ok || 0, tf: p.tf || 0, cf: p.cf || 0, provisional: !!p.provisional };
     const prev = cols[cols.length - 1];
-    if (perCol && prev && Math.floor(xOf(prev.t0, from, to, w)) === Math.floor(xOf(t0, from, to, w)) && prev.t1 === ms(p.t)) {
+    if (perCol && prev && Math.floor(xOf(prev.t0, from, to, w)) === Math.floor(xOf(t0, from, to, w)) && prev.t1 === ms(p.t) && (prev.ok > 0) === (c.ok > 0)) {
       prev.t1 = t1; prev.ok += c.ok; prev.sum += c.sum; prev.tf += c.tf; prev.cf += c.cf; prev.provisional = prev.provisional || c.provisional;
       prev.min = prev.min == null ? c.min : c.min == null ? prev.min : Math.min(prev.min, c.min);
       prev.max = prev.max == null ? c.max : c.max == null ? prev.max : Math.max(prev.max, c.max);
@@ -75,8 +76,9 @@ export function failMarks(points, step, from, to, w) {
   for (const p of points) {
     const tf = step === 'raw' ? p.q === 'target_fail' : p.tf > 0; const cf = step === 'raw' ? p.q === 'collector_fail' : p.cf > 0;
     if (!tf && !cf) continue;
-    const t = ms(p.t) + (step === 'raw' ? 0 : HOUR / 2);
-    if (t < from || t >= to) continue;
+    // an hour is marked in the middle of the part of it that is on the axis
+    const t = step === 'raw' ? ms(p.t) : (Math.max(ms(p.t), from) + Math.min(ms(p.t) + HOUR, to)) / 2;
+    if (t < from || t >= to || (step !== 'raw' && ms(p.t) + HOUR <= from)) continue;
     const col = Math.min(w - 1, Math.floor(xOf(t, from, to, w)));
     const o = by.get(col) || { col, tf: false, cf: false }; o.tf = o.tf || tf; o.cf = o.cf || cf; by.set(col, o);
   }
@@ -85,18 +87,19 @@ export function failMarks(points, step, from, to, w) {
 
 // --- time without samples in [from, end): what the recorded state cannot show (a stopped engine records nothing).
 // raw: a silence longer than staleS between two samples, before the first or after the last one. hour: an hour with
-// no row or a row without any sample — but not an hour that has only just begun.
+// no row or a row without any sample — but not an hour that has only just begun, nor the part of an hour before `from`
+// (the hourly answer starts at the first whole hour). Every span is inside [from, end).
 export function noSampleSpans(points, step, staleS, from, end) {
   const out = []; const limit = Math.max(1, staleS || 0) * 1000;
   if (!(end > from)) return out;
   if (step === 'raw') {
     let last = from;
-    for (const p of points) { const t = ms(p.t); if (t - last > limit) out.push([last, t]); last = Math.max(last, t); }
+    for (const p of points) { const t = Math.min(ms(p.t), end); if (t - last > limit) out.push([last, t]); last = Math.max(last, t); }
     if (end - last > limit) out.push([last, end]);
     return out;
   }
   const have = new Set(points.filter(p => (p.ok || 0) + (p.tf || 0) + (p.cf || 0) > 0).map(p => ms(p.t)));
-  for (let h = Math.floor(from / HOUR) * HOUR; h < end; h += HOUR) {
+  for (let h = Math.ceil(from / HOUR) * HOUR; h < end; h += HOUR) {
     if (have.has(h) || h + limit > end) continue;
     const a = Math.max(h, from); const b = Math.min(h + HOUR, end); const prev = out[out.length - 1];
     if (prev && prev[1] === a) prev[1] = b; else out.push([a, b]);
@@ -201,7 +204,8 @@ export function windowOf(range, now) {
   if (RANGES[range] >= DAY) from = Math.floor(from / HOUR) * HOUR;
   return { from, to };
 }
-// what the pointer is over: the nearest raw sample, or the hour column containing t
+// what the pointer is over: the nearest raw sample; for hours, the one containing t (none over a missing hour)
+export const containing = (cols, t) => cols.find(c => t >= c.t0 && t < c.t1) || null;
 export function nearest(items, t, tOf) {
   let best = null; let d = Infinity;
   for (const it of items) { const x = Math.abs(tOf(it) - t); if (x < d) { d = x; best = it; } }
