@@ -61,7 +61,7 @@ async function runMigrations(stopSignal) {
   const pool = await connect(cfg, { log, retries: 3, signal: stopSignal });
   try {
     const pw = env.EMS_ADMIN_PASSWORD;
-    if (pw != null && pw.length < 12) throw new Refused(EXIT.admin, 'admin_password_short', { hint: '12+ characters' });
+    if (pw != null && (pw.length < 12 || pw.length > 1024)) throw new Refused(EXIT.admin, 'admin_password_short', { hint: '12 to 1024 characters' });
     const admin = pw ? { login: 'admin', pwHash: await hashPassword(pw) } : null;
     const applied = await migrate(pool, { log, admin, lockMs: Number(env.EMS_MIGRATE_LOCK_MS || 10000) }).catch(e => {
       if (e.code === 'schema_refused') throw new Refused(EXIT.schema, 'schema_refused', { problems: e.problems });

@@ -38,10 +38,10 @@ async function startApp(pool, { env = process.env, budgetMs = 4000, graceMs = 50
   const log = o => logLines.push(JSON.stringify(o));
   const engine = createEngine({ pool, log, env, logDir, budgetMs, graceMs, now });
   await engine.startup();
-  const { app, sessions, fails } = createApi({ pool, engine, log, diag, ...api });
+  const { app, sessions, fails, userFails } = createApi({ pool, engine, log, diag, ...api });
   await app.listen({ port: 0, host: '127.0.0.1' });
   const base = `http://127.0.0.1:${app.server.address().port}`;
-  return { engine, app, sessions, fails, base, logDir, logLines, close: async () => { await engine.stop(); await app.close(); } };
+  return { engine, app, sessions, fails, userFails, base, logDir, logLines, close: async () => { await engine.stop(); await app.close(); } };
 }
 
 async function client(base, login = 'admin', password = ADMIN_PW) {

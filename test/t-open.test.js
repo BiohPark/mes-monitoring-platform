@@ -93,7 +93,8 @@ test('Login: a name longer than an account can be is refused without being remem
     const audits = async () => (await pool.request().query("SELECT COUNT(*) AS n FROM audit_log WHERE action = 'login_failed'")).recordset[0].n;
     for (const login of ['x'.repeat(65), 'y'.repeat(100000), '']) assert.strictEqual((await post({ login, password: 'p' })).status, 401);
     assert.strictEqual((await post({ login: 'admin', password: 'p'.repeat(2000) })).status, 401);
-    assert.strictEqual(await audits(), 0, 'nothing that cannot be an account reaches the audit trail (or the memory of failures)');
+    assert.strictEqual(await audits(), 0, 'nothing that cannot be an account reaches the audit trail');
+    assert.deepStrictEqual([app.fails.size, app.userFails.size], [0, 0], 'nor the memory of failures');
     for (let i = 0; i < 5; i++) assert.strictEqual((await post({ login: 'nobody', password: 'wrong' })).status, 401);
     assert.strictEqual((await post({ login: 'nobody', password: 'wrong' })).status, 429, 'five failures in a minute: wait');
     assert.strictEqual(await audits(), 5);
@@ -103,5 +104,16 @@ test('Login: a name longer than an account can be is refused without being remem
     for (let i = 0; i < 60; i++) assert.strictEqual((await post({ login: `n${i}`, password: 'w' })).status, 401);
     assert.ok(app.fails.size <= 20, `remembered ${app.fails.size} names`);
     assert.strictEqual((await post({ login: 'nobody', password: 'wrong' })).status, 429, 'still throttled after 60 other names');
+    // an account that exists is throttled even while the memory for unknown names is full
+    assert.strictEqual(app.fails.size, 20);
+    for (let i = 0; i < 5; i++) assert.strictEqual((await post({ login: 'admin', password: 'wrong-password' })).status, 401);
+    assert.strictEqual((await post({ login: 'Admin', password: 'wrong-password' })).status, 429, 'a real account is counted whatever else is remembered');
+    assert.strictEqual(app.fails.size, 20);
+    app.userFails.clear();
+    // a password login would refuse cannot be set
+    const c = await client(app.base);
+    await assert.rejects(c.post('/api/v1/admin/users', { login: 'longpw', role: 'viewer', password: 'p'.repeat(1025) }), e => e.status === 400);
+    assert.strictEqual((await c.post('/api/v1/admin/users', { login: 'maxpw', role: 'viewer', password: 'p'.repeat(1024) })).login, 'maxpw');
+    assert.strictEqual((await post({ login: 'maxpw', password: 'p'.repeat(1024) })).status, 200);
   } finally { await app.close(); await pool.close(); }
 });

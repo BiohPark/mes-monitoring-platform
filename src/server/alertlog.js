@@ -4,15 +4,19 @@
 // the line goes to a new file; a line is never split. A rename that fails (on Windows another process may hold the
 // file open) is not a lost notification and costs no old file: the line is appended to the file as it is and the
 // rotation is tried again at the next write.
+// A write that fails half way (disk full) is taken back: the file is cut to where it was, so the retry does not follow
+// half a line. A file that ends without a line end all the same (a run that died while writing) gets one first: the
+// torn line stays a line of its own and the new one is whole.
 const fs = require('node:fs');
 const path = require('node:path');
 const fsp = fs.promises;
 
 const DEFAULTS = { file: 'alerts.log', max_bytes: 10 * 1048576, keep: 5 };
 const LIMITS = { max_bytes: [1048576, 1073741824], keep: [1, 50] };
-// a name inside the log folder: no path, not the platform's own log, no staging name, nothing Windows treats as a device
+// a name inside the log folder: no path, not the platform's own log, no staging name, no name a rotation gives its old
+// files (alerts.log.1: another channel's rotation would remove it), nothing Windows treats as a device
 const fileNameOk = n => typeof n === 'string' && /^[A-Za-z0-9._-]{1,64}$/.test(n) && !n.startsWith('.') && !n.endsWith('.')
-  && !/^ems\.log(\.|$)/i.test(n) && !/\.rotating$/i.test(n) && !/^(con|prn|aux|nul|com[0-9]|lpt[0-9])(\.|$)/i.test(n);
+  && !/^ems\.log(\.|$)/i.test(n) && !/\.rotating$/i.test(n) && !/\.\d+$/.test(n) && !/^(con|prn|aux|nul|com[0-9]|lpt[0-9])(\.|$)/i.test(n);
 const intIn = (v, [lo, hi], d) => (Number.isInteger(v) && v >= lo && v <= hi ? v : d);
 // what a channel row means (a row written around the API still gets sane values)
 function settingsOf(cfg) {
@@ -60,7 +64,14 @@ function createAlertLog({ logDir, log = () => {}, io = fsp, now = () => Date.now
         if (now() - warned >= 60000) { warned = now(); log({ event: 'alert_log_rotate_failed', code: e.code || e.name }); }
       }
     }
-    await io.appendFile(file, line.endsWith('\n') ? line : line + '\n');
+    const text = line.endsWith('\n') ? line : line + '\n';
+    const fh = await io.open(file, 'a+');
+    try {
+      const at = (await fh.stat()).size;
+      let lead = '';
+      if (at > 0) { const b = Buffer.alloc(1); await fh.read(b, 0, 1, at - 1); if (b[0] !== 10) lead = '\n'; }
+      try { await fh.appendFile(lead + text); } catch (e) { await fh.truncate(at).catch(() => {}); throw e; }
+    } finally { await fh.close().catch(() => {}); }
   };
 }
 

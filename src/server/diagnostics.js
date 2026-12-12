@@ -275,7 +275,7 @@ function shareText(d) {
   for (const s of d.sources || []) {
     const st = s.stats;
     L.push(`source#${s.id}: ${code(s.type)} ${hostId(s.host)} enabled=${s.enabled} every=${s.interval_s}s timeout=${s.timeout_ms}ms secrets=${s.secrets.filter(x => x.set).length}/${s.secrets.length}`
-      + (st ? ` runs=${st.runs} fails=${st.fails} last=${code(st.last_quality)}/${reason(st.last_reason)} ${st.last_ms ?? '-'}ms at=${timeOr(st.last_utc)} last_ok=${timeOr(st.last_ok_utc)} overrun=${st.overrun_skips} abandoned=${st.abandoned}` : ''));
+      + (st ? ` runs=${st.runs} fails=${st.fails} last=${code(st.last_quality)}/${reason(st.last_reason)} ${st.last_ms ?? '-'}ms at=${timeOr(st.last_utc)} last_ok=${timeOr(st.last_ok_utc)} overrun=${st.overrun_skips} queue=${st.queue_skips ?? 0} abandoned=${st.abandoned}` : ''));
   }
   if (d.perf_db) kv('perf', d.perf_db);
   if (d.perf_db && d.perf_db.outbox && !d.perf_db.outbox.error) kv('outbox', d.perf_db.outbox, ['pending', 'oldest_pending_s', 'failed_24h', 'skipped_24h']);

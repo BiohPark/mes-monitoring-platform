@@ -49,6 +49,7 @@ function createApi({ pool, engine, log = () => {}, cookieSecure = false, diag = 
   const app = Fastify({ logger: false, bodyLimit: 1048576 });
   const sessions = new Map();
   const fails = new Map();
+  const userFails = new Map();   // failures per existing account (by id): as many entries as accounts, never refused for want of room
 
   // req: request factory of the caller's transaction, so a change and its audit row commit together
   const audit = (actor, action, entity, id, before, after, req = () => pool.request()) => req().input('a', sql.NVarChar(64), actor).input('ac', sql.NVarChar(32), action).input('e', sql.NVarChar(32), entity)
@@ -112,19 +113,23 @@ function createApi({ pool, engine, log = () => {}, cookieSecure = false, diag = 
     if (!login || login.length > 64 || password.length > 1024) return reply.code(401).send({ error: 'wrong login or password' });
     // the name as the database compares it (no case, no trailing blanks): Admin, ADMIN and 'admin ' are one account
     const who = login.trimEnd().toLowerCase();
-    const f = fails.get(who);
-    if (f && f.count >= 5 && Date.now() - f.at < 60000) return reply.code(429).send({ error: 'too many attempts, wait a minute' });
     const u = (await pool.request().input('l', sql.NVarChar(64), login).query('SELECT id, login, pw_hash, role, disabled, wall_board_uid FROM app_user WHERE login = @l')).recordset[0];
+    // an account that exists is counted under its id, in a map as large as the number of accounts: it is throttled
+    // however many other names are being tried. Names that are no account share the bounded map.
+    const f = u ? userFails.get(u.id) : fails.get(who);
+    if (f && f.count >= 5 && Date.now() - f.at < 60000) return reply.code(429).send({ error: 'too many attempts, wait a minute' });
     const ok = u && !u.disabled && (await verifyPassword(password, u.pw_hash));
     if (!ok) {
       // the map holds the last minute only: older entries mean nothing and are swept. When it is full all the same, a new
       // name is simply not remembered — a name that is being throttled is never pushed out to make room
       if (fails.size > failsSweep) { const cut = Date.now() - 60000; for (const [k, v] of fails) if (v.at < cut) fails.delete(k); }
-      if (fails.has(who) || fails.size < failsMax) fails.set(who, { count: (f && Date.now() - f.at < 60000 ? f.count : 0) + 1, at: Date.now() });
+      const next = { count: (f && Date.now() - f.at < 60000 ? f.count : 0) + 1, at: Date.now() };
+      if (u) userFails.set(u.id, next);
+      else if (fails.has(who) || fails.size < failsMax) fails.set(who, next);
       await audit(login.slice(0, 64), 'login_failed', 'app_user', null, null, null);
       return reply.code(401).send({ error: 'wrong login or password' });
     }
-    fails.delete(who);
+    userFails.delete(u.id);
     const sid = crypto.randomBytes(32).toString('base64url');
     sessions.set(sid, { userId: u.id, pwHash: u.pw_hash, expires: Date.now() + SESSION_MS });
     await audit(u.login, 'login', 'app_user', u.id, null, null);
@@ -370,7 +375,7 @@ function createApi({ pool, engine, log = () => {}, cookieSecure = false, diag = 
           if (!wb) errs.push('wall_board_uid: no such board'); else o.wall_board_uid = wb.uid;   // stored as the board has it
         }
         if (o.password != null) {
-          if (typeof o.password !== 'string' || o.password.length < 12) errs.push('password must be at least 12 characters');
+          if (typeof o.password !== 'string' || o.password.length < 12 || o.password.length > 1024) errs.push('password must be 12..1024 characters');   // what login accepts
           else o.pw_hash = pwHash;   // hashed before the transaction: scrypt is slow and must not hold the user lock
         } else if (!before) errs.push('password is required');
         delete o.password;
@@ -430,7 +435,7 @@ function createApi({ pool, engine, log = () => {}, cookieSecure = false, diag = 
     // (the checks read through the same transaction), written, and audited.
     async function save(req, reply, k) {
       const body = req.body && typeof req.body === 'object' ? req.body : {};
-      const pwHash = spec.table === 'app_user' && typeof body.password === 'string' && body.password.length >= 12 ? await hashPassword(body.password) : null;
+      const pwHash = spec.table === 'app_user' && typeof body.password === 'string' && body.password.length >= 12 && body.password.length <= 1024 ? await hashPassword(body.password) : null;
       const tx = new sql.Transaction(pool);
       await tx.begin();
       const txReq = () => new sql.Request(tx);
@@ -495,6 +500,8 @@ function createApi({ pool, engine, log = () => {}, cookieSecure = false, diag = 
         await audit(req.user.login, before ? 'update' : 'create', spec.table, id, before ? fromRow(spec, before) : null, fromRow(spec, after), txReq);
         await tx.commit();
       } catch (e) { await tx.rollback().catch(() => {}); if (isBusy(e)) return reply.code(503).send({ error: 'busy', hint: 'the database is busy; try again' }); throw e; }
+      // a collection waiting in line is not started on what was read before this save (engine.js)
+      if (['source', 'signal', 'target'].includes(spec.table) && engine.configChanged) engine.configChanged();
       // disabled or new password: end that user's sessions now (session() also checks on every request; role is read live)
       if (spec.table === 'app_user' && before && (after.disabled || after.pw_hash !== before.pw_hash)) dropSessions(before.id);
       return reply.code(before ? 200 : 201).send(fromRow(spec, after));
@@ -662,7 +669,7 @@ function createApi({ pool, engine, log = () => {}, cookieSecure = false, diag = 
     return reply.type(typeOf(name)).send(buf);
   });
 
-  return { app, summary, sessions, fails };
+  return { app, summary, sessions, fails, userFails };
 }
 
 module.exports = { createApi, WIDGETS, SETTING_LIMITS };

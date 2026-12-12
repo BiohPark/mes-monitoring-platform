@@ -124,9 +124,12 @@ test('T-GATE: waiting counts as running; a call that never ends keeps its place;
     // a source test does not join the line
     assert.deepStrictEqual(await t.engine.probe({ id: -1, source_type: 't_gate', config_json: '{"n":"p"}', timeout_ms: 1000, max_rows: 1, max_bytes: 1024 }), { busy: true });
     assert.strictEqual(ctl.calls.p, undefined);
-    // due again while it waits: an overrun, like a call still in flight
+    // due again while it still waits: counted, but no failure sample — no call of it has started
     await t.cyc();
-    assert.deepStrictEqual((await t.raws(b.id)).map(x => x.reason_code), ['plat_skipped_overrun']);
+    assert.deepStrictEqual(await t.raws(b.id), []);
+    assert.strictEqual(t.engine.sourceStats.get(b.src).queue_skips, 1);
+    // (a call in flight that is due again is an overrun, as before)
+    assert.deepStrictEqual((await t.raws(a.id)).map(x => x.reason_code), ['plat_skipped_overrun']);
     // its source is changed while it waits (and a cycle has read that): when the place comes, it is not started with the
     // old configuration — no sample for that; the next cycle collects it with the new one
     await t.pool.request().query(`UPDATE source SET config_json = '{"n":"b2"}', updated_utc = DATEADD(second, 1, SYSUTCDATETIME()) WHERE id = ${b.src}`);
@@ -139,7 +142,7 @@ test('T-GATE: waiting counts as running; a call that never ends keeps its place;
     await t.cyc();
     assert.strictEqual(ctl.calls.b2, 1, 'collected by the next cycle with what is saved now');
     assert.ok((await t.raws(b.id)).length > before);
-    assert.ok((await t.raws(b.id)).every(x => x.reason_code === 'plat_skipped_overrun' || x.quality === 0), 'being dropped from the line is not a failure');
+    assert.ok((await t.raws(b.id)).every(x => x.quality === 0), 'neither waiting in line nor being dropped from it is a failure');
 
     // a call that ignores its cancel: the engine stops waiting at the deadline, but the place stays taken — the limit
     // holds — and the log says who is starving whom
@@ -176,5 +179,24 @@ test('T-GATE: waiting counts as running; a call that never ends keeps its place;
     assert.strictEqual(ctl.calls.b2, callsB, 'nothing started after the stop began');
     assert.strictEqual((await t.raws(b.id)).length, rowsB);
     assert.strictEqual(out.abandoned, 0, 'the blocked call was cancelled and returned');
+  } finally { await t.close(); adapters.delete('t_gate'); }
+});
+
+test('T-GATE: a save by an administrator keeps a waiting call from starting on what was read before', { skip: skipNoDb, timeout: 60e3 }, async () => {
+  register(T_GATE); reset();
+  const t = await setup('gate_epoch', { budgetMs: 150 });
+  try {
+    await t.setMax(1);
+    await t.mk('a', { block: true }, 20000);
+    await t.mk('b', {}, 2000);
+    await t.cyc();   // a runs (blocked), b waits in line
+    t.engine.configChanged();   // what the API does after a source, signal or target was saved — no cycle has read it yet
+    ctl.release.a();
+    await sleep(100);
+    assert.strictEqual(ctl.calls.b, undefined, 'not started on the configuration from before the save');
+    await t.cyc();   // a first again (one place), b behind it — on what this cycle read
+    ctl.release.a();
+    await sleep(100);
+    assert.strictEqual(ctl.calls.b, 1, 'collected by the next cycle, which read again');
   } finally { await t.close(); adapters.delete('t_gate'); }
 });

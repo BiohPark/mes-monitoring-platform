@@ -137,7 +137,8 @@ function createEngine({ pool, log = () => {}, now = () => new Date(), env = proc
   const perf = createPerf();
   const RETRY = new Set([1205, 1222]); const RETRY_CODES = new Set(['ETIMEOUT', 'ESOCKET', 'ECONNRESET', 'EWRITER_BUSY']);
   const lockish = e => RETRY.has(e.number) || e.code === 'EWRITER_BUSY';
-  async function inTx(fn) {
+  // quick(): true -> no second try for a lock (a stop is waiting for this write)
+  async function inTx(fn, { quick = null } = {}) {
     for (let attempt = 0; ; attempt++) {
       const tx = new sql.Transaction(pool);
       const notes = [];
@@ -164,7 +165,7 @@ function createEngine({ pool, log = () => {}, now = () => new Date(), env = proc
         await tx.rollback().catch(() => {});
         // a lock is tried three times; a connection that is gone once more (the pool may still hand out a dead one), then the
         // store counts as down and the cycle stops trying (S-02)
-        const retry = e.code !== 'ESUPERSEDED' && (RETRY.has(e.number) || e.code === 'EWRITER_BUSY' ? attempt < 2 : storeDown(e) || RETRY_CODES.has(e.code) ? attempt < 1 : false);
+        const retry = e.code !== 'ESUPERSEDED' && !(quick && quick()) && (RETRY.has(e.number) || e.code === 'EWRITER_BUSY' ? attempt < 2 : storeDown(e) || RETRY_CODES.has(e.code) ? attempt < 1 : false);
         // a lock that was not got: how long it was waited for (a 30 s wait that failed is the number that matters)
         perf.add({ lock_ms: tLock ?? (tl != null ? performance.now() - tl : null), tx_ms: null, failed: e.number || e.code || e.name || 'error', gave_up: !retry });
         if (!retry) throw e;
@@ -175,7 +176,7 @@ function createEngine({ pool, log = () => {}, now = () => new Date(), env = proc
     }
   }
 
-  const outbox = createOutbox({ pool, send: (ch, p) => alerts.send(ch, p), channels: () => alerts.channels(), inTx, log, now, usable: () => !superseded && !stopRequested && !stopping() });   // stopping(): the process is asked to stop (also while it is still starting)
+  const outbox = createOutbox({ pool, send: (ch, p) => alerts.send(ch, p), channels: () => alerts.channels(), inTx: fn => inTx(fn, { quick: () => stopRequested || stopping() }), log, now, usable: () => !superseded && !stopRequested && !stopping() });   // stopping(): the process is asked to stop (also while it is still starting)
   // An open alert that was never notified and has nothing queued: its open was being held back for a backlog when the
   // process died (the queue row is otherwise written with the alert). Once at start; last_channel_result NULL keeps out
   // every alert whose notification already ended one way or another (their rows may have been purged since).
@@ -185,6 +186,7 @@ function createEngine({ pool, log = () => {}, now = () => new Date(), env = proc
       WHERE a.signal_id = @s AND a.status = 'open' AND a.notify_count = 0 AND a.last_channel_result IS NULL AND NOT EXISTS (SELECT 1 FROM notify_outbox o WHERE o.alert_id = a.id AND o.kind = 'alert_open')`)).recordset
       .map(a => ({ id: a.id, payload: { kind: 'alert_open', at_utc: a.opened_utc, alert_id: String(a.id), dedup_key: a.dedup_key, signal: s.name, target: s.target_name, metric: s.metric, state: 'red', reason_code: a.reason_code, late: true } }));
   }
+  let requeuePending = true;   // until the sweep has succeeded once (a start whose sweep failed tries again every cycle)
   async function requeueBare() {
     const bare = (await pool.request().query(`SELECT a.id, a.dedup_key, a.reason_code, a.opened_utc, s.name AS signal, t.name AS target, s.metric FROM alert a
       JOIN signal s ON s.id = a.signal_id JOIN target t ON t.id = s.target_id
@@ -195,14 +197,20 @@ function createEngine({ pool, log = () => {}, now = () => new Date(), env = proc
     });
     return bare.length;
   }
+  async function requeueOnce() {
+    if (!requeuePending) return;
+    try { const n = await requeueBare(); requeuePending = false; if (n) log({ event: 'alerts_requeued', count: n }); }
+    catch (e) { log({ event: 'alert_requeue_failed', code: e.code || e.name }); }
+  }
 
   // Run one source with a hard deadline. Never throws. A still-running previous call -> overrun skip.
   // At the deadline the adapter is told to stop (ctx.signal): HTTP aborts the request, SQL cancels the query.
   // per-source collection statistics for diagnostics (memory only, from this process start)
   const sourceStats = new Map();
   function noteRun(id, r, ms) {
-    const st = sourceStats.get(id) || { runs: 0, fails: 0, overrun_skips: 0, abandoned: 0, last_utc: null, last_ms: null, last_quality: null, last_reason: null, last_ok_utc: null };
+    const st = sourceStats.get(id) || { runs: 0, fails: 0, overrun_skips: 0, queue_skips: 0, abandoned: 0, last_utc: null, last_ms: null, last_quality: null, last_reason: null, last_ok_utc: null };
     const at = new Date().toISOString();
+    if (r.waiting) { st.queue_skips++; sourceStats.set(id, st); return; }
     if (r.skipped) { st.overrun_skips++; sourceStats.set(id, st); return; }
     const bad = (r.samples || []).find(x => x.quality !== 'ok');
     st.runs++; st.last_utc = at; st.last_ms = ms;
@@ -212,21 +220,26 @@ function createEngine({ pool, log = () => {}, now = () => new Date(), env = proc
     sourceStats.set(id, st);
   }
 
-  // S-34: at most collect_max adapter calls at a time (gate.js). A source waiting in line is "running" like one in
-  // flight (due again meanwhile -> overrun skip); its deadline starts when it gets its place. When its turn comes and
+  // S-34: at most collect_max adapter calls at a time (gate.js). A source waiting in line is not collected a
+  // second time; due again while it still waits is counted (queue_skips) but is no failure sample — no call of it has
+  // started. Its deadline starts when it gets its place. When its turn comes and
   // the source was switched off or changed in the meantime, or a stop closed the gate, it is not started at all:
   // { notStarted: true } — no result, no failure sample; the next cycle collects it with what is saved then.
   const gate = createGate(8);
   let sourcesNow = new Map(); let usedNow = new Set();   // sources as last read, and those an active signal uses (what a waiting call is checked against)
-  const sameSource = src => { const cur = sourcesNow.get(src.id); return !!cur && !!cur.enabled && usedNow.has(src.id) && new Date(cur.updated_utc).getTime() === new Date(src.updated_utc).getTime(); };
+  // an administrator saved a source, signal or target (api.js): what was read before is not known to be current, so a
+  // waiting call is not started on it; the next cycle reads again. While the store is away the last read stands.
+  let cfgEpoch = 0; let loadedEpoch = 0;
+  const started = new Set();   // sources whose adapter call has begun (the others in `running` wait in line)
+  const sameSource = src => { const cur = sourcesNow.get(src.id); return cfgEpoch === loadedEpoch && !!cur && !!cur.enabled && usedNow.has(src.id) && new Date(cur.updated_utc).getTime() === new Date(src.updated_utc).getTime(); };
   let abandoned = 0;            // calls the engine stopped waiting for whose adapter has not returned (they keep their place)
   let starvedAt = -Infinity;
   const FAIL = code => [{ metric: '*', value: null, quality: 'collector_fail', reason_code: code }];
   function runSource(src) {
-    return runSourceRaw(src).then(r => { if (!r.notStarted) noteRun(src.id, r, r.ms ?? 0); return r; });
+    return runSourceRaw(src).then(r => { if (!r.notStarted || r.waiting) noteRun(src.id, r, r.ms ?? 0); return r; });
   }
   function runSourceRaw(src) {
-    if (running.has(src.id)) return Promise.resolve({ skipped: true, samples: FAIL('plat_skipped_overrun') });
+    if (running.has(src.id)) return Promise.resolve(started.has(src.id) ? { skipped: true, samples: FAIL('plat_skipped_overrun') } : { notStarted: true, waiting: true, samples: [] });
     const adapter = adapters.get(src.source_type);
     if (!adapter) return Promise.resolve({ samples: FAIL('plat_adapter_error') });
     let cfg;
@@ -240,11 +253,11 @@ function createEngine({ pool, log = () => {}, now = () => new Date(), env = proc
     // the adapter call itself: started with the place, which goes back when the call has really ended
     const p = place.then(release => {
       if (!release) return null;
-      t0 = Date.now();
+      t0 = Date.now(); started.add(src.id);
       return Promise.resolve().then(() => adapter.collect(cfg, ctx)).finally(release);
     });
     running.set(src.id, p);
-    p.catch(() => {}).finally(() => { running.delete(src.id); aborts.delete(src.id); deadlines.delete(src.id); });
+    p.catch(() => {}).finally(() => { running.delete(src.id); started.delete(src.id); aborts.delete(src.id); deadlines.delete(src.id); });
     return place.then(release => {
       if (!release) return { notStarted: true, samples: [] };
       let t;
@@ -404,6 +417,7 @@ function createEngine({ pool, log = () => {}, now = () => new Date(), env = proc
     // S-02: everything that can fail for want of the store is read first, before a result leaves the queue. When the
     // store cannot be reached and a configuration was read before, this cycle only collects, on that configuration.
     let got = null;
+    const epoch0 = cfgEpoch;   // a save that lands while the configuration is being read is not covered by this read
     if (downSince != null && !(await alive())) got = null;   // still down: do not wait for a request timeout every cycle
     else {
       try {
@@ -417,6 +431,7 @@ function createEngine({ pool, log = () => {}, now = () => new Date(), env = proc
     if (!got && !lastGood) throw Object.assign(new Error('the store is unreachable and no configuration was read yet'), { code: 'ESTOREDOWN' });
     if (got) lastGood = got;
     reachable = !!got;
+    loadedEpoch = got ? epoch0 : cfgEpoch;
     const { cfg, setting } = got || lastGood;
     health.cycleS = Math.max(1, Number(setting.cycle_s) || 10);
     if (got) { sourcesNow = cfg.sources; usedNow = new Set(cfg.signals.filter(x => active(x) && x.source_id != null).map(x => x.source_id)); const cm = Number(setting.collect_max); gate.setMax(Number.isInteger(cm) && cm >= 1 && cm <= 64 ? cm : 8); }
@@ -749,7 +764,7 @@ function createEngine({ pool, log = () => {}, now = () => new Date(), env = proc
     if (!down) await recordIncidents();
     // notifications: once a cycle, after everything of the cycle is committed (never from inside a transaction: a slow
     // channel must not hold up the signals after it). Not while the store is away, not by an engine that is stopping.
-    if (!down && !superseded) await outbox.drain();
+    if (!down && !superseded) { await requeueOnce(); await outbox.drain(); }
     // health: a cycle counts as saved only when every signal, the self signal and the heartbeat were written — and no
     // signal is still working through kept results
     health.lastCycleMs = Date.now(); health.lastSaveFailures = Math.max(saveFailed, unfinished.size ? 1 : 0);   // catching up is not "ok"
@@ -807,9 +822,9 @@ function createEngine({ pool, log = () => {}, now = () => new Date(), env = proc
         if (p.state !== 'red') await saveTransition(req, notes, sig, { from_state: p.state, to_state: 'red', gray_kind: null, at_utc: processStart, value: gapS, quality: 'ok', reason_code: 'plat_heartbeat_gap' });
       });
     }
-    const requeued = await requeueBare().catch(e => { log({ event: 'alert_requeue_failed', code: e.code || e.name }); return 0; });
-    if (requeued) log({ event: 'alerts_requeued', count: requeued });
-    await outbox.drain();   // what an earlier run left queued (and the start-up alert above)
+    // Nothing is sent from here: what an earlier run left queued (and the start-up alert above) goes out at the end of
+    // the first cycle, which has applied the holds and maintenance windows of now first.
+    await requeueOnce();
     log({ event: 'engine_start', restart_count: restartCount });
     return { restart_count: restartCount };
   }
@@ -877,7 +892,7 @@ function createEngine({ pool, log = () => {}, now = () => new Date(), env = proc
     return { ms: Date.now() - t0, timed_out: got === null, samples };
   }
 
-  return { startup, start, stop, runCycle, health, sourceStats, perf, probe, get generation() { return generation; }, get probingCount() { return probing.size; }, get gateFree() { return !stopRequested && gate.running < gate.max && gate.queued === 0; }, get pendingKeys() { return pending.map(r => r.keys.size); }, get pendingCount() { return pending.length; }, get stopped() { return stopped; }, get stopping() { return stopRequested; }, get superseded() { return superseded; }, owns: () => inTx(async () => true).then(() => true, () => false), get storeDownSince() { return downSince; }, ensureSelfSignal, alerts, outbox, get selfSignalId() { return selfSignalId; }, get capSignalId() { return capSignalId; }, get restartCount() { return restartCount; }, get processStart() { return processStart; }, running };
+  return { configChanged: () => { cfgEpoch++; }, startup, start, stop, runCycle, health, sourceStats, perf, probe, get generation() { return generation; }, get probingCount() { return probing.size; }, get gateFree() { return !stopRequested && gate.running < gate.max && gate.queued === 0; }, get pendingKeys() { return pending.map(r => r.keys.size); }, get pendingCount() { return pending.length; }, get stopped() { return stopped; }, get stopping() { return stopRequested; }, get superseded() { return superseded; }, owns: () => inTx(async () => true).then(() => true, () => false), get storeDownSince() { return downSince; }, ensureSelfSignal, alerts, outbox, get selfSignalId() { return selfSignalId; }, get capSignalId() { return capSignalId; }, get restartCount() { return restartCount; }, get processStart() { return processStart; }, running };
 }
 
 module.exports = { createEngine, settings, DEFAULT_POLICY };

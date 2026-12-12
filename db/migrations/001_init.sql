@@ -228,7 +228,8 @@ CREATE TABLE notify_outbox (
   attempts       int           NOT NULL CONSTRAINT df_outbox_attempts DEFAULT 0,
   next_try_utc   datetime2(3)  NULL,
   done_utc       datetime2(3)  NULL,
-  sent_channels  nvarchar(400) NULL,   -- ids of the channels that already have it (a retry skips them)
+  sent_channels  nvarchar(max) NULL,   -- ids of the channels that already have it (a retry skips them)
+  tried_utc      datetime2(3)  NULL,   -- an attempt is under way, or its outcome was never recorded
   last_result    nvarchar(200) NULL
 );
 CREATE INDEX ix_outbox_pending ON notify_outbox (id) INCLUDE (alert_id, next_try_utc) WHERE state = 'pending';

@@ -112,7 +112,26 @@ test('alert file: an old file held open costs one step of history at most, and t
 
 test('alert file: names that are not a plain file in the log folder are refused', () => {
   for (const n of ['alerts.log', 'site-1.alerts', 'a.b_c-d']) assert.ok(fileNameOk(n), n);
-  for (const n of ['ems.log', 'EMS.LOG', 'ems.log.1', 'x.rotating', 'NUL', 'nul.log', 'CON', 'com1', 'LPT9.txt', 'trailing.', '.hidden', '..', 'a/b', 'a\\b', '', 'x'.repeat(65), null, 5]) assert.ok(!fileNameOk(n), String(n));
+  for (const n of ['ems.log', 'EMS.LOG', 'ems.log.1', 'alerts.log.1', 'x.07', 'x.rotating', 'NUL', 'nul.log', 'CON', 'com1', 'LPT9.txt', 'trailing.', '.hidden', '..', 'a/b', 'a\\b', '', 'x'.repeat(65), null, 5]) assert.ok(!fileNameOk(n), String(n));
   assert.strictEqual(settingsOf({ file: 'ems.log' }).file, 'alerts.log');
   assert.strictEqual(settingsOf({ file: 'NUL' }).file, 'alerts.log');
+});
+
+test('alert file: a write that fails half way is taken back; a torn last line does not swallow the next one', async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'ems-alog-'));
+  const f = path.join(dir, 'alerts.log');
+  let fail = false;
+  const io = { ...fs.promises, open: async (...a) => { const fh = await fs.promises.open(...a); if (fail) { const w = fh.appendFile.bind(fh); fh.appendFile = async d => { await w(String(d).slice(0, 5)); throw Object.assign(new Error('disk full'), { code: 'ENOSPC' }); }; } return fh; } };
+  const append = createAlertLog({ logDir: dir, io });
+  await append({}, JSON.stringify({ n: 1 }));
+  fail = true;
+  await assert.rejects(append({}, JSON.stringify({ n: 2 })), e => e.code === 'ENOSPC');
+  fail = false;
+  assert.strictEqual(fs.readFileSync(f, 'utf8'), '{"n":1}\n', 'the half line is gone');
+  await append({}, JSON.stringify({ n: 2 }));
+  assert.deepStrictEqual(lines(f), ['{"n":1}', '{"n":2}']);
+  // a run that died while writing left half a line: it stays a line of its own
+  fs.appendFileSync(f, '{"n":3,"pa');
+  await append({}, JSON.stringify({ n: 4 }));
+  assert.deepStrictEqual(lines(f), ['{"n":1}', '{"n":2}', '{"n":3,"pa', '{"n":4}']);
 });
