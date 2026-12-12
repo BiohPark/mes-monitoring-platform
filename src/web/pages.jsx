@@ -4,6 +4,7 @@ import { t } from './strings';
 import { api, useApi, go, href, full, dur, displayTz } from './lib';
 import { Page, StateBadge, stateKey, Loading } from './ui';
 import { SignalTable } from './board';
+import { useWindow, rangeOf, RangeTabs, SignalChart } from './signal';
 
 const STATES = ['red', 'amber', 'green', 'gray', 'hold'];
 
@@ -13,7 +14,9 @@ export function Signals({ query }) {
   const rows = s.data || [];
   const cats = [...new Set(rows.map(r => r.category))].sort();
   const q = (query.q || '').toLowerCase();
+  const svcs = [...new Map(rows.filter(r => r.service_group_id != null).map(r => [String(r.service_group_id), r.service_group])).entries()].sort((a, b) => a[1].localeCompare(b[1]));
   const shown = rows.filter(r => (!query.state || stateKey(r.state, r.gray_kind) === query.state) && (!query.cat || r.category === query.cat)
+    && (!query.svc || (query.svc === 'none' ? r.service_group_id == null : String(r.service_group_id) === query.svc))
     && (!q || `${r.name} ${r.target}`.toLowerCase().includes(q)));
   return <Page title={t('page.signals')}>
     <form className="filters" role="search" aria-label={t('signals.filter')} onSubmit={e => e.preventDefault()}>
@@ -21,6 +24,8 @@ export function Signals({ query }) {
         <option value="">{t('common.all')}</option>{STATES.map(x => <option key={x} value={x}>{t(`state.${x}`)}</option>)}</select></label>
       <label>{t('signals.category')} <select value={query.cat || ''} onChange={e => set('cat', e.target.value)}>
         <option value="">{t('common.all')}</option>{cats.map(c => <option key={c} value={c}>{c}</option>)}</select></label>
+      <label>{t('signals.service')} <select value={query.svc || ''} onChange={e => set('svc', e.target.value)} data-testid="svc-filter">
+        <option value="">{t('common.all')}</option>{svcs.map(([k, n]) => <option key={k} value={k}>{n}</option>)}<option value="none">{t('signals.no_service')}</option></select></label>
       <label>{t('signals.q')} <input type="search" value={query.q || ''} onChange={e => set('q', e.target.value)} /></label>
     </form>
     {s.error && !s.data ? <p className="err" role="alert">{t('common.failed')}</p> : !s.data ? <Loading /> : <>
@@ -50,20 +55,29 @@ function dailyRows(rows, n = 31) {
 }
 const num = v => (v == null ? t('common.none') : String(Math.round(v * 1000) / 1000));
 
-export function Signal({ id }) {
+export function Signal({ id, query = {} }) {
+  const range = rangeOf(query);
+  const win = useWindow(id, range);
+  const off = win.series && win.series.meta.signal;   // a signal that is switched off is not in the list; the series still knows it
   const sig = useApi('/api/v1/signals', 10000);
   const tr = useApi(`/api/v1/signals/${id}/transitions`, 30000);
   const daily = useApi(`/api/v1/signals/${id}/daily`, 0);
   const r = sig.data && sig.data.find(x => String(x.id) === String(id));
   const nowIso = new Date().toISOString();
-  return <Page title={t('page.signal', { name: r ? r.name : id })}>
+  return <Page title={t('page.signal', { name: r ? r.name : off ? off.name : id })}>
     <p><a href={href(['signals'])}>{t('signal.back')}</a></p>
-    {sig.error && !sig.data ? <p className="err" role="alert">{t('common.failed')}</p> : sig.data && !r ? <p className="err" role="alert">{t('signal.notfound', { id })}</p> : !r ? <Loading /> : <section className="widget" data-testid="signal-head">
+    {sig.error && !sig.data ? <p className="err" role="alert">{t('common.failed')}</p> : sig.data && !r && off ? <section className="widget" data-testid="signal-head">
+      <p><b>{off.name}</b> · {t('signal.meta', { category: off.category, target: off.target })}</p><p data-testid="signal-off">{t('signal.off')}</p></section>
+      : sig.data && !r && win.missing ? <p className="err" role="alert">{t('signal.notfound', { id })}</p> : sig.data && !r && win.seriesError ? <p className="err" role="alert">{t('common.failed')}</p> : !r ? <Loading /> : <section className="widget" data-testid="signal-head">
       <p><StateBadge state={r.state} grayKind={r.gray_kind} /> <b>{r.name}</b> · {t('signal.meta', { category: r.category, target: r.target })}</p>
       <p>{t('col.value')} {r.last_value ?? t('common.none')} · {t('col.reason')} <code>{r.last_reason_code || t('common.none')}</code> · {t('col.last_sample')} {full(r.last_sample_utc)}</p>
       {r.hold_kind && <p data-testid="signal-hold">{r.hold_kind === 'maintenance' ? t('signal.held_maintenance', { name: r.maintenance_window ? r.maintenance_window.name : '' }) : t('signal.held')}
         {' · '}{t('signal.raw_state')} <StateBadge state={r.raw_state || 'gray'} grayKind={r.raw_state === 'gray' || !r.raw_state ? 'unknown' : null} /></p>}
     </section>}
+    <section className="widget"><h2>{t('chart.title')}</h2>
+      <RangeTabs id={id} range={range} />
+      <SignalChart win={win} range={range} />
+    </section>
     <section className="widget"><h2>{t('signal.periods')}</h2>
       {tr.error && !tr.data ? <p className="err" role="alert">{t('common.failed')}</p> : !tr.data ? <Loading /> : <table data-testid="periods"><caption>{t('signal.periods_caption')}</caption>
         <thead><tr><th scope="col">{t('col.state')}</th><th scope="col">{t('col.from')}</th><th scope="col">{t('col.to')}</th><th scope="col">{t('col.duration')}</th><th scope="col">{t('col.reason')}</th></tr></thead>

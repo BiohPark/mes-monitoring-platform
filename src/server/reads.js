@@ -40,7 +40,11 @@ async function series(pool, id, q) {
   if (!(from < to)) throw new Bad(400, { error: 'bad_range', hint: 'from must be before to' });
   if (to - from > SPAN_MAX) throw new Bad(400, { error: 'bad_range', hint: 'at most 400 days' });
   if (q.step != null && !['raw', 'hour', 'day'].includes(q.step)) throw new Bad(400, { error: 'bad_step', hint: 'step is raw, hour or day' });
-  const sig = (await pool.request().input('s', sql.Int, id).query('SELECT config_version FROM signal WHERE id = @s')).recordset[0];
+  // the signal's meaning, its name and its thresholds in one read: what the values are drawn against (v0.2). The
+  // thresholds are today's; a save of the policy (any field) moves policy.updated_utc, it is not "when the line moved"
+  const sig = (await pool.request().input('s', sql.Int, id).query(`SELECT s.config_version, s.name, s.unit, s.enabled, s.stale_after_s, t.name AS target, c.code AS category,
+      p.id AS policy_id, p.direction, p.amber_on, p.red_on, p.inclusive, p.updated_utc AS policy_updated_utc
+    FROM signal s JOIN target t ON t.id = s.target_id JOIN signal_category c ON c.id = s.category_id LEFT JOIN rag_policy p ON p.signal_id = s.id WHERE s.id = @s`)).recordset[0];
   if (!sig) throw new Bad(404, { error: 'not found' });
   const v = sig.config_version; const tz = await displayTz(pool); const bnd = await closedBefore(pool);
   const bind = r => r.input('s', sql.Int, id).input('v', sql.Int, v).input('f', sql.DateTime2(3), from).input('t', sql.DateTime2(3), to);
@@ -86,7 +90,37 @@ async function series(pool, id, q) {
       points = [...days].map(([d, a]) => ({ ...pt(d, a), provisional: a.prov || !bnd || d >= openFrom }));
     }
   }
-  return { meta: { step, from: from.toISOString(), to: to.toISOString(), display_tz: tz, config_version: v, closed_before_utc: bnd ? bnd.toISOString() : null, points: points.length }, points };
+  // values of an earlier meaning in the range are not drawn; the screen says so instead of showing a silent hole
+  const earlier = v > 1 && (await bind(pool.request()).query(`SELECT CASE WHEN EXISTS (SELECT 1 FROM sample_hourly WHERE signal_id = @s AND config_version < @v AND hour_utc >= @f AND hour_utc < @t)
+    OR EXISTS (SELECT 1 FROM sample_raw WHERE signal_id = @s AND config_version < @v AND observed_utc >= @f AND observed_utc < @t) THEN 1 ELSE 0 END AS e`)).recordset[0].e === 1;
+  return { meta: { step, from: from.toISOString(), to: to.toISOString(), display_tz: tz, config_version: v, closed_before_utc: bnd ? bnd.toISOString() : null, points: points.length,
+    earlier_version_in_range: earlier,
+    signal: { name: sig.name, target: sig.target, category: sig.category, unit: sig.unit, enabled: !!sig.enabled, stale_after_s: sig.stale_after_s },
+    policy: sig.policy_id == null ? null : { direction: sig.direction, amber_on: sig.amber_on, red_on: sig.red_on, inclusive: !!sig.inclusive, updated_utc: sig.policy_updated_utc } }, points };
+}
+
+// --- states: the shown state through [from, to) — the state at `from` and the changes inside, oldest first (v0.2).
+// "Shown" is what was recorded: while the engine is stopped nothing is recorded, so a reader lays the sample gaps of
+// the series over it. At most STATE_CAP changes: beyond it the latest ones are answered, truncated is true and start
+// is null (the state before the first answered change is not made up). Nothing after the database's now (as_of_utc).
+const STATE_CAP = 2000;
+async function states(pool, id, q) {
+  const from = utcParam(q.from, 'from'); const to = utcParam(q.to, 'to');
+  if (!(from < to)) throw new Bad(400, { error: 'bad_range', hint: 'from must be before to' });
+  if (to - from > SPAN_MAX) throw new Bad(400, { error: 'bad_range', hint: 'at most 400 days' });
+  const head = (await pool.request().input('s', sql.Int, id).query('SELECT (SELECT id FROM signal WHERE id = @s) AS id, CAST(SYSUTCDATETIME() AS datetime2(3)) AS n')).recordset[0];
+  if (head.id == null) throw new Bad(404, { error: 'not found' });
+  const asOf = new Date(head.n); const end = asOf < to ? asOf : to;
+  const shape = r => ({ id: String(r.id), at_utc: r.at_utc, to_state: r.to_state, gray_kind: r.gray_kind, key: keyOf(r.to_state, r.gray_kind, r.reason_code), reason_code: r.reason_code, value: r.value });
+  const bind = r => r.input('s', sql.Int, id).input('f', sql.DateTime2(3), from).input('e', sql.DateTime2(3), end);
+  const rows = end > from ? (await bind(pool.request()).input('n', sql.Int, STATE_CAP + 1).query(`SELECT TOP (@n) id, at_utc, to_state, gray_kind, reason_code, value FROM state_transition
+    WHERE signal_id = @s AND kind = 'shown' AND at_utc >= @f AND at_utc < @e ORDER BY at_utc DESC, id DESC`)).recordset : [];
+  const truncated = rows.length > STATE_CAP;
+  const changes = rows.slice(0, STATE_CAP).reverse().map(shape);
+  const st = truncated ? null : (await bind(pool.request()).query(`SELECT TOP (1) id, at_utc, to_state, gray_kind, reason_code, value FROM state_transition
+    WHERE signal_id = @s AND kind = 'shown' AND at_utc < @f ORDER BY at_utc DESC, id DESC`)).recordset[0];
+  return { meta: { from: from.toISOString(), to: to.toISOString(), as_of_utc: asOf.toISOString(), truncated, changes: changes.length },
+    start: st ? { state: st.to_state, gray_kind: st.gray_kind, key: keyOf(st.to_state, st.gray_kind, st.reason_code), reason_code: st.reason_code, since_utc: st.at_utc } : null, changes };
 }
 
 // --- keyset paging: id DESC, before_id a positive integer (bigint as decimal text), limit 1..500 (default 200)
@@ -214,4 +248,4 @@ async function monthly(pool, month) {
   };
 }
 
-module.exports = { series, transitions, alertList, monthly, Bad };
+module.exports = { series, states, transitions, alertList, monthly, Bad };

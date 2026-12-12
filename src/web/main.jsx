@@ -42,7 +42,7 @@ function resolve({ parts, query }, me) {
   if (a === 'board' && b === 't1-summary' && !rest.length) return { redirect: href(['summary']) };
   if (a === 'board' && b && !rest.length) return { key: `board/${b}`, page: <BoardPage key={b} uid={b} /> };
   if (a === 'signals' && !b) return { key: 'signals', page: <Signals query={query} /> };
-  if (a === 'signals' && /^[1-9]\d{0,9}$/.test(b || '') && Number(b) <= 2147483647 && !rest.length) return { key: `signal/${b}`, page: <Signal id={b} /> };
+  if (a === 'signals' && /^[1-9]\d{0,9}$/.test(b || '') && Number(b) <= 2147483647 && !rest.length) return { key: `signal/${b}`, page: <Signal key={b} id={b} query={query} /> };
   if (a === 'alerts' && !b) return { key: 'alerts', page: <Alerts query={query} /> };
   if (a === 'admin') {
     if (me.role !== 'admin') return { key: 'forbidden', page: <NotFound text={t('common.forbidden')} /> };

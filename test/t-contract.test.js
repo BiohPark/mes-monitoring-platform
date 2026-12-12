@@ -107,6 +107,71 @@ test('T-CONTRACT: series, paging, roles', { skip: skipNoDb, timeout: 120e3 }, as
   }
 });
 
+test('T-CONTRACT v0.2: states through a range, series meta (signal, thresholds, earlier meaning)', { skip: skipNoDb, timeout: 120e3 }, async () => {
+  const pool = await freshDb('contract2');
+  const app = await startApp(pool);
+  try {
+    const c = await client(app.base);
+    const sid = await signal(pool, 'band');
+    const S = `/api/v1/signals/${sid}/states`;
+    // id order and time order differ (the 01:00 row is inserted last); two changes share 03:00; one raw row; hold and disabled
+    await pool.request().query(`INSERT state_transition (signal_id, from_state, to_state, gray_kind, at_utc, reason_code, kind) VALUES
+      (${sid}, 'gray', 'green', NULL, '2026-11-30T23:00:00', NULL, 'shown'),
+      (${sid}, 'red', 'green', NULL, '2026-12-01T02:00:00', NULL, 'raw'),
+      (${sid}, 'red', 'amber', NULL, '2026-12-01T03:00:00', NULL, 'shown'),
+      (${sid}, 'amber', 'gray', 'hold', '2026-12-01T03:00:00', 'maintenance', 'shown'),
+      (${sid}, 'gray', 'gray', 'unknown', '2026-12-01T04:00:00', 'signal_disabled', 'shown'),
+      (${sid}, 'gray', 'gray', 'unknown', '2026-12-01T05:00:00', 'stale', 'shown'),
+      (${sid}, 'gray', 'green', NULL, '2026-12-01T06:00:00', NULL, 'shown'),
+      (${sid}, 'green', 'red', NULL, '2026-12-01T01:00:00', 'threshold', 'shown')`);
+    const a = await c.get(`${S}?from=2026-12-01T00:00:00Z&to=2026-12-01T06:00:00Z`);
+    assert.deepStrictEqual([a.start.key, a.meta.truncated], ['green', false], 'the state at from: the last shown change before it');
+    assert.deepStrictEqual(a.changes.map(x => [x.at_utc.slice(11, 13), x.key]), [['01', 'red'], ['03', 'amber'], ['03', 'hold'], ['04', 'disabled'], ['05', 'unknown']],
+      'by time then id, no raw row, [from, to): the 06:00 change is outside; hold and off have their own key');
+    const edge = await c.get(`${S}?from=2026-12-01T01:00:00Z&to=2026-12-01T03:00:00Z`);
+    assert.deepStrictEqual([edge.start.key, edge.changes.map(x => x.key)], ['green', ['red']], 'a change exactly at from is a change, one exactly at to is not');
+    const none = await c.get(`${S}?from=2026-11-01T00:00:00Z&to=2026-11-02T00:00:00Z`);
+    assert.deepStrictEqual([none.start, none.changes], [null, []], 'before the first record: no state, not a guess');
+    // nothing after the database's now; a range wholly in the future is empty
+    const fut = await c.get(`${S}?from=2026-12-01T05:30:00Z&to=2990-01-01T00:00:00Z`.replace('2990-01-01', new Date(Date.now() + 86400e3).toISOString().slice(0, 10)));
+    assert.ok(Date.parse(fut.meta.as_of_utc) <= Date.now() + 5000 && Date.parse(fut.meta.as_of_utc) < Date.parse(fut.meta.to));
+    assert.deepStrictEqual(fut.changes.map(x => x.key), ['green']);
+    const t1 = new Date(Date.now() + 3600e3).toISOString(); const t2 = new Date(Date.now() + 7200e3).toISOString();
+    assert.deepStrictEqual((await c.get(`${S}?from=${t1}&to=${t2}`)).changes, []);
+    // 2 000 fit; 2 001: the latest 2 000, truncated, and no made-up start
+    const cap = await signal(pool, 'cap');
+    const fill = n => pool.request().query(`WITH n AS (SELECT TOP (${n}) ROW_NUMBER() OVER (ORDER BY (SELECT NULL)) AS i FROM sys.all_objects a CROSS JOIN sys.all_objects b)
+      INSERT state_transition (signal_id, from_state, to_state, at_utc, kind) SELECT ${cap}, 'green', CASE WHEN i % 2 = 0 THEN 'green' ELSE 'red' END, DATEADD(second, i, '2026-12-02T00:00:00'), 'shown' FROM n`);
+    await pool.request().query(`INSERT state_transition (signal_id, from_state, to_state, at_utc, kind) VALUES (${cap}, 'gray', 'amber', '2026-12-01T00:00:00', 'shown')`);
+    await fill(2000);
+    const C = `/api/v1/signals/${cap}/states?from=2026-12-02T00:00:00Z&to=2026-12-03T00:00:00Z`;
+    const full = await c.get(C);
+    assert.deepStrictEqual([full.changes.length, full.meta.truncated, full.start.key], [2000, false, 'amber']);
+    await pool.request().query(`INSERT state_transition (signal_id, from_state, to_state, at_utc, kind) VALUES (${cap}, 'green', 'amber', '2026-12-02T12:00:00', 'shown')`);
+    const cut = await c.get(C);
+    assert.deepStrictEqual([cut.changes.length, cut.meta.truncated, cut.start, cut.changes[1999].key, cut.changes[0].at_utc.slice(11, 19)], [2000, true, null, 'amber', '00:00:02']);
+    // validation and roles as for the series
+    assert.strictEqual(await st(c.get(`${S}?from=2026-12-01&to=2026-12-02T00:00:00Z`)), 400);
+    assert.strictEqual(await st(c.get(`${S}?from=2026-12-02T00:00:00Z&to=2026-12-01T00:00:00Z`)), 400);
+    assert.strictEqual(await st(c.get('/api/v1/signals/999999/states?from=2026-12-01T00:00:00Z&to=2026-12-02T00:00:00Z')), 404);
+    await c.post('/api/v1/admin/users', { login: 'w2', role: 'wall', password: 'wall-pass-12345' });
+    const w = await client(app.base, 'w2', 'wall-pass-12345');
+    assert.strictEqual(await st(w.get(`${S}?from=2026-12-01T00:00:00Z&to=2026-12-02T00:00:00Z`)), 403);
+
+    // series meta: the signal (also when switched off), today's thresholds, an earlier meaning in the range
+    const R = `/api/v1/signals/${sid}/series?from=2026-12-01T00:00:00Z&to=2026-12-01T06:00:00Z`;
+    const m0 = (await c.get(R)).meta;
+    assert.deepStrictEqual([m0.policy, m0.earlier_version_in_range, m0.signal], [null, false, { name: 'band', target: 'band-t', category: 'app', unit: null, enabled: true, stale_after_s: 300 }]);
+    await pool.request().query(`INSERT rag_policy (signal_id, direction, amber_on, red_on, inclusive) VALUES (${sid}, 'low', 20, 5, 0);
+      INSERT sample_hourly (signal_id, hour_utc, config_version, ok_count, value_sum, value_min, value_max, target_fail_count, collector_fail_count, is_final) VALUES (${sid}, '2026-12-01T02:00:00', 1, 1, 1, 1, 1, 0, 0, 1);
+      UPDATE signal SET config_version = 2, enabled = 0, unit = N'ms' WHERE id = ${sid}`);
+    const m1 = (await c.get(R)).meta;
+    assert.deepStrictEqual([m1.policy.direction, m1.policy.amber_on, m1.policy.red_on, m1.policy.inclusive, typeof m1.policy.updated_utc], ['low', 20, 5, false, 'string']);
+    assert.deepStrictEqual([m1.earlier_version_in_range, m1.signal.enabled, m1.signal.unit, m1.points], [true, false, 'ms', 0]);
+    assert.strictEqual((await c.get(`/api/v1/signals/${sid}/series?from=2026-12-01T03:00:00Z&to=2026-12-01T06:00:00Z`)).meta.earlier_version_in_range, false, 'only when the range holds such values');
+  } finally { await app.close(); await pool.close(); }
+});
+
 test('T-REPORT: monthly report in the display time zone', { skip: skipNoDb, timeout: 60e3 }, async () => {
   const pool = await freshDb('report');
   const app = await startApp(pool);

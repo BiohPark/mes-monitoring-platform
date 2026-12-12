@@ -191,6 +191,7 @@ function createApi({ pool, engine, log = () => {}, cookieSecure = false, diag = 
   const reader = need(['admin', 'operator', 'viewer']);   // series and reports: not the wall account (it shows its board)
   app.get('/api/v1/signals/:id/transitions', { preValidation: anyRole, schema: idParam('id') }, readsRoute((req, reply) => reads.transitions(pool, reply, req.params.id, req.query)));
   app.get('/api/v1/signals/:id/series', { preValidation: reader, schema: idParam('id') }, readsRoute(req => reads.series(pool, req.params.id, req.query)));
+  app.get('/api/v1/signals/:id/states', { preValidation: reader, schema: idParam('id') }, readsRoute(req => reads.states(pool, req.params.id, req.query)));
   app.get('/api/v1/reports/monthly', { preHandler: reader }, readsRoute(req => reads.monthly(pool, req.query.month)));
   app.get('/api/v1/signals/:id/daily', { preValidation: anyRole, schema: idParam('id') }, async req => daily(pool, req.params.id));
   app.get('/api/v1/alerts', { preHandler: anyRole }, readsRoute((req, reply) => reads.alertList(pool, reply, req.query)));

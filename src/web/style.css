@@ -87,3 +87,27 @@ label.block { display: grid; gap: 4px; }
   .widget { border: 1px solid #888; break-inside: avoid; }
   .pill, .tile { border: 2px solid #000; }
 }
+/* signal chart (U1b). Text is --muted on --panel; lines and marks are 3:1 or more against the panel. */
+.chart { min-width: 0; }
+.chart .plot { display: block; color: var(--muted); max-width: 100%; }
+.chart .plot text { fill: currentColor; font-size: 11px; }
+.chart .frame { fill: none; stroke: var(--line); }
+.chart .grid-line { stroke: var(--line); stroke-dasharray: 2 4; }
+.chart .ln { fill: none; stroke: var(--link); stroke-width: 1.6; stroke-linejoin: round; }
+.chart .dot { fill: var(--link); }
+.chart .hb { fill: var(--link); fill-opacity: .45; }
+.chart .prov { fill: var(--edge); fill-opacity: .18; }
+.chart .th { stroke-width: 1.5; } .chart .th-amber { stroke: var(--st-amber-bg); stroke-dasharray: 6 4; } .chart .th-red { stroke: var(--err); }
+.chart .plot .th-text { fill: var(--text); font-weight: 600; }
+.chart .mark-tf, .mark-tf { fill: var(--err); } .chart .mark-cf, .mark-cf { stroke: var(--warn); stroke-width: 1.8; fill: none; }
+.chart .cursor { stroke: var(--text); stroke-width: 1; }
+.ptb-green { fill: var(--st-green-bg); } .ptb-amber { fill: var(--st-amber-bg); } .ptb-red { fill: var(--st-red-bg); } .ptb-unknown { fill: var(--st-gray-bg); }
+.ptb-hold { fill: var(--st-hold-bg); } .ptb-disabled { fill: var(--panel); } .ptb-none { fill: var(--bg); } .ptb-gap { fill: var(--panel); }
+.ptf-amber { fill: var(--st-amber-fg); } .ptf-red { stroke: var(--st-red-fg); } .ptf-unknown { stroke: var(--st-gray-fg); } .ptf-hold { stroke: var(--st-hold-fg); }
+.ptf-disabled { stroke: var(--edge); } .ptf-gap { stroke: var(--focus); }
+.swatch { vertical-align: -1px; } .swatch .edge, .swatch.edge { stroke: var(--edge); }
+.legend { list-style: none; display: flex; flex-wrap: wrap; gap: 4px 16px; padding: 0; margin: 6px 0; font-size: 13px; }
+.readout { min-height: 1.45em; margin: 4px 0; overflow-wrap: anywhere; }
+.chart details { margin-top: 8px; } .chart summary { cursor: pointer; }
+@media print { .readout, .chart .cursor { display: none; } .ptf-red, .ptf-unknown, .ptf-hold, .ptf-disabled, .ptf-gap { stroke: #000; } .ptf-amber { fill: #000; } .chart .ln { stroke: #000; } .chart .hb { fill: #000; fill-opacity: .2; } }
+@media (forced-colors: active) { .chart .ln { stroke: CanvasText; } }
