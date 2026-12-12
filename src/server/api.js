@@ -8,6 +8,7 @@ const { hashPassword, verifyPassword } = require('./auth');
 const { adapters } = require('./collectors');
 const { makeClassifier } = require('./classify');
 const { fileNameOk } = require('./alertlog');
+const { parsePolicy } = require('./collectors/dest');
 const rag = require('./rag');
 const { readAsset, typeOf, inSea } = require('./assets');
 const { probeHost } = require('./hostcheck');
@@ -630,12 +631,15 @@ function createApi({ pool, engine, log = () => {}, cookieSecure = false, diag = 
   app.put('/api/v1/admin/settings/:key', { preHandler: admin }, (req, reply) => adminGate(reply, () => putSetting(req, reply)));
   async function putSetting(req, reply) {
     const v = req.body && req.body.value;
-    if (typeof v !== 'string' || !v.length || v.length > 400) throw new Invalid(['value must be a non-empty string']);
+    if (typeof v !== 'string' || v.length > 400) throw new Invalid(['value must be a string of at most 400 characters']);
     const known = (await pool.request().input('k', sql.NVarChar(64), req.params.key).query('SELECT [key] FROM setting WHERE [key] = @k')).recordset[0];
     if (!known) return reply.code(404).send({ error: 'unknown setting' });
     // the database compares keys without case; every check below uses the key as stored, not as typed in the URL
     const key = known.key;
     if (SYSTEM_SETTINGS.includes(key)) throw new Invalid([`${key} is managed by the system`]);
+    // http_allow may be empty (nothing is allowed); every other setting needs a value. Its entries are checked here.
+    if (key === 'http_allow') { const bad = parsePolicy(v).errors; if (bad.length) throw new Invalid(bad.map(e => `http_allow: ${e}`)); }
+    else if (!v.trim().length) throw new Invalid(['value must be a non-empty string']);
     const lim = SETTING_LIMITS[key];
     if ((lim || /_(s|days|hour_local|batch|max)$/.test(key)) && !/^\d+$/.test(v)) throw new Invalid(['value must be a whole number']);
     if (lim && (Number(v) < lim[0] || Number(v) > lim[1])) throw new Invalid([`${key} must be ${lim[0]}..${lim[1]}`]);

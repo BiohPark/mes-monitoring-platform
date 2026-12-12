@@ -1,7 +1,17 @@
 'use strict';
 // http_check adapter: status code, response time and body conditions -> samples. Credentials come only from auth
 // references to EMS_SRC_ variables; other headers are limited to a short allow list.
+// Where it may connect is decided on addresses (dest.js, setting http_allow): the name is resolved first, every address
+// must be allowed, and the request goes over a socket opened to the address that was checked — never through a proxy,
+// never over a reused connection, never to a redirect target.
+const http = require('node:http');
+const https = require('node:https');
+const net = require('node:net');
+const tls = require('node:tls');
+const dns = require('node:dns');
+const zlib = require('node:zlib');
 const { envErrors, readEnv } = require('./creds');
+const { DEFAULT_ALLOW, parsePolicy, denied, normalize } = require('./dest');
 
 const OPS = {
   '==': (a, b) => a == b, '!=': (a, b) => a != b, // eslint-disable-line eqeqeq
@@ -16,7 +26,14 @@ const isObj = v => v != null && typeof v === 'object' && !Array.isArray(v);
 function validate(cfg) {
   if (!isObj(cfg)) return ['config must be an object'];
   const errs = [];
-  try { const u = new URL(cfg.url); if (!/^https?:$/.test(u.protocol)) errs.push('url must be http or https'); if (u.username || u.password) errs.push('url must not carry credentials'); } catch { errs.push('url is not valid'); }
+  try {
+    const u = new URL(cfg.url);
+    if (!/^https?:$/.test(u.protocol)) errs.push('url must be http or https');
+    if (u.username || u.password) errs.push('url must not carry credentials');
+    // an address that no setting can allow is refused at once (what http_allow allows is decided when collecting)
+    const host = u.hostname.replace(/^\[|\]$/g, '');
+    if (net.isIP(host) && denied(parsePolicy('0.0.0.0/0,::/0'), host)) errs.push('url points at an address that is never collected (unspecified, link-local, multicast or reserved)');
+  } catch { errs.push('url is not valid'); }
   if (cfg.method && !['GET', 'HEAD', 'POST'].includes(cfg.method)) errs.push('method must be GET, HEAD or POST');
   if (cfg.body != null && typeof cfg.body !== 'string') errs.push('body must be a string');
   if (cfg.conditions != null && !Array.isArray(cfg.conditions)) errs.push('conditions must be a list');
@@ -51,7 +68,8 @@ const pick = (obj, dotted) => dotted.split('.').slice(1).reduce((o, k) => (o == 
 function failReason(e) {
   if (e && (e.name === 'TimeoutError' || e.name === 'AbortError')) return 'http_timeout';
   const c = (e && e.cause && e.cause.code) || (e && e.code) || '';
-  if (c === 'ECONNREFUSED' || c === 'ECONNRESET' || c === 'EHOSTUNREACH' || c === 'ENETUNREACH' || c === 'UND_ERR_SOCKET') return 'http_conn_refused';
+  if (c === 'EMS_DEST_DENIED') return 'http_dest_denied';
+  if (c === 'ECONNREFUSED' || c === 'ECONNRESET' || c === 'EHOSTUNREACH' || c === 'ENETUNREACH' || c === 'UND_ERR_SOCKET' || c === 'EPIPE' || c === 'ECONNABORTED' || c === 'EADDRNOTAVAIL') return 'http_conn_refused';
   if (c === 'UND_ERR_CONNECT_TIMEOUT' || c === 'UND_ERR_HEADERS_TIMEOUT' || c === 'UND_ERR_BODY_TIMEOUT' || c === 'ETIMEDOUT') return 'http_timeout';
   if (c === 'ENOTFOUND' || c === 'EAI_AGAIN') return 'http_dns';
   if (/CERT|TLS|SSL|SELF_SIGNED|UNABLE_TO_VERIFY/.test(c)) return 'http_tls';
@@ -59,7 +77,7 @@ function failReason(e) {
 }
 
 function headersFor(cfg, env) {
-  const h = { 'user-agent': 'ems-monitor' };
+  const h = { 'user-agent': 'ems-monitor', accept: '*/*', 'accept-encoding': 'gzip' };
   for (const [k, v] of Object.entries(cfg.headers || {})) {   // a row written around the API still only gets allowed headers
     if (HEADERS.includes(k.toLowerCase()) && typeof v === 'string' && v.length <= HEADER_MAX && !/[\r\n]/.test(v)) h[k.toLowerCase()] = v;
   }
@@ -84,18 +102,117 @@ function numberOf(v) {
   return null;
 }
 
-async function readCapped(res, maxBytes) {
-  const reader = res.body && res.body.getReader();
-  if (!reader) return { text: '' };
-  const chunks = []; let n = 0;
-  for (;;) {
-    const { done, value } = await reader.read();
-    if (done) break;
-    n += value.length;
-    if (n > maxBytes) { reader.cancel().catch(() => {}); return { tooLarge: true, bytes: n }; }
-    chunks.push(value);
+const err = (code, name = 'Error') => Object.assign(new Error(code), { code, name });
+
+// The addresses a host name stands for, every one of them checked: -> [ip, ...] or throws EMS_DEST_DENIED.
+// lookup is replaceable for tests.
+async function addressesOf(host, policy, lookup = dns.promises.lookup) {
+  const literal = net.isIP(host);
+  const list = literal ? [host] : (await lookup(host, { all: true, verbatim: true })).map(x => x.address);
+  if (!list.length) throw err('ENOTFOUND');
+  for (const a of list) if (denied(policy, a)) throw err('EMS_DEST_DENIED');
+  // connect to the address in the form it was judged in (an IPv4 address written inside IPv6 is dialled as IPv4)
+  return list.map(a => normalize(a).ip);
+}
+
+// the decoders of a Content-Encoding (the last applied first); an encoding we do not know leaves the body as it is
+function decoders(header) {
+  const out = [];
+  for (const tok of String(header || '').toLowerCase().split(',').map(x => x.trim()).filter(Boolean).reverse()) {
+    if (tok === 'identity') continue;
+    if (tok === 'gzip' || tok === 'x-gzip') out.push(zlib.createGunzip({ chunkSize: 16384 }));
+    else if (tok === 'deflate') out.push(zlib.createInflate({ chunkSize: 16384 }));
+    else if (tok === 'br') out.push(zlib.createBrotliDecompress({ chunkSize: 16384 }));
+    else return [];
   }
-  return { text: Buffer.concat(chunks.map(c => Buffer.from(c))).toString('utf8') };
+  return out;
+}
+
+// One request to one checked address. Resolves { status, text } | { status, tooLarge } | { status, failed: true }
+// (a failing status: the body is not read); rejects with the transport error. `state` is shared with the caller's
+// deadline: once state.done is set nothing here settles any more, and state.kill() tears everything down.
+function requestOnce(u, ip, { method, headers, body, maxBytes, connectMs }, state) {
+  return new Promise((resolve, reject) => {
+    const secure = u.protocol === 'https:';
+    const host = u.hostname.replace(/^\[|\]$/g, '');
+    const port = Number(u.port) || (secure ? 443 : 80);
+    // our own socket to the checked address: no agent pool, no environment proxy, no second name lookup. For TLS the
+    // certificate is still checked against the name the URL gave (or the address, when the URL is one).
+    const socket = secure ? tls.connect({ host: ip, port, servername: net.isIP(host) ? undefined : host, ALPNProtocols: ['http/1.1'] }) : net.connect({ host: ip, port });
+    const agent = new (secure ? https : http).Agent({ keepAlive: false, maxSockets: 1 });
+    agent.createConnection = () => socket;
+    const streams = [socket]; const ct0 = { t: null };
+    const kill = () => { clearTimeout(ct0.t); for (const x of streams) { try { x.destroy(); } catch { /* gone */ } } try { agent.destroy(); } catch { /* gone */ } };
+    state.kill = kill;
+    let settled = false;
+    // the conclusion first, the teardown after: destroying a stream fires its own error and abort events, which must not
+    // replace the conclusion that caused the teardown
+    const end = (fn, v) => { if (settled) return; settled = true; if (!state.done) fn(v); kill(); };
+    let req;
+    try {
+      req = (secure ? https : http).request(u, { agent, method, headers: { ...headers, ...(body != null ? { 'content-type': 'text/plain;charset=UTF-8', 'content-length': Buffer.byteLength(body, 'utf8') } : {}) } });
+    } catch (e) { kill(); return reject(Object.assign(e, { code: e.code && /^ERR_/.test(e.code) ? 'ERR_REQUEST' : e.code })); }   // a header Node refuses: not a failure of the target
+    streams.push(req);
+    // connectMs: how long this address may take to accept the connection when another one could still be tried
+    const ct = ct0.t = connectMs ? setTimeout(() => end(reject, Object.assign(err('ETIMEDOUT', 'TimeoutError'), { connecting: true })), connectMs) : null;
+    socket.once(secure ? 'secureConnect' : 'connect', () => clearTimeout(ct));
+    socket.on('error', e => { clearTimeout(ct); end(reject, e); });
+    req.on('error', e => { end(reject, e); });
+    req.on('response', res => {
+      streams.push(res);
+      const status = res.statusCode;
+      if (status >= 400) { return end(resolve, { status, failed: true }); }   // the status decides first, whatever the body
+      if (method === 'HEAD' || status === 204 || status === 304) { res.resume(); return end(resolve, { status, text: '' }); }
+      const chain = decoders(res.headers['content-encoding']);
+      for (const d of chain) streams.push(d);
+      const chunks = []; let wire = 0; let n = 0; let cut = false;
+      const tooLarge = () => { if (cut) return; cut = true; end(resolve, { status, tooLarge: true }); };
+      res.on('data', c => { wire += c.length; if (wire > maxBytes) tooLarge(); });   // what came over the wire counts too (a compressed flood)
+      res.on('error', e => { end(reject, e); });
+      res.on('aborted', () => { end(reject, err('ECONNRESET')); });           // the connection went mid-body: a failure of the target, as before
+      let out = res;
+      for (const d of chain) { d.on('error', () => { end(reject, res.complete ? err('ERR_CONTENT_DECODING') : err('ECONNRESET')); }); out = out.pipe(d); }
+      out.on('data', c => { n += c.length; if (n > maxBytes) return tooLarge(); chunks.push(c); });
+      out.on('end', () => { end(resolve, { status, text: Buffer.concat(chunks).toString('utf8') }); });
+    });
+    if (body != null) req.end(body); else req.end();
+  });
+}
+
+// The whole exchange under one deadline (name lookup, connect, TLS, headers, body) and the caller's cancel.
+// -> { status, text | tooLarge | failed } or throws: TimeoutError / AbortError / EMS_DEST_DENIED / a transport error.
+async function exchange(cfg, ctx, headers) {
+  const u = new URL(cfg.url);
+  if (!/^https?:$/.test(u.protocol) || u.username || u.password) throw err('ERR_REQUEST');   // a row written around the API
+  const policy = parsePolicy(ctx.http_allow ?? DEFAULT_ALLOW);   // ?? : an empty setting means "nothing", not the default
+  const state = { done: false, kill: () => {} };
+  let stop;
+  const gone = new Promise((_, rej) => { stop = e => { if (state.done) return; state.done = true; rej(e); state.kill(); }; });   // the deadline decides first, then tears down
+  gone.catch(() => {});
+  const timer = setTimeout(() => stop(err('ETIMEDOUT', 'TimeoutError')), ctx.timeout_ms);
+  const onAbort = () => stop(err('ABORT_ERR', 'AbortError'));
+  if (ctx.signal) { if (ctx.signal.aborted) onAbort(); else ctx.signal.addEventListener('abort', onAbort, { once: true }); }
+  const method = cfg.method || 'GET';
+  const work = (async () => {
+    const host = u.hostname.replace(/^\[|\]$/g, '');
+    const ips = await addressesOf(host, policy, ctx.lookup);
+    let last = null; const t0 = Date.now();
+    for (let i = 0; i < ips.length; i++) {   // one after the other: the next address only when this one could not be reached at all
+      if (state.done) break;
+      // while another address is left, this one gets its share of the remaining time to accept the connection
+      const left = ips.length - i; const connectMs = left > 1 ? Math.max(100, Math.floor((ctx.timeout_ms - (Date.now() - t0)) / left)) : 0;
+      try { return await requestOnce(u, ips[i], { method, headers, body: method === 'POST' ? String(cfg.body ?? '') : null, maxBytes: ctx.max_bytes, connectMs }, state); } catch (e) {
+        last = e;
+        if (!e.connecting && !['ECONNREFUSED', 'EHOSTUNREACH', 'ENETUNREACH', 'EADDRNOTAVAIL', 'EAFNOSUPPORT'].includes(e.code)) throw e;
+      }
+    }
+    throw last || err('ECONNREFUSED');
+  })();
+  work.catch(() => {});
+  try { return await Promise.race([work, gone]); } finally {
+    clearTimeout(timer); state.done = true; state.kill();
+    if (ctx.signal) ctx.signal.removeEventListener('abort', onAbort);
+  }
 }
 
 // -> [{ metric, value, quality, reason_code }]; metric '*' = applies to every signal of this source.
@@ -104,22 +221,19 @@ async function collect(cfg, ctx) {
   const { h, reason } = headersFor(cfg, ctx.env || process.env);
   if (reason) return fail('collector_fail', reason);
   const t0 = performance.now();
-  const signal = ctx.signal ? AbortSignal.any([ctx.signal, AbortSignal.timeout(ctx.timeout_ms)]) : AbortSignal.timeout(ctx.timeout_ms);
-  let res;
-  try {
-    res = await fetch(cfg.url, { method: cfg.method || 'GET', headers: h, body: cfg.method === 'POST' ? cfg.body || '' : undefined, redirect: 'manual', signal });
-  } catch (e) { return fail('target_fail', failReason(e)); }
-  // the status decides first: a failed response is that failure whatever its body size
-  const s = res.status;
-  const failed = s >= 500 ? ['target_fail', 'http_5xx'] : s === 401 || s === 403 ? ['collector_fail', 'http_auth'] : s >= 400 ? ['collector_fail', 'http_4xx_other'] : null;
-  if (failed) {
-    if (res.body) res.body.cancel().catch(() => {});
-    return fail(failed[0], failed[1], { status: s, response_ms: Math.round(performance.now() - t0) });
+  let got;
+  try { got = await exchange(cfg, ctx, h); } catch (e) {
+    const why = failReason(e);
+    // refused by the destination policy or not sendable at all: ours to fix, never the target's failure
+    return fail(why === 'http_dest_denied' || why === 'http_request_error' ? 'collector_fail' : 'target_fail', why);
   }
-  let body;
-  try { body = await readCapped(res, ctx.max_bytes); } catch (e) { return fail('target_fail', failReason(e)); }
+  const s = got.status;
   const ms = Math.round(performance.now() - t0);
-  if (body.tooLarge) return fail('collector_fail', 'http_too_large', { status: s, response_ms: ms });
+  // the status decides first: a failed response is that failure whatever its body size
+  const failed = s >= 500 ? ['target_fail', 'http_5xx'] : s === 401 || s === 403 ? ['collector_fail', 'http_auth'] : s >= 400 ? ['collector_fail', 'http_4xx_other'] : null;
+  if (failed) return fail(failed[0], failed[1], { status: s, response_ms: ms });
+  if (got.tooLarge) return fail('collector_fail', 'http_too_large', { status: s, response_ms: ms });
+  const body = { text: got.text };
 
   const needsBody = (cfg.conditions || []).some(c => c.field.startsWith('body')) || Object.keys(cfg.values || {}).length > 0;
   let json;
@@ -136,4 +250,4 @@ async function collect(cfg, ctx) {
   return out;
 }
 
-module.exports = { type: 'http_check', validate, collect, readOnly, failReason, numberOf, HEADERS };
+module.exports = { type: 'http_check', validate, collect, readOnly, failReason, numberOf, addressesOf, HEADERS };

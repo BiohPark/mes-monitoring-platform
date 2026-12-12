@@ -6,13 +6,13 @@
 const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
-const { sql, expressLimitBytes, checkSchema, migrationFiles, runtimePrivileges, runtimeObjectAccess } = require('./db');
+const { sql, dbCertState, expressLimitBytes, checkSchema, migrationFiles, runtimePrivileges, runtimeObjectAccess } = require('./db');
 const { build } = require('./build-info');
 const { inSea } = require('./assets');
 const { verdict, finalizeLag } = require('./diag-rules');
 const { isReason, isEventCode } = require('./reasons');
 
-const ENV_NAMES = ['EMS_DB_SERVER', 'EMS_DB_PORT', 'EMS_DB_NAME', 'EMS_DB_USER', 'EMS_DB_PASSWORD', 'EMS_DB_TRUST_CERT', 'EMS_PORT', 'EMS_HOST', 'EMS_LOG_DIR', 'EMS_RUN_DIR',
+const ENV_NAMES = ['EMS_DB_CA_FILE', 'EMS_DB_SERVER', 'EMS_DB_PORT', 'EMS_DB_NAME', 'EMS_DB_USER', 'EMS_DB_PASSWORD', 'EMS_DB_TRUST_CERT', 'EMS_PORT', 'EMS_HOST', 'EMS_LOG_DIR', 'EMS_RUN_DIR',
   'EMS_COOKIE_SECURE', 'EMS_SHUTDOWN_MS', 'EMS_LOCK_CHECK_MS', 'EMS_ADMIN_PASSWORD', 'EMS_MIGRATE_USER', 'EMS_MIGRATE_PASSWORD', 'HTTP_PROXY', 'HTTPS_PROXY', 'NO_PROXY'];
 
 const step = async (fn, fallback = null) => { try { return await fn(); } catch (e) { return fallback === null ? { error: e.code || e.name || 'error', number: e.number } : fallback; } };
@@ -125,7 +125,7 @@ async function collect({ pool, engine = null, log = null, env = process.env, log
     config: {
       env: Object.fromEntries(ENV_NAMES.map(n => [n, env[n] != null && env[n] !== ''])),
       port: Number(env.EMS_PORT || 8480), bind: !env.EMS_HOST || env.EMS_HOST === '127.0.0.1' || env.EMS_HOST === 'localhost' ? 'loopback' : env.EMS_HOST === '0.0.0.0' || env.EMS_HOST === '::' ? 'all' : 'address',
-      cookie_secure: env.EMS_COOKIE_SECURE === '1', trust_cert: env.EMS_DB_TRUST_CERT === '1',
+      cookie_secure: env.EMS_COOKIE_SECURE === '1', trust_cert: env.EMS_DB_TRUST_CERT === '1', db_cert: dbCertState(env),
       log_dir: logDir, log_dir_state: logDir ? dirState(logDir) : null, run_dir: runDir, run_dir_state: runDir ? dirState(runDir) : null,
     },
     db: pool ? await step(() => dbFacts(pool, { light })) : { error: 'no_connection' },
@@ -244,7 +244,7 @@ function shareText(d) {
   kv('app', d.app, ['commit', 'dirty', 'built_utc', 'sea', 'uptime_s', 'started_utc', 'restart_count']);
   L.push(`app.version: ${VERSION.test(String(d.app.version)) ? d.app.version : '?'}`); L.push(`app.node: ${VERSION.test(String(d.app.node).replace(/^v/, '')) ? d.app.node : '?'}`);
   if (d.app.os) L.push(`app.os: ${d.app.os}`);   // os.type() release arch: no host name
-  kv('config', d.config, ['port', 'bind', 'cookie_secure', 'trust_cert']);
+  kv('config', d.config, ['port', 'bind', 'cookie_secure', 'trust_cert', 'db_cert']);
   L.push(`config.env_set: ${Object.entries(d.config.env).filter(([, v]) => v).map(([k]) => k).join(' ') || '-'}`);
   L.push(`config.env_missing: ${Object.entries(d.config.env).filter(([, v]) => !v).map(([k]) => k).join(' ') || '-'}`);
   for (const k of ['log_dir_state', 'run_dir_state']) if (d.config[k]) L.push(`config.${k}: exists=${d.config[k].exists} writable=${d.config[k].writable} free_bytes=${val(d.config[k].free_bytes)}`);

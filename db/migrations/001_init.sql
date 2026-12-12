@@ -332,7 +332,8 @@ INSERT signal_category (code, name, sort) VALUES ('web_was', N'Web/WAS', 1), ('o
 INSERT setting ([key], value) VALUES
   ('cycle_s', '10'), ('self_stale_s', '30'), ('raw_days', '30'), ('hourly_days', '730'), ('heartbeat_days', '7'),
   ('retention_hour_local', '3'), ('retention_batch', '5000'), ('display_tz', 'Asia/Seoul'), ('buffer_max', '10000'),
-  ('collect_max', '8'),                                       -- collections running at the same time (1..64)
+  ('collect_max', '8'), ('http_allow', 'loopback,private'),   -- where HTTP collection may connect (S-17): loopback | private | address | address/prefix
+  -- collect_max:                                       -- collections running at the same time (1..64)
   ('accept_hours', '24'),                                     -- samples for hours older than this are late (24..72)
   ('finalized_before_utc', ''), ('finalize_pending_utc', ''), ('engine_generation', '0');   -- closed boundary and engine generation (system-managed)
 INSERT channel (name, kind, config_json, enabled) VALUES ('log', 'log', '{"file":"alerts.log"}', 1);
@@ -347,12 +348,14 @@ INSERT failure_class_map (source_type, reason_code, default_class, overridable, 
   ('http_check', 'http_4xx_other', 'collector', 1, NULL, 'usually a wrong address'),
   ('http_check', 'http_body_parse', 'collector', 1, NULL, 'parse failure'),
   ('http_check', 'http_too_large', 'collector', 0, NULL, 'guardrail cut'),
+  ('http_check', 'http_dest_denied', 'collector', 0, NULL, 'the address is outside http_allow or never collected; nothing was sent'),
   ('sql_scan', 'sql_conn_fail', 'collector', 1, 'category=db:target', 'for a DB signal a failed connection is the outage'),
   ('sql_scan', 'sql_query_timeout', 'collector', 1, 'category=db:target', 'DB overload or a heavy query'),
   ('sql_scan', 'sql_login_fail', 'collector', 0, NULL, 'our account'),
   ('sql_scan', 'sql_permission', 'collector', 0, NULL, 'reader permissions'),
   ('sql_scan', 'sql_syntax', 'collector', 0, NULL, 'query configuration'),
   ('sql_scan', 'sql_guard_reject', 'collector', 0, NULL, 'guardrail: SELECT/WITH only'),
+  ('sql_scan', 'sql_tls_required', 'collector', 0, NULL, 'the source asks for an unencrypted connection; not connected'),
   ('sql_scan', 'sql_row_limit', 'collector', 0, NULL, 'guardrail'),
   ('sql_scan', 'sql_result_shape', 'collector', 0, NULL, 'result is not numeric / column missing'),
   ('*', 'plat_adapter_error', 'collector', 0, NULL, 'adapter exception'),

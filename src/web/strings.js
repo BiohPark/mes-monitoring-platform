@@ -102,6 +102,8 @@ const ko = {
   'verdict.downloaded_mark': 'ems.exe에 인터넷에서 받은 표시(MOTW)가 있습니다. 파일 속성에서 차단 해제하세요',
   'verdict.tz_differs': 'OS 시간대와 화면 표시 시간대(display_tz)가 다릅니다',
   'verdict.trust_cert': 'DB 인증서를 검증하지 않고 연결합니다(EMS_DB_TRUST_CERT=1)',
+  'verdict.db_cert_not_verified': '저장 DB가 다른 서버인데 인증서를 검증하지 않습니다 — 서버에 CA가 발급한 인증서가 있으면 EMS_DB_CA_FILE을 주세요',
+  'verdict.http_allow_empty': 'HTTP 수집이 허용된 주소가 없습니다(http_allow가 비어 있음)',
   'diag.copy': '공유용 복사', 'diag.reload': '새로 읽기', 'diag.copied': '복사했습니다 — 대화에 붙여 넣으세요',
   'diag.copy_manual': '자동 복사가 막혀 있습니다. 아래 글을 직접 복사하세요', 'diag.share_text': '공유용 글',
   'diag.copy_hint': '공유용 글에는 대상·원천 이름, 주소, 계정, 폴더 경로가 없습니다(번호로 바뀜). 아래 화면에는 모두 보입니다 — 화면 캡처는 밖으로 보내지 마세요.',

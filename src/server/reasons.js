@@ -12,7 +12,7 @@ const REASONS = new Set([
 ]);
 // words our log events carry in `reason` and `code` besides reason codes: stop reasons, refusals, our own error codes
 const EVENT_WORDS = new Set(['stop_file', 'schema_lock_lost', 'instance_lock_lost', 'schema_check_failed', 'lock_busy', 'heartbeat_recent', 'config_changed',
-  'engine_superseded', 'overflow', 'rejected', 'migrate_locked', 'migration_running', 'stopped', 'admin_disabled', 'schema_refused', 'schema_newer', 'schema_behind', 'hash_mismatch', 'error', 'diagnose_timeout', 'no_connection']);
+  'db_cert_config_conflict', 'db_ca_file_unreadable', 'engine_superseded', 'overflow', 'rejected', 'migrate_locked', 'migration_running', 'stopped', 'admin_disabled', 'schema_refused', 'schema_newer', 'schema_behind', 'hash_mismatch', 'error', 'diagnose_timeout', 'no_connection']);
 // an error code from a driver or Node (ESOCKET, ELOGIN, ECONNREFUSED), an error name (ConnectionError), a number
 const ERROR_SHAPE = /^(E[A-Z0-9_]{1,31}|[A-Z][A-Za-z]{1,40}Error|\d{1,10}|SIG[A-Z]{2,8})$/;
 // failure-map reason codes as the migrations write them (the bundled files, never the database: a row can be edited there)

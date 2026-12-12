@@ -95,7 +95,10 @@ function verdict(d, { now = Date.now() } = {}) {
     if (typeof host.motw_zone === 'number' && host.motw_zone >= 3) add('warn', 'downloaded_mark');
   }
   if (host && host.os_tz && set.display_tz && host.os_tz !== set.display_tz) add('info', 'tz_differs');
-  if (d.config && d.config.trust_cert) add('info', 'trust_cert');
+  // the storage server's certificate is not checked: a note on this machine, a warning when the server is another one
+  if (d.config && d.config.db_cert === 'not_verified') add('warn', 'db_cert_not_verified'); else if (d.config && d.config.trust_cert) add('info', 'trust_cert');
+  // HTTP collection is allowed nowhere
+  if (typeof set.http_allow === 'string' && set.http_allow.trim() === '') add('info', 'http_allow_empty');
   const rank = { fail: 0, warn: 1, info: 2 };
   return out.sort((a, b2) => rank[a.level] - rank[b2.level]);
 }

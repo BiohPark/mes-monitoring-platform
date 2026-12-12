@@ -59,6 +59,7 @@ function validate(cfg) {
   errs.push(...envErrors(cfg));
   const g = guard(cfg.query);
   if (g) errs.push(`query: ${g}`);
+  if (cfg.encrypt != null && cfg.encrypt !== true) errs.push('encrypt cannot be switched off (the connection is always encrypted; a self-signed server certificate needs trust_cert: true)');
   if (cfg.values != null && !isObj(cfg.values)) errs.push('values must be an object');
   else for (const [m, col] of Object.entries(cfg.values || {})) if (!/^[A-Za-z0-9_]+$/.test(m) || typeof col !== 'string' || !col) errs.push(`value "${m}" must name a result column`);
   return errs;
@@ -145,13 +146,14 @@ async function collect(cfg, ctx) {
   const fail = (reason_code, quality = 'collector_fail') => [{ metric: '*', value: null, quality, reason_code }];
   const g = guard(cfg.query);
   if (g) return fail('sql_guard_reject');
+  if (cfg.encrypt != null && cfg.encrypt !== true) return fail('sql_tls_required');   // a row from before the rule, or written around the API: not connected
   const cred = readEnv(env, [cfg.user_env, cfg.password_env]);
   if (cred.reason) return fail(cred.reason);
   const [user, password] = cred.values;
   if (ctx.signal && ctx.signal.aborted) return fail('plat_adapter_error');
   const pool = new sql.ConnectionPool({
     server: cfg.server, port: Number(cfg.port || 1433), database: cfg.database, user, password,
-    options: { encrypt: cfg.encrypt !== false, trustServerCertificate: !!cfg.trust_cert, readOnlyIntent: true, appName: 'ems-monitor' },
+    options: { encrypt: true, trustServerCertificate: cfg.trust_cert === true, readOnlyIntent: true, appName: 'ems-monitor' },
     pool: { max: 1, min: 0 }, connectionTimeout: ctx.timeout_ms, requestTimeout: ctx.timeout_ms,
   });
   pool.on('error', () => {});

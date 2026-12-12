@@ -9,7 +9,7 @@
 // finish their writes, collections still in flight are cancelled, then the process ends on its own (exit 0).
 const path = require('node:path');
 const t0 = process.hrtime.bigint();
-const { sql, storeDown, dbConfig, connect, migrate, holdRuntimeLock, platformAlive, markStopped, checkSchema, runtimePrivileges, runtimeObjectAccess, migrationFiles } = require('./db');
+const { sql, storeDown, dbCertState, dbConfig, connect, migrate, holdRuntimeLock, platformAlive, markStopped, checkSchema, runtimePrivileges, runtimeObjectAccess, migrationFiles } = require('./db');
 const { createEngine, settings } = require('./engine');
 const { createApi } = require('./api');
 const { createLogger } = require('./logger');
@@ -56,8 +56,17 @@ async function ensurePresets(pool) {
   }
 }
 
+// the storage connection settings, read once; a certificate setting that cannot be used is a start refusal (exit 5)
+function storageConfig(e = env) {
+  try { return dbConfig(e); } catch (x) {
+    if (x.code === 'db_cert_config_conflict') throw new Refused(EXIT.access, x.code, { hint: 'EMS_DB_CA_FILE verifies the server; remove EMS_DB_TRUST_CERT (it switches the check off)' });
+    if (x.code === 'db_ca_file_unreadable') throw new Refused(EXIT.access, x.code, { hint: 'EMS_DB_CA_FILE must be a readable PEM file with the certificate(s) of the CA' });
+    throw x;
+  }
+}
+
 async function runMigrations(stopSignal) {
-  const cfg = dbConfig({ ...env, EMS_DB_USER: env.EMS_MIGRATE_USER || env.EMS_DB_USER, EMS_DB_PASSWORD: env.EMS_MIGRATE_PASSWORD || env.EMS_DB_PASSWORD });
+  const cfg = storageConfig({ ...env, EMS_DB_USER: env.EMS_MIGRATE_USER || env.EMS_DB_USER, EMS_DB_PASSWORD: env.EMS_MIGRATE_PASSWORD || env.EMS_DB_PASSWORD });
   const pool = await connect(cfg, { log, retries: 3, signal: stopSignal });
   try {
     const pw = env.EMS_ADMIN_PASSWORD;
@@ -156,8 +165,12 @@ async function main() {
   await booting;
 
   async function boot() {
+    const dbCfg = storageConfig();
+    // another server whose certificate is not checked: allowed (a stock SQL Server has nothing a CA file could verify),
+    // but said at every start and in diagnostics
+    if (dbCertState(env) === 'not_verified') log({ event: 'db_cert_not_verified', hint: 'the storage server is another machine and its certificate is not checked: give EMS_DB_CA_FILE when the server has a certificate from your CA' });
     try {
-      pool = await connect(dbConfig(env), { log, signal: ac.signal });
+      pool = await connect(dbCfg, { log, signal: ac.signal });
     } catch (e) { if (e.code === 'stopped') return; throw e; }
     if (stopping) return;
 
@@ -167,7 +180,7 @@ async function main() {
     const powers = await runtimePrivileges(pool);
     if (powers.length) throw new Refused(EXIT.access, 'runtime_privileged', { checks: powers, hint: 'run as a login that is only a member of ems_runtime' });
     if (stopping) return;
-    const held = await holdRuntimeLock(dbConfig(env));
+    const held = await holdRuntimeLock(dbCfg);
     if (held.busy === 'migration') throw new Refused(EXIT.schema, 'migration_running', { hint: 'a --migrate-only run holds the schema lock' });
     if (held.busy === 'instance') throw new Refused(EXIT.schema, 'instance_running', { hint: 'another EMS uses this database: stop it first (ops/stop.ps1)' });
     lock = held; lockState = { state: 'held', at_utc: new Date().toISOString() };

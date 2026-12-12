@@ -232,6 +232,7 @@ function createEngine({ pool, log = () => {}, now = () => new Date(), env = proc
   let cfgEpoch = 0; let loadedEpoch = 0;
   const started = new Set();   // sources whose adapter call has begun (the others in `running` wait in line)
   const sameSource = src => { const cur = sourcesNow.get(src.id); return cfgEpoch === loadedEpoch && !!cur && !!cur.enabled && usedNow.has(src.id) && new Date(cur.updated_utc).getTime() === new Date(src.updated_utc).getTime(); };
+  let allowNow;                 // http_allow as last read (undefined before the first read: the adapter's default)
   let abandoned = 0;            // calls the engine stopped waiting for whose adapter has not returned (they keep their place)
   let starvedAt = -Infinity;
   const FAIL = code => [{ metric: '*', value: null, quality: 'collector_fail', reason_code: code }];
@@ -246,7 +247,7 @@ function createEngine({ pool, log = () => {}, now = () => new Date(), env = proc
     try { cfg = JSON.parse(src.config_json || '{}'); } catch { return Promise.resolve({ samples: FAIL('plat_internal') }); }
     const ac = new AbortController();
     aborts.set(src.id, ac);
-    const ctx = { env, timeout_ms: src.timeout_ms, max_rows: src.max_rows, max_bytes: src.max_bytes, signal: ac.signal };
+    const ctx = { env, timeout_ms: src.timeout_ms, max_rows: src.max_rows, max_bytes: src.max_bytes, signal: ac.signal, http_allow: allowNow };
     // (a place given in the instant a stop begins is handed straight back)
     const place = gate.acquire(() => !stopRequested && !ac.signal.aborted && sameSource(src)).then(release => { if (release && stopRequested) { release(); return null; } return release; });
     let t0 = null;
@@ -434,7 +435,7 @@ function createEngine({ pool, log = () => {}, now = () => new Date(), env = proc
     loadedEpoch = got ? epoch0 : cfgEpoch;
     const { cfg, setting } = got || lastGood;
     health.cycleS = Math.max(1, Number(setting.cycle_s) || 10);
-    if (got) { sourcesNow = cfg.sources; usedNow = new Set(cfg.signals.filter(x => active(x) && x.source_id != null).map(x => x.source_id)); const cm = Number(setting.collect_max); gate.setMax(Number.isInteger(cm) && cm >= 1 && cm <= 64 ? cm : 8); }
+    if (got) { allowNow = setting.http_allow; sourcesNow = cfg.sources; usedNow = new Set(cfg.signals.filter(x => active(x) && x.source_id != null).map(x => x.source_id)); const cm = Number(setting.collect_max); gate.setMax(Number.isInteger(cm) && cm >= 1 && cm <= 64 ? cm : 8); }
     // every place taken by calls that do not end (an adapter ignoring its cancel) while others wait: say so
     if (gate.queued > 0 && abandoned > 0 && gate.running >= gate.max && Date.now() - starvedAt > 60000) { starvedAt = Date.now(); log({ event: 'collect_gate_starved', max: gate.max, running: gate.running, queued: gate.queued, abandoned }); }
     if (stopRequested && !force) return { stopped: true };   // a stop came while configuration loaded: read and start nothing more
@@ -796,6 +797,7 @@ function createEngine({ pool, log = () => {}, now = () => new Date(), env = proc
     processStart = now();
     await ensureSelfSignal();
     const s = await settings(pool);
+    allowNow = s.http_allow;
     const last = (await pool.request().query('SELECT TOP (1) at_utc, restart_count FROM heartbeat ORDER BY id DESC')).recordset[0];
     restartCount = last ? last.restart_count + 1 : 0;
     // generation: one atomic step per start, never reused (a start that dies before its first heartbeat still used one)
@@ -879,10 +881,13 @@ function createEngine({ pool, log = () => {}, now = () => new Date(), env = proc
     const ac = new AbortController();
     if (signal) signal.addEventListener('abort', () => ac.abort(), { once: true });
     if (stopRequested) ac.abort();   // a stop is under way (not merely a never-started engine)
+    probing.set(src.id, ac);   // reserved before the first await below: a cycle starting meanwhile leaves this source alone
+    // the destination policy as it is saved now (a test right after a change, or before the first cycle, must not run on
+    // an older one); when the store cannot be read, the last one read
+    const allow = await settings(pool).then(x => x.http_allow, () => allowNow);
     const t0 = Date.now(); let t;
     const deadline = new Promise(res => { t = setTimeout(() => { ac.abort(); res(null); }, src.timeout_ms + graceMs); });
-    const call = Promise.resolve().then(() => adapter.collect(cfg, { env, timeout_ms: src.timeout_ms, max_rows: src.max_rows, max_bytes: src.max_bytes, signal: ac.signal })).catch(() => 'error').finally(release);
-    probing.set(src.id, ac);
+    const call = Promise.resolve().then(() => adapter.collect(cfg, { env, timeout_ms: src.timeout_ms, max_rows: src.max_rows, max_bytes: src.max_bytes, signal: ac.signal, http_allow: allow })).catch(() => 'error').finally(release);
     call.finally(() => { if (probing.get(src.id) === ac) probing.delete(src.id); });   // held until the call ends, even past the deadline
     const stopWait = new Promise(res => ac.signal.addEventListener('abort', () => setTimeout(() => res(null), graceMs).unref(), { once: true }));
     const got = await Promise.race([call, deadline, stopWait]);
