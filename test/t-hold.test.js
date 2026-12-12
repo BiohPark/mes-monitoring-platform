@@ -18,7 +18,7 @@ test('T-HOLD: hold and maintenance windows change only what is shown', { skip: s
   const now = () => new Date(clock);
   let app = await startApp(pool, { now });
   const sent = [];
-  const spy = a => { const d = a.engine.alerts.deliver; a.engine.alerts.deliver = n => { sent.push(`${n.payload.kind}:${n.payload.alert_id}`); return d(n); }; };
+  const spy = a => { const d = a.engine.alerts.send; a.engine.alerts.send = (ch, n) => { sent.push(`${n.kind}:${n.alert_id}`); return d(ch, n); }; };   // what reaches a channel
   spy(app);
   try {
     let c = await client(app.base);

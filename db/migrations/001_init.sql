@@ -193,6 +193,8 @@ CREATE TABLE state_transition (
   kind         nvarchar(5)   NOT NULL DEFAULT 'shown' CHECK (kind IN ('shown', 'raw'))
 );
 CREATE INDEX ix_transition_signal_at ON state_transition (signal_id, at_utc);
+-- the shown history of one signal, newest first (the state band of the signal page, the transition list)
+CREATE INDEX ix_transition_shown ON state_transition (signal_id, at_utc DESC, id DESC) WHERE kind = 'shown';
 CREATE TABLE alert (
   id                   bigint IDENTITY PRIMARY KEY,
   dedup_key            nvarchar(200) NOT NULL,
@@ -213,6 +215,26 @@ CREATE TABLE alert (
   last_channel_result  nvarchar(200) NULL
 );
 CREATE UNIQUE INDEX ux_alert_one_active ON alert (dedup_key) WHERE status <> 'resolved';
+-- Notifications waiting to be sent (S-34). A row is written in the transaction that opens or closes the alert, so the
+-- two exist together or not at all; the sender works through pending rows in id order (per alert never out of order),
+-- at least once per channel, with back-off, for at most 24 hours. Done rows are purged after 30 days.
+CREATE TABLE notify_outbox (
+  id             bigint IDENTITY PRIMARY KEY,
+  alert_id       bigint        NOT NULL,
+  kind           nvarchar(16)  NOT NULL CHECK (kind IN ('alert_open', 'alert_resolved')),
+  payload_json   nvarchar(max) NOT NULL,
+  created_utc    datetime2(3)  NOT NULL CONSTRAINT df_outbox_created DEFAULT SYSUTCDATETIME(),
+  state          nvarchar(8)   NOT NULL CONSTRAINT df_outbox_state DEFAULT 'pending' CHECK (state IN ('pending', 'sent', 'skipped', 'failed')),
+  attempts       int           NOT NULL CONSTRAINT df_outbox_attempts DEFAULT 0,
+  next_try_utc   datetime2(3)  NULL,
+  done_utc       datetime2(3)  NULL,
+  sent_channels  nvarchar(400) NULL,   -- ids of the channels that already have it (a retry skips them)
+  last_result    nvarchar(200) NULL
+);
+CREATE INDEX ix_outbox_pending ON notify_outbox (id) INCLUDE (alert_id, next_try_utc) WHERE state = 'pending';
+-- an alert opens once and is resolved once: one row of each kind at most (a retried transaction cannot queue a second)
+CREATE UNIQUE INDEX ux_outbox_alert_kind ON notify_outbox (alert_id, kind);
+CREATE INDEX ix_outbox_done ON notify_outbox (done_utc) WHERE state <> 'pending';
 CREATE TABLE channel (
   id                 int IDENTITY PRIMARY KEY,
   name               nvarchar(64)  NOT NULL UNIQUE,
@@ -309,6 +331,7 @@ INSERT signal_category (code, name, sort) VALUES ('web_was', N'Web/WAS', 1), ('o
 INSERT setting ([key], value) VALUES
   ('cycle_s', '10'), ('self_stale_s', '30'), ('raw_days', '30'), ('hourly_days', '730'), ('heartbeat_days', '7'),
   ('retention_hour_local', '3'), ('retention_batch', '5000'), ('display_tz', 'Asia/Seoul'), ('buffer_max', '10000'),
+  ('collect_max', '8'),                                       -- collections running at the same time (1..64)
   ('accept_hours', '24'),                                     -- samples for hours older than this are late (24..72)
   ('finalized_before_utc', ''), ('finalize_pending_utc', ''), ('engine_generation', '0');   -- closed boundary and engine generation (system-managed)
 INSERT channel (name, kind, config_json, enabled) VALUES ('log', 'log', '{"file":"alerts.log"}', 1);

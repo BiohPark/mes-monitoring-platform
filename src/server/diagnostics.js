@@ -103,6 +103,15 @@ async function perfFacts(pool) {
     return { n: r.n, p50: r.p50 == null ? null : Math.round(r.p50), p95: r.p95 == null ? null : Math.round(r.p95), max: r.mx };
   });
   out.late_24h = await step(async () => (await pool.request().query('SELECT COUNT(*) AS n FROM late_samples WHERE received_utc >= DATEADD(hour, -24, SYSUTCDATETIME())')).recordset[0].n);
+  // notifications (S-34): waiting to be sent and for how long, given up or skipped in the last day
+  out.outbox = await step(async () => {
+    const r = (await pool.request().query(`SELECT
+        (SELECT COUNT(*) FROM notify_outbox WHERE state = 'pending') AS pending,
+        (SELECT DATEDIFF(second, MIN(created_utc), SYSUTCDATETIME()) FROM notify_outbox WHERE state = 'pending') AS oldest_pending_s,
+        (SELECT COUNT(*) FROM notify_outbox WHERE state = 'failed' AND done_utc >= DATEADD(hour, -24, SYSUTCDATETIME())) AS failed_24h,
+        (SELECT COUNT(*) FROM notify_outbox WHERE state = 'skipped' AND done_utc >= DATEADD(hour, -24, SYSUTCDATETIME())) AS skipped_24h`)).recordset[0];
+    return { pending: r.pending, oldest_pending_s: r.oldest_pending_s, failed_24h: r.failed_24h, skipped_24h: r.skipped_24h };
+  });
   return out;
 }
 
@@ -166,9 +175,9 @@ async function collect({ pool, engine = null, log = null, env = process.env, log
 }
 
 // --- share text: only safe fields; names become numbers
-const SAFE_EVENT_KEYS = new Set(['at', 'event', 'code', 'number', 'attempt', 'count', 'ms', 'reason', 'exit', 'version', 'signal_id', 'alert_id', 'restart_count', 'startup_ms', 'sea',
+const SAFE_EVENT_KEYS = new Set(['at', 'event', 'code', 'kind', 'attempts', 'number', 'attempt', 'count', 'ms', 'reason', 'exit', 'version', 'signal_id', 'alert_id', 'restart_count', 'startup_ms', 'sea',
   'pending_dropped', 'abandoned', 'route', 'applied', 'pending', 'checks', 'missing', 'problems', 'hours', 'rows', 'deleted', 'local_date', 'port']);
-const SAFE_SETTINGS = new Set(['cycle_s', 'self_stale_s', 'raw_days', 'hourly_days', 'heartbeat_days', 'retention_hour_local', 'retention_batch', 'display_tz', 'buffer_max',
+const SAFE_SETTINGS = new Set(['cycle_s', 'self_stale_s', 'raw_days', 'hourly_days', 'heartbeat_days', 'retention_hour_local', 'retention_batch', 'display_tz', 'buffer_max', 'collect_max',
   'accept_hours', 'finalized_before_utc', 'finalize_pending_utc', 'engine_generation', 'last_purge_local_date', 'stopped_utc']);
 const val = v => (v == null ? '-' : typeof v === 'object' ? JSON.stringify(v) : String(v));
 // values: the share text keeps a value only when it has the form of what we produce — a code (letters, digits, "_"; no
@@ -268,6 +277,8 @@ function shareText(d) {
       + (st ? ` runs=${st.runs} fails=${st.fails} last=${code(st.last_quality)}/${reason(st.last_reason)} ${st.last_ms ?? '-'}ms at=${timeOr(st.last_utc)} last_ok=${timeOr(st.last_ok_utc)} overrun=${st.overrun_skips} abandoned=${st.abandoned}` : ''));
   }
   if (d.perf_db) kv('perf', d.perf_db);
+  if (d.perf_db && d.perf_db.outbox && !d.perf_db.outbox.error) kv('outbox', d.perf_db.outbox, ['pending', 'oldest_pending_s', 'failed_24h', 'skipped_24h']);
+  if (d.engine && d.engine.health && d.engine.health.gate) kv('engine.gate', d.engine.health.gate, ['max', 'running', 'queued', 'abandoned']);
   if (d.finalize) kv('finalize', d.finalize);
   if (d.maintenance) kv('maintenance', d.maintenance);
   if (d.signals && !d.signals.error) {

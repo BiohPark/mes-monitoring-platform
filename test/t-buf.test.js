@@ -53,6 +53,8 @@ test('storeDown: the driver errors of a cut connection, not a refused login or a
   assert.ok(storeDown(Object.assign(new Error('x'), { code: 'EREQUEST', number: 4060 })), 'the database is not available');
   assert.ok(storeDown(Object.assign(new Error('x'), { name: 'ConnectionError', code: 'ESOCKET' })));
   for (const e of [{ name: 'ConnectionError', code: 'ELOGIN', number: 18456 }, { code: 'EREQUEST', number: 547 }, { code: 'EREQUEST', number: 1205 }, { code: 'EWRITER_BUSY' }, { code: 'ESUPERSEDED' }, {}]) assert.ok(!storeDown(Object.assign(new Error('x'), e)), JSON.stringify(e));
+  assert.ok(storeDown(Object.assign(new Error('operation timed out'), { name: 'TimeoutError' })), 'no connection came free in the pool: transient, not a refusal');
+  assert.ok(storeDown({ name: 'ConnectionError', code: 'ELOGIN', originalError: { info: { number: 4060 } } }), 'the server names the reason of a refused login in info');
   assert.ok(!storeDown(null) && !storeDown(undefined));
 });
 
@@ -543,5 +545,30 @@ test('T-BUF: a result that finishes after the cycle took its snapshot is the nex
     assert.strictEqual(t.engine.pendingCount, 0);
     assert.ok(t.engine.health.buffer.dropped_results >= 2, 'counted');
     await t.px.up();
+  } finally { await t.close(); }
+});
+
+test('T-BUF: a stop does not start working through a backlog; a kept result holds only its own signals', { skip: skipNoDb, timeout: 120e3 }, async () => {
+  const t = await setup('buf_stop');
+  try {
+    const a = await t.mk('a'); const b = await t.mk('b');
+    await t.cyc();
+    await t.px.down();
+    for (let i = 0; i < 4; i++) await t.cyc();
+    assert.strictEqual(t.engine.health.buffer.held, 8);
+    await t.px.up();
+    // the stop arrives while the first signal's transaction of the catch-up cycle is running
+    const begin = sql.Transaction.prototype.begin; let slowed = 0;
+    sql.Transaction.prototype.begin = async function (...args) { if (!slowed++) await sleep(400); return begin.apply(this, args); };
+    let out;
+    try {
+      const cycle = t.engine.runCycle();
+      await sleep(150);
+      out = await t.engine.stop();
+      await cycle;
+    } finally { sql.Transaction.prototype.begin = begin; }
+    const n = [(await t.raws(a.ids[0])).length, (await t.raws(b.ids[0])).length].sort();
+    assert.deepStrictEqual(n, [1, 5], 'the transaction in progress finished; the other backlog was not started');
+    assert.ok(out.pending_dropped >= 4, `and is reported as dropped by the stop (${out.pending_dropped})`);
   } finally { await t.close(); }
 });

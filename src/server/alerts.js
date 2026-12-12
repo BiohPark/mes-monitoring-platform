@@ -1,43 +1,35 @@
 'use strict';
 // Alerts: dedup_key = signal + target + metric; open -> ack -> resolved. Red attaches to an active alert,
 // ack suppresses re-notification, a red after resolve opens a new alert. Disabling a signal/target or changing its key
-// closes its open alerts. Channels are data; 1a sends to the log channel only.
-const fs = require('node:fs');
-const path = require('node:path');
+// closes its open alerts. Channels are data; only the log channel can be enabled yet. Notifications are rows of
+// notify_outbox written with the alert change (enqueue); outbox.js sends them.
 const { sql } = require('./db');
+const { createAlertLog } = require('./alertlog');
 
 const dedupKey = s => `${s.id}:${s.target_id}:${s.metric}`;
 
 function createAlerts({ pool, logDir, log = () => {} }) {
+  const appendLog = createAlertLog({ logDir, log });
+  // channel senders: resolve when the channel has the notification, throw otherwise
   const senders = {
-    log: async (ch, n) => {
-      const cfg = JSON.parse(ch.config_json || '{}');
-      const file = path.join(logDir, path.basename(cfg.file || 'alerts.log'));
-      fs.mkdirSync(logDir, { recursive: true });
-      fs.appendFileSync(file, JSON.stringify(n) + '\n');
-      return 'ok';
-    },
+    log: (ch, n) => { let cfg = {}; try { cfg = JSON.parse(ch.config_json || '{}'); } catch { /* defaults */ } return appendLog(cfg, JSON.stringify(n)); },
   };
-
-  async function notify(n) {
-    const chans = (await pool.request().query('SELECT id, name, kind, config_json FROM channel WHERE enabled = 1')).recordset;
-    const results = [];
-    for (const ch of chans) {
-      const send = senders[ch.kind];
-      if (!send) { results.push(`${ch.name}:unsupported_kind`); continue; }
-      try { results.push(`${ch.name}:${await send(ch, n)}`); } catch (e) { results.push(`${ch.name}:failed:${e.code || e.name}`); log({ event: 'channel_failed', channel: ch.name, code: e.code || e.name }); }
-    }
-    return results.join(',').slice(0, 200);
+  async function send(ch, payload) {
+    const fn = senders[ch.kind];
+    if (!fn) throw Object.assign(new Error('unsupported channel kind'), { code: 'ECHANNELKIND' });
+    await fn(ch, payload);
   }
+  const channels = async () => (await pool.request().query('SELECT id, name, kind, config_json FROM channel WHERE enabled = 1 ORDER BY id')).recordset;
 
-  // Delivery after the database writes are committed: send, then record the channel result (best effort).
-  // run: how the record is written (the engine passes its fenced transaction; default: the pool)
-  async function deliver(note, run = fn => fn(() => pool.request())) {
-    const result = await notify(note.payload);
-    const counted = note.payload.kind === 'alert_open' ? ', last_notified_utc = @t, notify_count = notify_count + 1' : '';
-    await run(req => req().input('id', sql.BigInt, note.id).input('t', sql.DateTime2(3), new Date()).input('res', sql.NVarChar(200), result)
-      .query(`UPDATE alert SET last_channel_result = @res${counted} WHERE id = @id`)).catch(e => log({ event: 'alert_result_save_failed', code: e.code || e.name }));
-    return result;
+  // The notifications of a transaction, written with it (S-34): the alert change and its outbox row are committed
+  // together or not at all. Called by the engine before its commit with what is left of `notes`.
+  // An alert opens once and is resolved once: one row of each kind, whoever tries to queue it again (a retried
+  // transaction whose first commit did happen, a held-back open pushed twice).
+  async function enqueue(req, notes, at = new Date()) {
+    for (const n of notes) {
+      await req().input('a', sql.BigInt, n.id).input('k', sql.NVarChar(16), n.payload.kind).input('p', sql.NVarChar(sql.MAX), JSON.stringify(n.payload)).input('t', sql.DateTime2(3), at)
+        .query('INSERT notify_outbox (alert_id, kind, payload_json, created_utc) SELECT @a, @k, @p, @t WHERE NOT EXISTS (SELECT 1 FROM notify_outbox WHERE alert_id = @a AND kind = @k)');
+    }
   }
 
   // All writes go through req() (the caller's transaction); notifications are pushed to notes and delivered after commit.
@@ -97,7 +89,7 @@ function createAlerts({ pool, logDir, log = () => {} }) {
     return r.recordset.length === 1;
   }
 
-  return { onTransition, closeFor, openKeys, deliver, ack, notify, dedupKey };
+  return { onTransition, closeFor, openKeys, enqueue, send, channels, ack, dedupKey };
 }
 
 module.exports = { createAlerts, dedupKey };

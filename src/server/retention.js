@@ -50,7 +50,9 @@ function stateSeconds(startKey, transitions, from, to) {
 }
 
 // --- the one storage writer
-async function writerLock(req, waitMs = 30000) {
+// waitMs stays below the request timeout (30 s): a busy lock comes back as EWRITER_BUSY from the server, not as a request
+// timeout that would read as "the database is away"
+async function writerLock(req, waitMs = 20000) {
   const rc = (await req().input('w', sql.Int, waitMs).query("DECLARE @rc int; EXEC @rc = sp_getapplock @Resource = 'ems_storage_writer', @LockMode = 'Exclusive', @LockOwner = 'Transaction', @LockTimeout = @w; SELECT @rc AS rc")).recordset[0].rc;
   if (rc < 0) throw Object.assign(new Error('storage writer busy'), { code: 'EWRITER_BUSY' });
 }
@@ -177,7 +179,7 @@ function limited(s, key) {
 async function purge(pool, s, now = new Date()) {
   const batch = limited(s, 'retention_batch');
   const rawCut = floorHour(new Date(now.getTime() - limited(s, 'raw_days') * DAY));
-  const out = { sample_raw: 0, bucket_state: 0, sample_hourly: 0, late_samples: 0, heartbeat: 0 };
+  const out = { sample_raw: 0, bucket_state: 0, sample_hourly: 0, late_samples: 0, heartbeat: 0, notify_outbox: 0 };
   // raw: final buckets whose hour ended before the cutoff (hour < cutoff, both whole hours); re-checked under the lock
   for (let round = 0; round < 1000; round++) {
     const cands = (await pool.request().input('c', sql.DateTime2(0), rawCut).query(`SELECT TOP (50) signal_id, hour_utc, config_version
@@ -221,6 +223,13 @@ async function purge(pool, s, now = new Date()) {
     out.heartbeat += r.rowsAffected[0];
     if (r.rowsAffected[0] < batch) break;
   }
+  // notifications that are done (sent, skipped or given up) for 30 days; pending ones are never purged
+  for (;;) {
+    const n = await inTx(pool, async req => (await req().input('c', sql.DateTime2(3), new Date(now.getTime() - 30 * DAY)).input('n', sql.Int, batch)
+      .query("DELETE TOP (@n) FROM notify_outbox WHERE state <> 'pending' AND done_utc < @c")).rowsAffected[0]);
+    out.notify_outbox += n;
+    if (n < batch) break;
+  }
   return out;
 }
 
@@ -250,7 +259,9 @@ function createMaintenance({ pool, log = () => {}, now = () => new Date(), selfI
     }
     const tz = s.display_tz || 'Asia/Seoul';
     const lp = localParts(n, tz);
-    if (lp.hour === Number(s.retention_hour_local ?? 3) && s.last_purge_local_date !== lp.date) {
+    // from retention_hour_local on, once a local day (>=, not ==: a machine that is off every day during that hour would
+    // otherwise never purge)
+    if (lp.hour >= Number(s.retention_hour_local ?? 3) && s.last_purge_local_date !== lp.date) {
       const t0 = Date.now();
       const r = await purge(pool, s, n);
       last.purge = { at_utc: new Date().toISOString(), ms: Date.now() - t0, rows: Object.values(r).reduce((a, x) => a + (Number(x) || 0), 0) };

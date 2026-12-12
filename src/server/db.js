@@ -255,7 +255,8 @@ function storeDown(e) {
     const num = x.number ?? (x.info && x.info.number) ?? (x.originalError && x.originalError.info && x.originalError.info.number);   // a refused login carries the server's number in info
     if (DOWN_NUMBERS.has(num)) return true;
     if (x.code === 'ELOGIN') continue;
-    if (DOWN_CODES.has(x.code) || x.name === 'ConnectionError') return true;
+    // TimeoutError: no connection came free in the pool in time (the driver passes the pool's own error through, without a code)
+    if (DOWN_CODES.has(x.code) || x.name === 'ConnectionError' || x.name === 'TimeoutError') return true;
   }
   return false;
 }

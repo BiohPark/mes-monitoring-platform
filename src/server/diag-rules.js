@@ -71,6 +71,10 @@ function verdict(d, { now = Date.now() } = {}) {
   if (perf && perf.gave_up > 0) add('warn', 'writer_gave_up');
   if (hb && hb.n >= T.minSamples && num(set.cycle_s) && hb.p95 > Number(set.cycle_s) * 1000) add('warn', 'cycle_over_budget');
   if (d.perf_db && num(d.perf_db.late_24h) > 0) add('warn', 'late_samples');
+  // notifications: one waiting for more than 10 minutes (a channel keeps failing), or given up after a day
+  const ob = d.perf_db && d.perf_db.outbox && !d.perf_db.outbox.error ? d.perf_db.outbox : null;
+  if (ob && num(ob.oldest_pending_s) > 600) add('warn', 'notify_stuck');
+  if (ob && num(ob.failed_24h) > 0) add('warn', 'notify_failed');
   const lag = finalizeLag(d);
   if (lag.behind_h != null && lag.behind_h > T.finalizeBehindH) add('warn', 'finalize_behind');
   if (lag.pending_age_h != null && lag.pending_age_h > T.finalizePendingMaxH) add('warn', 'finalize_stuck');

@@ -11,6 +11,8 @@ const { createAlerts } = require('./alerts');
 const { activeFor, startOf } = require('./maintenance');
 const { writerLock } = require('./retention');
 const { createPerf } = require('./perf');
+const { createOutbox } = require('./outbox');
+const { createGate } = require('./gate');
 
 const DEFAULT_POLICY = { direction: 'high', amber_on: null, red_on: null, inclusive: true, enter_n: 3, exit_n: 2, target_fail_state: 'red', gray_escalate_s: 900 };
 const SELF = { category: 'platform', target: 'platform', metric: 'self', name: 'Platform' };
@@ -64,7 +66,7 @@ function createEngine({ pool, log = () => {}, now = () => new Date(), env = proc
   // kept has been applied, written once (its id makes a second write a no-op), cleared when the write is known
   let incident = null; const closed = [];
   const openIncident = at => (incident ||= { since_ms: at, down: false, replayed: 0, dropped_results: 0, rejected: 0 });
-  const health = { lastFullSaveMs: null, lastCycleMs: null, lastSaveFailures: 0, cycleS: 10, get buffer() { return { held: pending.filter(r => r.deferred).length, down_since_utc: downSince == null ? null : new Date(downSince).toISOString(), dropped_results: (incident ? incident.dropped_results : 0) + closed.reduce((a, c) => a + c.dropped_results, 0), rejected: (incident ? incident.rejected : 0) + closed.reduce((a, c) => a + c.rejected, 0) }; } };   // in memory: answers even when the DB does not
+  const health = { lastFullSaveMs: null, lastCycleMs: null, lastSaveFailures: 0, cycleS: 10, get gate() { return { max: gate.max, running: gate.running, queued: gate.queued, abandoned }; }, get buffer() { return { held: pending.filter(r => r.deferred).length, down_since_utc: downSince == null ? null : new Date(downSince).toISOString(), dropped_results: (incident ? incident.dropped_results : 0) + closed.reduce((a, c) => a + c.dropped_results, 0), rejected: (incident ? incident.rejected : 0) + closed.reduce((a, c) => a + c.rejected, 0) }; } };   // in memory: answers even when the DB does not
   let timer = null; let stopped = true; let processStart = now(); let restartCount = 0; let selfSignalId = null; let capSignalId = null; let lastCapMs = null; let capBusy = false;
   let generation = 0; let resultSeq = 0;   // S-29: every result is (generation, seq); generation rises on every start
 
@@ -135,9 +137,6 @@ function createEngine({ pool, log = () => {}, now = () => new Date(), env = proc
   const perf = createPerf();
   const RETRY = new Set([1205, 1222]); const RETRY_CODES = new Set(['ETIMEOUT', 'ESOCKET', 'ECONNRESET', 'EWRITER_BUSY']);
   const lockish = e => RETRY.has(e.number) || e.code === 'EWRITER_BUSY';
-  // the send, then its record on the alert row — the record through inTx like every write of the engine (an engine that
-  // has been replaced records nothing; its send in that instant is the one notification that may come twice)
-  const deliver = note => alerts.deliver(note, fn => inTx(req => fn(req)));
   async function inTx(fn) {
     for (let attempt = 0; ; attempt++) {
       const tx = new sql.Transaction(pool);
@@ -157,6 +156,8 @@ function createEngine({ pool, log = () => {}, now = () => new Date(), env = proc
           if (g && Number(g.value) !== generation) { superseded = true; throw Object.assign(new Error('another engine owns this database'), { code: 'ESUPERSEDED' }); }
         }
         out = await fn(req, notes, attempt);
+        // S-34: what is left to notify is written with the change it tells about — both commit or neither does
+        if (notes.length) await alerts.enqueue(req, notes, now());
         await tx.commit();
         perf.add({ lock_ms: tLock, tx_ms: performance.now() - t0 });
       } catch (e) {
@@ -170,9 +171,23 @@ function createEngine({ pool, log = () => {}, now = () => new Date(), env = proc
         await new Promise(r => setTimeout(r, 100 + Math.random() * 200));
         continue;
       }
-      if (!superseded) for (const n of notes) await deliver(n).catch(e => log({ event: 'alert_delivery_failed', alert_id: String(n.id), code: e.code || e.name }));
       return out;
     }
+  }
+
+  const outbox = createOutbox({ pool, send: (ch, p) => alerts.send(ch, p), channels: () => alerts.channels(), inTx, log, now, usable: () => !superseded && !stopRequested });
+  // An open alert that was never notified and has nothing queued: its open was being held back for a backlog when the
+  // process died (the queue row is otherwise written with the alert). Once at start; last_channel_result NULL keeps out
+  // every alert whose notification already ended one way or another (their rows may have been purged since).
+  async function requeueBare() {
+    const bare = (await pool.request().query(`SELECT a.id, a.dedup_key, a.reason_code, a.opened_utc, s.name AS signal, t.name AS target, s.metric FROM alert a
+      JOIN signal s ON s.id = a.signal_id JOIN target t ON t.id = s.target_id
+      WHERE a.status = 'open' AND a.notify_count = 0 AND a.last_channel_result IS NULL AND NOT EXISTS (SELECT 1 FROM notify_outbox o WHERE o.alert_id = a.id AND o.kind = 'alert_open')`)).recordset;
+    if (!bare.length) return 0;
+    await inTx(async (req, notes) => {
+      for (const a of bare) notes.push({ id: a.id, payload: { kind: 'alert_open', at_utc: a.opened_utc, alert_id: String(a.id), dedup_key: a.dedup_key, signal: a.signal, target: a.target, metric: a.metric, state: 'red', reason_code: a.reason_code, late: true } });
+    });
+    return bare.length;
   }
 
   // Run one source with a hard deadline. Never throws. A still-running previous call -> overrun skip.
@@ -191,32 +206,53 @@ function createEngine({ pool, log = () => {}, now = () => new Date(), env = proc
     sourceStats.set(id, st);
   }
 
+  // S-34: at most collect_max adapter calls at a time (gate.js). A source waiting in line is "running" like one in
+  // flight (due again meanwhile -> overrun skip); its deadline starts when it gets its place. When its turn comes and
+  // the source was switched off or changed in the meantime, or a stop closed the gate, it is not started at all:
+  // { notStarted: true } — no result, no failure sample; the next cycle collects it with what is saved then.
+  const gate = createGate(8);
+  let sourcesNow = new Map(); let usedNow = new Set();   // sources as last read, and those an active signal uses (what a waiting call is checked against)
+  const sameSource = src => { const cur = sourcesNow.get(src.id); return !!cur && !!cur.enabled && usedNow.has(src.id) && new Date(cur.updated_utc).getTime() === new Date(src.updated_utc).getTime(); };
+  let abandoned = 0;            // calls the engine stopped waiting for whose adapter has not returned (they keep their place)
+  let starvedAt = -Infinity;
+  const FAIL = code => [{ metric: '*', value: null, quality: 'collector_fail', reason_code: code }];
   function runSource(src) {
-    const t0 = Date.now();
-    return runSourceRaw(src).then(r => { noteRun(src.id, r, Date.now() - t0); return r; });
+    return runSourceRaw(src).then(r => { if (!r.notStarted) noteRun(src.id, r, r.ms ?? 0); return r; });
   }
   function runSourceRaw(src) {
-    if (running.has(src.id)) return Promise.resolve({ skipped: true, samples: [{ metric: '*', value: null, quality: 'collector_fail', reason_code: 'plat_skipped_overrun' }] });
+    if (running.has(src.id)) return Promise.resolve({ skipped: true, samples: FAIL('plat_skipped_overrun') });
     const adapter = adapters.get(src.source_type);
-    if (!adapter) return Promise.resolve({ samples: [{ metric: '*', value: null, quality: 'collector_fail', reason_code: 'plat_adapter_error' }] });
+    if (!adapter) return Promise.resolve({ samples: FAIL('plat_adapter_error') });
     let cfg;
-    try { cfg = JSON.parse(src.config_json || '{}'); } catch { return Promise.resolve({ samples: [{ metric: '*', value: null, quality: 'collector_fail', reason_code: 'plat_internal' }] }); }
+    try { cfg = JSON.parse(src.config_json || '{}'); } catch { return Promise.resolve({ samples: FAIL('plat_internal') }); }
     const ac = new AbortController();
     aborts.set(src.id, ac);
     const ctx = { env, timeout_ms: src.timeout_ms, max_rows: src.max_rows, max_bytes: src.max_bytes, signal: ac.signal };
-    const p = Promise.resolve().then(() => adapter.collect(cfg, ctx));
+    // (a place given in the instant a stop begins is handed straight back)
+    const place = gate.acquire(() => !stopRequested && !ac.signal.aborted && sameSource(src)).then(release => { if (release && stopRequested) { release(); return null; } return release; });
+    let t0 = null;
+    // the adapter call itself: started with the place, which goes back when the call has really ended
+    const p = place.then(release => {
+      if (!release) return null;
+      t0 = Date.now();
+      return Promise.resolve().then(() => adapter.collect(cfg, ctx)).finally(release);
+    });
     running.set(src.id, p);
     p.catch(() => {}).finally(() => { running.delete(src.id); aborts.delete(src.id); deadlines.delete(src.id); });
-    let t;
-    const deadline = new Promise(res => { t = setTimeout(() => { ac.abort(); res({ timedOut: true }); }, src.timeout_ms + graceMs); });
-    deadlines.set(src.id, t);
-    return Promise.race([p.then(samples => ({ samples }), () => ({ samples: [{ metric: '*', value: null, quality: 'collector_fail', reason_code: 'plat_adapter_error' }] })), deadline])
-      .then(r => (r.timedOut ? { samples: [{ metric: '*', value: null, quality: 'collector_fail', reason_code: 'plat_adapter_error' }], timedOut: true } : r))
-      .then(r => {
-        if (!Array.isArray(r.samples)) r.samples = [{ metric: '*', value: null, quality: 'collector_fail', reason_code: 'plat_adapter_error' }];
-        return r;
-      })
-      .finally(() => clearTimeout(t));
+    return place.then(release => {
+      if (!release) return { notStarted: true, samples: [] };
+      let t;
+      const deadline = new Promise(res => { t = setTimeout(() => { ac.abort(); res({ timedOut: true }); }, src.timeout_ms + graceMs); });
+      deadlines.set(src.id, t);
+      return Promise.race([p.then(samples => ({ samples }), () => ({ samples: FAIL('plat_adapter_error') })), deadline])
+        .then(r => { if (r.timedOut) { abandoned++; p.catch(() => {}).finally(() => { abandoned--; }); return { samples: FAIL('plat_adapter_error'), timedOut: true }; } return r; })
+        .then(r => {
+          if (!Array.isArray(r.samples)) r.samples = FAIL('plat_adapter_error');
+          r.ms = Date.now() - t0;
+          return r;
+        })
+        .finally(() => clearTimeout(t));
+    });
   }
 
   async function saveState(req, signalId, next) {
@@ -377,6 +413,9 @@ function createEngine({ pool, log = () => {}, now = () => new Date(), env = proc
     reachable = !!got;
     const { cfg, setting } = got || lastGood;
     health.cycleS = Math.max(1, Number(setting.cycle_s) || 10);
+    if (got) { sourcesNow = cfg.sources; usedNow = new Set(cfg.signals.filter(x => active(x) && x.source_id != null).map(x => x.source_id)); const cm = Number(setting.collect_max); gate.setMax(Number.isInteger(cm) && cm >= 1 && cm <= 64 ? cm : 8); }
+    // every place taken by calls that do not end (an adapter ignoring its cancel) while others wait: say so
+    if (gate.queued > 0 && abandoned > 0 && gate.running >= gate.max && Date.now() - starvedAt > 60000) { starvedAt = Date.now(); log({ event: 'collect_gate_starved', max: gate.max, running: gate.running, queued: gate.queued, abandoned }); }
     if (stopRequested && !force) return { stopped: true };   // a stop came while configuration loaded: read and start nothing more
 
     // 1. which sources are due (only for enabled signals on enabled targets)
@@ -394,11 +433,13 @@ function createEngine({ pool, log = () => {}, now = () => new Date(), env = proc
     // wait). Decided here, with no await between this check and runSource: a test cannot start in between
     const due = [...cfg.sources.values()].filter(s => s.enabled && used.has(s.id) && !probing.has(s.id) && (force || nowMs - (lastRun.get(s.id) ?? -Infinity) >= s.interval_s * 1000));
     // what each signal meant when these calls started: a result is applied only to the same target and metric
-    const keysAtStart = new Map(cfg.signals.map(x => [x.id, evalKeyOf(x)]));
+    // (per source: a kept result holds only its own signals' keys, not a map of every signal of the cycle)
+    const keysAtStart = new Map();
+    for (const x of cfg.signals) { if (x.source_id == null) continue; if (!keysAtStart.has(x.source_id)) keysAtStart.set(x.source_id, new Map()); keysAtStart.get(x.source_id).set(x.id, evalKeyOf(x)); }
     const all = due.map(src => {
       if (!running.has(src.id)) lastRun.set(src.id, nowMs);
       // deferred from birth when it finishes while the store is down (whichever cycle picks it up)
-      return runSource(src).then(r => { pending.push({ ...r, source_id: src.id, started_ms: nowMs, keys: keysAtStart, gen: generation, seq: ++resultSeq, ts_utc: now(), deferred: !reachable }); if (!reachable && lastBufferMax === 0) { pending.pop(); openIncident(Date.now()).dropped_results++; log({ event: 'buffer_dropped', count: 1, reason: 'overflow' }); } });
+      return runSource(src).then(r => { if (r.notStarted) { if (lastRun.get(src.id) === nowMs) lastRun.delete(src.id); return; } pending.push({ ...r, source_id: src.id, started_ms: nowMs, keys: keysAtStart.get(src.id) || new Map(), gen: generation, seq: ++resultSeq, ts_utc: now(), deferred: !reachable }); if (!reachable && lastBufferMax === 0) { pending.pop(); openIncident(Date.now()).dropped_results++; log({ event: 'buffer_dropped', count: 1, reason: 'overflow' }); } });
     });
     let bt;
     if (!stopRequested) await Promise.race([Promise.all(all), new Promise(r => { bt = setTimeout(r, budget); cutBudget = r; })]);
@@ -495,6 +536,9 @@ function createEngine({ pool, log = () => {}, now = () => new Date(), env = proc
       const all = (s.source_id != null && bySource.get(s.source_id) || []).filter(r => r.started_ms >= onAt && after(r, passed.get(s.id)));
       const mine = all.slice(0, REPLAY_MAX);   // a long backlog goes in parts; collection goes on between them
       const att = { cut: all.length > mine.length };   // counted by the attempt that commits
+      // a stop has begun: a backlog is not worked through now (it could take longer than the stop may) — it is counted
+      // as dropped by the stop, like everything else still waiting
+      if (stopRequested && !force && all.some(r => r.deferred)) { unfinished.add(s.id); continue; }
       try {
         const next = await inTx(async (req, notes, attempt) => {
           att.tf = 0; att.cf = 0; att.disc = 0; att.late = [];
@@ -658,14 +702,6 @@ function createEngine({ pool, log = () => {}, now = () => new Date(), env = proc
       }
     }
 
-    // an open alert never sent (its transaction committed, the send did not happen): send it now, once
-    if (!down && !superseded) try {
-      const unsent = (await pool.request().query(`SELECT a.id, a.dedup_key, a.reason_code, a.opened_utc, s.name AS signal, t.name AS target, s.metric FROM alert a
-        JOIN signal s ON s.id = a.signal_id JOIN target t ON t.id = s.target_id WHERE a.status = 'open' AND a.notify_count = 0 AND a.last_channel_result IS NULL`)).recordset;
-      const waitingOpens = new Set([...heldOpens.values()].flat().map(n => String(n.id)));   // a backlog still being applied may close these
-      for (const a of unsent) if (!waitingOpens.has(String(a.id))) await deliver({ id: a.id, payload: { kind: 'alert_open', at_utc: a.opened_utc, alert_id: String(a.id), dedup_key: a.dedup_key, signal: a.signal, target: a.target, metric: a.metric, state: 'red', reason_code: a.reason_code, late: true } });
-    } catch (e) { log({ event: 'alert_resend_failed', code: e.code || e.name }); }
-
     // 3. heartbeat (before the self signal, so a heartbeat that cannot be written also turns the platform Red)
     const cycleMs = Date.now() - t0;
     const ran = batch.filter(r => !r.skipped && !r.deferred).length;
@@ -698,6 +734,9 @@ function createEngine({ pool, log = () => {}, now = () => new Date(), env = proc
     // (rows that cannot be written do not pile up: beyond 20 the two oldest become one, totals kept)
     while (closed.length > 20) { const [x, y] = closed.splice(0, 2); closed.unshift({ since_ms: x.since_ms, to_ms: y.to_ms, down: x.down || y.down, replayed: x.replayed + y.replayed, dropped_results: x.dropped_results + y.dropped_results, rejected: x.rejected + y.rejected }); }
     if (!down) await recordIncidents();
+    // notifications: once a cycle, after everything of the cycle is committed (never from inside a transaction: a slow
+    // channel must not hold up the signals after it). Not while the store is away, not by an engine that is stopping.
+    if (!down && !superseded) await outbox.drain();
     // health: a cycle counts as saved only when every signal, the self signal and the heartbeat were written — and no
     // signal is still working through kept results
     health.lastCycleMs = Date.now(); health.lastSaveFailures = Math.max(saveFailed, unfinished.size ? 1 : 0);   // catching up is not "ok"
@@ -755,13 +794,16 @@ function createEngine({ pool, log = () => {}, now = () => new Date(), env = proc
         if (p.state !== 'red') await saveTransition(req, notes, sig, { from_state: p.state, to_state: 'red', gray_kind: null, at_utc: processStart, value: gapS, quality: 'ok', reason_code: 'plat_heartbeat_gap' });
       });
     }
+    const requeued = await requeueBare().catch(e => { log({ event: 'alert_requeue_failed', code: e.code || e.name }); return 0; });
+    if (requeued) log({ event: 'alerts_requeued', count: requeued });
+    await outbox.drain();   // what an earlier run left queued (and the start-up alert above)
     log({ event: 'engine_start', restart_count: restartCount });
     return { restart_count: restartCount };
   }
 
   let current = null;   // the cycle in progress, so stop() can wait for its writes to finish
   function start() {
-    stopped = false; stopRequested = false;
+    stopped = false; stopRequested = false; gate.open();
     const loop = async () => {
       if (stopped) return;
       // the cycle reads the settings itself (and keeps the last interval when it cannot): nothing here needs the store
@@ -780,8 +822,10 @@ function createEngine({ pool, log = () => {}, now = () => new Date(), env = proc
   // from being recorded as collection failures. Results not yet evaluated are dropped and counted.
   async function stop() {
     stopped = true; stopRequested = true; clearTimeout(timer);
+    gate.close();   // first: nothing waiting in line starts any more (no result, no failure sample for it)
     if (cutBudget) cutBudget();
     await current;
+    await outbox.idle();   // a notification being sent is finished and recorded
     for (const ac of aborts.values()) ac.abort();
     for (const ac of probing.values()) ac.abort();   // a diagnostics test never holds up a stop
     current = null;
@@ -802,12 +846,14 @@ function createEngine({ pool, log = () => {}, now = () => new Date(), env = proc
     if (!adapter) return { ms: 0, samples: [{ metric: '*', value: null, quality: 'collector_fail', reason_code: 'plat_adapter_error' }] };
     let cfg;
     try { cfg = JSON.parse(src.config_json || '{}'); } catch { return { ms: 0, samples: [{ metric: '*', value: null, quality: 'collector_fail', reason_code: 'plat_internal' }] }; }
+    const release = gate.tryAcquire();   // a test does not wait in line: no free place (or a stop) -> busy
+    if (!release) return { busy: true };
     const ac = new AbortController();
     if (signal) signal.addEventListener('abort', () => ac.abort(), { once: true });
     if (stopRequested) ac.abort();   // a stop is under way (not merely a never-started engine)
     const t0 = Date.now(); let t;
     const deadline = new Promise(res => { t = setTimeout(() => { ac.abort(); res(null); }, src.timeout_ms + graceMs); });
-    const call = Promise.resolve().then(() => adapter.collect(cfg, { env, timeout_ms: src.timeout_ms, max_rows: src.max_rows, max_bytes: src.max_bytes, signal: ac.signal })).catch(() => 'error');
+    const call = Promise.resolve().then(() => adapter.collect(cfg, { env, timeout_ms: src.timeout_ms, max_rows: src.max_rows, max_bytes: src.max_bytes, signal: ac.signal })).catch(() => 'error').finally(release);
     probing.set(src.id, ac);
     call.finally(() => { if (probing.get(src.id) === ac) probing.delete(src.id); });   // held until the call ends, even past the deadline
     const stopWait = new Promise(res => ac.signal.addEventListener('abort', () => setTimeout(() => res(null), graceMs).unref(), { once: true }));
@@ -817,7 +863,7 @@ function createEngine({ pool, log = () => {}, now = () => new Date(), env = proc
     return { ms: Date.now() - t0, timed_out: got === null, samples };
   }
 
-  return { startup, start, stop, runCycle, health, sourceStats, perf, probe, get generation() { return generation; }, get probingCount() { return probing.size; }, get pendingCount() { return pending.length; }, get stopped() { return stopped; }, get stopping() { return stopRequested; }, get superseded() { return superseded; }, owns: () => inTx(async () => true).then(() => true, () => false), get storeDownSince() { return downSince; }, ensureSelfSignal, alerts, get selfSignalId() { return selfSignalId; }, get capSignalId() { return capSignalId; }, get restartCount() { return restartCount; }, get processStart() { return processStart; }, running };
+  return { startup, start, stop, runCycle, health, sourceStats, perf, probe, get generation() { return generation; }, get probingCount() { return probing.size; }, get gateFree() { return gate.running < gate.max && gate.queued === 0; }, get pendingCount() { return pending.length; }, get stopped() { return stopped; }, get stopping() { return stopRequested; }, get superseded() { return superseded; }, owns: () => inTx(async () => true).then(() => true, () => false), get storeDownSince() { return downSince; }, ensureSelfSignal, alerts, outbox, get selfSignalId() { return selfSignalId; }, get capSignalId() { return capSignalId; }, get restartCount() { return restartCount; }, get processStart() { return processStart; }, running };
 }
 
 module.exports = { createEngine, settings, DEFAULT_POLICY };

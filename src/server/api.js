@@ -14,12 +14,13 @@ const { daily, writerLock, SYSTEM_SIGNAL } = require('./retention');
 const reads = require('./reads');
 
 const SESSION_MS = 12 * 3600 * 1000;
+const FAILS_SWEEP = 500; const FAILS_MAX = 5000;   // failed-login memory: swept past 500 names, never more than 5 000
 const WIDGETS = ['category_tiles', 'red_list', 'unknown_gray_list', 'platform_status', 'signal_table'];
 // whole-number settings: [min, max]. Lower limits keep retention from deleting unrolled data or looping on DELETE TOP (0).
 const SETTING_LIMITS = {
   cycle_s: [1, 3600],
   self_stale_s: [6, 86400],   // the browser polls the summary every 5 s: a shorter limit would flash 「데이터가 멈춤」 while the loop runs
-  raw_days: [1, 3650], hourly_days: [1, 36500], heartbeat_days: [1, 3650], retention_hour_local: [0, 23], retention_batch: [100, 100000], buffer_max: [0, 1000000],
+  raw_days: [1, 3650], hourly_days: [1, 36500], heartbeat_days: [1, 3650], retention_hour_local: [0, 23], retention_batch: [100, 100000], buffer_max: [0, 1000000], collect_max: [1, 64],
   accept_hours: [24, 72],   // samples for older hours are late (not summarized); raising it never reopens a closed hour
 };
 const SYSTEM_SETTINGS = ['finalized_before_utc', 'finalize_pending_utc', 'engine_generation', 'last_purge_local_date', 'stopped_utc'];
@@ -106,12 +107,16 @@ function createApi({ pool, engine, log = () => {}, cookieSecure = false, diag = 
   app.post('/api/v1/login', async (req, reply) => {
     const { login, password } = req.body || {};
     if (typeof login !== 'string' || typeof password !== 'string') return reply.code(400).send({ error: 'login and password required' });
+    // a login name is at most 64 characters (the column): anything longer is not an account and is not remembered
+    if (!login || login.length > 64 || password.length > 1024) return reply.code(401).send({ error: 'wrong login or password' });
     const f = fails.get(login);
     if (f && f.count >= 5 && Date.now() - f.at < 60000) return reply.code(429).send({ error: 'too many attempts, wait a minute' });
     const u = (await pool.request().input('l', sql.NVarChar(64), login).query('SELECT id, login, pw_hash, role, disabled, wall_board_uid FROM app_user WHERE login = @l')).recordset[0];
     const ok = u && !u.disabled && (await verifyPassword(password, u.pw_hash));
     if (!ok) {
       fails.set(login, { count: (f && Date.now() - f.at < 60000 ? f.count : 0) + 1, at: Date.now() });
+      // the map holds only the last minute: entries older than that mean nothing and are swept (bounded, FAILS_MAX)
+      if (fails.size > FAILS_SWEEP) { const cut = Date.now() - 60000; for (const [k, v] of fails) if (v.at < cut) fails.delete(k); while (fails.size > FAILS_MAX) fails.delete(fails.keys().next().value); }
       await audit(login.slice(0, 64), 'login_failed', 'app_user', null, null, null);
       return reply.code(401).send({ error: 'wrong login or password' });
     }
@@ -311,6 +316,12 @@ function createApi({ pool, engine, log = () => {}, cookieSecure = false, diag = 
         if (!o.name || !o.kind) errs.push('name and kind are required');
         noSecretValues(o.config_json || {}, 'config', errs);
         if (o.enabled && o.kind !== 'log') errs.push('stage 1a: only the log channel may be enabled');
+        if (o.kind === 'log') {   // the alert file: a name inside the log folder, rotated by size
+          const c = o.config_json || {};
+          if (c.file != null && (typeof c.file !== 'string' || !/^[A-Za-z0-9._-]{1,64}$/.test(c.file) || c.file.startsWith('.'))) errs.push('config.file must be a file name (letters, digits, . _ -), not a path');
+          if (c.max_bytes != null && !isInt(c.max_bytes, 1048576, 1073741824)) errs.push('config.max_bytes must be 1048576..1073741824');
+          if (c.keep != null && !isInt(c.keep, 1, 50)) errs.push('config.keep must be 1..50');
+        }
       } },
     boards: { table: 'board', key: 'uid', cols: { uid: 'str', kind: 'str', title: 'str', definition_json: 'json', enabled: 'bit', version: 'int', origin: 'str', updated_by: 'str' },
       defaults: { kind: 'board', enabled: true, version: 1, origin: 'user' },
@@ -526,6 +537,7 @@ function createApi({ pool, engine, log = () => {}, cookieSecure = false, diag = 
       // the confirmation names the source as it was shown (its last save): a change in between asks again
       const token = `${src.id}@${new Date(src.updated_utc).toISOString()}`;
       if (src.source_type === 'http_check' && cfg.method && !['GET', 'HEAD'].includes(cfg.method) && req.body.confirm !== token) return reply.code(409).send({ error: 'confirm_required', method: cfg.method, confirm: token });
+      if (!engine.gateFree) return reply.code(429).send({ error: 'busy', hint: 'every collection place is taken; try again in a moment' });   // before the audit row: a test that cannot start leaves none
       // audited before the target is touched: a test that ran always has its row, and a failed write stops it here
       await audit(req.user.login, 'probe', 'source', src.id, null, { method: cfg.method || null });
       // the browser left: stop the call. The request's own "close" has already fired once its body was read; the
@@ -583,6 +595,7 @@ function createApi({ pool, engine, log = () => {}, cookieSecure = false, diag = 
       }
       if (errs.length) return reply.code(400).send({ error: 'validation', details: errs });
       if (!a.readOnly) return reply.code(422).send({ error: 'read_only_required', hint: 'this source type has no read-only rule' });
+      if (!engine.gateFree) return reply.code(429).send({ error: 'busy', hint: 'every collection place is taken; try again in a moment' });
       // audited before the target is touched; the configuration itself is not copied into the trail
       await audit(req.user.login, 'test', 'source_draft', null, null, { source_type: b.source_type, method: b.source_type === 'http_check' && typeof cfg.method === 'string' ? cfg.method : null });
       const gone = new AbortController(); reply.raw.on('close', () => { if (!reply.raw.writableFinished) gone.abort(); });

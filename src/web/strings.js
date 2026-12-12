@@ -86,6 +86,8 @@ const ko = {
   'verdict.writer_gave_up': '최근 60분 안에 재시도 끝에 저장을 포기한 경우가 있습니다',
   'verdict.cycle_over_budget': '수집 주기가 설정된 주기보다 자주 길어집니다(24시간 95번째 백분위)',
   'verdict.late_samples': '최근 24시간에 늦게 도착해 평가되지 않은 표본이 있습니다',
+  'verdict.notify_stuck': '10분 넘게 보내지 못한 알림이 있습니다(알림 채널이 계속 실패)',
+  'verdict.notify_failed': '최근 24시간에 끝내 보내지 못한 알림이 있습니다',
   'verdict.finalize_behind': '시간 확정이 정해진 위치보다 2시간 넘게 뒤처져 있습니다',
   'verdict.finalize_stuck': '시간 확정 작업이 1시간 넘게 끝나지 않았습니다',
   'verdict.platform_not_running': 'EMS가 실행 중이 아닙니다(마지막 종료 뒤 기동하지 않음)',

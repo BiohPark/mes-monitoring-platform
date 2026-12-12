@@ -238,6 +238,9 @@ async function main() {
   }
 }
 
+// an exception nobody caught: say so in the log (the default prints to a console nobody sees), then end — the task
+// starts the platform again within a minute
+process.on('uncaughtException', e => { try { log({ event: 'uncaught_exception', code: (e && (e.code || e.name)) || 'unknown' }); } finally { process.exit(EXIT.fatal); } });
 process.on('unhandledRejection', e => log({ event: 'unhandled_rejection', code: (e && (e.code || e.name)) || 'unknown' }));
 main().catch(async e => {
   if (stopDone) { await stopDone.catch(() => {}); return; }   // asked to stop: a start-up step failing under it is not a refusal

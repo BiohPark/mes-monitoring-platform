@@ -84,3 +84,21 @@ test('T-OPEN: role change, disable and password change reach existing sessions',
     await assert.rejects(client(app.base, 'ops1', PW1), e => e.status === 401);
   } finally { await app.close(); await pool.close(); }
 });
+
+test('Login: a name longer than an account can be is refused without being remembered or audited; the throttle still works', { skip: skipNoDb }, async () => {
+  const pool = await freshDb('open_login');
+  const app = await startApp(pool);
+  try {
+    const post = body => fetch(`${app.base}/api/v1/login`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) });
+    const audits = async () => (await pool.request().query("SELECT COUNT(*) AS n FROM audit_log WHERE action = 'login_failed'")).recordset[0].n;
+    for (const login of ['x'.repeat(65), 'y'.repeat(100000), '']) assert.strictEqual((await post({ login, password: 'p' })).status, 401);
+    assert.strictEqual((await post({ login: 'admin', password: 'p'.repeat(2000) })).status, 401);
+    assert.strictEqual(await audits(), 0, 'nothing that cannot be an account reaches the audit trail (or the memory of failures)');
+    for (let i = 0; i < 5; i++) assert.strictEqual((await post({ login: 'nobody', password: 'wrong' })).status, 401);
+    assert.strictEqual((await post({ login: 'nobody', password: 'wrong' })).status, 429, 'five failures in a minute: wait');
+    assert.strictEqual(await audits(), 5);
+    // many different names do not grow the memory without bound: the server keeps answering
+    const many = await Promise.all(Array.from({ length: 40 }, (_, i) => post({ login: `n${i}`, password: 'w' })));
+    assert.ok(many.every(r => r.status === 401));
+  } finally { await app.close(); await pool.close(); }
+});
