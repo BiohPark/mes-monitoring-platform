@@ -40,24 +40,16 @@ jobs:
         run: bash .github/scripts/start-mssql.sh ems_ci_smoke
       - name: Headless Chromium for T-SELF / T-TIMER (playwright-core is a dev dependency; it finds its own browser)
         run: npx --no-install playwright-core install --with-deps chromium
-      - name: Tests (no test may skip in CI)
+      - name: Tests (no test may skip in CI; no forced exit, so a leaked timer, socket or pool hangs and fails the job)
+        timeout-minutes: 15
         run: |
           npm run pretest
-          node --test --test-force-exit \
+          node --test \
             --test-reporter=spec --test-reporter-destination=stdout \
             --test-reporter=tap --test-reporter-destination=test-results.tap \
             test/*.test.js
           grep -qx '# fail 0' test-results.tap
           grep -qx '# skipped 0' test-results.tap || { echo '::error::tests were skipped (DB or browser missing)'; exit 1; }
-      - name: Natural exit tests (no --test-force-exit, so a leaked timer or socket hangs and fails the job)
-        timeout-minutes: 5
-        run: |
-          node --test \
-            --test-reporter=spec --test-reporter-destination=stdout \
-            --test-reporter=tap --test-reporter-destination=test-exit.tap \
-            test/exit/*.test.js
-          grep -qx '# fail 0' test-exit.tap
-          grep -qx '# skipped 0' test-exit.tap || { echo '::error::natural exit test was skipped'; exit 1; }
       - name: Bundle migrates as the schema owner, then starts as the runtime login (a privileged login is refused)
         env:
           EMS_DB_SERVER: 127.0.0.1

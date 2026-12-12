@@ -17,6 +17,9 @@ For every row that applies to the change, add or point to a test that fails on t
 | C10 | **Settings that depend on each other** | Besides each value, are combinations that break together handled (e.g. raw retention > summary retention)? Are bounds (0, min, max) tested? | Zero settings; retention combination |
 | C11 | **DB comparison = code comparison** | Do case and collation rules match between DB and code? Are validation and audit done with the key the DB returned? | Setting key case |
 | C12 | **Overlapping timer jobs** | Does a timer job wait for its previous run (no overlap)? If one would overlap, is it skipped and recorded? | Maintenance overlap |
+| C13 | **A hold stops what is shown, nothing else** | Under a hold or a maintenance window, are samples still collected and recorded and the raw state still followed? Is only the shown state, and the notification, held back? | Hold stopped collection (S-30) |
+| C14 | **An outage is not a loss** | Is everything that can fail read before a result leaves its queue? Is what could not be written kept (bounded, oldest dropped and counted), applied later in order, once, at its own time? Is a retried write safe when the first one did commit? Is "still catching up" kept apart from "saved"? | Results lost with a failed transaction or a failed read (S-02) |
+| C15 | **Requests that leave the platform** | Can a request made on a user's word (a test collection) change anything on the target? Is that refused before anything is sent, and is the run audited without copying its configuration? Does every reason an adapter can report exist in the failure map? | Draft test collection; `secret_env_forbidden` recorded as unclassified (T-ADAPTER) |
 
 ## Tests
 
@@ -29,3 +32,4 @@ For every row that applies to the change, add or point to a test that fails on t
 
 ## Before a long local run
 Keep the machine awake for the whole run (`caffeinate -i npm test` on macOS) — idle sleep stalls timers and looks like a flaky test.
+No test runs with `--test-force-exit`: a pool, server, browser or timer left open hangs the run (and fails CI) instead of being hidden — close what the test opened.

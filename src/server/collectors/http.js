@@ -12,28 +12,37 @@ const HEADERS = ['accept', 'accept-language', 'cache-control', 'user-agent', 'x-
 const HEADER_MAX = 200;
 const FIELD = /^(status|response_ms|body(\.[A-Za-z0-9_]+)*)$/;
 
+const isObj = v => v != null && typeof v === 'object' && !Array.isArray(v);
 function validate(cfg) {
+  if (!isObj(cfg)) return ['config must be an object'];
   const errs = [];
   try { const u = new URL(cfg.url); if (!/^https?:$/.test(u.protocol)) errs.push('url must be http or https'); if (u.username || u.password) errs.push('url must not carry credentials'); } catch { errs.push('url is not valid'); }
   if (cfg.method && !['GET', 'HEAD', 'POST'].includes(cfg.method)) errs.push('method must be GET, HEAD or POST');
-  for (const c of cfg.conditions || []) {
-    if (!FIELD.test(c.field || '')) errs.push(`condition field "${c.field}" is not status, response_ms or body.<path>`);
-    if (!OPS[c.op]) errs.push(`condition op "${c.op}" is not one of ${Object.keys(OPS).join(' ')}`);
+  if (cfg.body != null && typeof cfg.body !== 'string') errs.push('body must be a string');
+  if (cfg.conditions != null && !Array.isArray(cfg.conditions)) errs.push('conditions must be a list');
+  else for (const c of cfg.conditions || []) {
+    if (!isObj(c)) { errs.push('a condition must be an object with field, op and value'); continue; }
+    if (typeof c.field !== 'string' || !FIELD.test(c.field)) errs.push(`condition field "${c.field}" is not status, response_ms or body.<path>`);
+    if (typeof c.op !== 'string' || !Object.hasOwn(OPS, c.op)) errs.push(`condition op "${c.op}" is not one of ${Object.keys(OPS).join(' ')}`);
   }
-  for (const [m, f] of Object.entries(cfg.values || {})) if (!/^body(\.[A-Za-z0-9_]+)+$/.test(f)) errs.push(`value "${m}" must point at body.<path>`);
-  if (cfg.headers != null && (typeof cfg.headers !== 'object' || Array.isArray(cfg.headers))) errs.push('headers must be an object');
-  for (const [k, v] of Object.entries(cfg.headers || {})) {
+  if (cfg.values != null && !isObj(cfg.values)) errs.push('values must be an object');
+  else for (const [m, f] of Object.entries(cfg.values || {})) if (typeof f !== 'string' || !/^body(\.[A-Za-z0-9_]+)+$/.test(f)) errs.push(`value "${m}" must point at body.<path>`);
+  if (cfg.headers != null && !isObj(cfg.headers)) errs.push('headers must be an object');
+  else for (const [k, v] of Object.entries(cfg.headers || {})) {
     if (!HEADERS.includes(k.toLowerCase())) errs.push(`header "${k}" is not allowed (allowed: ${HEADERS.join(', ')}; credentials go in auth)`);
     if (typeof v !== 'string' || v.length > HEADER_MAX || /[\r\n]/.test(v)) errs.push(`header "${k}" must be a single-line string of at most ${HEADER_MAX} characters`);
   }
-  if (cfg.auth) {
-    if (cfg.auth.type === 'basic') { if (!cfg.auth.user_env || !cfg.auth.password_env) errs.push('auth basic needs user_env and password_env'); }
+  if (cfg.auth != null) {
+    if (!isObj(cfg.auth)) errs.push('auth must be an object');
+    else if (cfg.auth.type === 'basic') { if (!cfg.auth.user_env || !cfg.auth.password_env) errs.push('auth basic needs user_env and password_env'); }
     else if (cfg.auth.type === 'bearer') { if (!cfg.auth.token_env) errs.push('auth bearer needs token_env'); }
     else errs.push('auth.type must be basic or bearer');
   }
   errs.push(...envErrors(cfg));
   return errs;
 }
+// the read-only rule of a test collection: only requests that ask and change nothing
+const readOnly = cfg => (!isObj(cfg) ? 'config must be an object' : !cfg.method || cfg.method === 'GET' || cfg.method === 'HEAD' ? null : `method ${String(cfg.method).slice(0, 16)} is not GET or HEAD`);
 
 const pick = (obj, dotted) => dotted.split('.').slice(1).reduce((o, k) => (o == null ? undefined : o[k]), obj);
 
@@ -125,4 +134,4 @@ async function collect(cfg, ctx) {
   return out;
 }
 
-module.exports = { type: 'http_check', validate, collect, failReason, numberOf, HEADERS };
+module.exports = { type: 'http_check', validate, collect, readOnly, failReason, numberOf, HEADERS };

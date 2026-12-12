@@ -5,14 +5,43 @@ const sql = require('mssql');
 const iconv = require('iconv-lite');
 const { envErrors, readEnv } = require('./creds');
 
-const DENY = /\b(insert|update|delete|merge|exec|execute|drop|alter|create|truncate|grant|revoke|deny|dbcc|backup|restore|shutdown|kill|openrowset|opendatasource|openquery|bulk|waitfor|use|declare|set|into|reconfigure)\b|\bxp_|\bsp_/i;
+const DENY = /\b(insert|update|delete|merge|exec|execute|drop|alter|create|truncate|grant|revoke|deny|dbcc|backup|restore|shutdown|kill|openrowset|opendatasource|openquery|bulk|waitfor|use|declare|set|into|reconfigure)\b|\bxp_|\bsp_|\bnext\s+value\s+for\b/i;
 
-function stripComments(q) { return String(q || '').replace(/\/\*[\s\S]*?\*\//g, ' ').replace(/--[^\n]*/g, ' '); }
-function stripStrings(q) { return q.replace(/'(?:[^']|'')*'/g, "''").replace(/\[(?:[^\]]|\]\])*\]/g, '[x]'); }
+// One pass over the text, as the server reads it: a comment marker inside a string is text and a quote inside a comment
+// is comment, so neither can hide the other. Strings become '', quoted names [x], comments a space (block comments nest
+// in T-SQL). null: something is left open (the server would read the rest differently from us).
+function plain(query) {
+  const q = String(query ?? ''); let out = ''; let i = 0;
+  while (i < q.length) {
+    const c = q[i]; const d = q[i + 1];
+    if (c === '-' && d === '-') { const e = q.indexOf('\n', i); i = e < 0 ? q.length : e; out += ' '; continue; }
+    if (c === '/' && d === '*') {
+      let depth = 1; i += 2;
+      while (i < q.length && depth) { if (q[i] === '/' && q[i + 1] === '*') { depth++; i += 2; } else if (q[i] === '*' && q[i + 1] === '/') { depth--; i += 2; } else i++; }
+      if (depth) return null;
+      out += ' '; continue;
+    }
+    if (c === "'" || c === '"' || c === '[') {
+      const end = c === '[' ? ']' : c; i++;
+      for (;;) {
+        if (i >= q.length) return null;
+        if (q[i] === end) { if (q[i + 1] === end) { i += 2; continue; } i++; break; }
+        i++;
+      }
+      out += c === "'" ? "''" : '[x]'; continue;
+    }
+    out += c; i++;
+  }
+  return out;
+}
 
-// Returns null when the statement is allowed, otherwise a short reason.
+// Returns null when the statement is allowed, otherwise a short reason. A guard against mistakes, not the guarantee:
+// that is the collecting login having read permissions only (docs/operations.md).
 function guard(query) {
-  const q = stripStrings(stripComments(query)).trim().replace(/;\s*$/, '');
+  if (typeof query !== 'string') return 'empty query';
+  const p = plain(query);
+  if (p == null) return 'unterminated string, name or comment';
+  const q = p.trim().replace(/;\s*$/, '');
   if (!q) return 'empty query';
   if (!/^(select|with)\b/i.test(q)) return 'only SELECT or WITH statements';
   if (q.includes(';')) return 'one statement only';
@@ -20,17 +49,22 @@ function guard(query) {
   return null;
 }
 
+const isObj = v => v != null && typeof v === 'object' && !Array.isArray(v);
 function validate(cfg) {
+  if (!isObj(cfg)) return ['config must be an object'];
   const errs = [];
-  if (!cfg.server) errs.push('server is required');
-  if (!cfg.database) errs.push('database is required');
+  if (!cfg.server || typeof cfg.server !== 'string') errs.push('server is required');
+  if (!cfg.database || typeof cfg.database !== 'string') errs.push('database is required');
   if (!cfg.user_env || !cfg.password_env) errs.push('user_env and password_env (environment variable names) are required');
   errs.push(...envErrors(cfg));
   const g = guard(cfg.query);
   if (g) errs.push(`query: ${g}`);
-  for (const [m, col] of Object.entries(cfg.values || {})) if (!/^[A-Za-z0-9_]+$/.test(m) || typeof col !== 'string' || !col) errs.push(`value "${m}" must name a result column`);
+  if (cfg.values != null && !isObj(cfg.values)) errs.push('values must be an object');
+  else for (const [m, col] of Object.entries(cfg.values || {})) if (!/^[A-Za-z0-9_]+$/.test(m) || typeof col !== 'string' || !col) errs.push(`value "${m}" must name a result column`);
   return errs;
 }
+// the read-only rule of a test collection (a draft is run only when this is null)
+const readOnly = cfg => (isObj(cfg) ? guard(cfg.query) : 'config must be an object');
 
 function failReason(e) {
   const n = e && (e.number || (e.originalError && e.originalError.number) || (e.originalError && e.originalError.info && e.originalError.info.number));
@@ -44,6 +78,17 @@ function failReason(e) {
   if (e && e.name === 'ConnectionError') return 'sql_conn_fail';
   if (e && e.name === 'RequestError') return 'sql_syntax';
   return 'plat_adapter_error';
+}
+
+// A measured value: a finite number, a numeric string (decimal and bigint columns arrive as text), or a bit (1/0).
+// Null, an empty or blank string, text, dates and binary are not measurements (C4) — Number('') is 0 and a date is its
+// milliseconds, neither of which the query meant.
+function numberOf(v) {
+  if (typeof v === 'number') return Number.isFinite(v) ? v : null;
+  if (typeof v === 'boolean') return v ? 1 : 0;
+  if (typeof v === 'bigint') { const n = Number(v); return Number.isFinite(n) ? n : null; }
+  if (typeof v === 'string' && /^\s*[-+]?(\d+(\.\d*)?|\.\d+)([eE][-+]?\d+)?\s*$/.test(v)) { const n = Number(v); return Number.isFinite(n) ? n : null; }
+  return null;
 }
 
 const textSizeFor = maxBytes => Math.min(2147483647, Math.max(1024, Number(maxBytes) || 1048576) + 1);
@@ -142,13 +187,13 @@ async function collect(cfg, ctx) {
       if (!pages.has(col)) pages.set(col, ctx.signal && ctx.signal.aborted ? Promise.resolve(null) : codePageOf(pool, cfg.query, col, r => { req = r; }));
       return pages.get(col);
     };
-    for (const [m, col] of Object.entries(cfg.values || {})) {
+    for (const [m, col] of Object.entries(isObj(cfg.values) ? cfg.values : {})) {
       const meta = columns && columns[col];
       const cp = needsCodePage(first[col], meta, textsize) ? await pageOf(col) : null;
       if (ctx.signal && ctx.signal.aborted) return fail('plat_adapter_error');   // deadline hit during the lookup: aborted, not "cut"
       if (maybeCut(first[col], meta, textsize, cp)) { out.push({ metric: m, value: null, quality: 'collector_fail', reason_code: 'sql_value_truncated' }); continue; }
-      const v = first[col] == null ? NaN : Number(first[col]);
-      out.push(Number.isFinite(v) ? { metric: m, value: v, quality: 'ok' } : { metric: m, value: null, quality: 'collector_fail', reason_code: 'sql_result_shape' });
+      const v = numberOf(first[col]);
+      out.push(v != null ? { metric: m, value: v, quality: 'ok' } : { metric: m, value: null, quality: 'collector_fail', reason_code: 'sql_result_shape' });
     }
     return out;
   } catch (e) {
@@ -160,4 +205,4 @@ async function collect(cfg, ctx) {
   }
 }
 
-module.exports = { textSizeFor, maybeCut, codePageOf, type: 'sql_scan', validate, collect, guard, failReason };
+module.exports = { textSizeFor, maybeCut, codePageOf, type: 'sql_scan', validate, collect, guard, plain, readOnly, numberOf, failReason };

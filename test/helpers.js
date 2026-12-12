@@ -82,24 +82,25 @@ async function ensureReader(name = 'reader') {
 }
 const readerPassword = () => readerPw;
 
-// TCP proxy in front of the dev DB: down() simulates "the DB is off", up() brings it back on the same port.
+// TCP proxy in front of the dev DB: down() simulates "the DB is off", up() brings it back on the same port, hole() keeps
+// the port open but answers nothing (a dead route: connections and requests hang until their own timeouts).
 function dbProxy(targetPort = Number(process.env.EMS_TEST_DB_PORT || 14330)) {
   const net = require('node:net');
   const socks = new Set(); let server = null; let port = 0;
-  const listen = () => new Promise(r => {
-    server = net.createServer(c => {
-      const u = net.connect(targetPort, '127.0.0.1');
-      socks.add(c); socks.add(u);
-      c.pipe(u); u.pipe(c);
-      const end = () => { c.destroy(); u.destroy(); socks.delete(c); socks.delete(u); };
-      c.on('error', end); u.on('error', end); c.on('close', end); u.on('close', end);
-    });
+  const stop = () => new Promise(r => { for (const s of socks) s.destroy(); socks.clear(); if (!server) return r(); const sv = server; server = null; sv.close(() => r()); });
+  const listen = onConn => stop().then(() => new Promise(r => {
+    server = net.createServer(onConn);
     server.listen(port, '127.0.0.1', () => { port = server.address().port; r(port); });
-  });
-  return {
-    up: listen, get port() { return port; },
-    down: () => new Promise(r => { for (const s of socks) s.destroy(); socks.clear(); server.close(() => r()); }),
+  }));
+  const pipe = c => {
+    const u = net.connect(targetPort, '127.0.0.1');
+    socks.add(c); socks.add(u);
+    c.pipe(u); u.pipe(c);
+    const end = () => { c.destroy(); u.destroy(); socks.delete(c); socks.delete(u); };
+    c.on('error', end); u.on('error', end); c.on('close', end); u.on('close', end);
   };
+  const swallow = c => { socks.add(c); c.on('error', () => {}); c.on('close', () => socks.delete(c)); c.resume(); };
+  return { up: () => listen(pipe), hole: () => listen(swallow), get port() { return port; }, down: stop };
 }
 
 const sleep = ms => new Promise(r => setTimeout(r, ms));

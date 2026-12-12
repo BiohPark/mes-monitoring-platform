@@ -243,7 +243,22 @@ async function holdRuntimeLock(cfg) {
   };
 }
 
+// The storage database cannot be reached (as opposed to: it answered and refused). One rule for the engine's retries, its
+// "store is down" decision and what it keeps for later (B4, S-02). Codes as measured by cutting a connection under the
+// driver (test/t-buf.test.js): a dead socket under a transaction is EINVALIDSTATE, a cut running query ECONNRESET, no
+// listener ESOCKET, no answer ETIMEOUT. A refused login (ELOGIN) is a configuration fault, not an outage.
+const DOWN_CODES = new Set(['ETIMEOUT', 'ESOCKET', 'ECONNRESET', 'ECONNCLOSED', 'ECLOSE', 'ENOTOPEN', 'ENOCONN', 'EINSTLOOKUP', 'ECONNREFUSED', 'EINVALIDSTATE', 'EPIPE']);
+const DOWN_NUMBERS = new Set([4060, 942, 6005, 233, 10053, 10054, 10060]);   // database not available / shutting down, transport errors the server names
+function storeDown(e) {
+  for (const x of [e, e && e.originalError, ...((e && e.precedingErrors) || [])]) {
+    if (!x) continue;
+    if (x.code === 'ELOGIN' && !DOWN_NUMBERS.has(x.number)) continue;
+    if (DOWN_CODES.has(x.code) || DOWN_NUMBERS.has(x.number) || (x.name === 'ConnectionError' && x.code !== 'ELOGIN')) return true;
+  }
+  return false;
+}
+
 // SQL Server Express data limit per database: 10 GB up to 2022 (major 16), 50 GB from 2025 (major 17)
 const expressLimitBytes = productVersion => (Number(String(productVersion || '').split('.')[0]) >= 17 ? 50 : 10) * 1024 ** 3;
 
-module.exports = { sql, expressLimitBytes, dbConfig, connect, migrate, holdRuntimeLock, platformAlive, markStopped, checkSchema, runtimePrivileges, runtimeObjectAccess, grantRules, grantsText, migrationFiles, batches, fileHash };
+module.exports = { sql, storeDown, expressLimitBytes, dbConfig, connect, migrate, holdRuntimeLock, platformAlive, markStopped, checkSchema, runtimePrivileges, runtimeObjectAccess, grantRules, grantsText, migrationFiles, batches, fileHash };

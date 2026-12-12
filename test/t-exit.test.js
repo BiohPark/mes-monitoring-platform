@@ -1,5 +1,5 @@
 'use strict';
-// S-27 natural exit. Runs WITHOUT --test-force-exit (npm test runs this folder separately): a timer, socket or pool left
+// S-27 natural exit. No test runs with --test-force-exit (B4): a timer, socket or pool left
 // open by the test or by the server shows up as a hang here instead of being hidden.
 // The built server runs as the runtime login with a collection hanging in flight; a stop file for its run id must end it
 // with exit code 0 on its own (no shutdown_timeout), without recording the cancelled collection as a failure.
@@ -7,10 +7,10 @@ const test = require('node:test');
 const assert = require('node:assert');
 const fs = require('node:fs');
 const path = require('node:path');
-const { sql, skipNoDb, freshDb, runtimeLogin, spawnEms, sleep } = require('../helpers');
-const { ensureBuilt } = require('../browser');
+const { sql, skipNoDb, freshDb, runtimeLogin, spawnEms, sleep } = require('./helpers');
+const { ensureBuilt } = require('./browser');
 const runOf = dir => { const f = fs.readdirSync(dir).filter(x => /^run\.[0-9a-f]{32}\.json$/.test(x)); assert.strictEqual(f.length, 1, f.join(',')); return JSON.parse(fs.readFileSync(path.join(dir, f[0]), 'utf8')); };
-const { createFakeTarget } = require('../../tools/fake-target');
+const { createFakeTarget } = require('../tools/fake-target');
 
 test('Stop file: in-flight collection cancelled, clean exit 0, stale stop files ignored; SIGTERM the same', { skip: skipNoDb, timeout: 120e3 }, async () => {
   ensureBuilt();

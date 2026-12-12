@@ -6,6 +6,7 @@ const { sql } = require('./db');
 const { collect: collectDiagnostics, shareText } = require('./diagnostics');
 const { hashPassword, verifyPassword } = require('./auth');
 const { adapters } = require('./collectors');
+const { makeClassifier } = require('./classify');
 const rag = require('./rag');
 const { readAsset, typeOf, inSea } = require('./assets');
 const { probeHost } = require('./hostcheck');
@@ -535,6 +536,62 @@ function createApi({ pool, engine, log = () => {}, cookieSecure = false, diag = 
       const out = { source_id: src.id, ms: r.ms, timed_out: !!r.timed_out, samples: r.samples.map(x => ({ metric: x.metric, quality: x.quality, reason_code: x.reason_code || null, value: x.value ?? null })) };
       log({ event: 'probe_done', ms: out.ms, count: out.samples.length, reason: (out.samples.find(x => x.quality !== 'ok') || {}).reason_code || null });
       return out;
+    } finally { probing = false; }
+  });
+
+  // "Collect once now" for a draft that is not saved (the form of U3a): the same checks as a save, read-only requests
+  // only (refused before anything is sent), the engine's deadline and cancel, nothing stored. One test at a time, shared
+  // with the saved-source test above. The statement guard is a guard against mistakes; what keeps a SQL test from
+  // writing is the collecting login's read-only permissions.
+  app.post('/api/v1/admin/sources/test', { preValidation: admin }, async (req, reply) => {
+    const b = req.body;
+    if (!b || typeof b !== 'object' || Array.isArray(b)) return reply.code(415).send({ error: 'json_body_required' });
+    if (probing || engine.probingCount > 0) return reply.code(429).send({ error: 'busy', hint: 'one source test at a time' });
+    probing = true;   // taken before the first await: two requests cannot both pass the check above
+    try {
+      if (engine.stopped && engine.stopping) return reply.code(503).send({ error: 'stopping' });
+      const errs = [];
+      const a = adapters.get(b.source_type);
+      if (!a) errs.push(`source_type must be one of ${[...adapters.keys()].join(', ')}`);
+      const cfg = b.config_json;
+      if (cfg == null || typeof cfg !== 'object' || Array.isArray(cfg)) errs.push('config_json must be an object');
+      else { noSecretValues(cfg, 'config', errs); if (a) errs.push(...a.validate(cfg)); }
+      const lim = { timeout_ms: b.timeout_ms ?? 5000, max_rows: b.max_rows ?? 100, max_bytes: b.max_bytes ?? 1048576 };
+      if (!isInt(lim.timeout_ms, 100, 30000)) errs.push('timeout_ms must be 100..30000');
+      if (!isInt(lim.max_rows, 1, 100000)) errs.push('max_rows must be 1..100000');
+      if (!isInt(lim.max_bytes, 1024, 16 * 1048576)) errs.push('max_bytes must be 1024..16777216');
+      const fcm = (await pool.request().query('SELECT * FROM failure_class_map')).recordset;
+      let category = null;
+      if (b.category != null) {
+        category = typeof b.category === 'string' ? (await pool.request().input('c', sql.NVarChar(32), b.category).query('SELECT code FROM signal_category WHERE code = @c')).recordset[0] : null;
+        if (!category) errs.push('category must be a signal category code');
+      }
+      const overrides = b.failure_overrides_json ?? null;
+      if (overrides != null) {
+        if (typeof overrides !== 'object' || Array.isArray(overrides)) errs.push('failure_overrides_json must be an object');
+        else for (const [reason, cls] of Object.entries(overrides)) {
+          const row = fcm.find(r => (r.source_type === b.source_type || r.source_type === '*') && r.reason_code === reason);
+          if (!row) errs.push(`failure_overrides: unknown reason ${reason}`);
+          else if (!row.overridable) errs.push(`failure_overrides: ${reason} cannot be overridden`);
+          if (cls !== 'target' && cls !== 'collector') errs.push(`failure_overrides: ${reason} must be target or collector`);
+        }
+      }
+      if (errs.length) return reply.code(400).send({ error: 'validation', details: errs });
+      const ro = a.readOnly ? a.readOnly(cfg) : 'this source type has no read-only rule';
+      if (ro) return reply.code(422).send({ error: 'read_only_required', hint: ro });
+      // audited before the target is touched; the configuration itself is not copied into the trail
+      await audit(req.user.login, 'test', 'source_draft', null, null, { source_type: b.source_type, method: cfg.method || null });
+      const gone = new AbortController(); reply.raw.on('close', () => { if (!reply.raw.writableFinished) gone.abort(); });
+      const r = await engine.probe({ id: -1, source_type: b.source_type, config_json: JSON.stringify(cfg), ...lim }, { signal: gone.signal });
+      if (r.busy) return reply.code(429).send({ error: 'busy', hint: 'one source test at a time' });
+      const classify = makeClassifier(fcm);
+      const samples = r.samples.map(x => {
+        const c = x.quality === 'ok' ? { quality: 'ok', reason_code: null } : classify(b.source_type, x.reason_code, category ? category.code : null, overrides);
+        return { metric: x.metric, quality: c.quality, reason_code: c.reason_code, value: x.quality === 'ok' ? x.value ?? null : null };
+      });
+      log({ event: 'draft_test_done', ms: r.ms, count: samples.length, reason: (samples.find(x => x.quality !== 'ok') || {}).reason_code || null });
+      reply.header('cache-control', 'no-store');
+      return { ms: r.ms, timed_out: !!r.timed_out, classified_for: category ? category.code : null, samples };
     } finally { probing = false; }
   });
 

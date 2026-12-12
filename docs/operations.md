@@ -46,6 +46,17 @@ EMS checks before it reads or writes anything and logs one line with the reason;
 - One writer at a time (`ems_storage_writer`): the engine, the rollup job and such admin changes wait for each other
   briefly. Re-measure on the target server before release (`docs/storage-gate.md`, "Before release").
 
+## When the storage database is away (S-02)
+Collection does not stop. While the database cannot be reached EMS keeps collecting on the configuration it read last and holds the finished results in memory; `/api/v1/health` answers `503` and the log says `store_down`. When the database is back (and the runtime locks are confirmed, the schema checked again if they had to be retaken) the results are stored — each sample at the time it was collected, in order, once — and the state goes through them in that order, so transitions and alerts carry the real times. Log: `store_back`; one row in the audit trail (`store_outage`, actor `system`) with the period and the numbers.
+- **Limit**: `buffer_max` results (setting, default 10 000 — about 2.7 hours for 60 sources collected every minute; `0` keeps nothing). Beyond it the oldest go and are counted: log `buffer_dropped`, `dropped_results` in the audit row. The buffer is memory: a restart during the outage loses what it held (`shutdown_complete` says how many).
+- **A long backlog** is stored in parts of 500 results per signal and cycle; collection goes on in between and health stays `degraded` until every signal has caught up.
+- **What is not reconstructed**: holds, maintenance windows, thresholds and failure classes are the ones in force when the database is back, not those of each moment in between — a maintenance window that began and ended during the outage is not applied. Samples for hours already closed (older than `accept_hours`) are kept as late samples and not evaluated, as always.
+- **Notifications**: an alert that opened and closed again within the held results is history only — nothing is sent. One still open is sent once, marked `"late": true`. Delivery itself is still best effort (a notification can be lost or repeated when the process dies or the database drops between the commit and the send); a delivery queue is planned.
+- **Two platforms**: if another EMS started on the database meanwhile, this one notices before it writes anything (`engine_superseded`) and stops with exit code 3.
+
+## Testing a source before saving it
+`POST /api/v1/admin/sources/test` (administrator, JSON body `{source_type, config_json, timeout_ms?, max_rows?, max_bytes?, category?, failure_overrides_json?}`) runs a draft once and stores nothing; the answer lists the samples with their class (for `category`, when given). Only requests that read are run: HTTP `GET` and `HEAD` (anything else: `422 read_only_required`, nothing is sent), SQL that passes the statement guard (`SELECT`/`WITH`, one statement, no sequence use). The guard catches mistakes; what guarantees that a SQL test changes nothing is the **reader login having read permissions only** (Install, step 2). Each test is one audit row (`test`, `source_draft`: the type and method, not the configuration). One test at a time.
+
 ## Hold and maintenance windows
 A signal is held by its `hold_reason` or by an enabled maintenance window that covers it at the cycle time (scope: all,
 service group, target or signal; the platform's own signal is never held). A hold changes only what is shown:
