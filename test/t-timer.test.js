@@ -41,7 +41,9 @@ test('T-TIMER: no timer, fetch, DOM node, listener or memory left behind by any 
       await visit('#/signals?state=gray', '[data-testid=signals-count]');
       // each screen has its data (every request it started has answered) before the next one opens
       await visit(`#/signals/${sig.id}`, '[data-testid=signal-head]'); await seen('[data-testid=periods]'); await seen('[data-testid=daily], main p:text-is("일별 집계가 아직 없습니다(한 시간이 끝난 뒤 생깁니다).")');
-      await visit('#/alerts?status=all', '[data-testid=alerts], main p:text-is("알림이 없습니다.")');
+      await visit('#/alerts', '[data-testid=alerts], [data-testid=alerts-none]');
+      await visit('#/alerts?tab=history', '[data-testid=alerts-history], [data-testid=history-none]');
+      await visit('#/alerts?tab=handover', '[data-testid=handover]');
       await visit('#/wall/t-rot', '[data-testid=wall] .tiles');
       // the forms (U3a): an edit in progress arms the leave guard, a chosen signal starts a preview — both are left behind
       // mid-way (the address is changed directly, so nothing asks) and must leave no listener, request or timer

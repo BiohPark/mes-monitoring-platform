@@ -5,6 +5,7 @@ import { reg, useApi, useInterval, setDisplayTz, hhmm, full, dur, href } from '.
 import { StateBadge, Shape, stateCls, stateLabel, Loading } from './ui';
 
 const SummaryCtx = createContext({ data: null, error: null });
+export const useSummary = () => useContext(SummaryCtx);   // (a screen that reads it is drawn again when the display zone or a site rule arrives)
 export function SummaryProvider({ children }) {
   const s = useApi('/api/v1/summary', 5000);
   const last = useRef(null);

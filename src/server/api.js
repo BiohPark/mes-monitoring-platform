@@ -377,6 +377,8 @@ function createApi({ pool, engine, log = () => {}, cookieSecure: cookieSecureOpt
   app.get('/api/v1/me', { preHandler: anyRole }, async req => ({ login: req.user.login, role: req.user.role, ...(req.user.role === 'wall' ? { wall_board_uid: wallHome(req.user) } : {}) }));
 
   // --- read side
+  // the site's rule for how long an acknowledgement lasts: the setting as a whole number in its range — anything else stored there (a blank, a word) is 8
+  const ackRule = raw => (typeof raw === 'string' && /^\d{1,3}$/.test(raw) && Number(raw) <= 168 ? Number(raw) : 8);
   async function signalRows() {
     // the signals the engine works on (engine.js active()): signal, target and its source switched on
     return (await pool.request().query(`SELECT s.id, s.name, c.code AS category, c.name AS category_name, s.target_id, t.name AS target, s.metric, s.source_id, s.hold_reason, s.enabled,
@@ -397,7 +399,7 @@ function createApi({ pool, engine, log = () => {}, cookieSecure: cookieSecureOpt
     const [sigs, small] = await bothSettled([signalRows(), pool.request().query(`
       SELECT id, code, name, sort FROM signal_category WHERE code <> 'platform' ORDER BY sort;
       SELECT TOP (1) at_utc, cycle_ms, sources_run, target_fail, collector_fail, skipped, process_start_utc, restart_count FROM heartbeat ORDER BY id DESC;
-      SELECT [key], value FROM setting WHERE [key] IN ('self_stale_s', 'display_tz');
+      SELECT [key], value FROM setting WHERE [key] IN ('self_stale_s', 'display_tz', 'ack_expire_h');
       SELECT COUNT(*) AS n FROM state_transition WHERE kind = 'shown' AND at_utc >= CAST(CAST(CAST((SYSUTCDATETIME() AT TIME ZONE 'UTC') AT TIME ZONE 'Korea Standard Time' AS date) AS datetime2) AT TIME ZONE 'Korea Standard Time' AT TIME ZONE 'UTC' AS datetime2);
       SELECT COUNT(*) AS n FROM alert WHERE status <> 'resolved';
       -- the engine's own signals by their fixed key (enabled or not; a site signal in the platform category is not them)
@@ -429,7 +431,7 @@ function createApi({ pool, engine, log = () => {}, cookieSecure: cookieSecureOpt
         // A7: data used against the Express limit (Amber at 70 %); not part of the platform's state or health
         capacity: cap && cap.state ? { state: cap.state, pct: cap.last_value == null ? null : Math.round(cap.last_value * 10) / 10, reason_code: cap.last_reason_code, at_utc: cap.last_sample_utc } : null,
         last_heartbeat_utc: h ? h.at_utc : null, cycle_ms: h ? h.cycle_ms : null, process_start_utc: h ? h.process_start_utc : null, restart_count: h ? h.restart_count : null,
-        self_stale_s: Number(set.self_stale_s || 30), display_tz: set.display_tz || 'Asia/Seoul',
+        self_stale_s: Number(set.self_stale_s || 30), display_tz: set.display_tz || 'Asia/Seoul', ack_expire_h: ackRule(set.ack_expire_h),
         health: healthOf(), last_full_save_utc: engine.health.lastFullSaveMs ? new Date(engine.health.lastFullSaveMs).toISOString() : null, save_failures: engine.health.lastSaveFailures,
       },
     };
@@ -453,7 +455,12 @@ function createApi({ pool, engine, log = () => {}, cookieSecure: cookieSecureOpt
   app.get('/api/v1/summary', { preHandler: anyRole }, async req => { const caps = await wallCaps(req.user); const s = await sharedSummary(); return caps ? forWall(s, caps.kinds) : s; });
   app.get('/api/v1/signals', { preHandler: anyRole }, async (req, reply) => {
     const caps = await wallCaps(req.user);
-    if (!caps) return signalRows();
+    if (!caps) {
+      // for people: each signal's alert that is not closed (the newest), so a screen that shows the signal can say it
+      const [rows, al] = await bothSettled([signalRows(), pool.request().query("SELECT id, signal_id, status, ack_by, ack_expires_utc FROM alert WHERE status <> 'resolved' ORDER BY id")]);
+      const by = new Map(al.recordset.map(a => [a.signal_id, { id: a.id, status: a.status, ack_by: a.ack_by, ack_expires_utc: a.ack_expires_utc }]));
+      return rows.map(r => ({ ...r, alert: by.get(r.id) || null }));
+    }
     if (!caps.kinds.has('signal_table')) return reply.code(403).send({ error: 'not allowed', hint: 'no board of this wall account has a signal table' });
     return (await signalRows()).map(r => Object.fromEntries(WALL_SIGNAL.map(k => [k, r[k]])));
   });
@@ -466,13 +473,14 @@ function createApi({ pool, engine, log = () => {}, cookieSecure: cookieSecureOpt
   app.get('/api/v1/reports/monthly', { preHandler: reader }, readsRoute(req => reads.monthly(pool, req.query.month)));
   app.get('/api/v1/signals/:id/changes', { preValidation: reader, schema: idParam('id') }, readsRoute(req => reads.signalChanges(pool, req.params.id, req.query, req.user.role === 'admin')));
   app.get('/api/v1/signals/:id/daily', { preValidation: reader, schema: idParam('id') }, async req => daily(pool, req.params.id));
-  app.get('/api/v1/alerts', { preHandler: reader }, readsRoute((req, reply) => reads.alertList(pool, reply, req.query)));
+  app.get('/api/v1/alerts', { preHandler: reader }, readsRoute((req, reply) => reads.alertList(pool, reply, req.query, works(req))));
   // --- what a shift does with an alert (B5c): acknowledge (with an end), take back the acknowledgement, take, give
   // back, note. Operator and administrator. Each is one transaction: the change (a statement whose WHERE is the rule,
   // alerts.js) and its row in the trail. 404: no such alert; 409: the rule did not hold (the answer says how it is now).
   const shift = need(['admin', 'operator']);
   const ALERT_ID = idParam('id', Number.MAX_SAFE_INTEGER);
-  const noteOf = v => (typeof v === 'string' && v.trim().length >= 1 && v.trim().length <= 400 ? v.trim() : null);
+  const noteOf = v => (typeof v === 'string' && v.trim().length >= 1 && v.trim().length <= reads.NOTE_MAX ? v.trim() : null);
+  const works = req => req.user.role === 'admin' || req.user.role === 'operator';   // reads notes whole, and the last note in a list
   const alertAction = (name, run) => app.post(`/api/v1/alerts/:id/${name}`, { preValidation: shift, schema: ALERT_ID }, async (req, reply) => {
     const b = req.body && typeof req.body === 'object' && !Array.isArray(req.body) ? req.body : {};
     const tx = new sql.Transaction(pool);
@@ -488,7 +496,7 @@ function createApi({ pool, engine, log = () => {}, cookieSecure: cookieSecureOpt
       if (!now) { await tx.rollback(); return reply.code(404).send({ error: 'not found' }); }
       const out = await run({ id: req.params.id, user: { ...req.user, role }, body: b, txReq });
       if (out.invalid) { await tx.rollback(); throw new Invalid(Object.values(out.invalid).flat(), out.invalid); }
-      if (!out.row) { await tx.rollback(); return reply.code(409).send({ error: out.refused, status: now.status, assignee: now.assignee }); }
+      if (!out.row) { await tx.rollback(); return reply.code(409).send({ error: out.refused, status: now.status, assignee: now.assignee, ack_by: now.ack_by, ack_utc: now.ack_utc, ack_expires_utc: now.ack_expires_utc, resolved_reason: now.resolved_reason }); }
       await audit(req.user.login, out.action || name, 'alert', req.params.id, out.before || null, out.after || null, txReq);
       await tx.commit();
       return { ok: true, ...(out.answer || {}) };
@@ -496,12 +504,10 @@ function createApi({ pool, engine, log = () => {}, cookieSecure: cookieSecureOpt
   });
   alertAction('ack', async ({ id, user, body, txReq }) => {
     const invalid = {};
-    if (body.note != null && !noteOf(body.note)) invalid.note = ['note must be 1..400 characters'];
+    if (body.note != null && !noteOf(body.note)) invalid.note = [`note must be 1..${reads.NOTE_MAX} characters`];
     if (body.expires_in_h != null && !isInt(body.expires_in_h, 0, 168)) invalid.expires_in_h = ['expires_in_h must be 0..168 (0: the acknowledgement does not end)'];
     if (Object.keys(invalid).length) return { invalid };
-    // the site's rule: the setting as a whole number in its range — anything else stored there (a blank, a word) is 8
-    const raw = ((await txReq().query("SELECT value FROM setting WHERE [key] = 'ack_expire_h'")).recordset[0] || {}).value;
-    const rule = typeof raw === 'string' && /^\d{1,3}$/.test(raw) && Number(raw) <= 168 ? Number(raw) : 8;
+    const rule = ackRule(((await txReq().query("SELECT value FROM setting WHERE [key] = 'ack_expire_h'")).recordset[0] || {}).value);
     let hours = body.expires_in_h;
     if (hours == null) hours = rule;
     else if (user.role !== 'admin') {
@@ -512,15 +518,33 @@ function createApi({ pool, engine, log = () => {}, cookieSecure: cookieSecureOpt
     const row = await engine.alerts.ack(id, user.login, { hours, notes: note ? 1 : 0 }, txReq);
     return { row, refused: 'alert is not open', after: row && { status: 'ack', expires_utc: row.ack_expires_utc, ...(note ? { note } : {}) }, answer: row && { expires_utc: row.ack_expires_utc } };
   });
-  alertAction('unack', async ({ id, txReq }) => { const row = await engine.alerts.unack(id, txReq); return { row, refused: 'alert is not acknowledged', before: row && { status: 'ack', ack_by: row.ack_by, expires_utc: row.ack_expires_utc }, after: { status: 'open' } }; });
-  alertAction('take', async ({ id, user, txReq }) => { const row = await engine.alerts.take(id, user.login, user.role === 'admin', txReq); return { row, refused: 'taken by someone else, or closed', before: row && { assignee: row.was }, after: { assignee: user.login } }; });
-  alertAction('release', async ({ id, user, txReq }) => { const row = await engine.alerts.release(id, user.login, user.role === 'admin', txReq); return { row, refused: 'not yours to give back, nobody has it, or closed', before: row && { assignee: row.was }, after: { assignee: null } }; });
+  // a click on what the screen showed a while ago does not land on what is there now: taking an acknowledgement back
+  // names it (ack_utc), and an administrator acting on somebody else's alert names that person (from)
+  const UTC_MS = /^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(\.\d{1,3})?Z$/;
+  const holder = (body, user) => (body.from == null ? { from: null } : typeof body.from !== 'string' || !body.from || body.from.length > 64 ? { invalid: { from: ['from must be a login'] } } : { from: user.role === 'admin' ? body.from : null });
+  alertAction('unack', async ({ id, body, txReq }) => {
+    const at = typeof body.ack_utc === 'string' && UTC_MS.test(body.ack_utc) ? new Date(body.ack_utc) : null;
+    if (!at || Number.isNaN(at.getTime())) return { invalid: { ack_utc: ['ack_utc must be the time of the acknowledgement, as the list gives it'] } };
+    const row = await engine.alerts.unack(id, at, txReq);
+    return { row, refused: 'alert is not acknowledged, or acknowledged again since', before: row && { status: 'ack', ack_by: row.ack_by, expires_utc: row.ack_expires_utc }, after: { status: 'open' } };
+  });
+  alertAction('take', async ({ id, user, body, txReq }) => {
+    const h = holder(body, user); if (h.invalid) return h;
+    const row = await engine.alerts.take(id, user.login, h.from, txReq);
+    return { row, refused: 'taken by someone else, or closed', before: row && { assignee: row.was }, after: { assignee: user.login } };
+  });
+  alertAction('release', async ({ id, user, body, txReq }) => {
+    const h = holder(body, user); if (h.invalid) return h;
+    const row = await engine.alerts.release(id, user.login, h.from, txReq);
+    return { row, refused: 'not yours to give back, nobody has it, or closed', before: row && { assignee: row.was }, after: { assignee: null } };
+  });
   alertAction('note', async ({ id, body, txReq }) => {
     const text = noteOf(body.text);
-    if (!text) return { invalid: { text: ['text must be 1..400 characters'] } };
+    if (!text) return { invalid: { text: [`text must be 1..${reads.NOTE_MAX} characters`] } };
     return { row: await engine.alerts.note(id, txReq), after: { text } };
   });
-  app.get('/api/v1/alerts/:id/events', { preValidation: reader, schema: ALERT_ID }, readsRoute((req, reply) => reads.alertEvents(pool, reply, req.params.id, req.query)));
+  app.get('/api/v1/alerts/:id/events', { preValidation: reader, schema: ALERT_ID }, readsRoute((req, reply) => reads.alertEvents(pool, reply, req.params.id, req.query, works(req))));
+  app.get('/api/v1/alerts/:id', { preValidation: reader, schema: ALERT_ID }, readsRoute(req => reads.alertOne(pool, req.params.id, works(req))));
   // a wall account reads only its own board (and, for a rotation, the boards it shows); board data (summary, signals)
   // is the same for every role. No board assigned: the default wall rotation
   const wallHome = user => (user.role === 'wall' ? user.wallBoard || 'wall-rotate' : null);

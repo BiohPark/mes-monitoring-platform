@@ -91,19 +91,20 @@ function createAlerts({ pool, logDir, log = () => {} }) {
   const ack = (id, by, { hours = 0, notes = 0 } = {}, req = () => pool.request()) => req().input('id', sql.BigInt, id).input('by', sql.NVarChar(64), by).input('h', sql.Int, hours).input('n', sql.Int, notes)
     .query(`UPDATE alert SET status = 'ack', ack_utc = SYSUTCDATETIME(), ack_by = @by, ack_expires_utc = CASE WHEN @h > 0 THEN DATEADD(hour, @h, SYSUTCDATETIME()) END, note_count = note_count + @n
       OUTPUT inserted.id, inserted.ack_expires_utc WHERE id = @id AND status = 'open'`).then(one);
-  // ack -> open, by a person
-  const unack = (id, req = () => pool.request()) => req().input('id', sql.BigInt, id)
-    .query(`UPDATE alert SET status = 'open', ack_utc = NULL, ack_by = NULL, ack_expires_utc = NULL OUTPUT inserted.id, deleted.ack_by, deleted.ack_expires_utc WHERE id = @id AND status = 'ack'`).then(one);
-  // an alert that is not closed, taken by `login`: when nobody has it or `login` has it already; anybody's when `over` (an administrator)
-  const take = (id, login, over, req = () => pool.request()) => req().input('id', sql.BigInt, id).input('l', sql.NVarChar(64), login).input('o', sql.Bit, !!over)
-    .query(`UPDATE alert SET assignee = @l OUTPUT inserted.id, deleted.assignee AS was WHERE id = @id AND status <> 'resolved' AND (assignee IS NULL OR assignee = @l OR @o = 1)`).then(one);
-  // given back: by the one who has it, or by an administrator
-  const release = (id, login, over, req = () => pool.request()) => req().input('id', sql.BigInt, id).input('l', sql.NVarChar(64), login).input('o', sql.Bit, !!over)
-    .query(`UPDATE alert SET assignee = NULL OUTPUT inserted.id, deleted.assignee AS was WHERE id = @id AND status <> 'resolved' AND assignee IS NOT NULL AND (assignee = @l OR @o = 1)`).then(one);
+  // ack -> open, by a person: the acknowledgement that person saw (ackUtc) — not one made after it
+  const unack = (id, ackUtc, req = () => pool.request()) => req().input('id', sql.BigInt, id).input('u', sql.DateTime2(3), ackUtc)
+    .query(`UPDATE alert SET status = 'open', ack_utc = NULL, ack_by = NULL, ack_expires_utc = NULL OUTPUT inserted.id, deleted.ack_by, deleted.ack_expires_utc WHERE id = @id AND status = 'ack' AND ack_utc = @u`).then(one);
+  // an alert that is not closed, taken by `login`: when nobody has it or `login` has it already; from somebody else
+  // only when the caller names who has it (`from`: an administrator who saw that name) and it is still that one
+  const take = (id, login, from, req = () => pool.request()) => req().input('id', sql.BigInt, id).input('l', sql.NVarChar(64), login).input('f', sql.NVarChar(64), from || null)
+    .query(`UPDATE alert SET assignee = @l OUTPUT inserted.id, deleted.assignee AS was WHERE id = @id AND status <> 'resolved' AND (assignee IS NULL OR assignee = @l OR assignee = @f)`).then(one);
+  // given back: by the one who has it, or for the one named (`from`, as above)
+  const release = (id, login, from, req = () => pool.request()) => req().input('id', sql.BigInt, id).input('l', sql.NVarChar(64), login).input('f', sql.NVarChar(64), from || null)
+    .query(`UPDATE alert SET assignee = NULL OUTPUT inserted.id, deleted.assignee AS was WHERE id = @id AND status <> 'resolved' AND assignee IS NOT NULL AND (assignee = @l OR assignee = @f)`).then(one);
   // a note (the text is the audit row's): any alert, also a closed one
   const note = (id, req = () => pool.request()) => req().input('id', sql.BigInt, id).query('UPDATE alert SET note_count = note_count + 1 OUTPUT inserted.id WHERE id = @id').then(one);
   // the alert's row, locked for the caller's transaction: what an action is decided on does not change under it
-  const facts = (id, req = () => pool.request()) => req().input('id', sql.BigInt, id).query('SELECT id, status, assignee FROM alert WITH (UPDLOCK, ROWLOCK) WHERE id = @id').then(one);
+  const facts = (id, req = () => pool.request()) => req().input('id', sql.BigInt, id).query('SELECT id, status, assignee, ack_by, ack_utc, ack_expires_utc, resolved_reason FROM alert WITH (UPDLOCK, ROWLOCK) WHERE id = @id').then(one);
   // Acknowledgements whose end has come: back to open (unacknowledged again on every screen), each with its row in
   // the trail. The engine calls this once a cycle in its own (fenced) transaction. -> how many
   // Not for an alert whose signal is held or switched off (as configured now, or as the engine last saw it): nothing

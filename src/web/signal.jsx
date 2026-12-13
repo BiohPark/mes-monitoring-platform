@@ -17,14 +17,16 @@ const axisNum = v => (Math.abs(v) >= 100000 ? compact.format(v) : String(Math.ro
 // One timer computes the window and starts both requests (series, states) for it; both answers are applied together,
 // each with the window it was asked for, so a picture is always drawn on its own axis. A refresh that fails keeps the
 // picture and says so; a new range (or signal: the page is keyed by id) starts empty; a refusal (401, 403) empties it.
-export function useWindow(id, range) {
-  const key = `${id}/${range}`;
+// fixed ({ from, to } in ms, from the address): that window, asked for once — no timer.
+export function useWindow(id, range, fixed = null) {
+  const ff = fixed ? fixed.from : null; const ft = fixed ? fixed.to : null;
+  const key = fixed ? `${id}/${ff}-${ft}` : `${id}/${range}`;
   const [st, setSt] = useState({ key: null });
   const run = useRef({ ctl: null, seq: 0, busy: false });
   const load = useCallback(() => {
     const r = run.current;
     if (r.busy) return;   // the previous refresh ends by itself within the request time limit
-    const w = C.windowOf(range, Date.now());
+    const w = ff != null ? { from: ff, to: ft } : C.windowOf(range, Date.now());
     const ctl = (r.ctl = new AbortController()); const n = ++r.seq; r.busy = true;
     const qs = `from=${encodeURIComponent(iso(w.from))}&to=${encodeURIComponent(iso(w.to))}`;
     const one = p => api(`/api/v1/signals/${id}/${p}?${qs}`, { signal: ctl.signal }).then(data => ({ data }), error => ({ error }));
@@ -43,21 +45,22 @@ export function useWindow(id, range) {
         return { key, series: s.data || null, band: null, at: s.data ? Date.now() : null, ...err };
       });
     });
-  }, [id, range, key]);
+  }, [id, range, key, ff, ft]);
   // leaving a range forgets its picture: coming back starts empty, not with what was drawn before
   useEffect(() => { const r = run.current; load(); return () => { r.seq++; r.busy = false; if (r.ctl) r.ctl.abort(); setSt({ key: null }); }; }, [load]);
-  useInterval(load, C.REFRESH_MS[range], [load]);
+  useInterval(load, ff != null ? 0 : C.REFRESH_MS[range], [load]);
   return st.key === key ? st : { key };
 }
 
 // What was changed in the signal and its rule inside the range (U3b): asked when the signal or the range changes and
 // again every five minutes (the start of the request moves in steps of five minutes) — not with every refresh of the
 // values.
-export function useChanges(id, range) {
+export function useChanges(id, range, fixed = null) {
   const [tick, setTick] = useState(0);
-  useInterval(() => setTick(n => n + 1), 300e3, []);
-  const from = useMemo(() => Math.floor((Date.now() - C.RANGES[range]) / 300e3) * 300e3 - (C.RANGES[range] >= C.DAY ? C.HOUR : 0), [range, tick]);   // eslint-disable-line react-hooks/exhaustive-deps
-  return useApi(`/api/v1/signals/${id}/changes?from=${encodeURIComponent(iso(from))}`, 0);
+  const ff = fixed ? fixed.from : null; const ft = fixed ? fixed.to : null;
+  useInterval(() => setTick(n => n + 1), ff != null ? 0 : 300e3, []);
+  const from = useMemo(() => (ff != null ? ff : Math.floor((Date.now() - C.RANGES[range]) / 300e3) * 300e3 - (C.RANGES[range] >= C.DAY ? C.HOUR : 0)), [range, tick, ff]);   // eslint-disable-line react-hooks/exhaustive-deps
+  return useApi(`/api/v1/signals/${id}/changes?from=${encodeURIComponent(iso(from))}${ft != null ? `&to=${encodeURIComponent(iso(ft))}` : ''}`, 0);
 }
 const chgLabel = (entity, field) => { const f = (FORMS[TABS[entity]].fields || []).find(x => x.key === field); return f ? t(f.label) : field; };
 const chgValue = v => (v == null || v === '' ? t('common.none') : typeof v === 'boolean' ? t(v ? 'v.on' : 'v.off') : clip(text(v), 40));
@@ -168,7 +171,7 @@ export function SignalChart({ win, range, changes = null, changesFailed = false 
   // changes inside the window that is drawn (the values' own window, not the one the changes were asked for)
   const chg = ((changes && changes.changes) || []).filter(c => Date.parse(c.at_utc) >= from && Date.parse(c.at_utc) < to);
   const chgX = [...new Set(chg.map(c => Math.round(C.xOf(Date.parse(c.at_utc), from, to, w))))];
-  const label = `${t('chart.aria', { range: t(`chart.range.${range}`), n: points.length, min: num(vmin), max: num(vmax) })}${chg.length ? ` ${t('chart.aria_changes', { n: chg.length })}` : ''}`;
+  const label = `${t('chart.aria', { range: range ? t(`chart.range.${range}`) : t('chart.range.fixed'), n: points.length, min: num(vmin), max: num(vmax) })}${chg.length ? ` ${t('chart.aria_changes', { n: chg.length })}` : ''}`;
   const used = [...new Set(rects.map(r => r.key))].sort((a, b) => C.STATE_ORDER.indexOf(a) - C.STATE_ORDER.indexOf(b));
   const pol = meta.policy;
   const fails = points.some(p => (hourly ? p.tf + p.cf > 0 : p.q !== 'ok'));
@@ -179,7 +182,7 @@ export function SignalChart({ win, range, changes = null, changesFailed = false 
   const cross = marks.filter(m => m.cf).map(m => `M${m.col - 3} ${PH - 17}l7 7m0 -7l-7 7`).join('');
   const dots = dom ? C.lonePoints(runs, from, to, w, dom, PH).map(p => `M${p.x - 2} ${p.y}a2 2 0 1 0 4 0a2 2 0 1 0 -4 0`).join('') : '';
   return <div ref={ref} className="chart" data-testid="chart" data-step={meta.step} data-points={points.length}>
-    <p className="muted" data-testid="chart-step">{t(`chart.step.${meta.step}`)}{hourly && C.RANGES[range] < C.DAY ? ` ${t('chart.step.hour_short')}` : ''}
+    <p className="muted" data-testid="chart-step">{t(`chart.step.${meta.step}`)}{hourly && to - from < C.DAY ? ` ${t('chart.step.hour_short')}` : ''}
       {win.seriesError || win.bandError ? <span className="warn" role="status" data-testid="chart-stale"> · {t('chart.refresh_failed', { at: full(win.at) })}</span> : null}</p>
     {!drawable ? <p>{t('chart.table_only')}</p> : <svg width={W} height={TOP + PH + AX} viewBox={`0 0 ${W} ${TOP + PH + AX}`} role="img" aria-label={label} tabIndex={0} onKeyDown={onKey} className="plot">
       <title>{label}</title>

@@ -141,3 +141,14 @@ details.adv { margin: 12px 0; } details.adv > summary { cursor: pointer; color: 
 table.diff { margin: 6px 0 4px 1em; } table.diff td { overflow-wrap: anywhere; max-width: 40ch; } table.diff th[scope=row] { font-weight: 400; }
 .chart .chg { stroke: var(--edge); stroke-width: 1.5; stroke-dasharray: 5 3; } .chg-list { margin: 4px 0; padding-left: 1.2em; }
 @media print { .audit .filters, .audit-rows button { display: none; } }
+
+/* alert console (U2a) */
+.chip { border: 1px solid var(--line); border-radius: 999px; padding: 1px 10px; text-decoration: none; } .chip[aria-current] { font-weight: 700; border-color: var(--text); color: var(--text); }
+tr.acked td, tr.acked th { color: var(--muted); }
+.alert-panel { border: 1px solid var(--line); } .alert-panel h3, .handover h3 { font-size: 13px; margin: 12px 0 4px; }
+.alert-form label { display: grid; gap: 2px; } .alert-form textarea, .handover textarea { width: 100%; max-width: 720px; box-sizing: border-box; } .alert-form .row { flex-wrap: wrap; align-items: end; }
+.alert-form .row label { display: flex; gap: 6px; align-items: center; } .alert-panel .hint, .handover .hint { font-size: 12px; margin: 2px 0; }
+.alert-story { list-style: none; margin: 0; padding: 0; } .alert-story li { border-top: 1px solid var(--line); padding: 4px 0; } .alert-story .when { color: var(--muted); font-variant-numeric: tabular-nums; }
+.note-text { display: block; white-space: pre-wrap; overflow-wrap: anywhere; padding-left: 1em; }
+.handover ul { margin: 0; padding-left: 1.2em; } .handover li { overflow-wrap: anywhere; }
+@media print { .no-print { display: none !important; } }

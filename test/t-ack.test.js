@@ -42,7 +42,7 @@ test('Ack: ends after the setting (or what the request says), the engine reopens
     assert.strictEqual((await row(b)).note_count, 1, 'the note that came with it counts');
     const never = await open();
     assert.strictEqual((await c.post(`/api/v1/alerts/${never}/ack`, { expires_in_h: 0 })).expires_utc, null);
-    for (const bad of [{ expires_in_h: 169 }, { expires_in_h: -1 }, { expires_in_h: 1.5 }, { expires_in_h: '8' }, { note: '' }, { note: 'x'.repeat(401) }, { note: 5 }]) {
+    for (const bad of [{ expires_in_h: 169 }, { expires_in_h: -1 }, { expires_in_h: 1.5 }, { expires_in_h: '8' }, { note: '' }, { note: 'x'.repeat(2001) }, { note: 5 }]) {
       const id = await open();
       assert.strictEqual(await st(op1.post(`/api/v1/alerts/${id}/ack`, bad)), 400, JSON.stringify(bad));
       assert.strictEqual((await row(id)).status, 'open');
@@ -97,8 +97,14 @@ test('Ack: ends after the setting (or what the request says), the engine reopens
     assert.ok(!(await trail(closed)).some(e => e.action === 'ack_expired'));
 
     // --- unack: by a person, only what is acknowledged
-    assert.strictEqual(await st(op1.post(`/api/v1/alerts/${a}/unack`, {})), 409, 'it is open');
-    await op2.post(`/api/v1/alerts/${b}/unack`, {});
+    const ackAt = async id => new Date((await row(id)).ack_utc).toISOString();
+    assert.strictEqual(await st(op1.post(`/api/v1/alerts/${a}/unack`, { ack_utc: '2026-01-01T00:00:00.000Z' })), 409, 'it is open');
+    for (const bad of [{}, { ack_utc: 5 }, { ack_utc: 'yesterday' }]) assert.strictEqual(await st(op2.post(`/api/v1/alerts/${b}/unack`, bad)), 400, 'which acknowledgement');
+    // an acknowledgement other than the one the person saw (it ended and somebody acknowledged again meanwhile) stays
+    const stale = await op2.post(`/api/v1/alerts/${b}/unack`, { ack_utc: new Date(Date.parse(await ackAt(b)) - 1000).toISOString() }).then(() => null, e => e);
+    assert.deepStrictEqual([stale.status, stale.body.status, stale.body.ack_by], [409, 'ack', 'op1'], 'the answer says how it is');
+    assert.strictEqual((await row(b)).status, 'ack');
+    await op2.post(`/api/v1/alerts/${b}/unack`, { ack_utc: await ackAt(b) });
     x = await row(b);
     assert.deepStrictEqual([x.status, x.ack_by, x.ack_expires_utc], ['open', null, null]);
     assert.strictEqual(JSON.parse((await trail(b)).pop().before_json).ack_by, 'op1');
@@ -111,20 +117,29 @@ test('Ack: ends after the setting (or what the request says), the engine reopens
     assert.deepStrictEqual([no.status, no.body.assignee], [409, 'op1'], 'the answer says who has it');
     assert.strictEqual(await st(op2.post(`/api/v1/alerts/${a}/release`, {})), 409, 'not theirs to give back');
     assert.strictEqual((await row(a)).assignee, 'op1');
-    await c.post(`/api/v1/alerts/${a}/take`, {});
+    // an administrator takes over from the one they saw holding it — not from whoever has it by now
+    assert.strictEqual(await st(c.post(`/api/v1/alerts/${a}/take`, {})), 409, 'without saying from whom');
+    assert.strictEqual(await st(c.post(`/api/v1/alerts/${a}/take`, { from: 'op2' })), 409, 'from somebody who does not have it');
+    assert.strictEqual(await st(c.post(`/api/v1/alerts/${a}/take`, { from: 5 })), 400);
+    assert.strictEqual(await st(op2.post(`/api/v1/alerts/${a}/take`, { from: 'op1' })), 409, 'an operator takes from nobody');
+    assert.strictEqual((await row(a)).assignee, 'op1');
+    await c.post(`/api/v1/alerts/${a}/take`, { from: 'op1' });
     assert.strictEqual((await row(a)).assignee, 'admin', 'an administrator takes over');
     await c.post(`/api/v1/alerts/${a}/release`, {});
     assert.strictEqual((await row(a)).assignee, null);
     assert.strictEqual(await st(op1.post(`/api/v1/alerts/${a}/release`, {})), 409, 'nobody has it');
     await op2.post(`/api/v1/alerts/${a}/take`, {});
-    await c.post(`/api/v1/alerts/${a}/release`, {});   // an administrator gives back for someone
+    assert.strictEqual(await st(c.post(`/api/v1/alerts/${a}/release`, {})), 409, 'without saying for whom');
+    assert.strictEqual(await st(c.post(`/api/v1/alerts/${a}/release`, { from: 'op1' })), 409);
+    assert.strictEqual(await st(op1.post(`/api/v1/alerts/${a}/release`, { from: 'op2' })), 409, 'an operator gives back only their own');
+    await c.post(`/api/v1/alerts/${a}/release`, { from: 'op2' });   // an administrator gives back for someone
     assert.deepStrictEqual([await st(op1.post(`/api/v1/alerts/${closed}/take`, {})), await st(op1.post(`/api/v1/alerts/${closed}/release`, {}))], [409, 409], 'a closed alert is nobody\'s');
 
     // --- note: 1..400 characters, any alert (also a closed one), counted
     await op1.post(`/api/v1/alerts/${closed}/note`, { text: 'bearing replaced, 14:20' });
     await viewer.get('/api/v1/alerts');   // (readers see the count in the list)
     assert.strictEqual((await row(closed)).note_count, 1);
-    for (const bad of [{}, { text: '' }, { text: '   ' }, { text: 'x'.repeat(401) }, { text: ['a'] }]) assert.strictEqual(await st(op1.post(`/api/v1/alerts/${closed}/note`, bad)), 400);
+    for (const bad of [{}, { text: '' }, { text: '   ' }, { text: 'x'.repeat(2001) }, { text: ['a'] }]) assert.strictEqual(await st(op1.post(`/api/v1/alerts/${closed}/note`, bad)), 400);
     assert.strictEqual((await row(closed)).note_count, 1);
 
     // --- nothing for an alert that is not there; nothing for a viewer or a wall account
@@ -218,7 +233,7 @@ test('Ack: the role is read again and held while an action waits; a renamed acco
     await op1.post(`/api/v1/alerts/${a}/take`, {});
     const lock = new sql.Transaction(pool); await lock.begin();
     await new sql.Request(lock).input('id', sql.BigInt, a).query('SELECT id FROM alert WITH (UPDLOCK, ROWLOCK) WHERE id = @id');
-    const taking = st(adm2.post(`/api/v1/alerts/${a}/take`, {}));
+    const taking = st(adm2.post(`/api/v1/alerts/${a}/take`, { from: 'op1' }));
     await sleep(400);
     let demoted = false;
     const demote = pool.request().query("UPDATE app_user SET role = 'viewer' WHERE login = 'adm2'").then(() => { demoted = true; });

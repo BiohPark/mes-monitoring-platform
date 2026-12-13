@@ -1,11 +1,12 @@
-// Screens behind the routes: signal list (filters in the URL), signal detail, alerts (read-only), administration.
-import { useEffect, useRef, useState } from 'react';
+// Screens behind the routes: signal list (filters in the URL), signal detail, administration. (Alerts: alerts.jsx.)
+import { useEffect, useMemo, useRef, useState } from 'react';
 import { t } from './strings';
-import { api, useApi, go, href, full, dur, displayTz } from './lib';
+import { api, useApi, go, href, full, dur, until, displayTz } from './lib';
 import { Page, StateBadge, stateKey, Loading } from './ui';
 import { SignalTable } from './board';
 import { useWindow, useChanges, rangeOf, RangeTabs, SignalChart } from './signal';
 import { AuditPage } from './audit';
+import { fixedWindow, periodsOf } from './alerts.mjs';
 import { AdminTab, ProbeResult } from './admin';
 
 const STATES = ['red', 'amber', 'green', 'gray', 'hold'];
@@ -37,14 +38,21 @@ export function Signals({ query }) {
   </Page>;
 }
 
-// state periods from the latest transitions (at most 200, oldest first). The time before the first one is known only when
-// fewer than 200 came back (it is the first transition's from_state); otherwise it is shown as "history not available".
-function periods(trs) {
-  const asc = [...trs].sort((a, b) => (a.at_utc < b.at_utc ? -1 : a.at_utc > b.at_utc ? 1 : a.id - b.id));
-  const out = asc.map((x, i) => ({ key: x.id, state: x.to_state, grayKind: x.gray_kind, from: x.at_utc, to: asc[i + 1] ? asc[i + 1].at_utc : null, reason: x.reason_code }));
-  if (asc.length >= 200) out.unshift({ key: 'cut', cut: true, to: asc[0].at_utc });
-  else if (asc.length && asc[0].from_state) out.unshift({ key: 'start', state: asc[0].from_state, from: null, to: asc[0].at_utc });
-  return out.reverse();
+// The state periods of the window the chart shows, newest first — from the same answer as the band above the chart,
+// so the table and the picture say the same thing.
+function Periods({ win }) {
+  const [n, setN] = useState(100);
+  const band = win.band;
+  if (!band) return win.bandError || win.seriesError ? <p className="err" role="alert">{t('common.failed')}</p> : <Loading />;
+  const rows = periodsOf(band).reverse();
+  if (!rows.length) return <p data-testid="periods-none">{t('signal.periods_none')}</p>;
+  return <><table data-testid="periods"><caption>{t('signal.periods_caption')}</caption>
+    <thead><tr><th scope="col">{t('col.state')}</th><th scope="col">{t('col.from')}</th><th scope="col">{t('col.to')}</th><th scope="col">{t('col.duration')}</th><th scope="col">{t('col.reason')}</th></tr></thead>
+    <tbody>{rows.slice(0, n).map(p => <tr key={p.key} data-cut={p.cut ? 'true' : undefined}>
+      <td>{p.cut ? t('signal.history_cut') : p.none ? t('signal.history_start') : <StateBadge state={p.state} grayKind={p.grayKind} />}</td>
+      <td>{p.from ? full(p.from) : t('common.none')}</td><td>{p.open ? t('signal.now') : full(p.to)}</td>
+      <td>{p.from ? dur((Date.parse(p.to) - Date.parse(p.from)) / 1000) : t('common.none')}</td><td><code>{p.reason || ''}</code></td></tr>)}</tbody></table>
+    {rows.length > n ? <button type="button" data-testid="periods-more" onClick={() => setN(n + 100)}>{t('signal.periods_more', { n: rows.length - n })}</button> : null}</>;
 }
 // the last n days up to the newest row, newest first, with the days that have no row shown as such (not skipped)
 function dailyRows(rows, n = 31) {
@@ -58,15 +66,16 @@ function dailyRows(rows, n = 31) {
 const num = v => (v == null ? t('common.none') : String(Math.round(v * 1000) / 1000));
 
 export function Signal({ id, query = {} }) {
-  const range = rangeOf(query);
-  const win = useWindow(id, range);
-  const chg = useChanges(id, range);
+  // a window fixed in the address (from an alert): shown as it is, not refreshed; otherwise a range that slides with now
+  const fixed = useMemo(() => fixedWindow(query, Date.now()), [query.from, query.to]);   // eslint-disable-line react-hooks/exhaustive-deps
+  const fx = fixed && !fixed.bad ? fixed : null;
+  const range = fx ? null : rangeOf(query);
+  const win = useWindow(id, range, fx);
+  const chg = useChanges(id, range, fx);
   const off = win.series && win.series.meta.signal;   // a signal that is switched off is not in the list; the series still knows it
   const sig = useApi('/api/v1/signals', 10000);
-  const tr = useApi(`/api/v1/signals/${id}/transitions`, 30000);
   const daily = useApi(`/api/v1/signals/${id}/daily`, 0);
   const r = sig.data && sig.data.find(x => String(x.id) === String(id));
-  const nowIso = new Date().toISOString();
   return <Page title={t('page.signal', { name: r ? r.name : off ? off.name : id })}>
     <p><a href={href(['signals'])}>{t('signal.back')}</a></p>
     {sig.error && !sig.data ? <p className="err" role="alert">{t('common.failed')}</p> : sig.data && !r && off ? <section className="widget" data-testid="signal-head">
@@ -76,18 +85,17 @@ export function Signal({ id, query = {} }) {
       <p>{t('col.value')} {r.last_value ?? t('common.none')} · {t('col.reason')} <code>{r.last_reason_code || t('common.none')}</code> · {t('col.last_sample')} {full(r.last_sample_utc)}</p>
       {r.hold_kind && <p data-testid="signal-hold">{r.hold_kind === 'maintenance' ? t('signal.held_maintenance', { name: r.maintenance_window ? r.maintenance_window.name : '' }) : t('signal.held')}
         {' · '}{t('signal.raw_state')} <StateBadge state={r.raw_state || 'gray'} grayKind={r.raw_state === 'gray' || !r.raw_state ? 'unknown' : null} /></p>}
+      {r.alert && <p data-testid="signal-alert"><a href={href(['alerts'], { open: r.alert.id })}>{t('signal.alert', { id: r.alert.id })}</a> · {r.alert.status === 'ack'
+        ? t(r.alert.ack_expires_utc ? 'alerts.acked_until' : 'alerts.acked_never', { by: r.alert.ack_by || '', until: until(r.alert.ack_expires_utc) }) : t('alerts.unacked')}</p>}
     </section>}
     <section className="widget"><h2>{t('chart.title')}</h2>
       <RangeTabs id={id} range={range} />
+      {fx && <p data-testid="chart-fixed">{t('chart.fixed', { from: full(fx.from), to: full(fx.to) })} <a href={href(['signals', id])} data-testid="chart-now">{t('chart.to_now')}</a></p>}
+      {fixed && fixed.bad && <p className="warn" data-testid="chart-fixed-bad">{t('chart.fixed_bad')}</p>}
       <SignalChart win={win} range={range} changes={chg.data} changesFailed={!!chg.error} />
     </section>
     <section className="widget"><h2>{t('signal.periods')}</h2>
-      {tr.error && !tr.data ? <p className="err" role="alert">{t('common.failed')}</p> : !tr.data ? <Loading /> : <table data-testid="periods"><caption>{t('signal.periods_caption')}</caption>
-        <thead><tr><th scope="col">{t('col.state')}</th><th scope="col">{t('col.from')}</th><th scope="col">{t('col.to')}</th><th scope="col">{t('col.duration')}</th><th scope="col">{t('col.reason')}</th></tr></thead>
-        <tbody>{periods(tr.data).map(p => <tr key={p.key} data-cut={p.cut ? 'true' : undefined}>
-          <td>{p.cut ? t('signal.history_cut') : <StateBadge state={p.state} grayKind={p.grayKind} />}</td>
-          <td>{p.from ? full(p.from) : t('signal.history_start')}</td><td>{p.to ? full(p.to) : t('signal.now')}</td>
-          <td>{p.from ? dur((Date.parse(p.to || nowIso) - Date.parse(p.from)) / 1000) : t('common.none')}</td><td><code>{p.reason || ''}</code></td></tr>)}</tbody></table>}
+      <Periods win={win} />
     </section>
     <section className="widget"><h2>{t('signal.daily')}</h2>
       {displayTz() !== 'Asia/Seoul' && <p className="muted">{t('signal.tz_note', { tz: displayTz() })}</p>}
@@ -99,22 +107,6 @@ export function Signal({ id, query = {} }) {
             <td>{num(d.min_value)}</td><td>{d.avg_value == null && d.count ? t('signal.fail_only') : num(d.avg_value)}</td><td>{num(d.max_value)}</td>
             <td>{d.count}</td><td>{d.target_fail_count}</td><td>{d.collector_fail_count}</td></>}</tr>)}</tbody></table>; })()}
     </section>
-  </Page>;
-}
-
-export function Alerts({ query }) {
-  const a = useApi('/api/v1/alerts', 10000);
-  const s = useApi('/api/v1/signals', 30000);
-  const names = new Map((s.data || []).map(r => [r.id, r.name]));
-  const status = query.status === 'all' ? 'all' : 'open';
-  const rows = (a.data || []).filter(x => status === 'all' || x.status !== 'resolved');
-  return <Page title={t('page.alerts')}>
-    <nav aria-label={t('alerts.status')} className="tabs">{['open', 'all'].map(k => <a key={k} href={href(['alerts'], { status: k === 'open' ? '' : k })} aria-current={status === k ? 'page' : undefined}>{t(`alerts.${k}`)}</a>)}</nav>
-    {a.error && !a.data ? <p className="err" role="alert">{t('common.failed')}</p> : !a.data ? <Loading /> : !rows.length ? <p>{t('alerts.none')}</p> : <div className="scroll"><table data-testid="alerts">
-      <caption>{t('alerts.caption', { n: rows.length })}</caption>
-      <thead><tr>{['status', 'signal', 'reason', 'opened', 'ack', 'resolved', 'notify'].map(c => <th key={c} scope="col">{t(`col.${c}`)}</th>)}</tr></thead>
-      <tbody>{rows.map(x => <tr key={x.id}><td>{t(`alert.${x.status}`)}</td><td><a href={href(['signals', String(x.signal_id)])}>{names.get(x.signal_id) || x.signal_id}</a></td>
-        <td><code>{x.reason_code}</code></td><td>{full(x.opened_utc)}</td><td>{x.ack_utc ? `${full(x.ack_utc)} ${x.ack_by || ''}` : ''}</td><td>{x.resolved_utc ? full(x.resolved_utc) : ''}</td><td>{x.notify_count}</td></tr>)}</tbody></table></div>}
   </Page>;
 }
 

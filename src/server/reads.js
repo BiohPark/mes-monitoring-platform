@@ -150,38 +150,86 @@ async function transitions(pool, reply, id, q) {
 // ones are paged. status=all: every active alert, then the first page of resolved ones; with before_id, resolved only
 // (the next pages). A list is read again from its first page to see changes.
 const ALERT_COLS = `a.id, a.dedup_key, a.signal_id, a.status, a.reason_code, a.opened_utc, a.ack_utc, a.ack_by, a.ack_expires_utc, a.assignee, a.note_count,
-  a.resolved_utc, a.resolved_reason, a.notify_count, a.repeat_count, a.last_channel_result, s.name AS signal_name, t.name AS target_name`;
-const ALERT_FROM = 'FROM alert a JOIN signal s ON s.id = a.signal_id JOIN target t ON t.id = s.target_id';
-async function alertList(pool, reply, q) {
+  a.resolved_utc, a.resolved_reason, a.notify_count, a.repeat_count, a.last_channel_result, s.name AS signal_name, t.name AS target_name,
+  s.enabled AS signal_enabled, st.state, st.gray_kind, st.hold_kind, e.action AS e_action, e.at_utc AS e_at, e.before_json AS e_before`;
+// (the signal as it is shown now; and, for an alert that is open, the newest of ack / unack / ack_expired in its trail:
+// one seek on ix_audit_entity per open alert)
+const ALERT_FROM = `FROM alert a JOIN signal s ON s.id = a.signal_id JOIN target t ON t.id = s.target_id LEFT JOIN signal_state st ON st.signal_id = a.signal_id
+  OUTER APPLY (SELECT TOP (1) l.action, l.at_utc, l.before_json FROM audit_log l WHERE a.status = 'open' AND l.entity = 'alert' AND l.entity_id = CAST(a.id AS nvarchar(64))
+    AND l.action IN ('ack', 'unack', 'ack_expired') ORDER BY l.id DESC) e`;
+const NOTE_MAX = 2000;
+const parse = j => { try { const v = JSON.parse(j || '{}'); return v && typeof v === 'object' && !Array.isArray(v) ? v : {}; } catch { return {}; } };
+// What a row of an alert's trail says, by its action — named fields only, and only as text (never a text that is
+// itself JSON: this product writes none there). One reading for the list and for the history.
+function trail(r, noteMax = NOTE_MAX) {
+  const a = parse(r.after_json); const b = parse(r.before_json);
+  const text = (v, n = 400) => (typeof v === 'string' && !jsonText(v) ? v.slice(0, n) : undefined);
+  const out = { id: r.id, at_utc: r.at_utc, actor: r.actor, action: r.action };
+  const note = r.action === 'note' ? text(a.text, noteMax) : r.action === 'ack' ? text(a.note, noteMax) : undefined;
+  if (note !== undefined) out.text = note;
+  if (r.action === 'ack') out.expires_utc = text(a.expires_utc) ?? null;
+  if (r.action === 'ack_expired' || r.action === 'unack') { out.ack_by = text(b.ack_by) ?? null; out.expires_utc = text(b.expires_utc) ?? null; }
+  if (r.action === 'take' || r.action === 'release') { out.assignee = text(a.assignee) ?? null; out.was = text(b.assignee) ?? null; }
+  return out;
+}
+// a row as the screens read it: the signal's state as the signal list gives it (no state row yet: gray, unknown);
+// ack_ended when the last thing that happened to its acknowledgement was its end by time
+function alertRow({ e_action: act, e_at: at, e_before: before, ...r }) {
+  const ended = r.status === 'open' && act === 'ack_expired' ? { by: trail({ action: act, before_json: before }).ack_by, at_utc: at } : null;
+  return { ...r, state: r.state || 'gray', gray_kind: r.state ? r.gray_kind : 'unknown', ack_ended: ended };
+}
+// the newest note of each alert (a note, or the note that came with an acknowledgement): looked for in the newest
+// five such rows of each alert that has notes
+async function lastNotes(pool, rows) {
+  const ids = rows.filter(r => r.note_count > 0).map(r => String(r.id)).filter(x => /^\d+$/.test(x));
+  const by = new Map();
+  if (ids.length) {
+    const rs = (await pool.request().query(`SELECT x.entity_id, x.id, x.at_utc, x.actor, x.action, x.after_json FROM (
+        SELECT l.entity_id, l.id, l.at_utc, l.actor, l.action, l.after_json, ROW_NUMBER() OVER (PARTITION BY l.entity_id ORDER BY l.id DESC) AS rn
+        FROM audit_log l WHERE l.entity = 'alert' AND l.action IN ('note', 'ack') AND l.entity_id IN (${ids.map(x => `'${x}'`).join(', ')})) x
+      WHERE x.rn <= 5 ORDER BY x.id DESC`)).recordset;
+    for (const r of rs) { if (by.has(r.entity_id)) continue; const t = trail(r, 300); if (t.text !== undefined) by.set(r.entity_id, { text: t.text, by: r.actor, at_utc: r.at_utc }); }
+  }
+  return rows.map(r => ({ ...r, last_note: by.get(String(r.id)) || null }));
+}
+// notes: true for a person who works the alerts (operator, administrator) asking with include=last_note
+const ALERT_PARAMS = ['status', 'limit', 'before_id', 'from', 'to', 'include'];
+async function alertList(pool, reply, q, notes = false) {
+  const extra = Object.keys(q || {}).filter(k => !ALERT_PARAMS.includes(k));
+  if (extra.length) throw new Bad(400, { error: 'bad_parameter', hint: ALERT_PARAMS.join(', ') });
   const status = q.status || 'all';
   if (!['all', 'active', 'open', 'ack', 'resolved'].includes(status)) throw new Bad(400, { error: 'bad_status', hint: 'status is all, active, open, ack or resolved' });
+  if (q.include != null && q.include !== 'last_note') throw new Bad(400, { error: 'bad_include', hint: 'include is last_note' });
+  const time = k => { const v = q[k]; if (v == null || v === '') return null; try { return utcParam(v, k); } catch { throw new Bad(400, { error: `bad_${k}` }); } };
+  const from = time('from'); const to = time('to');
+  // when an alert ended, [from, to): a question about closed alerts only
+  if ((from || to) && status !== 'resolved') throw new Bad(400, { error: 'bad_parameter', hint: 'from and to go with status=resolved' });
   const { limit, before } = pageArgs(q);
   const active = async () => (await pool.request().query(`SELECT ${ALERT_COLS} ${ALERT_FROM} WHERE a.status ${status === 'open' ? "= 'open'" : status === 'ack' ? "= 'ack'" : "<> 'resolved'"} ORDER BY a.id DESC`)).recordset;
-  const resolved = async () => paged(reply, (await pool.request().input('n', sql.Int, limit + 1).input('b', sql.BigInt, before)
-    .query(`SELECT TOP (@n) ${ALERT_COLS} ${ALERT_FROM} WHERE a.status = 'resolved' AND (@b IS NULL OR a.id < @b) ORDER BY a.id DESC`)).recordset, limit);
-  if (status === 'resolved' || (status === 'all' && before)) return resolved();
-  if (status !== 'all') { reply.header('x-has-more', 'false'); return active(); }
-  const act = await active(); const res = await resolved(); const seen = new Set(act.map(a => String(a.id)));
-  return [...act, ...res.filter(a => !seen.has(String(a.id)))];   // resolved between the two reads: listed once
+  const resolved = async () => paged(reply, (await pool.request().input('n', sql.Int, limit + 1).input('b', sql.BigInt, before).input('f', sql.DateTime2(3), from).input('t', sql.DateTime2(3), to)
+    .query(`SELECT TOP (@n) ${ALERT_COLS} ${ALERT_FROM} WHERE a.status = 'resolved' AND (@b IS NULL OR a.id < @b) AND (@f IS NULL OR a.resolved_utc >= @f) AND (@t IS NULL OR a.resolved_utc < @t) ORDER BY a.id DESC`)).recordset, limit);
+  let rows;
+  if (status === 'resolved' || (status === 'all' && before)) rows = await resolved();
+  else if (status !== 'all') { reply.header('x-has-more', 'false'); rows = await active(); }
+  else { const act = await active(); const res = await resolved(); const seen = new Set(act.map(a => String(a.id))); rows = [...act, ...res.filter(a => !seen.has(String(a.id)))]; }   // resolved between the two reads: listed once
+  rows = rows.map(alertRow);
+  return notes && q.include === 'last_note' ? lastNotes(pool, rows) : rows;
+}
+// one alert, as the list gives it (with its last note for those who work the alerts)
+async function alertOne(pool, id, notes = false) {
+  const rows = (await pool.request().input('id', sql.BigInt, id).query(`SELECT ${ALERT_COLS} ${ALERT_FROM} WHERE a.id = @id`)).recordset.map(alertRow);
+  if (!rows.length) throw new Bad(404, { error: 'not found' });
+  return (notes ? await lastNotes(pool, rows) : rows)[0];
 }
 
-// one alert's history: its rows of the audit trail, newest first. Only named fields are taken out of the stored JSON,
-// and only as text (a note, when an acknowledgement ends, who has it).
-async function alertEvents(pool, reply, id, q) {
+// one alert's history: its rows of the audit trail, newest first (trail() above). whole: notes as they were written
+// (operator, administrator); otherwise cut at 400 characters.
+async function alertEvents(pool, reply, id, q, whole = false) {
   const { limit, before } = pageArgs(q);
   if (!(await pool.request().input('id', sql.BigInt, id).query('SELECT 1 AS x FROM alert WHERE id = @id')).recordset.length) throw new Bad(404, { error: 'not found' });
   const rows = (await pool.request().input('id', sql.NVarChar(64), String(id)).input('n', sql.Int, limit + 1).input('b', sql.BigInt, before)
     .query(`SELECT TOP (@n) id, at_utc, actor, action, before_json, after_json FROM audit_log WHERE entity = 'alert' AND entity_id = @id AND (@b IS NULL OR id < @b) ORDER BY id DESC`)).recordset;
-  const text = v => (typeof v === 'string' ? v.slice(0, 400) : undefined);
-  return paged(reply, rows, limit).map(r => {
-    let a = {}; let b = {}; try { a = JSON.parse(r.after_json || '{}') || {}; } catch { /* nothing named */ } try { b = JSON.parse(r.before_json || '{}') || {}; } catch { /* nothing named */ }
-    const out = { id: r.id, at_utc: r.at_utc, actor: r.actor, action: r.action };
-    const note = text(a.note) ?? text(a.text); if (note !== undefined) out.text = note;
-    if (r.action === 'ack') out.expires_utc = text(a.expires_utc) ?? null;
-    if (r.action === 'ack_expired') out.ack_by = text(b.ack_by) ?? null;
-    if (r.action === 'take' || r.action === 'release') { out.assignee = text(a.assignee) ?? null; out.was = text(b.assignee) ?? null; }
-    return out;
-  });
+  return paged(reply, rows, limit).map(r => trail(r, whole ? NOTE_MAX : 400));
 }
 
 // --- what was changed in a signal and in its rule (U3b), out of the trail: newest first. Named fields only. Everybody
@@ -191,7 +239,7 @@ const CHANGE_FIELDS = { signal: ['name', 'metric', 'unit', 'target_id', 'source_
   rag_policy: ['direction', 'amber_on', 'red_on', 'inclusive', 'enter_n', 'exit_n', 'target_fail_state', 'gray_escalate_s'] };
 const CHANGE_ROWS = 500;
 // (a text that is itself a JSON object or list is not a value this product wrote into one of these fields; "[line 1] cpu" is a name)
-const jsonText = v => { if (!/^\s*[{[]/.test(v)) return false; try { const x = JSON.parse(v); return !!x && typeof x === 'object'; } catch { return false; } };
+function jsonText(v) { if (!/^\s*[{[]/.test(v)) return false; try { const x = JSON.parse(v); return !!x && typeof x === 'object'; } catch { return false; } }
 const plain = v => (v == null || typeof v === 'number' || typeof v === 'boolean' ? v ?? null : typeof v === 'string' && !jsonText(v) ? v.slice(0, 200) : undefined);
 async function signalChanges(pool, id, q, full) {
   const extra = Object.keys(q || {}).filter(k => k !== 'from' && k !== 'to');
@@ -330,4 +378,4 @@ async function monthly(pool, month) {
   };
 }
 
-module.exports = { series, states, transitions, alertList, alertEvents, auditArgs, auditRows, auditList, monthly, Bad, signalChanges };
+module.exports = { series, states, transitions, alertList, alertOne, alertEvents, NOTE_MAX, auditArgs, auditRows, auditList, monthly, Bad, signalChanges };

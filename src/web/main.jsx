@@ -5,7 +5,8 @@ import { t } from './strings';
 import { api, go, href, useRoute, useInterval, confirmDiscard } from './lib';
 import { Page } from './ui';
 import { SummaryProvider, Board, Wall } from './board';
-import { Signals, Signal, Alerts, Admin, ADMIN_TABS } from './pages';
+import { Signals, Signal, Admin, ADMIN_TABS } from './pages';
+import { Alerts } from './alerts';
 
 function Login({ onDone, expired }) {
   const [login, setLogin] = useState(''); const [password, setPassword] = useState(''); const [err, setErr] = useState('');
@@ -74,7 +75,7 @@ function resolve({ parts, query }, me) {
   if (a === 'board' && b && !rest.length) return { key: `board/${b}`, page: <BoardPage key={b} uid={b} /> };
   if (a === 'signals' && !b) return { key: 'signals', page: <Signals query={query} /> };
   if (a === 'signals' && /^[1-9]\d{0,9}$/.test(b || '') && Number(b) <= 2147483647 && !rest.length) return { key: `signal/${b}`, page: <Signal key={`${b}:${me.role}`} id={b} query={query} /> };   // (another role: what was read as the role before is not kept on the screen)
-  if (a === 'alerts' && !b) return { key: 'alerts', page: <Alerts query={query} /> };
+  if (a === 'alerts' && !b) return { key: 'alerts', page: <Alerts key={`${me.login}:${me.role}`} query={query} me={me} /> };
   if (a === 'account' && !b) return { key: 'account', page: <Account /> };
   if (a === 'admin') {
     if (me.role !== 'admin') return { key: 'forbidden', page: <NotFound text={t('common.forbidden')} /> };

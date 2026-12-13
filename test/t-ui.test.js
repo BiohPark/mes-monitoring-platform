@@ -177,7 +177,7 @@ test('U1a: URL state, keyboard, contrast, reflow, roles, late answers, daily tab
     const longPage = await loggedInPage(browser, app.base, LONG, 'long-password-123');
     await longPage.setViewportSize({ width: 320, height: 800 });
     await longPage.goto(`${app.base}/#/summary`);
-    await narrow(longPage, [['#/summary', '[data-testid=board-t1-summary] .tiles'], ['#/signals', '[data-testid=signals-count]'], ['#/alerts?status=all', '[data-testid=alerts]'], [`#/signals/${red.id}`, '[data-testid=daily]']]);
+    await narrow(longPage, [['#/summary', '[data-testid=board-t1-summary] .tiles'], ['#/signals', '[data-testid=signals-count]'], ['#/alerts', '[data-testid=alerts], [data-testid=alerts-none]'], ['#/alerts?tab=history', '[data-testid=alerts-history], [data-testid=history-none]'], ['#/alerts?tab=handover', '[data-testid=handover]'], [`#/signals/${red.id}`, '[data-testid=daily]']]);
     await longPage.context().close();
     await page.evaluate(x => { location.hash = x; }, `#/signals/${red.id}`); await seen('[data-testid=daily]');
 
