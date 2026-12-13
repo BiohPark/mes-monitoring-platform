@@ -215,6 +215,8 @@ CREATE TABLE alert (
   last_channel_result  nvarchar(200) NULL
 );
 CREATE UNIQUE INDEX ux_alert_one_active ON alert (dedup_key) WHERE status <> 'resolved';
+-- acknowledgements with an end, by that end (the engine looks every cycle; the table keeps every alert there ever was)
+CREATE INDEX ix_alert_ack_expires ON alert (ack_expires_utc) INCLUDE (signal_id) WHERE status = 'ack' AND ack_expires_utc IS NOT NULL;
 -- Notifications waiting to be sent (S-34). A row is written in the transaction that opens or closes the alert, so the
 -- two exist together or not at all; the sender works through pending rows in id order (per alert never out of order),
 -- at least once per channel, with back-off, for at most 24 hours. Done rows are purged after 30 days.
@@ -305,7 +307,8 @@ CREATE TABLE audit_log (
 );
 -- the audit trail is also the version history of boards and thresholds and the acknowledgement history of alerts (S-31):
 -- read by entity, newest first
-CREATE INDEX ix_audit_entity ON audit_log (entity, entity_id, at_utc);
+CREATE INDEX ix_audit_entity ON audit_log (entity, entity_id, id);
+CREATE INDEX ix_audit_entity_all ON audit_log (entity, id);
 -- the trail read by who, by what was done, by when (newest first by id within each)
 CREATE INDEX ix_audit_actor ON audit_log (actor, id);
 CREATE INDEX ix_audit_action ON audit_log (action, id);

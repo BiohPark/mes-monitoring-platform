@@ -772,8 +772,8 @@ function createEngine({ pool, log = () => {}, now = () => new Date(), env = proc
     // channel must not hold up the signals after it). Not while the store is away, not by an engine that is stopping.
     if (!down && !superseded) {
       // acknowledgements whose end has come are open again (a failure is tried again next cycle; it stops nothing)
-      // (not while a signal is still working through kept results: an alert of it may be about to close)
-      if (!unfinished.size) await inTx(req => alerts.expireAcks(req)).then(n => { if (n) log({ event: 'ack_expired', count: n }); }, e => log({ event: 'ack_expire_failed', code: e.code || e.name }));
+      // (not for a signal still working through kept results; another engine having the database is not "a failure")
+      await inTx(req => alerts.expireAcks(req, [...unfinished])).then(n => { if (n) log({ event: 'ack_expired', count: n }); }, e => { if (e.code === 'ESUPERSEDED') throw e; log({ event: 'ack_expire_failed', code: e.code || e.name }); });
       await requeueOnce(); await outbox.drain();
     }
     // health: a cycle counts as saved only when every signal, the self signal and the heartbeat were written — and no

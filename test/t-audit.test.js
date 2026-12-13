@@ -6,10 +6,13 @@ const { sql, skipNoDb, freshDb, startApp, client } = require('./helpers');
 const { maskDeep, maskText, changedKeys, csvCell, secretKey } = require('../src/server/redact');
 
 test('Redaction and CSV cells (unit)', () => {
-  for (const k of ['password', 'Password', 'db_pwd', 'apiKey', 'api_key', 'x-api-key', 'client_secret', 'token', 'accessToken', 'credential', 'Authorization', 'authorization', 'Cookie', 'pw_hash', 'pw_mark', 'passphrase', 'private_key', 'privateKey']) assert.ok(secretKey(k), k);
-  for (const k of ['password_env', 'token_env', 'name', 'url', 'tokens_per_min', 'author']) assert.ok(!secretKey(k), k);
+  for (const k of ['password', 'Password', 'db_pwd', 'apiKey', 'api_key', 'x-api-key', 'client_secret', 'token', 'accessToken', 'credential', 'Authorization', 'authorization', 'Cookie', 'pw_hash', 'pw_mark', 'passphrase', 'private_key', 'privateKey', 'Proxy-Authorization', 'credentials', 'secrets', 'tokens', 'passwords', 'secret_key', 'access_key', 'private-key', 'pfx_passphrase', 'old_pw_hash', 'passwd', 'pw']) assert.ok(secretKey(k), k);
+  for (const k of ['password_env', 'token_env', 'name', 'url', 'tokens_per_min', 'author', 'spw', 'key', 'keyboard', 'status']) assert.ok(!secretKey(k), k);
   assert.deepStrictEqual(maskDeep({ name: 'a', password: 'p', cfg: { headers: { Authorization: 'Bearer x', Accept: 'j' }, auth: { token_env: 'EMS_SRC_T', token: 't' }, list: [{ secret: 's', ok: 1 }] }, pw: null, apikey: null }),
     { name: 'a', password: '***', cfg: { headers: { Authorization: '***', Accept: 'j' }, auth: { token_env: 'EMS_SRC_T', token: '***' }, list: [{ secret: '***', ok: 1 }] }, pw: null, apikey: null });
+  // a row stored with its JSON columns as text: opened, masked, closed again
+  assert.deepStrictEqual(maskDeep({ config_json: '{"headers":{"Authorization":"Bearer x"},"password":"p","url":"u"}', note: '[not json', broken_json: 'bad{' }),
+    { config_json: '{"headers":{"Authorization":"***"},"password":"***","url":"u"}', note: '[not json', broken_json: '(unreadable)' });
   assert.deepStrictEqual([maskText(null), maskText('{"a":1}'), maskText('not json {"password":"p"}')], [null, { a: 1 }, '(unreadable)']);
   const known = new Set(['name', 'enabled', 'config_json']);
   assert.deepStrictEqual(changedKeys({ name: 'a', enabled: true, config_json: { u: 1 }, 'site-secret-key': 1 }, { name: 'b', enabled: true, config_json: { u: 2 }, 'site-secret-key': 2 }, known), ['config_json', 'name', 'other']);
@@ -51,7 +54,7 @@ test('Audit: filters, half-open time range, paging without gaps, export (CSV, cu
     // [from, to): the row at `from` is in, the row at `to` is not
     assert.deepStrictEqual(await of('?from=2026-11-01T00:00:00Z&to=2026-11-02T00:00:00Z'), ['script:update:source:78', 'script:update:source:77']);
     assert.deepStrictEqual(await of('?from=2026-11-02T00:00:00.000Z&to=2026-11-03T00:00:00Z&entity=app_user'), ['=cmd|calc:login_failed:app_user:null']);
-    for (const bad of ['?limit=0', '?limit=501', '?limit=x', '?before_id=0', '?before_id=abc', '?from=yesterday', '?from=2026-11-01', '?to=2026-11-01T00:00:00+09:00', '?from=2026-11-02T00:00:00Z&to=2026-11-01T00:00:00Z', '?nope=1', `?actor=${'a'.repeat(65)}`])
+    for (const bad of ['?limit=0', '?limit=501', '?limit=x', '?before_id=0', '?before_id=abc', '?from=yesterday', '?from=2026-11-01', '?from=0000-01-01T00:00:00Z', '?from=2026-02-30T00:00:00Z', '?to=2026-11-01T00:00:00+09:00', '?from=2026-11-02T00:00:00Z&to=2026-11-01T00:00:00Z', '?nope=1', `?actor=${'a'.repeat(65)}`])
       assert.strictEqual((await get(bad)).status, 400, bad);
 
     // --- paging to the end while rows keep being added: every row that was there once, none twice
@@ -82,14 +85,20 @@ test('Audit: filters, half-open time range, paging without gaps, export (CSV, cu
     // recorded before anything is sent, with what was asked for
     const rec = (await pool.request().query("SELECT actor, after_json FROM audit_log WHERE action = 'export' ORDER BY id")).recordset;
     assert.deepStrictEqual(rec.map(r => [r.actor, JSON.parse(r.after_json)]), [['admin', { filters: { entity: 'source' }, redact: false }], ['admin', { filters: { action: 'login_failed' }, redact: false }]]);
+    // an export is of what was in the trail before its own record: that row is not in it
+    const self = await exp({ action: 'export' });
+    assert.deepStrictEqual([self.n, self.text.trimEnd().split('\r\n').length], ['2', 3]);
     // cut at the maximum (30 here), and said so
     for (let i = 0; i < 20; i++) await ins('filler', 'create', 'target', String(1000 + i), null, null, '2026-12-01T00:00:00.000Z');
     const big = await exp({});
     assert.deepStrictEqual([big.cut, big.n, big.text.trimEnd().split('\r\n').length], ['true', '30', 31]);
     for (const bad of [{ nope: 1 }, { from: 'x' }, { redact: 'yes' }, { limit: 5 }, []]) assert.ok([400, 415].includes((await exp(bad)).status), JSON.stringify(bad));
-    assert.strictEqual((await pool.request().query("SELECT COUNT(*) AS n FROM audit_log WHERE action = 'export'")).recordset[0].n, 3, 'a refused export leaves no row');
+    assert.strictEqual((await pool.request().query("SELECT COUNT(*) AS n FROM audit_log WHERE action = 'export'")).recordset[0].n, 4, 'a refused export leaves no row');
 
     // --- a copy that leaves the site: which fields changed, people numbered, no names as identifiers, no values at all
+    // (no time filter on the first one: its own record must not be its first line, naming who asked)
+    const own = await exp({ redact: true, action: 'export' });
+    assert.strictEqual(own.text.trimEnd().split('\r\n').length - 1, (await pool.request().query("SELECT COUNT(*) AS n FROM audit_log WHERE action = 'export'")).recordset[0].n - 1, 'the earlier exports, not this one');
     const r = await exp({ redact: true, to: '2026-11-04T00:00:00Z' });
     const rl = r.text.slice(1).trimEnd().split('\r\n');
     assert.strictEqual(rl[0], 'id,at_utc,actor,action,entity,entity_id,changed');

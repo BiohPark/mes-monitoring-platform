@@ -86,8 +86,8 @@ test('Ack: ends after the setting (or what the request says), the engine reopens
     await app.engine.runCycle();
     assert.strictEqual((await row(held)).status, 'ack', 'held: left acknowledged');
     await c.put(`/api/v1/admin/signals/${heldSig}`, { hold_reason: null });
-    await app.engine.runCycle(); await app.engine.runCycle();
-    assert.ok(['open', 'resolved'].includes((await row(held)).status), 'after the hold it ends (or the hold\'s end closed the alert)');
+    await app.engine.runCycle();
+    assert.deepStrictEqual([(await row(held)).status, (await trail(held)).map(e => e.action)], ['open', ['ack', 'ack_expired']], 'the first cycle after the hold ends it');
     // an alert that closed before its end is left alone
     const closed = await open();
     await op1.post(`/api/v1/alerts/${closed}/ack`, { expires_in_h: 1 });
@@ -154,7 +154,7 @@ test('Ack: ends after the setting (or what the request says), the engine reopens
   } finally { await app.close(); await pool.close(); }
 });
 
-test('Ack: against a close in the same instant — closed wins, never an acknowledged closed alert; expiry is the owner engine\'s and waits for the storage', { skip: skipNoDb, timeout: 120e3 }, async () => {
+test('Ack: against a close in the same instant — it ends closed; a closed alert is never "expired"; a superseded engine reopens nothing', { skip: skipNoDb, timeout: 120e3 }, async () => {
   const pool = await freshDb('ack_race');
   const app = await startApp(pool);
   try {
@@ -170,7 +170,7 @@ test('Ack: against a close in the same instant — closed wins, never an acknowl
     const rows = (await pool.request().query('SELECT status, ack_by, resolved_utc FROM alert')).recordset;
     assert.ok(rows.every(r => r.status === 'resolved' && r.resolved_utc), 'every one ended closed');
     // an acknowledgement taken while it was open stays in the row as history; the engine does not "expire" a closed alert
-    await pool.request().query("UPDATE alert SET ack_expires_utc = DATEADD(second, -1, SYSUTCDATETIME()) WHERE ack_by IS NOT NULL");
+    await pool.request().query("UPDATE alert SET ack_by = 'admin', ack_utc = SYSUTCDATETIME(), ack_expires_utc = DATEADD(second, -1, SYSUTCDATETIME())");   // every one as if acknowledged before it closed
     await app.engine.runCycle();
     assert.strictEqual((await pool.request().query("SELECT COUNT(*) AS n FROM audit_log WHERE action = 'ack_expired'")).recordset[0].n, 0);
 

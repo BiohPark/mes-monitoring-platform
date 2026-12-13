@@ -102,14 +102,22 @@ function createAlerts({ pool, logDir, log = () => {} }) {
     .query(`UPDATE alert SET assignee = NULL OUTPUT inserted.id, deleted.assignee AS was WHERE id = @id AND status <> 'resolved' AND assignee IS NOT NULL AND (assignee = @l OR @o = 1)`).then(one);
   // a note (the text is the audit row's): any alert, also a closed one
   const note = (id, req = () => pool.request()) => req().input('id', sql.BigInt, id).query('UPDATE alert SET note_count = note_count + 1 OUTPUT inserted.id WHERE id = @id').then(one);
-  const facts = (id, req = () => pool.request()) => req().input('id', sql.BigInt, id).query('SELECT id, status, assignee FROM alert WHERE id = @id').then(one);
+  // the alert's row, locked for the caller's transaction: what an action is decided on does not change under it
+  const facts = (id, req = () => pool.request()) => req().input('id', sql.BigInt, id).query('SELECT id, status, assignee FROM alert WITH (UPDLOCK, ROWLOCK) WHERE id = @id').then(one);
   // Acknowledgements whose end has come: back to open (unacknowledged again on every screen), each with its row in
   // the trail. The engine calls this once a cycle in its own (fenced) transaction. -> how many
-  async function expireAcks(req) {
-    // (not while its signal is held or under maintenance: nothing is asked of anybody then — it ends at the first cycle after)
+  // Not for an alert whose signal is held or switched off (as configured now, or as the engine last saw it): nothing
+  // is asked of anybody then — it ends at the first cycle after. skip: signals still working through kept results (an
+  // alert of theirs may be about to close).
+  async function expireAcks(req, skip = []) {
+    const ids = skip.filter(Number.isInteger);
     const rows = (await req().query(`UPDATE a SET status = 'open', ack_utc = NULL, ack_by = NULL, ack_expires_utc = NULL
-      OUTPUT inserted.id, deleted.ack_by, deleted.ack_utc, deleted.ack_expires_utc FROM alert a
-      WHERE a.status = 'ack' AND a.ack_expires_utc <= SYSUTCDATETIME() AND NOT EXISTS (SELECT 1 FROM signal_state st WHERE st.signal_id = a.signal_id AND st.hold_kind IS NOT NULL)`)).recordset;
+      OUTPUT inserted.id, deleted.ack_by, deleted.ack_utc, deleted.ack_expires_utc
+      FROM alert a JOIN signal s ON s.id = a.signal_id JOIN target t ON t.id = s.target_id LEFT JOIN source src ON src.id = s.source_id
+      WHERE a.status = 'ack' AND a.ack_expires_utc IS NOT NULL AND a.ack_expires_utc <= SYSUTCDATETIME()
+        AND s.enabled = 1 AND s.hold_reason IS NULL AND t.enabled = 1 AND (s.source_id IS NULL OR src.enabled = 1)
+        AND NOT EXISTS (SELECT 1 FROM signal_state st WHERE st.signal_id = a.signal_id AND st.hold_kind IS NOT NULL)
+        ${ids.length ? `AND a.signal_id NOT IN (${ids.join(', ')})` : ''}`)).recordset;
     for (const r of rows) {
       await req().input('id', sql.NVarChar(64), String(r.id)).input('b', sql.NVarChar(sql.MAX), JSON.stringify({ status: 'ack', ack_by: r.ack_by, ack_utc: r.ack_utc, expires_utc: r.ack_expires_utc }))
         .query(`INSERT audit_log (actor, action, entity, entity_id, before_json, after_json) VALUES ('system', 'ack_expired', 'alert', @id, @b, '{"status":"open"}')`);

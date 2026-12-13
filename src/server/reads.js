@@ -190,7 +190,7 @@ function auditArgs(q, maxLimit = 500) {
   const extra = Object.keys(q || {}).filter(k => !AUDIT_KEYS.includes(k));
   if (extra.length) throw new Bad(400, { error: 'bad_parameter', hint: `filters are ${AUDIT_KEYS.join(', ')}` });
   const str = (k, max) => { const v = q[k]; if (v == null || v === '') return null; if (typeof v !== 'string' || v.length > max) throw new Bad(400, { error: `bad_${k}` }); return v; };
-  const time = k => { const v = q[k]; if (v == null || v === '') return null; const t = typeof v === 'string' && /^\d{4}-\d\d-\d\dT\d\d:\d\d(:\d\d(\.\d{1,3})?)?Z$/.test(v) ? new Date(v) : null; if (!t || Number.isNaN(t.getTime())) throw new Bad(400, { error: `bad_${k}`, hint: 'a UTC instant such as 2026-12-01T00:00:00Z' }); return t; };
+  const time = k => { const v = q[k]; if (v == null || v === '') return null; try { return utcParam(v, k); } catch { throw new Bad(400, { error: `bad_${k}`, hint: 'a UTC instant such as 2026-12-01T00:00:00Z (a real date, years 2000..2999)' }); } };
   const limit = q.limit == null ? 200 : Number(q.limit);
   if (!Number.isInteger(limit) || limit < 1 || limit > maxLimit) throw new Bad(400, { error: 'bad_limit', hint: `limit is 1..${maxLimit}` });
   if (q.before_id != null && !(/^[1-9]\d{0,18}$/.test(String(q.before_id)) && BigInt(q.before_id) <= 9223372036854775807n)) throw new Bad(400, { error: 'bad_before_id' });

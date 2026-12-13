@@ -2,14 +2,19 @@
 // What must not be repeated out of stored JSON. Secret-looking keys are refused when configuration is saved; this is
 // for what reads stored rows back (the audit trail): a row an older build or a script wrote is masked all the same.
 const SECRETISH = /(pass(word)?|pwd|secret|token|api[_-]?key|credential)$/i;
-// a key whose value is a secret: the secret-looking names (not "<name>_env": that holds a variable's name), the
-// Authorization and cookie headers, password hashes, key material
-const OTHER = /^(authorization|cookie|set-cookie|pw_hash|pw_mark|passphrase|private_?key)$/i;
-const secretKey = k => (SECRETISH.test(k) && !/_env$/.test(k)) || OTHER.test(String(k));
+// For reading back, wider than the rule for saving: plurals, hyphenated and prefixed forms, headers, hashes, key material.
+// ("<name>_env" holds a variable's name, not a value.)
+const WIDE = /(pass(word|wd|phrase)?s?|pwd|(^|[_-])pw|secrets?|tokens?|credentials?|authorization|cookie|pw_(hash|mark)|(api|private|secret|access|signing|auth|master|client)[_-]?key)$/i;
+const secretKey = k => !/_env$/i.test(String(k)) && WIDE.test(String(k));
 
-function maskDeep(v) {
-  if (Array.isArray(v)) return v.map(maskDeep);
-  if (v && typeof v === 'object') return Object.fromEntries(Object.entries(v).map(([k, x]) => [k, secretKey(k) && x != null ? '***' : maskDeep(x)]));
+// values under secret-looking keys become "***"; a text value that is itself JSON (a row stored with its JSON columns
+// as text) is opened, masked and closed again
+function maskDeep(v, key = '') {
+  if (Array.isArray(v)) return v.map(x => maskDeep(x));
+  if (v && typeof v === 'object') return Object.fromEntries(Object.entries(v).map(([k, x]) => [k, secretKey(k) && x != null ? '***' : maskDeep(x, k)]));
+  if (typeof v === 'string' && (/_json$/i.test(key) || /^\s*[{[]/.test(v))) {
+    try { const inner = JSON.parse(v); return inner && typeof inner === 'object' ? JSON.stringify(maskDeep(inner)) : v; } catch { return /_json$/i.test(key) ? '(unreadable)' : v; }
+  }
   return v;
 }
 // a stored JSON text -> the value with secrets masked; text that is not JSON is not passed on as it is

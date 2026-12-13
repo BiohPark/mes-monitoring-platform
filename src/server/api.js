@@ -475,13 +475,12 @@ function createApi({ pool, engine, log = () => {}, cookieSecure: cookieSecureOpt
     await tx.begin();
     try {
       const txReq = () => new sql.Request(tx);
+      // the row first, locked: 404 when it is not there; a refusal then says how the alert is (nothing changes it meanwhile)
+      const now = await engine.alerts.facts(req.params.id, txReq);
+      if (!now) { await tx.rollback(); return reply.code(404).send({ error: 'not found' }); }
       const out = await run({ id: req.params.id, user: req.user, body: b, txReq });
       if (out.invalid) { await tx.rollback(); throw new Invalid(Object.values(out.invalid).flat(), out.invalid); }
-      if (!out.row) {
-        const now = await engine.alerts.facts(req.params.id, txReq);
-        await tx.rollback();
-        return now ? reply.code(409).send({ error: out.refused, status: now.status, assignee: now.assignee }) : reply.code(404).send({ error: 'not found' });
-      }
+      if (!out.row) { await tx.rollback(); return reply.code(409).send({ error: out.refused, status: now.status, assignee: now.assignee }); }
       await audit(req.user.login, out.action || name, 'alert', req.params.id, out.before || null, out.after || null, txReq);
       await tx.commit();
       return { ok: true, ...(out.answer || {}) };
@@ -492,15 +491,13 @@ function createApi({ pool, engine, log = () => {}, cookieSecure: cookieSecureOpt
     if (body.note != null && !noteOf(body.note)) invalid.note = ['note must be 1..400 characters'];
     if (body.expires_in_h != null && !isInt(body.expires_in_h, 0, 168)) invalid.expires_in_h = ['expires_in_h must be 0..168 (0: the acknowledgement does not end)'];
     if (Object.keys(invalid).length) return { invalid };
+    // the site's rule: the setting as a whole number in its range — anything else stored there (a blank, a word) is 8
+    const raw = ((await txReq().query("SELECT value FROM setting WHERE [key] = 'ack_expire_h'")).recordset[0] || {}).value;
+    const rule = typeof raw === 'string' && /^\d{1,3}$/.test(raw) && Number(raw) <= 168 ? Number(raw) : 8;
     let hours = body.expires_in_h;
-    if (hours == null) {   // the setting, read as a number in its range whatever was stored (anything else: the default)
-      const v = Number(((await txReq().query("SELECT value FROM setting WHERE [key] = 'ack_expire_h'")).recordset[0] || {}).value);
-      hours = isInt(v, 0, 168) ? v : 8;
-    }
+    if (hours == null) hours = rule;
     else if (user.role !== 'admin') {
       // an operator may end an acknowledgement sooner than the site's rule, not later and not never
-      const v = Number(((await txReq().query("SELECT value FROM setting WHERE [key] = 'ack_expire_h'")).recordset[0] || {}).value);
-      const rule = isInt(v, 0, 168) ? v : 8;
       if (rule > 0 && (hours === 0 || hours > rule)) return { invalid: { expires_in_h: [`expires_in_h must be 1..${rule} (the site's rule; an administrator may set more)`] } };
     }
     const note = noteOf(body.note);
@@ -1077,8 +1074,10 @@ function createApi({ pool, engine, log = () => {}, cookieSecure: cookieSecureOpt
       if (redact != null && typeof redact !== 'boolean') throw new reads.Bad(400, { error: 'bad_redact', hint: 'redact is true or false' });
       if ('limit' in filters || 'before_id' in filters) throw new reads.Bad(400, { error: 'bad_parameter', hint: 'an export has filters only' });
       const q = reads.auditArgs({ ...filters, limit: exportMax }, exportMax);   // checked before anything is recorded
-      await audit(req.user.login, 'export', 'audit_log', null, null, { filters: q.shown, redact: !!redact });
-      const rows = await reads.auditRows(pool, q, exportMax + 1);
+      // recorded first; the export is of what was in the trail before that row (it is not its own first line)
+      const mine = (await pool.request().input('a', sql.NVarChar(64), req.user.login).input('af', sql.NVarChar(sql.MAX), JSON.stringify({ filters: q.shown, redact: !!redact }))
+        .query("INSERT audit_log (actor, action, entity, after_json) OUTPUT inserted.id VALUES (@a, 'export', 'audit_log', @af)")).recordset[0].id;
+      const rows = await reads.auditRows(pool, { ...q, before: String(mine) }, exportMax + 1);
       const cut = rows.length > exportMax; if (cut) rows.pop();
       const people = new Map(); const person = a => (a === 'system' ? a : people.get(a) || (people.set(a, `user-${people.size + 1}`), people.get(a)));
       const lines = [['id', 'at_utc', 'actor', 'action', 'entity', 'entity_id', ...(redact ? ['changed'] : ['before', 'after'])].join(',')];
