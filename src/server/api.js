@@ -28,7 +28,7 @@ const POLICY_DEFAULT = { direction: 'high', amber_on: null, red_on: null, inclus
 // of last use: at an account's number of sessions the one with the earliest end goes.
 const SESSION = { person: { idle: 12 * 3600, max: 7 * 86400, renew: 300, cap: 20, cookie: 7 * 86400 }, wall: { idle: 30 * 86400, max: 0, renew: 300, cap: 100, cookie: 400 * 86400 } };
 const sha = v => crypto.createHash('sha256').update(v).digest();
-const WIDGETS = ['category_tiles', 'red_list', 'unknown_gray_list', 'platform_status', 'signal_table'];
+const WIDGETS = ['category_tiles', 'red_list', 'unknown_gray_list', 'problem_list', 'platform_status', 'signal_table'];
 // whole-number settings: [min, max]. Lower limits keep retention from deleting unrolled data or looping on DELETE TOP (0).
 const SETTING_LIMITS = {
   cycle_s: [1, 3600],
@@ -402,7 +402,7 @@ function createApi({ pool, engine, log = () => {}, cookieSecure: cookieSecureOpt
   async function summary() {
     // two connections: the signal rows, and the six small reads as one batch
     // (both are waited for even when one fails: the next summary does not start beside a read still running)
-    const [sigs, small] = await bothSettled([signalRows(), pool.request().query(`
+    const [sigs, small] = await bothSettled([signalRows(true), pool.request().query(`
       SELECT id, code, name, sort FROM signal_category WHERE code <> 'platform' ORDER BY sort;
       SELECT TOP (1) at_utc, cycle_ms, sources_run, target_fail, collector_fail, skipped, process_start_utc, restart_count FROM heartbeat ORDER BY id DESC;
       SELECT [key], value FROM setting WHERE [key] IN ('self_stale_s', 'display_tz', 'ack_expire_h');
@@ -422,13 +422,22 @@ function createApi({ pool, engine, log = () => {}, cookieSecure: cookieSecureOpt
       return { code: c.code, name: c.name, state: agg.state, gray_kind: agg.gray_kind, counts, total: mine.length, empty: mine.length === 0 };
     });
     const live = sigs.filter(s => !(s.category === 'platform' && s.target === 'platform' && ['self', 'capacity_pct'].includes(s.metric)));
+    // a row of a problem list: the signal, since when, and its open alert (whether somebody acknowledged it, and who — the
+    // name is for people: a wall's answer leaves it out, forWall)
+    const item = s => ({ id: s.id, name: s.name, target: s.target, metric: s.metric, since_utc: s.since_utc, duration_s: s.since_utc ? Math.round((nowMs - new Date(s.since_utc)) / 1000) : null, reason_code: s.last_reason_code,
+      alert: s.alert ? { id: s.alert.id, acked: s.alert.status === 'ack', ack_by: s.alert.status === 'ack' ? s.alert.ack_by : null } : null });
     const self = sys.recordset.find(s => s.metric === 'self'); const cap = sys.recordset.find(s => s.metric === 'capacity_pct');
     const h = hb.recordset[0];
     return {
       generated_utc: new Date(nowMs).toISOString(),
       tiles,
-      red: live.filter(s => s.state === 'red').map(s => ({ id: s.id, name: s.name, target: s.target, metric: s.metric, since_utc: s.since_utc, duration_s: Math.round((nowMs - new Date(s.since_utc)) / 1000), value: s.last_value, reason_code: s.last_reason_code })),
-      unknown_gray: live.filter(s => s.state === 'gray' && s.gray_kind !== 'hold').map(s => ({ id: s.id, name: s.name, target: s.target, metric: s.metric, since_utc: s.since_utc, reason_code: s.last_reason_code })),
+      red: live.filter(s => s.state === 'red').map(s => ({ ...item(s), value: s.last_value })),
+      amber: live.filter(s => s.state === 'amber').map(s => ({ ...item(s), value: s.last_value })),
+      unknown_gray: live.filter(s => s.state === 'gray' && s.gray_kind !== 'hold').map(item),
+      // the one line: how many of what, and how long the oldest Red has been so (signals the site watches, not the platform's own)
+      verdict: { total: live.length, red: live.filter(s => s.state === 'red').length, amber: live.filter(s => s.state === 'amber').length,
+        unknown: live.filter(s => s.state === 'gray' && s.gray_kind !== 'hold').length, hold: live.filter(s => s.state === 'gray' && s.gray_kind === 'hold').length,
+        oldest_red_since_utc: live.filter(s => s.state === 'red').map(s => s.since_utc).filter(Boolean).sort((a, b) => new Date(a) - new Date(b))[0] || null },
       hold_gray_count: live.filter(s => s.state === 'gray' && s.gray_kind === 'hold').length,
       transitions_today: tr.recordset[0].n,
       open_alerts: al.recordset[0].n,
@@ -450,11 +459,18 @@ function createApi({ pool, engine, log = () => {}, cookieSecure: cookieSecureOpt
   // a wall account gets what the widgets of its boards show, and the few fields the "data stopped" band needs
   const WALL_BAND = ['state', 'last_heartbeat_utc', 'self_stale_s', 'display_tz', 'health'];
   const WALL_SIGNAL = ['id', 'name', 'category', 'target', 'state', 'gray_kind', 'last_value', 'last_reason_code', 'last_sample_utc'];
+  // a list row as a wall shows it: whether it is acknowledged, not by whom, and no alert number (a wall cannot open one)
+  const wallRow = r => { const { alert, ...rest } = r; return { ...rest, alert: alert ? { acked: alert.acked } : null }; };
+  const VERDICT_KINDS = ['category_tiles', 'red_list', 'unknown_gray_list', 'problem_list'];
   const forWall = (s, kinds) => ({
     generated_utc: s.generated_utc,
     ...(kinds.has('category_tiles') ? { tiles: s.tiles } : {}),
-    ...(kinds.has('red_list') ? { red: s.red } : {}),
-    ...(kinds.has('unknown_gray_list') ? { unknown_gray: s.unknown_gray, hold_gray_count: s.hold_gray_count } : {}),
+    ...(kinds.has('red_list') || kinds.has('problem_list') ? { red: s.red.map(wallRow) } : {}),
+    ...(kinds.has('problem_list') ? { amber: s.amber.map(wallRow) } : {}),
+    ...(kinds.has('unknown_gray_list') || kinds.has('problem_list') ? { unknown_gray: s.unknown_gray.map(wallRow), hold_gray_count: s.hold_gray_count } : {}),
+    // the wall's problem strip: counts its boards already show in some form; the oldest Red only with a list that shows Red
+    ...(VERDICT_KINDS.some(k => kinds.has(k)) ? { verdict: { red: s.verdict.red, unknown: s.verdict.unknown, amber: s.verdict.amber,
+      ...(kinds.has('red_list') || kinds.has('problem_list') ? { oldest_red_since_utc: s.verdict.oldest_red_since_utc } : {}) } } : {}),
     ...(kinds.has('platform_status') ? { transitions_today: s.transitions_today, open_alerts: s.open_alerts } : {}),
     platform: Object.fromEntries((kinds.has('platform_status') ? [...WALL_BAND, 'reason_code', 'cycle_ms', 'restart_count'] : WALL_BAND).map(k => [k, s.platform[k]])),
   });
@@ -471,7 +487,7 @@ function createApi({ pool, engine, log = () => {}, cookieSecure: cookieSecureOpt
   app.get('/api/v1/signals/:id/transitions', { preValidation: reader, schema: idParam('id') }, readsRoute((req, reply) => reads.transitions(pool, reply, req.params.id, req.query)));
   app.get('/api/v1/signals/:id/series', { preValidation: reader, schema: idParam('id') }, readsRoute(req => reads.series(pool, req.params.id, req.query)));
   app.get('/api/v1/signals/:id/states', { preValidation: reader, schema: idParam('id') }, readsRoute(req => reads.states(pool, req.params.id, req.query)));
-  app.get('/api/v1/reports/monthly', { preHandler: reader }, readsRoute(req => reads.monthly(pool, req.query.month)));
+  app.get('/api/v1/reports/monthly', { preHandler: reader }, readsRoute(req => reads.monthly(pool, req.query.month)));   // (month omitted: the last whole month)
   app.get('/api/v1/signals/:id/changes', { preValidation: reader, schema: idParam('id') }, readsRoute(req => reads.signalChanges(pool, req.params.id, req.query, req.user.role === 'admin')));
   app.get('/api/v1/signals/:id/daily', { preValidation: reader, schema: idParam('id') }, async req => daily(pool, req.params.id));
   app.get('/api/v1/alerts', { preHandler: reader }, readsRoute((req, reply) => reads.alertList(pool, reply, req.query, works(req))));
@@ -698,6 +714,7 @@ function createApi({ pool, engine, log = () => {}, cookieSecure: cookieSecureOpt
           for (const w of Array.isArray(d.widgets) ? d.widgets : []) {
             if (!w || typeof w !== 'object' || Array.isArray(w)) { errs.push('definition.widgets: every widget is an object'); continue; }
             if (!WIDGETS.includes(w.kind)) errs.push(`widget kind "${w.kind}" is not one of ${WIDGETS.join(', ')}`);
+            if (w.kind === 'problem_list' && w.options != null && (typeof w.options !== 'object' || Array.isArray(w.options) || (w.options.max != null && !isInt(w.options.max, 1, 50)))) errs.push('problem_list: options.max must be 1..50');
             if (w.w != null && !isInt(w.w, 1, 12)) errs.push('widget w must be 1..12');
             for (const k of ['id', 'title']) if (w[k] != null && typeof w[k] !== 'string') errs.push(`widget ${k} must be text`);   // (the screen prints them)
           }

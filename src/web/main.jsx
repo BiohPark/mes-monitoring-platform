@@ -4,10 +4,11 @@ import { useCallback, useEffect, useRef, useState } from 'react';
 import { t } from './strings';
 import { api, go, href, useRoute, useInterval, confirmDiscard } from './lib';
 import { Page } from './ui';
-import { SummaryProvider, Board, Wall } from './board';
+import { SummaryProvider, Board, Wall, SummaryVerdict } from './board';
 import { Signals, Signal, Admin, ADMIN_TABS } from './pages';
 import { Alerts, clearDrafts } from './alerts';
 import { MaintProvider, MaintBanner, MaintPage } from './maint';
+import { MonthlyReport } from './report';
 
 function Login({ onDone, expired }) {
   const [login, setLogin] = useState(''); const [password, setPassword] = useState(''); const [err, setErr] = useState('');
@@ -57,7 +58,7 @@ function Account() {
 
 function SummaryPage() {
   const [title, setTitle] = useState(null);
-  return <Page title={title || t('page.summary')}><Board uid="t1-summary" onTitle={setTitle} /></Page>;
+  return <Page title={title || t('page.summary')}><SummaryVerdict /><Board uid="t1-summary" onTitle={setTitle} /></Page>;
 }
 function BoardPage({ uid }) {
   const [title, setTitle] = useState(null);
@@ -77,6 +78,7 @@ function resolve({ parts, query }, me) {
   if (a === 'signals' && !b) return { key: 'signals', page: <Signals query={query} /> };
   if (a === 'signals' && /^[1-9]\d{0,9}$/.test(b || '') && Number(b) <= 2147483647 && !rest.length) return { key: `signal/${b}`, page: <Signal key={`${b}:${me.role}`} id={b} query={query} me={me} /> };   // (another role: what was read as the role before is not kept on the screen)
   if (a === 'alerts' && !b) return { key: 'alerts', page: <Alerts key={`${me.login}:${me.role}`} query={query} me={me} /> };
+  if (a === 'reports' && b === 'monthly' && !rest.length) return { key: 'report', page: <MonthlyReport query={query} /> };
   if (a === 'maintenance' && !b) return { key: 'maintenance', page: <MaintPage key={`${me.login}:${me.role}`} me={me} /> };
   if (a === 'account' && !b) return { key: 'account', page: <Account /> };
   if (a === 'admin') {
@@ -130,14 +132,14 @@ function App() {
   // signed out only when the server has ended the session (or says there is none)
   const out = () => { setOutErr(false); setExpired(false); setMe(null); };
   const logout = () => confirmDiscard() && api('/api/v1/logout', { method: 'POST' }).then(out, e => (e.status === 401 ? out() : setOutErr(true)));
-  if (r.wall) return <SummaryProvider><main id="main" className="wall-main" tabIndex={-1}><Page title={t('page.wall')}><Wall key={r.wall} uid={r.wall} exit={me.role !== 'wall'} /></Page></main></SummaryProvider>;
+  if (r.wall) return <SummaryProvider band><main id="main" className="wall-main" tabIndex={-1}><Page title={t('page.wall')}><Wall key={r.wall} uid={r.wall} exit={me.role !== 'wall'} /></Page></main></SummaryProvider>;
   const cur = route.parts[0] || 'summary';
   // the current admin tab stays when 관리 is clicked again (an alias would remount the form and lose an edit)
   const link = (to, label) => <a href={to === 'admin' && cur === 'admin' ? href(route.parts, route.query) : href([to])} aria-current={cur === to ? 'page' : undefined}>{label}</a>;
   return <SummaryProvider>
     <a className="skip" href="#main" onClick={e => { e.preventDefault(); document.getElementById('main').focus(); }}>{t('nav.skip')}</a>
     <nav aria-label={t('nav.main')}><b>{t('app.name')}</b>
-      {link('summary', t('nav.summary'))}{link('signals', t('nav.signals'))}{link('alerts', t('nav.alerts'))}{link('maintenance', t('nav.maintenance'))}
+      {link('summary', t('nav.summary'))}{link('signals', t('nav.signals'))}{link('alerts', t('nav.alerts'))}{link('maintenance', t('nav.maintenance'))}<a href={href(['reports', 'monthly'])} aria-current={cur === 'reports' ? 'page' : undefined}>{t('nav.reports')}</a>
       <a href={href(['wall', 'wall-rotate'])}>{t('nav.wall')}</a>{me.role === 'admin' && link('admin', t('nav.admin'))}
       <span className="grow" /><span role="alert">{outErr && <span className="err">{t('nav.logout_failed')}</span>}</span><a className="who" href={href(['account'])} aria-current={cur === 'account' ? 'page' : undefined} title={t('account.title')}>{t('nav.user', { login: me.login, role: t(`role.${me.role}`) })}</a><button type="button" onClick={logout}>{t('nav.logout')}</button></nav>
     <MaintProvider key={`${me.login}:${me.role}`}><MaintBanner /><main id="main" tabIndex={-1}>{r.page}</main></MaintProvider>

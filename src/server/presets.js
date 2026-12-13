@@ -5,8 +5,7 @@ const { sql } = require('./db');
 const BOARDS = [
   { uid: 't1-summary', kind: 'board', title: 'Summary', definition: { columns: 12, widgets: [
     { id: 'tiles', kind: 'category_tiles', w: 12 },
-    { id: 'red', kind: 'red_list', w: 6 },
-    { id: 'gray', kind: 'unknown_gray_list', w: 6 },
+    { id: 'problems', kind: 'problem_list', w: 12, options: { max: 10 } },   // (U4: Red, unknown and Amber in one list — an existing installation keeps its board)
     { id: 'platform', kind: 'platform_status', w: 12 },
   ] } },
   { uid: 'wall-rotate', kind: 'rotation', title: 'Wall', definition: { boards: ['t1-summary'], interval_s: 30, kiosk: true } },

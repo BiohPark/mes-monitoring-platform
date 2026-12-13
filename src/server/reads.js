@@ -305,22 +305,34 @@ async function auditList(pool, reply, q) { const a = auditArgs(q); return paged(
 // in which they opened; mean time to recover over those resolved as "recovered" (it can still change while alerts
 // opened in the month are open). Names, categories and service groups are today's.
 const ratio = (a, b) => (b > 0 ? a / b : null);
+// observed = G + A + R; watched = observed + unknown (the time the signal was looked after: maintenance and switched
+// off are outside both); coverage = observed / watched. Alerts: the ones opened in the month, how they stand at the
+// report's as_of (recovered, ended otherwise, still open), and the mean time to Green over the recovered ones.
 function measures(sec, al = {}) {
   const obs = sec.green + sec.amber + sec.red;
-  return { seconds: sec, availability: ratio(sec.green + sec.amber, obs), unknown_share: ratio(sec.unknown, obs + sec.unknown),
-    new_alerts: al.n || 0, recovered_alerts: al.rec || 0, mttr_s: al.rec ? Math.round(al.ms / al.rec / 1000) : null };
+  return { seconds: sec, observed_s: obs, watched_s: obs + sec.unknown, availability: ratio(sec.green + sec.amber, obs), unknown_share: ratio(sec.unknown, obs + sec.unknown),
+    coverage: ratio(obs, obs + sec.unknown), new_alerts: al.n || 0, recovered_alerts: al.rec || 0, ended_other: al.other || 0, still_open: al.open || 0, carried_open: al.carried || 0,
+    mttr_s: al.rec ? Math.round(al.ms / al.rec / 1000) : null };
 }
+const noAlerts = () => ({ n: 0, rec: 0, ms: 0, other: 0, open: 0, carried: 0 });
+const addAl = (o, a) => { for (const k of Object.keys(o)) o[k] += a[k] || 0; return o; };
+// the month of `at` in the zone, and its neighbours ('YYYY-MM')
+const monthOf = (ms, tz) => new Intl.DateTimeFormat('en-CA', { timeZone: tz, year: 'numeric', month: '2-digit' }).format(new Date(ms)).slice(0, 7);
+const shiftMonth = (m, d) => { const [y, mo] = m.split('-').map(Number); const t = (y * 12 + mo - 1) + d; return `${Math.floor(t / 12)}-${String((t % 12) + 1).padStart(2, '0')}`; };
 const zero = () => Object.fromEntries(KEYS.map(k => [k, 0]));
 const addSec = (a, b) => { for (const k of KEYS) a[k] += b[k] || 0; return a; };
 
 async function monthly(pool, month) {
+  const tz = await displayTz(pool);
+  const req = () => pool.request();
+  const head = (await req().query("SELECT SYSUTCDATETIME() AS n, (SELECT value FROM setting WHERE [key] = 'hourly_days') AS hd")).recordset[0];
+  const dbNow = new Date(head.n);
+  // no month asked: the last whole month in the display zone (the server's clock and zone, not the browser's)
+  if (month == null || month === '') month = shiftMonth(monthOf(dbNow.getTime(), tz), -1);
   const m = /^(2\d{3})-(0[1-9]|1[0-2])$/.exec(month || '');
   if (!m) throw new Bad(400, { error: 'bad_month', hint: 'month is YYYY-MM' });
-  const tz = await displayTz(pool);
   const y = Number(m[1]); const mo = Number(m[2]);
   const start = new Date(localToUtc(y, mo, 1, 0, 0, tz)); const next = new Date(localToUtc(mo === 12 ? y + 1 : y, mo === 12 ? 1 : mo + 1, 1, 0, 0, tz));
-  const req = () => pool.request();
-  const dbNow = new Date((await req().query('SELECT SYSUTCDATETIME() AS n')).recordset[0].n);
   if (start > dbNow) throw new Bad(400, { error: 'future_month' });
   // the hours that start locally in the month
   const h0 = ceilHour(start); const h1 = ceilHour(next);
@@ -361,23 +373,36 @@ async function monthly(pool, month) {
       addSec(sec.get(s.id), stateSeconds(k || w[0].key, w, k ? liveFrom : new Date(w[0].at_utc), liveTo));
     }
   }
-  const al = new Map((await req().input('a', sql.DateTime2(3), start).input('b', sql.DateTime2(3), next).query(`SELECT signal_id, COUNT(*) AS n,
-      SUM(CASE WHEN status = 'resolved' AND resolved_reason = 'recovered' THEN 1 ELSE 0 END) AS rec,
-      SUM(CASE WHEN status = 'resolved' AND resolved_reason = 'recovered' THEN CAST(DATEDIFF_BIG(millisecond, opened_utc, resolved_utc) AS float) ELSE 0 END) AS ms
-    FROM alert WHERE opened_utc >= @a AND opened_utc < @b GROUP BY signal_id`)).recordset.map(r => [r.signal_id, r]));
-  const rows = []; const byCat = new Map(); const byGroup = new Map(); const total = { sec: zero(), al: { n: 0, rec: 0, ms: 0 } };
-  const fold = (map, key, label, s, a) => { if (!map.has(key)) map.set(key, { key, label, sec: zero(), al: { n: 0, rec: 0, ms: 0 } }); const o = map.get(key); addSec(o.sec, s); o.al.n += a.n || 0; o.al.rec += a.rec || 0; o.al.ms += a.ms || 0; };
+  // the alerts opened in the month (by their times, as of the report — not by what their status is by the time it is
+  // read again), and those opened before it that were still open when it began
+  const al = new Map((await req().input('a', sql.DateTime2(3), start).input('b', sql.DateTime2(3), next).input('n', sql.DateTime2(3), dbNow).query(`SELECT signal_id,
+      SUM(CASE WHEN opened_utc >= @a THEN 1 ELSE 0 END) AS n,
+      SUM(CASE WHEN opened_utc >= @a AND resolved_utc <= @n AND resolved_reason = 'recovered' THEN 1 ELSE 0 END) AS rec,
+      SUM(CASE WHEN opened_utc >= @a AND resolved_utc <= @n AND resolved_reason = 'recovered' THEN CAST(DATEDIFF_BIG(millisecond, opened_utc, resolved_utc) AS float) ELSE 0 END) AS ms,
+      SUM(CASE WHEN opened_utc >= @a AND resolved_utc <= @n AND resolved_reason <> 'recovered' THEN 1 ELSE 0 END) AS other,
+      SUM(CASE WHEN opened_utc >= @a AND (resolved_utc IS NULL OR resolved_utc > @n) THEN 1 ELSE 0 END) AS [open],
+      SUM(CASE WHEN opened_utc < @a THEN 1 ELSE 0 END) AS carried
+    FROM alert WHERE (opened_utc >= @a AND opened_utc < @b) OR (opened_utc < @a AND (resolved_utc IS NULL OR resolved_utc > @a)) GROUP BY signal_id`)).recordset.map(r => [r.signal_id, r]));
+  const rows = []; const byCat = new Map(); const byGroup = new Map(); const total = { sec: zero(), al: noAlerts() };
+  const fold = (map, key, label, s, a) => { if (!map.has(key)) map.set(key, { key, label, sec: zero(), al: noAlerts() }); const o = map.get(key); addSec(o.sec, s); addAl(o.al, a); };
   for (const s of sigs) {
     const sc = sec.get(s.id); const a = al.get(s.id) || {};
-    if (!KEYS.some(k => sc[k]) && !a.n) continue;
+    if (!KEYS.some(k => sc[k]) && !a.n && !a.carried) continue;
     rows.push({ signal_id: s.id, name: s.name, category: s.category, target: s.target, service_group: s.service_group, unit: s.unit, ...measures(sc, a) });
     fold(byCat, s.category, s.category_name, sc, a); fold(byGroup, s.service_group_id, s.service_group, sc, a);
-    addSec(total.sec, sc); total.al.n += a.n || 0; total.al.rec += a.rec || 0; total.al.ms += a.ms || 0;
+    addSec(total.sec, sc); addAl(total.al, a);
   }
   const group = map => [...map.values()].map(o => ({ key: o.key, name: o.label, ...measures(o.sec, o.al) }));
+  // what is kept of the month: finalized hours older than hourly_days are purged (retention.js) — before that
+  // boundary the month may have lost hours; a month that ends before it has lost them all
+  const hd = /^\d+$/.test(String(head.hd || '')) ? Number(head.hd) : 730;
+  const kept = dbNow.getTime() - hd * 86400e3;
+  const history = next.getTime() <= kept ? 'gone' : start.getTime() < kept ? 'partial' : 'complete';
+  const cur = monthOf(dbNow.getTime(), tz);
   return {
     month, display_tz: tz, from_utc: start.toISOString(), to_utc: next.toISOString(), as_of_utc: dbNow.toISOString(),
     closed_before_utc: bnd ? bnd.toISOString() : null, provisional: !bnd || bnd < h1 || dbNow < next,
+    history, kept_from_utc: new Date(kept).toISOString(), prev: shiftMonth(month, -1), next: month < cur ? shiftMonth(month, 1) : null,
     signals: rows, categories: group(byCat), service_groups: group(byGroup), total: measures(total.sec, total.al),
   };
 }

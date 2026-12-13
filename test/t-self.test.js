@@ -37,7 +37,7 @@ test('T-SELF: stale band, restart count and heartbeat gap', { skip: skipNoDb || 
     await band.waitFor({ timeout: 25000 });
     const bandText = await band.innerText();
     t.diagnostic(`loop stopped -> band "${bandText}"`);
-    assert.match(bandText, /^데이터가 멈춤 — 마지막 갱신 \d\d:\d\d$/);
+    assert.match(bandText, /^수집이 멈췄습니다 — 마지막 사이클 \d\d:\d\d:\d\d$/);
     app.engine.start();
     await band.waitFor({ state: 'detached', timeout: 25000 });
     t.diagnostic('loop restarted -> band gone');

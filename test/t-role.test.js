@@ -78,7 +78,7 @@ test('T-ROLE: every route answers each role as the table says; a wall account ge
     assert.deepStrictEqual((await wget('/api/v1/boards')).body.map(b => b.uid), ['wall-table']);
     assert.strictEqual((await wget('/api/v1/boards/t1-summary')).status, 403, 'another board');
     let sum = (await wget('/api/v1/summary')).body;
-    assert.deepStrictEqual(Object.keys(sum).sort(), ['generated_utc', 'platform', 'red'], 'red_list only: no tiles, no gray list, no counts');
+    assert.deepStrictEqual(Object.keys(sum).sort(), ['generated_utc', 'platform', 'red', 'verdict'], 'red_list only: no tiles, no gray list, no counts');
     assert.deepStrictEqual(Object.keys(sum.platform).sort(), ['display_tz', 'health', 'last_heartbeat_utc', 'self_stale_s', 'state'], 'what the "data stopped" band needs');
     const rows = (await wget('/api/v1/signals')).body;
     assert.ok(rows.length && rows.every(r => !('source_id' in r) && !('pending_state' in r) && !('raw_state' in r) && !('maintenance_window' in r) && 'state' in r && 'name' in r), 'the table\'s columns only');
@@ -87,11 +87,12 @@ test('T-ROLE: every route answers each role as the table says; a wall account ge
     const wallUser = (await c.get('/api/v1/admin/users')).find(u => u.login === 'r-wall');
     await c.put(`/api/v1/admin/users/${wallUser.id}`, { wall_board_uid: 'wall-tiles' });
     sum = (await wget('/api/v1/summary')).body;
-    assert.deepStrictEqual(Object.keys(sum).sort(), ['generated_utc', 'platform', 'tiles']);
+    assert.deepStrictEqual(Object.keys(sum).sort(), ['generated_utc', 'platform', 'tiles', 'verdict']);
+    assert.deepStrictEqual(Object.keys(sum.verdict).sort(), ['amber', 'red', 'unknown'], 'counts only: no list on its boards shows Red, so not since when');
     assert.strictEqual((await wget('/api/v1/signals')).status, 403, 'no signal table on its board');
     await c.put('/api/v1/admin/boards/wall-tiles', { definition_json: { widgets: [{ id: 'a', kind: 'category_tiles' }, { id: 'b', kind: 'platform_status' }, { id: 'c', kind: 'unknown_gray_list' }] } });
     sum = (await wget('/api/v1/summary')).body;
-    assert.deepStrictEqual(Object.keys(sum).sort(), ['generated_utc', 'hold_gray_count', 'open_alerts', 'platform', 'tiles', 'transitions_today', 'unknown_gray']);
+    assert.deepStrictEqual(Object.keys(sum).sort(), ['generated_utc', 'hold_gray_count', 'open_alerts', 'platform', 'tiles', 'transitions_today', 'unknown_gray', 'verdict']);
     assert.deepStrictEqual(Object.keys(sum.platform).sort(), ['cycle_ms', 'display_tz', 'health', 'last_heartbeat_utc', 'reason_code', 'restart_count', 'self_stale_s', 'state'], 'what the platform line shows — not the capacity or the save counters');
     // a rotation: the widgets of the boards it shows that are switched on — a switched-off member gives nothing
     await c.post('/api/v1/admin/boards', { uid: 'rot', kind: 'rotation', title: 'Rotation', definition_json: { boards: ['wall-tiles', 'wall-table'], interval_s: 10 } });

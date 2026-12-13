@@ -43,6 +43,19 @@ EMS checks before it reads or writes anything and logs one line with the reason;
 - Monthly report (`/api/v1/reports/monthly?month=YYYY-MM`): a month in the display time zone; an hour counts in the
   month it starts in. Availability leaves out unknown, held and switched-off time; a month with none of it observed
   shows no figure. The current month, and a month whose last hours are not closed yet, are marked provisional.
+  Without `month`: the last whole month in the display zone. Each row also gives `observed_s` (Green + Amber + Red),
+  `watched_s` (observed + unknown), `coverage` (observed / watched), and the alerts opened in the month with their
+  outcome **as of the report's time** (`recovered_alerts`, `ended_other`, `still_open`; `carried_open`: opened
+  before the month and still open when it began) — a report printed later can show a different outcome for the same
+  alerts, which is why it prints its time. `history`: `complete`, `partial` (the month starts before the hourly
+  retention boundary, `hourly_days`), `gone`; `prev` / `next` months.
+- **On the screen and on paper** (`보고`, `#/reports/monthly?month=`): a summary (how many signals had a computable
+  availability and how many had Red, the pooled availability over all signal-time and the lowest–highest of the
+  signals, observed / watched time, maintenance and switched-off time, the alerts), the five signals with the longest
+  Red, a table by service with every duration beside its percentage, the formula under it. 「산정 불가」 where there
+  is nothing to divide by, 「1분 미만」, 「잠정」 with the time up to which hours are closed. 「인쇄」 gives A4 portrait
+  without the menu or the controls; the sign-off box (작성 · 검토 · 승인) can be left out. Printing from the target
+  machine's browser (Korean fonts, page breaks) is checked at installation (B6).
 - One writer at a time (`ems_storage_writer`): the engine, the rollup job and such admin changes wait for each other
   briefly. Re-measure on the target server before release (`docs/storage-gate.md`, "Before release").
 
@@ -132,6 +145,20 @@ is real beside it (「점검 · 실제 위험」).
 - `ems.exe --diagnose` stays read-only; add `--probe-host` for the PowerShell check. Without it no process is started — unless `EMS_SECRETS_FILE` is set: then the one PowerShell that opens the secrets file runs (the database password may be in it). A file that cannot be opened is said (`secrets.error`, verdict `secrets_unreadable`) and the run goes on with the environment alone.
 - **한 번 시험** collects one source now with its saved settings and saves nothing (no sample, state or alert). One at a time; refused while the engine is collecting that source; a source that sends POST asks for confirmation. Each test is audited before the source is called (no audit row, no call). A stop does not wait for a test.
 - **When EMS will not start**: `ems.exe --diagnose` (same environment as the task) prints the same share text without starting the web server or the engine and without writing anything (no database write, no log line, no folder): database reachability (error code and number), schema, start checks, whether a platform or a migration is running, and the last events of `ems.log`. Exit code 0 even when the database cannot be reached; it ends within 60 s and prints what it found by then (`db.error: diagnose_timeout`).
+
+## Summary and wall screens
+- The summary starts with one line: 「전체 정상 · 신호 N개」, or how many are Red, unknown and Amber and how long the
+  oldest Red has lasted. A category tile's name and each of its counts open the signal list filtered that way.
+- Widget `problem_list` (board definition `{ "kind": "problem_list", "options": { "max": 1..50 } }`): Red, then unknown,
+  then Amber; in each the unacknowledged first and the oldest first; then 「외 …」 by state. A new database's summary
+  board has it instead of the Red and unknown lists; **an existing installation keeps its board** — add the widget in
+  `관리 > 보드` (the old lists keep working, now with the date of a start that is not today and the acknowledgement).
+- The band at the top says which trouble it is: 「서버에 연결할 수 없습니다」 (this browser has had no answer for 15 s)
+  or 「수집이 멈췄습니다」 (the server answers, its collection has not completed a cycle within `self_stale_s`).
+- **Wall**: one screen, never scrolled — a list shows the rows that fit and counts the rest by state. A clock to the
+  second (a frozen browser stops it), 「받음」 (when the last summary came), the place in a rotation (2/3), and, while
+  anything is Red or unknown, a line with the counts above whatever board is shown. A wall account gets no names of
+  who acknowledged and no alert numbers; the counts only when one of its boards shows tiles or a problem list.
 
 ## Accounts, sessions and roles
 - **Roles**: `admin` everything; `operator` reads, works the alerts (acknowledge, note, take) and starts a quick maintenance on one signal; `viewer` reads; `wall` shows its board (or the boards of its rotation) and gets from the server only what the widgets on those boards show — nothing else of the API. Every person changes their own password under their name in the navigation (`#/account`); a wall account's password is set by an administrator. Turning a wall account into another role takes a new password (the old one was on a screen in the hall) and ends its sessions.
