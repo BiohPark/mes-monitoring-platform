@@ -56,7 +56,7 @@ async function client(base, login = 'admin', password = ADMIN_PW) {
     return j;
   };
   await call('POST', '/api/v1/login', { login, password });
-  return { call, raw, get: p => call('GET', p), post: (p, b) => call('POST', p, b), put: (p, b) => call('PUT', p, b) };
+  return { call, raw, get cookieHeader() { return cookie; }, get: p => call('GET', p), post: (p, b) => call('POST', p, b), put: (p, b) => call('PUT', p, b) };
 }
 
 const catIds = async c => Object.fromEntries((await c.get('/api/v1/admin/categories')).map(x => [x.code, x.id]));

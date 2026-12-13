@@ -1,0 +1,38 @@
+'use strict';
+// What must not be repeated out of stored JSON. Secret-looking keys are refused when configuration is saved; this is
+// for what reads stored rows back (the audit trail): a row an older build or a script wrote is masked all the same.
+const SECRETISH = /(pass(word)?|pwd|secret|token|api[_-]?key|credential)$/i;
+// a key whose value is a secret: the secret-looking names (not "<name>_env": that holds a variable's name), the
+// Authorization and cookie headers, password hashes, key material
+const OTHER = /^(authorization|cookie|set-cookie|pw_hash|pw_mark|passphrase|private_?key)$/i;
+const secretKey = k => (SECRETISH.test(k) && !/_env$/.test(k)) || OTHER.test(String(k));
+
+function maskDeep(v) {
+  if (Array.isArray(v)) return v.map(maskDeep);
+  if (v && typeof v === 'object') return Object.fromEntries(Object.entries(v).map(([k, x]) => [k, secretKey(k) && x != null ? '***' : maskDeep(x)]));
+  return v;
+}
+// a stored JSON text -> the value with secrets masked; text that is not JSON is not passed on as it is
+function maskText(text) {
+  if (text == null) return null;
+  try { return maskDeep(JSON.parse(text)); } catch { return '(unreadable)'; }
+}
+
+// For a copy that leaves the site: which fields differ, by name only — and only names this product gives its fields
+// (a configuration object's own keys can be anything a person typed).
+function changedKeys(before, after, known) {
+  const a = before && typeof before === 'object' && !Array.isArray(before) ? before : {}; const b = after && typeof after === 'object' && !Array.isArray(after) ? after : {};
+  const out = new Set();
+  for (const k of new Set([...Object.keys(a), ...Object.keys(b)])) if (JSON.stringify(a[k]) !== JSON.stringify(b[k])) out.add(known.has(k) ? k : 'other');
+  return [...out].sort();
+}
+
+// One CSV cell: a spreadsheet must not run it (a leading = + - @, also behind blanks or control characters, gets a
+// quote in front), then quoted as CSV.
+function csvCell(v) {
+  let s = v == null ? '' : typeof v === 'string' ? v : v instanceof Date ? v.toISOString() : typeof v === 'object' ? JSON.stringify(v) : String(v);
+  if (/^[\s\u0000-\u001f]*[=+\-@]/.test(s) || /^[\t\r\n]/.test(s)) s = `'${s}`;
+  return /[",\r\n]/.test(s) ? `"${s.replace(/"/g, '""')}"` : s;
+}
+
+module.exports = { SECRETISH, secretKey, maskDeep, maskText, changedKeys, csvCell };

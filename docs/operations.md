@@ -112,6 +112,13 @@ The engine looks at windows once per cycle: a window that starts and ends betwee
 - **Scripts that call the API**: every request that changes something (`POST`, `PUT`) must carry `Content-Type: application/json` (415 otherwise) and, when it comes from a browser page, must come from EMS's own page (403 `cross_origin`).
 - **503 `storage_unavailable`**: the storage database cannot be reached, or all 8 API connections were busy for 5 seconds, or EMS is not sure it still holds its database locks (changes only). Screens keep what they show and ask again; nobody is signed out. A screen opened meanwhile says that the server does not answer and tries again every 5 seconds.
 
+## Alerts in a shift, and the audit trail
+- **Acknowledging** an alert (operator or administrator) quiets it for a time, not for good: after `ack_expire_h` hours (setting, default 8, 0..168; 0 = acknowledgements do not end) it is unacknowledged again and shows so on every screen — the next shift sees what the last one only parked. The request may give its own number of hours; an operator may shorten the site's rule, an administrator may also lengthen it or switch it off for one alert. While the signal is held (hold reason, maintenance window) an acknowledgement does not end; it ends at the first cycle after. The end is written to the trail (`ack_expired`); no notification is sent for it.
+- **Take / give back / note**: an alert that is not closed can be taken by one person (nobody else's, or one's own again); only that person or an administrator gives it back, and an administrator can take it over. A note (up to 400 characters) can be added to any alert, also a closed one. Everything is in the alert's history (`GET /api/v1/alerts/<id>/events`) and in the audit trail.
+- **Audit trail**: `GET /api/v1/admin/audit` with `entity`, `entity_id`, `actor`, `action`, `from`, `to` (UTC instants, `from` included, `to` not), `limit` (1..500), `before_id` for the next page. Stored values under secret-looking keys are masked on the way out, whatever wrote them.
+- **Export**: `POST /api/v1/admin/audit/export` with the filters as JSON gives CSV (UTF-8 with BOM, newest first, at most 5 000 rows — `X-Truncated: true` says there were more: narrow the time range). The export itself is recorded in the trail before anything is sent. `"redact": true` makes a copy that may leave the site: no values (only which fields changed), people as `user-1`, `user-2`, no names as identifiers.
+- The audit trail is never purged and cannot be changed by the runtime login.
+
 ## HTTPS and the web port
 EMS decides at start how its port (`EMS_PORT`, 8480) is opened; a combination that is not one of these is a start refusal (exit 5) that names the setting.
 

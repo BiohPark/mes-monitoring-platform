@@ -1,5 +1,5 @@
 'use strict';
-// Alerts: dedup_key = signal + target + metric; open -> ack -> resolved. Red attaches to an active alert,
+// Alerts: dedup_key = signal + target + metric; open -> ack -> resolved (an acknowledgement can end: back to open). Red attaches to an active alert,
 // ack suppresses re-notification, a red after resolve opens a new alert. Disabling a signal/target or changing its key
 // closes its open alerts. Channels are data; only the log channel can be enabled yet. Notifications are rows of
 // notify_outbox written with the alert change (enqueue); outbox.js sends them.
@@ -83,13 +83,41 @@ function createAlerts({ pool, logDir, log = () => {} }) {
     return m;
   }
 
-  async function ack(id, by, at = new Date(), req = () => pool.request()) {
-    const r = await req().input('id', sql.BigInt, id).input('by', sql.NVarChar(64), by).input('t', sql.DateTime2(3), at)
-      .query("UPDATE alert SET status = 'ack', ack_utc = @t, ack_by = @by OUTPUT inserted.id WHERE id = @id AND status = 'open'");
-    return r.recordset.length === 1;
+  // --- what a shift does with an alert (B5c). Each is one statement whose WHERE is the rule, run in the caller's
+  // transaction (req) together with its audit row; times are the database's clock, as the expiry below reads them.
+  // -> the row's values after (and before) the change, or null when the rule did not hold.
+  const one = r => r.recordset[0] || null;
+  // open -> ack. hours: when the acknowledgement ends (0: it does not). notes: 1 when a note comes with it.
+  const ack = (id, by, { hours = 0, notes = 0 } = {}, req = () => pool.request()) => req().input('id', sql.BigInt, id).input('by', sql.NVarChar(64), by).input('h', sql.Int, hours).input('n', sql.Int, notes)
+    .query(`UPDATE alert SET status = 'ack', ack_utc = SYSUTCDATETIME(), ack_by = @by, ack_expires_utc = CASE WHEN @h > 0 THEN DATEADD(hour, @h, SYSUTCDATETIME()) END, note_count = note_count + @n
+      OUTPUT inserted.id, inserted.ack_expires_utc WHERE id = @id AND status = 'open'`).then(one);
+  // ack -> open, by a person
+  const unack = (id, req = () => pool.request()) => req().input('id', sql.BigInt, id)
+    .query(`UPDATE alert SET status = 'open', ack_utc = NULL, ack_by = NULL, ack_expires_utc = NULL OUTPUT inserted.id, deleted.ack_by, deleted.ack_expires_utc WHERE id = @id AND status = 'ack'`).then(one);
+  // an alert that is not closed, taken by `login`: when nobody has it or `login` has it already; anybody's when `over` (an administrator)
+  const take = (id, login, over, req = () => pool.request()) => req().input('id', sql.BigInt, id).input('l', sql.NVarChar(64), login).input('o', sql.Bit, !!over)
+    .query(`UPDATE alert SET assignee = @l OUTPUT inserted.id, deleted.assignee AS was WHERE id = @id AND status <> 'resolved' AND (assignee IS NULL OR assignee = @l OR @o = 1)`).then(one);
+  // given back: by the one who has it, or by an administrator
+  const release = (id, login, over, req = () => pool.request()) => req().input('id', sql.BigInt, id).input('l', sql.NVarChar(64), login).input('o', sql.Bit, !!over)
+    .query(`UPDATE alert SET assignee = NULL OUTPUT inserted.id, deleted.assignee AS was WHERE id = @id AND status <> 'resolved' AND assignee IS NOT NULL AND (assignee = @l OR @o = 1)`).then(one);
+  // a note (the text is the audit row's): any alert, also a closed one
+  const note = (id, req = () => pool.request()) => req().input('id', sql.BigInt, id).query('UPDATE alert SET note_count = note_count + 1 OUTPUT inserted.id WHERE id = @id').then(one);
+  const facts = (id, req = () => pool.request()) => req().input('id', sql.BigInt, id).query('SELECT id, status, assignee FROM alert WHERE id = @id').then(one);
+  // Acknowledgements whose end has come: back to open (unacknowledged again on every screen), each with its row in
+  // the trail. The engine calls this once a cycle in its own (fenced) transaction. -> how many
+  async function expireAcks(req) {
+    // (not while its signal is held or under maintenance: nothing is asked of anybody then — it ends at the first cycle after)
+    const rows = (await req().query(`UPDATE a SET status = 'open', ack_utc = NULL, ack_by = NULL, ack_expires_utc = NULL
+      OUTPUT inserted.id, deleted.ack_by, deleted.ack_utc, deleted.ack_expires_utc FROM alert a
+      WHERE a.status = 'ack' AND a.ack_expires_utc <= SYSUTCDATETIME() AND NOT EXISTS (SELECT 1 FROM signal_state st WHERE st.signal_id = a.signal_id AND st.hold_kind IS NOT NULL)`)).recordset;
+    for (const r of rows) {
+      await req().input('id', sql.NVarChar(64), String(r.id)).input('b', sql.NVarChar(sql.MAX), JSON.stringify({ status: 'ack', ack_by: r.ack_by, ack_utc: r.ack_utc, expires_utc: r.ack_expires_utc }))
+        .query(`INSERT audit_log (actor, action, entity, entity_id, before_json, after_json) VALUES ('system', 'ack_expired', 'alert', @id, @b, '{"status":"open"}')`);
+    }
+    return rows.length;
   }
 
-  return { onTransition, closeFor, openKeys, enqueue, send, channels, ack, dedupKey };
+  return { onTransition, closeFor, openKeys, enqueue, send, channels, ack, unack, take, release, note, facts, expireAcks, dedupKey };
 }
 
 module.exports = { createAlerts, dedupKey };

@@ -306,6 +306,10 @@ CREATE TABLE audit_log (
 -- the audit trail is also the version history of boards and thresholds and the acknowledgement history of alerts (S-31):
 -- read by entity, newest first
 CREATE INDEX ix_audit_entity ON audit_log (entity, entity_id, at_utc);
+-- the trail read by who, by what was done, by when (newest first by id within each)
+CREATE INDEX ix_audit_actor ON audit_log (actor, id);
+CREATE INDEX ix_audit_action ON audit_log (action, id);
+CREATE INDEX ix_audit_at ON audit_log (at_utc);
 -- maintenance window (S-31): signals in scope keep being collected and recorded; the engine (S-30) decides what that
 -- means for state and alerts. once = [start_utc, end_utc), at most 7 days; weekly = on the days in weekdays
 -- (Mon 1, Tue 2, Wed 4, Thu 8, Fri 16, Sat 32, Sun 64), from local_start in tz, for duration_min elapsed minutes.
@@ -346,6 +350,7 @@ INSERT setting ([key], value) VALUES
   ('retention_hour_local', '3'), ('retention_batch', '5000'), ('display_tz', 'Asia/Seoul'), ('buffer_max', '10000'),
   ('collect_max', '8'), ('http_allow', 'loopback,private'),   -- where HTTP collection may connect (S-17): loopback | private | address | address/prefix
   -- collect_max:                                       -- collections running at the same time (1..64)
+  ('ack_expire_h', '8'),                                      -- an acknowledgement ends after this many hours (0..168; 0: it does not end)
   ('accept_hours', '24'),                                     -- samples for hours older than this are late (24..72)
   ('finalized_before_utc', ''), ('finalize_pending_utc', ''), ('engine_generation', '0');   -- closed boundary and engine generation (system-managed)
 INSERT channel (name, kind, config_json, enabled) VALUES ('log', 'log', '{"file":"alerts.log"}', 1);

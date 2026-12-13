@@ -31,10 +31,11 @@ const SETTING_LIMITS = {
   cycle_s: [1, 3600],
   self_stale_s: [6, 86400],   // the browser polls the summary every 5 s: a shorter limit would flash 「데이터가 멈춤」 while the loop runs
   raw_days: [1, 3650], hourly_days: [1, 36500], heartbeat_days: [1, 3650], retention_hour_local: [0, 23], retention_batch: [100, 100000], buffer_max: [0, 1000000], collect_max: [1, 64],
+  ack_expire_h: [0, 168],   // an acknowledgement ends after this many hours; 0: it does not
   accept_hours: [24, 72],   // samples for older hours are late (not summarized); raising it never reopens a closed hour
 };
 const SYSTEM_SETTINGS = ['finalized_before_utc', 'finalize_pending_utc', 'engine_generation', 'last_purge_local_date', 'stopped_utc'];
-const SECRETISH = /(pass(word)?|pwd|secret|token|api[_-]?key|credential)$/i;
+const { SECRETISH, maskText, changedKeys, csvCell } = require('./redact');
 
 class Invalid extends Error { constructor(errors, fields = {}) { super('invalid'); this.errors = errors; this.fields = fields; } }
 
@@ -88,7 +89,7 @@ const idParam = (name, max = 2147483647) => ({ params: { type: 'object', require
 // TLS-terminating proxy in front (plain HTTP on the network): only it and this machine are answered, the browser's side
 // is HTTPS (Secure cookie), and the last X-Forwarded-For entry — the one the proxy adds — says where a sign-in comes from.
 function createApi({ pool, engine, log = () => {}, cookieSecure: cookieSecureOpt = false, diag = {}, hosts = [], owner = () => true, limiter: limiterOpts = {}, tls = null, hsts = false, proxy = null, sourceOf: sourceOfOpt = null, peerOf = req => req.socket.remoteAddress,
-  kdfMax = 2, kdfQueue = 16, kdfPerSource = 4, auditPerMin = 60, verify = verifyPassword, requestTimeoutMs = 30000 }) {
+  exportMax = 5000, kdfMax = 2, kdfQueue = 16, kdfPerSource = 4, auditPerMin = 60, verify = verifyPassword, requestTimeoutMs = 30000 }) {
   // a request must arrive (headers and body) within 30 s; Node looks for late ones every 5 s. No limit on the answer: a
   // source test may take as long as the source's own time limit.
   const limits = { requestTimeout: requestTimeoutMs, headersTimeout: requestTimeoutMs, connectionsCheckingInterval: Math.min(5000, requestTimeoutMs) };
@@ -462,18 +463,59 @@ function createApi({ pool, engine, log = () => {}, cookieSecure: cookieSecureOpt
   app.get('/api/v1/reports/monthly', { preHandler: reader }, readsRoute(req => reads.monthly(pool, req.query.month)));
   app.get('/api/v1/signals/:id/daily', { preValidation: reader, schema: idParam('id') }, async req => daily(pool, req.params.id));
   app.get('/api/v1/alerts', { preHandler: reader }, readsRoute((req, reply) => reads.alertList(pool, reply, req.query)));
-  app.post('/api/v1/alerts/:id/ack', { preValidation: need(['admin', 'operator']), schema: idParam('id', Number.MAX_SAFE_INTEGER) }, async (req, reply) => {
+  // --- what a shift does with an alert (B5c): acknowledge (with an end), take back the acknowledgement, take, give
+  // back, note. Operator and administrator. Each is one transaction: the change (a statement whose WHERE is the rule,
+  // alerts.js) and its row in the trail. 404: no such alert; 409: the rule did not hold (the answer says how it is now).
+  const shift = need(['admin', 'operator']);
+  const ALERT_ID = idParam('id', Number.MAX_SAFE_INTEGER);
+  const noteOf = v => (typeof v === 'string' && v.trim().length >= 1 && v.trim().length <= 400 ? v.trim() : null);
+  const alertAction = (name, run) => app.post(`/api/v1/alerts/:id/${name}`, { preValidation: shift, schema: ALERT_ID }, async (req, reply) => {
+    const b = req.body && typeof req.body === 'object' && !Array.isArray(req.body) ? req.body : {};
     const tx = new sql.Transaction(pool);
     await tx.begin();
     try {
       const txReq = () => new sql.Request(tx);
-      const ok = await engine.alerts.ack(req.params.id, req.user.login, new Date(), txReq);
-      if (!ok) { await tx.rollback(); return reply.code(409).send({ error: 'alert is not open' }); }
-      await audit(req.user.login, 'ack', 'alert', req.params.id, null, { status: 'ack' }, txReq);
+      const out = await run({ id: req.params.id, user: req.user, body: b, txReq });
+      if (out.invalid) { await tx.rollback(); throw new Invalid(Object.values(out.invalid).flat(), out.invalid); }
+      if (!out.row) {
+        const now = await engine.alerts.facts(req.params.id, txReq);
+        await tx.rollback();
+        return now ? reply.code(409).send({ error: out.refused, status: now.status, assignee: now.assignee }) : reply.code(404).send({ error: 'not found' });
+      }
+      await audit(req.user.login, out.action || name, 'alert', req.params.id, out.before || null, out.after || null, txReq);
       await tx.commit();
+      return { ok: true, ...(out.answer || {}) };
     } catch (e) { await tx.rollback().catch(() => {}); throw e; }
-    return { ok: true };
   });
+  alertAction('ack', async ({ id, user, body, txReq }) => {
+    const invalid = {};
+    if (body.note != null && !noteOf(body.note)) invalid.note = ['note must be 1..400 characters'];
+    if (body.expires_in_h != null && !isInt(body.expires_in_h, 0, 168)) invalid.expires_in_h = ['expires_in_h must be 0..168 (0: the acknowledgement does not end)'];
+    if (Object.keys(invalid).length) return { invalid };
+    let hours = body.expires_in_h;
+    if (hours == null) {   // the setting, read as a number in its range whatever was stored (anything else: the default)
+      const v = Number(((await txReq().query("SELECT value FROM setting WHERE [key] = 'ack_expire_h'")).recordset[0] || {}).value);
+      hours = isInt(v, 0, 168) ? v : 8;
+    }
+    else if (user.role !== 'admin') {
+      // an operator may end an acknowledgement sooner than the site's rule, not later and not never
+      const v = Number(((await txReq().query("SELECT value FROM setting WHERE [key] = 'ack_expire_h'")).recordset[0] || {}).value);
+      const rule = isInt(v, 0, 168) ? v : 8;
+      if (rule > 0 && (hours === 0 || hours > rule)) return { invalid: { expires_in_h: [`expires_in_h must be 1..${rule} (the site's rule; an administrator may set more)`] } };
+    }
+    const note = noteOf(body.note);
+    const row = await engine.alerts.ack(id, user.login, { hours, notes: note ? 1 : 0 }, txReq);
+    return { row, refused: 'alert is not open', after: row && { status: 'ack', expires_utc: row.ack_expires_utc, ...(note ? { note } : {}) }, answer: row && { expires_utc: row.ack_expires_utc } };
+  });
+  alertAction('unack', async ({ id, txReq }) => { const row = await engine.alerts.unack(id, txReq); return { row, refused: 'alert is not acknowledged', before: row && { status: 'ack', ack_by: row.ack_by, expires_utc: row.ack_expires_utc }, after: { status: 'open' } }; });
+  alertAction('take', async ({ id, user, txReq }) => { const row = await engine.alerts.take(id, user.login, user.role === 'admin', txReq); return { row, refused: 'taken by someone else, or closed', before: row && { assignee: row.was }, after: { assignee: user.login } }; });
+  alertAction('release', async ({ id, user, txReq }) => { const row = await engine.alerts.release(id, user.login, user.role === 'admin', txReq); return { row, refused: 'not yours to give back, nobody has it, or closed', before: row && { assignee: row.was }, after: { assignee: null } }; });
+  alertAction('note', async ({ id, body, txReq }) => {
+    const text = noteOf(body.text);
+    if (!text) return { invalid: { text: ['text must be 1..400 characters'] } };
+    return { row: await engine.alerts.note(id, txReq), after: { text } };
+  });
+  app.get('/api/v1/alerts/:id/events', { preValidation: reader, schema: ALERT_ID }, readsRoute((req, reply) => reads.alertEvents(pool, reply, req.params.id, req.query)));
   // a wall account reads only its own board (and, for a rotation, the boards it shows); board data (summary, signals)
   // is the same for every role. No board assigned: the default wall rotation
   const wallHome = user => (user.role === 'wall' ? user.wallBoard || 'wall-rotate' : null);
@@ -1017,7 +1059,39 @@ function createApi({ pool, engine, log = () => {}, cookieSecure: cookieSecureOpt
     } catch (e) { await tx.rollback().catch(() => {}); if (isBusy(e)) return reply.code(503).send({ error: 'busy', hint: 'the database is busy; try again' }); throw e; }
     return { key, value: v };
   }
-  app.get('/api/v1/admin/audit', { preHandler: admin }, async () => (await pool.request().query('SELECT TOP (200) * FROM audit_log ORDER BY id DESC')).recordset);
+  // --- the audit trail (B5c): read with filters and paging; stored JSON comes back with secret-looking values masked
+  app.get('/api/v1/admin/audit', { preHandler: admin }, readsRoute(async (req, reply) => (await reads.auditList(pool, reply, req.query)).map(r => ({ ...r, before_json: r.before_json == null ? null : JSON.stringify(maskText(r.before_json)), after_json: r.after_json == null ? null : JSON.stringify(maskText(r.after_json)) }))));
+  // Export as CSV: the same filters, in the request body (a request that is recorded is not a GET), at most `exportMax`
+  // rows, newest first. The row in the trail is committed before a byte is sent. redact: a copy that leaves the site —
+  // no values (which fields changed, by the names this product gives them), people as user-<n>, no identifiers that
+  // are names. One at a time.
+  const KNOWN_KEYS = new Set([...Object.values(ENTITIES).flatMap(e => Object.keys(e.cols)), 'status', 'assignee', 'expires_utc', 'note', 'text', 'value', 'source', 'method', 'ack_by', 'ack_utc', 'by', 'filters', 'rows', 'redact', 'password', 'id', 'created_utc', 'updated_utc']);
+  let exporting = false;
+  app.post('/api/v1/admin/audit/export', { preValidation: admin }, readsRoute(async (req, reply) => {
+    const b = req.body;
+    if (!b || typeof b !== 'object' || Array.isArray(b)) return reply.code(415).send({ error: 'json_body_required' });
+    if (exporting) return reply.code(429).send({ error: 'busy', hint: 'one export at a time' });
+    exporting = true;
+    try {
+      const { redact, ...filters } = b;
+      if (redact != null && typeof redact !== 'boolean') throw new reads.Bad(400, { error: 'bad_redact', hint: 'redact is true or false' });
+      if ('limit' in filters || 'before_id' in filters) throw new reads.Bad(400, { error: 'bad_parameter', hint: 'an export has filters only' });
+      const q = reads.auditArgs({ ...filters, limit: exportMax }, exportMax);   // checked before anything is recorded
+      await audit(req.user.login, 'export', 'audit_log', null, null, { filters: q.shown, redact: !!redact });
+      const rows = await reads.auditRows(pool, q, exportMax + 1);
+      const cut = rows.length > exportMax; if (cut) rows.pop();
+      const people = new Map(); const person = a => (a === 'system' ? a : people.get(a) || (people.set(a, `user-${people.size + 1}`), people.get(a)));
+      const lines = [['id', 'at_utc', 'actor', 'action', 'entity', 'entity_id', ...(redact ? ['changed'] : ['before', 'after'])].join(',')];
+      for (const r of rows) {
+        const before = maskText(r.before_json); const after = maskText(r.after_json);
+        lines.push((redact
+          ? [r.id, r.at_utc, person(r.actor), r.action, r.entity, /^\d+$/.test(String(r.entity_id ?? '')) && r.entity !== 'app_user' ? r.entity_id : '', changedKeys(before, after, KNOWN_KEYS).join(' ')]
+          : [r.id, r.at_utc, r.actor, r.action, r.entity, r.entity_id, before, after]).map(csvCell).join(','));
+      }
+      reply.header('cache-control', 'no-store').header('x-truncated', String(cut)).header('x-rows', String(rows.length)).header('content-disposition', 'attachment; filename="audit.csv"');
+      return reply.type('text/csv; charset=utf-8').send(`\uFEFF${lines.join('\r\n')}\r\n`);
+    } finally { exporting = false; }
+  }));
 
   // --- static web
   app.get('/*', async (req, reply) => {

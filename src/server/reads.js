@@ -165,6 +165,49 @@ async function alertList(pool, reply, q) {
   return [...act, ...res.filter(a => !seen.has(String(a.id)))];   // resolved between the two reads: listed once
 }
 
+// one alert's history: its rows of the audit trail, newest first. Only named fields are taken out of the stored JSON,
+// and only as text (a note, when an acknowledgement ends, who has it).
+async function alertEvents(pool, reply, id, q) {
+  const { limit, before } = pageArgs(q);
+  if (!(await pool.request().input('id', sql.BigInt, id).query('SELECT 1 AS x FROM alert WHERE id = @id')).recordset.length) throw new Bad(404, { error: 'not found' });
+  const rows = (await pool.request().input('id', sql.NVarChar(64), String(id)).input('n', sql.Int, limit + 1).input('b', sql.BigInt, before)
+    .query(`SELECT TOP (@n) id, at_utc, actor, action, before_json, after_json FROM audit_log WHERE entity = 'alert' AND entity_id = @id AND (@b IS NULL OR id < @b) ORDER BY id DESC`)).recordset;
+  const text = v => (typeof v === 'string' ? v.slice(0, 400) : undefined);
+  return paged(reply, rows, limit).map(r => {
+    let a = {}; let b = {}; try { a = JSON.parse(r.after_json || '{}') || {}; } catch { /* nothing named */ } try { b = JSON.parse(r.before_json || '{}') || {}; } catch { /* nothing named */ }
+    const out = { id: r.id, at_utc: r.at_utc, actor: r.actor, action: r.action };
+    const note = text(a.note) ?? text(a.text); if (note !== undefined) out.text = note;
+    if (r.action === 'ack') out.expires_utc = text(a.expires_utc) ?? null;
+    if (r.action === 'ack_expired') out.ack_by = text(b.ack_by) ?? null;
+    if (r.action === 'take' || r.action === 'release') { out.assignee = text(a.assignee) ?? null; out.was = text(b.assignee) ?? null; }
+    return out;
+  });
+}
+
+// --- the audit trail: filters (all optional), newest first, paged by id. from/to: UTC instants, [from, to).
+const AUDIT_KEYS = ['entity', 'entity_id', 'actor', 'action', 'from', 'to', 'limit', 'before_id'];
+function auditArgs(q, maxLimit = 500) {
+  const extra = Object.keys(q || {}).filter(k => !AUDIT_KEYS.includes(k));
+  if (extra.length) throw new Bad(400, { error: 'bad_parameter', hint: `filters are ${AUDIT_KEYS.join(', ')}` });
+  const str = (k, max) => { const v = q[k]; if (v == null || v === '') return null; if (typeof v !== 'string' || v.length > max) throw new Bad(400, { error: `bad_${k}` }); return v; };
+  const time = k => { const v = q[k]; if (v == null || v === '') return null; const t = typeof v === 'string' && /^\d{4}-\d\d-\d\dT\d\d:\d\d(:\d\d(\.\d{1,3})?)?Z$/.test(v) ? new Date(v) : null; if (!t || Number.isNaN(t.getTime())) throw new Bad(400, { error: `bad_${k}`, hint: 'a UTC instant such as 2026-12-01T00:00:00Z' }); return t; };
+  const limit = q.limit == null ? 200 : Number(q.limit);
+  if (!Number.isInteger(limit) || limit < 1 || limit > maxLimit) throw new Bad(400, { error: 'bad_limit', hint: `limit is 1..${maxLimit}` });
+  if (q.before_id != null && !(/^[1-9]\d{0,18}$/.test(String(q.before_id)) && BigInt(q.before_id) <= 9223372036854775807n)) throw new Bad(400, { error: 'bad_before_id' });
+  const f = { entity: str('entity', 32), entity_id: str('entity_id', 64), actor: str('actor', 64), action: str('action', 32), from: time('from'), to: time('to') };
+  if (f.from && f.to && f.to <= f.from) throw new Bad(400, { error: 'bad_to', hint: 'to is after from' });
+  return { ...f, limit, before: q.before_id != null ? String(q.before_id) : null, shown: Object.fromEntries(Object.entries(f).filter(([, v]) => v != null).map(([k, v]) => [k, v instanceof Date ? v.toISOString() : v])) };
+}
+async function auditRows(pool, a, n) {
+  const r = pool.request().input('n', sql.Int, n).input('b', sql.BigInt, a.before).input('e', sql.NVarChar(32), a.entity).input('eid', sql.NVarChar(64), a.entity_id)
+    .input('who', sql.NVarChar(64), a.actor).input('act', sql.NVarChar(32), a.action).input('from', sql.DateTime2(3), a.from).input('to', sql.DateTime2(3), a.to);
+  // OPTION (RECOMPILE): the plan is made for the filters this call has (one statement, any combination)
+  return (await r.query(`SELECT TOP (@n) id, at_utc, actor, action, entity, entity_id, before_json, after_json FROM audit_log
+    WHERE (@b IS NULL OR id < @b) AND (@e IS NULL OR entity = @e) AND (@eid IS NULL OR entity_id = @eid) AND (@who IS NULL OR actor = @who) AND (@act IS NULL OR action = @act)
+      AND (@from IS NULL OR at_utc >= @from) AND (@to IS NULL OR at_utc < @to) ORDER BY id DESC OPTION (RECOMPILE)`)).recordset;
+}
+async function auditList(pool, reply, q) { const a = auditArgs(q); return paged(reply, await auditRows(pool, a, a.limit + 1), a.limit); }
+
 // --- monthly report
 // availability = (green + amber) / (green + amber + red): unknown, hold and off are outside it; no observed time -> null.
 // unknown_share = unknown / (green + amber + red + unknown). Seconds: final hours from the hourly rows, hours not
@@ -249,4 +292,4 @@ async function monthly(pool, month) {
   };
 }
 
-module.exports = { series, states, transitions, alertList, monthly, Bad };
+module.exports = { series, states, transitions, alertList, alertEvents, auditArgs, auditRows, auditList, monthly, Bad };

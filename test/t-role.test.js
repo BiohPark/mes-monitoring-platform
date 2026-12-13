@@ -14,7 +14,7 @@ const TABLE = {
   'GET /api/v1/me': ALL, 'GET /api/v1/boards': ALL, 'GET /api/v1/boards/:uid': ALL, 'GET /api/v1/summary': ALL, 'GET /api/v1/signals': ALL,
   'GET /api/v1/signals/:id/transitions': PEOPLE, 'GET /api/v1/signals/:id/series': PEOPLE, 'GET /api/v1/signals/:id/states': PEOPLE, 'GET /api/v1/signals/:id/daily': PEOPLE,
   'GET /api/v1/reports/monthly': PEOPLE, 'GET /api/v1/alerts': PEOPLE, 'POST /api/v1/me/password': PEOPLE,
-  'POST /api/v1/alerts/:id/ack': ['operator', 'admin'],
+  ...Object.fromEntries(['ack', 'unack', 'take', 'release', 'note'].map(a => [`POST /api/v1/alerts/:id/${a}`, ['operator', 'admin']])), 'GET /api/v1/alerts/:id/events': PEOPLE, 'POST /api/v1/admin/audit/export': ADMIN,
   ...Object.fromEntries(ENTITIES.flatMap(e => [[`GET /api/v1/admin/${e}`, ADMIN], [`POST /api/v1/admin/${e}`, ADMIN], [`PUT /api/v1/admin/${e}/:k`, ADMIN]])),
   'GET /api/v1/admin/diagnostics': ADMIN, 'GET /api/v1/admin/diagnostics/share': ADMIN, 'POST /api/v1/admin/diagnostics/host-check': ADMIN, 'POST /api/v1/admin/diagnostics/sources/:id/probe': ADMIN,
   'POST /api/v1/admin/sources/test': ADMIN, 'POST /api/v1/admin/policies/preview': ADMIN, 'GET /api/v1/admin/categories': ADMIN, 'GET /api/v1/admin/failure-classes': ADMIN,
@@ -37,13 +37,15 @@ test('T-ROLE: every route answers each role as the table says; a wall account ge
     await c.post('/api/v1/admin/users', { login: 'r-wall', role: 'wall', password: PW, wall_board_uid: 'wall-table' });
     for (const r of PEOPLE) await c.post('/api/v1/admin/users', { login: `r-${r}`, role: r, password: PW });
 
+    await pool.request().input('s', sql.Int, sig.id).query("INSERT alert (dedup_key, signal_id, status, opened_utc) VALUES ('role-k', @s, 'open', SYSUTCDATETIME())");
+    const alertId = (await pool.request().query('SELECT id FROM alert')).recordset[0].id;
     // the routes the server really has (HEAD is the GET of the same address)
     const have = [...new Set(app.routes.filter(r => r.method !== 'HEAD').map(r => `${r.method} ${r.url}`))].sort();
     assert.deepStrictEqual(have.filter(k => !(k in TABLE)), [], 'a route the table does not know');
     assert.deepStrictEqual(Object.keys(TABLE).filter(k => !have.includes(k)), [], 'a table row the server does not have');
     for (const r of app.routes.filter(x => x.method === 'HEAD')) assert.ok(`GET ${r.url}` in TABLE, `HEAD ${r.url}`);
 
-    const pathOf = url => url.replace(':uid', 'wall-table').replace(':id', String(sig.id)).replace(':key', 'no_such_setting').replace(':k', url.includes('/boards/') ? 'wall-table' : '999999').replace('/reports/monthly', '/reports/monthly?month=2026-11').replace('/*', '/index.html').replace(/\/(series|states)$/, '/$1?from=2026-12-01T00:00:00Z&to=2026-12-01T06:00:00Z');
+    const pathOf = url => url.replace('/alerts/:id', `/alerts/${alertId}`).replace(':uid', 'wall-table').replace(':id', String(sig.id)).replace(':key', 'no_such_setting').replace(':k', url.includes('/boards/') ? 'wall-table' : '999999').replace('/reports/monthly', '/reports/monthly?month=2026-11').replace('/*', '/index.html').replace(/\/(series|states)$/, '/$1?from=2026-12-01T00:00:00Z&to=2026-12-01T06:00:00Z');
     const sessions = { nobody: '' };
     for (const r of ALL) { const res = await fetch(`${app.base}/api/v1/login`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ login: `r-${r}`, password: PW }) }); sessions[r] = res.headers.get('set-cookie').split(';')[0]; }
     const ask = async (who, method, url) => (await fetch(app.base + pathOf(url), { method, headers: { cookie: sessions[who], ...(method === 'GET' ? {} : { 'content-type': 'application/json' }) }, body: method === 'GET' ? undefined : '{}' })).status;
@@ -67,9 +69,8 @@ test('T-ROLE: every route answers each role as the table says; a wall account ge
     }
     assert.deepStrictEqual(wrong, []);
     // the acknowledgement: operator yes, viewer no
-    await pool.request().input('s', sql.Int, sig.id).query("INSERT alert (dedup_key, signal_id, status, opened_utc) VALUES ('role-k', @s, 'open', SYSUTCDATETIME())");
-    const alertId = (await pool.request().query('SELECT id FROM alert')).recordset[0].id;
     const ack = who => fetch(`${app.base}/api/v1/alerts/${alertId}/ack`, { method: 'POST', headers: { cookie: sessions[who], 'content-type': 'application/json' }, body: '{}' }).then(r => r.status);
+    await pool.request().query("UPDATE alert SET status = 'open', ack_by = NULL, ack_utc = NULL, ack_expires_utc = NULL");   // (the walk above acknowledged it)
     assert.deepStrictEqual([await ack('wall'), await ack('viewer'), await ack('operator'), await ack('admin')], [403, 403, 200, 409]);
 
     // --- the wall account: its boards, the data of their widgets
