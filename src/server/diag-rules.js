@@ -102,6 +102,7 @@ function verdict(d, { now = Date.now() } = {}) {
   // the web port: the certificate's dates; plain HTTP on the network (the proxy exception) is said every time
   const tl = d.config && d.config.tls;
   if (tl && tl.mode === 'plain_network') add('warn', 'plain_http_network');
+  else if (tl && tl.mode === 'tls_pfx_unreadable') add('fail', 'tls_pfx_unreadable');   // --diagnose: the certificate file does not open (tls.reason says why)
   else if (tl && !/^(https|plain_loopback)$/.test(tl.mode || '')) add('fail', 'web_port_refused');   // --diagnose: this executable would not start with these settings
   if (tl && tl.mode === 'https' && !tl.cert) add('info', 'tls_cert_unknown');
   if (tl && tl.cert && tl.cert.not_yet_valid) add('fail', 'tls_cert_not_yet_valid');

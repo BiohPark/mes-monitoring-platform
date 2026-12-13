@@ -90,6 +90,7 @@ test('TLS settings: which mode, and what is refused', () => {
   assert.deepStrictEqual(v({ mode: 'plain_network', cert: null }), ['warn:plain_http_network']);
   assert.deepStrictEqual(v({ mode: 'plain_loopback', cert: null }), []);
   assert.deepStrictEqual(v({ mode: 'plain_http_refused', cert: null }), ['fail:web_port_refused']);
+  assert.deepStrictEqual(v({ mode: 'tls_pfx_unreadable', reason: 'password', cert: null }), ['fail:tls_pfx_unreadable']);
   assert.deepStrictEqual(v({ mode: 'https', cert: { days_left: 100, not_yet_valid: true } }), ['fail:tls_cert_not_yet_valid']);
   const text = shareText({ at_utc: new Date().toISOString(), app: {}, db: { error: 'no_connection' }, config: { env: {}, tls: { mode: 'https', cert: r.facts }, secrets: { source: 'dpapi', count: 3, ignored: 1, shadowed: ['EMS_SRC_SITE_TOKEN'] } } });
   assert.match(text, /^tls\.mode: https$/m); assert.match(text, /^tls\.cert: days_left=\d+ self_signed=true names=4$/m);
@@ -110,8 +111,9 @@ test('HTTPS: only HTTPS on the port, TLS 1.2 or newer, Secure cookie, HSTS, cert
     const plain = await new Promise(res => { const r = http.request({ host: '127.0.0.1', port, path: '/api/v1/health' }, x => res(x.statusCode)); r.on('error', e => res(e.code || 'error')); r.end(); });
     assert.ok(typeof plain === 'string', `plain HTTP: ${plain}`);
     // older protocol versions are not spoken
-    const old = await new Promise(res => { const s = tls.connect({ host: '127.0.0.1', port, ca: a.crt, minVersion: 'TLSv1', maxVersion: 'TLSv1.1' }, () => { s.destroy(); res('connected'); }); s.on('error', e => res(e.code || 'error')); });
-    assert.notStrictEqual(old, 'connected');
+    // (the client is made willing to speak them, so the refusal is the server's)
+    const oldTls = () => new Promise(res => { const s = tls.connect({ host: '127.0.0.1', port, ca: a.crt, minVersion: 'TLSv1', maxVersion: 'TLSv1.1', ciphers: 'DEFAULT@SECLEVEL=0', rejectUnauthorized: false }, () => { s.destroy(); res('connected'); }); s.on('error', e => res(e.code || 'error')); });
+    assert.match(await oldTls(), /PROTOCOL|ALERT|VERSION|ECONNRESET/i);
     const modern = await new Promise(res => { const s = tls.connect({ host: '127.0.0.1', port, ca: a.crt, minVersion: 'TLSv1.2' }, () => { const v = s.getProtocol(); s.destroy(); res(v); }); s.on('error', e => res(e.code)); });
     assert.match(modern, /^TLSv1\.[23]$/);
     // the session cookie is Secure whatever EMS_COOKIE_SECURE says
@@ -134,6 +136,7 @@ test('HTTPS: only HTTPS on the port, TLS 1.2 or newer, Secure cookie, HSTS, cert
     const now = await get(port, '/api/v1/health', { ca: b.crt });
     assert.ok([200, 503].includes(now.status) && now.serial === readPfx(b.pfx, PW).facts.serial);
     assert.strictEqual(app.tlsFacts().cn, 'ems-new.plant.example');
+    assert.match(await oldTls(), /PROTOCOL|ALERT|VERSION|ECONNRESET/i, 'after the renewal too');
     assert.strictEqual((await get(port, '/api/v1/me', { ca: b.crt, headers: { cookie } })).status, 200, 'sessions go on');
 
     // the request time limit holds on the HTTPS server too (headers that never finish)
@@ -160,6 +163,12 @@ test('Proxy exception: plain HTTP is answered for the proxy and this machine onl
     assert.strictEqual(await post('10.2.2.2, 10.1.1.1'), 429, 'the last entry');
     assert.strictEqual(await post('10.1.1.1, 10.2.2.2'), 401, 'another machine behind the proxy');
     assert.strictEqual(await post('not-an-address'), 401, 'nothing usable: the proxy\'s own address');
+    assert.strictEqual(await post('10.1.1.1:54321'), 429, 'a proxy that adds the client\'s port');
+    // an address no route has, from somebody who is not the proxy: the same refusal as any other
+    peer = '10.8.8.8';
+    for (const [m, p] of [['POST', '/api/v1/unknown'], ['DELETE', '/'], ['OPTIONS', '/api/v1/login']]) assert.strictEqual((await fetch(app.base + p, { method: m })).status, 403, `${m} ${p}`);
+    peer = '10.9.9.9';
+    assert.strictEqual((await fetch(`${app.base}/api/v1/unknown`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: '{}' })).status, 404);
     // the browser's side of the proxy is HTTPS: the cookie is Secure
     const ok = await fetch(`${app.base}/api/v1/login`, { method: 'POST', headers: { 'content-type': 'application/json', 'x-forwarded-for': '10.5.5.5' }, body: JSON.stringify({ login: 'admin', password: ADMIN_PW }) });
     assert.match(ok.headers.get('set-cookie'), /; Secure/);

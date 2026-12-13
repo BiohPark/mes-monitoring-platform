@@ -11,7 +11,7 @@ const { isEventCode } = require('../src/server/reasons');
 const SECRET = 'S3cret-value-that-must-not-appear';
 const out = values => `EMS_LANG=FullLanguage\r\nEMS_SECRETS=${Buffer.from(typeof values === 'string' ? values : JSON.stringify({ v: 1, values })).toString('base64')}\r\nEMS_DONE=1\r\n`;
 const run = stdout => async () => ({ code: 'ok', exit: 0, ms: 5, stdout });
-const base = { platform: 'win32', exists: () => true };
+const base = { platform: 'win32', stat: () => ({}) };
 const why = p => p.then(() => null, e => (e.code === 'secrets_unreadable' ? e.reason : `other:${e.message}`));
 
 test('Secrets: the environment by default; a DPAPI file wins over it, name by name', async () => {
@@ -45,12 +45,15 @@ test('Secrets: the environment by default; a DPAPI file wins over it, name by na
 test('Secrets: a configured file that cannot be opened is a refusal with a fixed reason — never the environment instead, never the content', async () => {
   const env = { EMS_SECRETS_FILE: 'C:\\x\\secrets.bin', EMS_DB_PASSWORD: 'from-env' };
   const L = (...lines) => `${lines.join('\r\n')}\r\n`;
-  assert.strictEqual(await why(loadSecrets({ env, platform: 'linux', exists: () => true, run: run(out({})) })), 'not_windows');
-  assert.strictEqual(await why(loadSecrets({ env, platform: 'win32', exists: () => false, run: run(out({})) })), 'file_missing');
+  assert.strictEqual(await why(loadSecrets({ env, platform: 'linux', stat: () => ({}), run: run(out({})) })), 'not_windows');
+  const no = code => () => { throw Object.assign(new Error(code), { code }); };
+  assert.strictEqual(await why(loadSecrets({ env, platform: 'win32', stat: no('ENOENT'), run: run(out({})) })), 'file_missing');
+  for (const c of ['EACCES', 'EPERM']) assert.strictEqual(await why(loadSecrets({ env, platform: 'win32', stat: no(c), run: run(out({})) })), 'file', 'there, but this account may not look: a permission to give, not a file to write');
   for (const code of ['timeout', 'spawn_failed', 'exit_nonzero', 'output_too_large']) assert.strictEqual(await why(loadSecrets({ env, ...base, run: async () => ({ code, exit: null, ms: 1, stdout: out({ EMS_DB_PASSWORD: SECRET }) }) })), `ps_${code}`);
   assert.strictEqual(await why(loadSecrets({ env, ...base, run: run(L('EMS_LANG=FullLanguage', 'EMS_ERR=dpapi_8009000B')) })), 'dpapi_8009000B');
   assert.strictEqual(await why(loadSecrets({ env, ...base, run: run(L('EMS_LANG=FullLanguage', 'EMS_ERR=file')) })), 'file', 'the account cannot read the file');
-  assert.strictEqual(await why(loadSecrets({ env, ...base, run: run(L('EMS_LANG=ConstrainedLanguage', 'EMS_ERR=load')) })), 'load');
+  assert.strictEqual(await why(loadSecrets({ env, ...base, run: run(L('EMS_LANG=ConstrainedLanguage', 'EMS_ERR=load')) })), 'ps_language', 'the language mode is the cause, whatever failed after it');
+  assert.strictEqual(await why(loadSecrets({ env, ...base, run: run(L('EMS_LANG=FullLanguage', 'EMS_ERR=load')) })), 'load');
   assert.strictEqual(await why(loadSecrets({ env, ...base, run: run(L('EMS_LANG=ConstrainedLanguage')) })), 'ps_language', 'stopped by the language mode before anything was tried');
   assert.strictEqual(await why(loadSecrets({ env, ...base, run: run(L('EMS_LANG=FullLanguage', 'EMS_ERR=<script>')) })), 'format', 'an error word that is not ours is not repeated');
   assert.strictEqual(await why(loadSecrets({ env, ...base, run: run('') })), 'format');

@@ -96,10 +96,12 @@ function createApi({ pool, engine, log = () => {}, cookieSecure: cookieSecureOpt
     ...(tls ? { https: { pfx: tls.pfx, passphrase: tls.passphrase, minVersion: 'TLSv1.2', handshakeTimeout: Math.min(10000, requestTimeoutMs), ...limits } } : { http: limits }) });
   const cookieSecure = cookieSecureOpt || !!tls || !!proxy;
   const proxyKey = proxy ? addrKey(proxy) : null;   // the proxy is one address, compared whole
+  // an address as some proxies write it: with the client's port (10.1.1.5:54321, [fd00::5]:54321)
+  const bare = a => { const b = /^\[([^\]]+)\](?::\d+)?$/.exec(a); return b ? b[1] : /^\d+\.\d+\.\d+\.\d+:\d+$/.test(a) ? a.replace(/:\d+$/, '') : a; };
   const fromProxy = req => !!proxyKey && addrKey(peerOf(req)) === proxyKey;
   const sourceOf = sourceOfOpt || (req => {
     const from = sourceKey(peerOf(req));
-    if (fromProxy(req)) { const last = String(req.headers['x-forwarded-for'] || '').split(',').pop().trim(); if (net.isIP(last)) return sourceKey(last); }   // what the proxy itself added: the last entry
+    if (fromProxy(req)) { const last = bare(String(req.headers['x-forwarded-for'] || '').split(',').pop().trim()); if (net.isIP(last)) return sourceKey(last); }   // what the proxy itself added: the last entry
     return from;
   });
   const routes = []; app.addHook('onRoute', r => { for (const m of [].concat(r.method)) routes.push({ method: m, url: r.url }); });
@@ -149,6 +151,9 @@ function createApi({ pool, engine, log = () => {}, cookieSecure: cookieSecureOpt
     if (engine.superseded || !owner()) return reply.code(503).header('retry-after', '5').send({ error: 'storage_unavailable' });
     return undefined;
   });
+
+  // (an address no route has: answered here, so that the checks above run for it as for any other)
+  app.setNotFoundHandler((req, reply) => reply.code(404).send({ error: 'not found' }));
 
   function cookieOf(req) { const m = /(?:^|;\s*)ems_sid=([A-Za-z0-9_-]+)/.exec(req.headers.cookie || ''); return m && m[1]; }
   const cookie = (sid, maxAge) => `ems_sid=${sid}; Path=/; HttpOnly; SameSite=Strict; Max-Age=${maxAge}${cookieSecure ? '; Secure' : ''}`;

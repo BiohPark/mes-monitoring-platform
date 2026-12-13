@@ -49,18 +49,21 @@ const refuse = reason => Object.assign(new Error('secrets_unreadable'), { code: 
 // reason: not_windows | file_missing | ps_<run code> | ps_language | load | file | dpapi_<HRESULT> | format
 // count: names taken from the file; ignored: names in it that are not a secret EMS reads; shadowed: names that are
 // also machine variables (the file's value is used — remove the variable).
-async function loadSecrets({ env = process.env, platform = process.platform, run = runPowerShell, exists = fs.existsSync, signal = null } = {}) {
+async function loadSecrets({ env = process.env, platform = process.platform, run = runPowerShell, stat = fs.statSync, signal = null } = {}) {
   const file = env.EMS_SECRETS_FILE;
   if (!file) return { env, info: { source: 'env', count: 0, ignored: 0, shadowed: [] } };
   if (platform !== 'win32') throw refuse('not_windows');
-  if (!exists(file)) throw refuse('file_missing');
+  // not there, or there and not to be looked at by this account (the folder's permissions): two different things to do
+  try { stat(file); } catch (e) { throw refuse(e && e.code === 'ENOENT' ? 'file_missing' : 'file'); }
   const r = await run({ env, script: SCRIPT, extraEnv: { EMS_SECRETS_PATH: file }, outMax: OUT_MAX, timeoutMs: READ_MS, signal });
   const line = name => { const m = new RegExp(`^EMS_${name}=([A-Za-z0-9+/=_]*)\\r?$`, 'm').exec(String(r.stdout || '')); return m ? m[1] : null; };
   if (r.code !== 'ok') throw refuse(`ps_${r.code}`);
+  // a restricted language mode explains whatever went wrong after it
+  if (line('LANG') && line('LANG') !== 'FullLanguage') throw refuse('ps_language');
   const err = line('ERR');
   if (err) throw refuse(/^(load|file|dpapi_[0-9A-F]{8})$/.test(err) ? err : 'format');
   const b64 = line('SECRETS');
-  if (b64 == null || line('DONE') !== '1') throw refuse(line('LANG') && line('LANG') !== 'FullLanguage' ? 'ps_language' : 'format');
+  if (b64 == null || line('DONE') !== '1') throw refuse('format');
   let values;
   try {
     const doc = JSON.parse(Buffer.from(b64, 'base64').toString('utf8').replace(/^﻿/, ''));

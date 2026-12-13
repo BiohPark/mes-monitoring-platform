@@ -28,6 +28,7 @@
   .\set-secret.ps1 -Name EMS_SRC_READER_PASSWORD
   .\set-secret.ps1 -Name EMS_SRC_OLD_TOKEN -Remove
   .\set-secret.ps1 -List
+  .\set-secret.ps1 -Account 'SVR\new-svc'      # the task account changed: permissions only
 #>
 [CmdletBinding()]
 param(
@@ -77,6 +78,9 @@ end {
       if (@('S-1-1-0', 'S-1-5-11', 'S-1-5-32-545', 'S-1-5-4', 'S-1-5-7') -contains $sid) { throw "$dir can be read by ordinary users ($sid). Run again with -Account <the task account>." }
       if (($sid -ne 'S-1-5-32-544') -and ($sid -ne 'S-1-5-18') -and ([int64]$a.FileSystemRights -band 0xD0156)) { throw "$dir can be written by $sid. Run again with -Account <the task account>." }
     }
+
+    # -Account alone: the permissions were what was asked for
+    if (-not $Name -and -not $List) { if ($Account) { return }; throw 'say what to do: -Name <name> (set), -Name <name> -Remove, -List, or -Account <the task account> alone (permissions only)' }
 
     # what is in the file now (nothing when there is no file)
     $values = [ordered]@{}

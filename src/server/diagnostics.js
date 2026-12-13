@@ -128,7 +128,7 @@ async function collect({ pool, engine = null, log = null, env = process.env, log
       env: Object.fromEntries(ENV_NAMES.map(n => [n, env[n] != null && env[n] !== ''])),
       port: Number(env.EMS_PORT || 8480), bind: !env.EMS_HOST || LOOPBACK.test(env.EMS_HOST) ? 'loopback' : env.EMS_HOST === '0.0.0.0' || env.EMS_HOST === '::' ? 'all' : 'address',
       cookie_secure: env.EMS_COOKIE_SECURE === '1', trust_cert: env.EMS_DB_TRUST_CERT === '1', db_cert: dbCertState(env),
-      tls: tls ? { mode: tls.mode, cert: tls.cert ? { ...tls.cert, ...validity(tls.cert) } : null } : null, secrets,
+      tls: tls ? { mode: tls.mode, ...(tls.reason ? { reason: tls.reason } : {}), cert: tls.cert ? { ...tls.cert, ...validity(tls.cert) } : null } : null, secrets,
       log_dir: logDir, log_dir_state: logDir ? dirState(logDir) : null, run_dir: runDir, run_dir_state: runDir ? dirState(runDir) : null,
     },
     db: pool ? await step(() => dbFacts(pool, { light })) : { error: 'no_connection' },
@@ -249,7 +249,7 @@ function shareText(d) {
   if (d.app.os) L.push(`app.os: ${d.app.os}`);   // os.type() release arch: no host name
   kv('config', d.config, ['port', 'bind', 'cookie_secure', 'trust_cert', 'db_cert']);
   // the certificate's names and the collectors' variable names are the site's: counted, not printed
-  if (d.config.tls) { const c = d.config.tls.cert; L.push(`tls.mode: ${code(d.config.tls.mode)}`); if (c) L.push(`tls.cert: days_left=${val(c.days_left)} self_signed=${!!c.self_signed} names=${(c.dns || []).length + (c.ips || []).length}`); }
+  if (d.config.tls) { const c = d.config.tls.cert; L.push(`tls.mode: ${code(d.config.tls.mode)}`); if (d.config.tls.reason) L.push(`tls.reason: ${errCode(d.config.tls.reason)}`); if (c) L.push(`tls.cert: days_left=${val(c.days_left)} self_signed=${!!c.self_signed} names=${(c.dns || []).length + (c.ips || []).length}`); }
   if (d.config.secrets) { const s = d.config.secrets; L.push(s.error ? `secrets.error: ${code(s.error)}` : `secrets.source: ${code(s.source)}`); if (!s.error) { L.push(`secrets.count: ${val(s.count)}`); L.push(`secrets.ignored: ${val(s.ignored)}`); L.push(`secrets.shadowed: ${(s.shadowed || []).length}`); } }
   L.push(`config.env_set: ${Object.entries(d.config.env).filter(([, v]) => v).map(([k]) => k).join(' ') || '-'}`);
   L.push(`config.env_missing: ${Object.entries(d.config.env).filter(([, v]) => !v).map(([k]) => k).join(' ') || '-'}`);

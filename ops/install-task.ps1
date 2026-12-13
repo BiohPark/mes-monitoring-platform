@@ -82,7 +82,7 @@ if ($HostNames) { $vars.EMS_HOSTS = ($HostNames -join ',') }
 $vars.EMS_SECRETS_FILE = if ($SecretsFile) { $SecretsFile } else { $null }
 foreach ($k in $vars.Keys) { [Environment]::SetEnvironmentVariable($k, $vars[$k], 'Machine') }
 # with a secrets file (ops/set-secret.ps1, run as the task account) no password goes into the machine environment
-foreach ($k in @('EMS_DB_PASSWORD') + $(if ($PfxPath) { 'EMS_TLS_PFX_PASSWORD' })) {
+foreach ($k in @('EMS_DB_PASSWORD') + @(if ($PfxPath) { 'EMS_TLS_PFX_PASSWORD' })) {
   if (-not $SecretsFile -and -not [Environment]::GetEnvironmentVariable($k, 'Machine')) {
     $s = Read-Host "$k" -AsSecureString
     $plain = [Runtime.InteropServices.Marshal]::PtrToStringAuto([Runtime.InteropServices.Marshal]::SecureStringToBSTR($s))

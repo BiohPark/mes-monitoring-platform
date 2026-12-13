@@ -73,7 +73,7 @@ function storageConfig(e = env) {
 
 // the secrets file and the web port's settings, before anything connects or listens: each problem is a start refusal
 // that names what to do (exit 5)
-const SECRET_HINTS = { not_windows: 'EMS_SECRETS_FILE works on Windows only (DPAPI)', file_missing: 'EMS_SECRETS_FILE names a file that is not there',
+const SECRET_HINTS = { load: 'Windows PowerShell could not load the DPAPI library for this account (blocked by a security product?)', not_windows: 'EMS_SECRETS_FILE works on Windows only (DPAPI)', file_missing: 'EMS_SECRETS_FILE names a file that is not there',
   ps_language: 'Windows PowerShell runs in a restricted language mode for this account: DPAPI cannot be called' };
 async function openSecrets(signal) {
   try { return await loadSecrets({ env, signal }); } catch (x) {
@@ -138,7 +138,7 @@ async function diagnoseRun(progress) {
   // the secrets file first (the database password may be in it); when it cannot be opened that is said and the run
   // goes on with the environment alone
   let secrets; try { const s = await loadSecrets({ env }); env = s.env; secrets = s.info; } catch (x) { secrets = { error: x.reason || 'error' }; }
-  let tls = null; try { const w = webPort(); tls = { mode: w.mode, cert: w.tls ? w.tls.facts : null }; } catch (x) { tls = { mode: x.event || 'error', cert: null }; }
+  let tls = null; try { const w = webPort(); tls = { mode: w.mode, cert: w.tls ? w.tls.facts : null }; } catch (x) { tls = { mode: x.event || 'error', reason: (x.detail && x.detail.reason) || null, cert: null }; }
   const collectDiagnostics = o => collectAll({ ...o, tls, secrets });
   try {
     // the host first, without the database: what Windows says is known even when the database is not (D2).
@@ -309,7 +309,7 @@ async function main() {
       tls: web.tls, hsts: env.EMS_HSTS === '1', proxy: web.mode !== 'https' && env.EMS_PROXY ? env.EMS_PROXY : null, diag: { tlsMode: web.mode, secrets: secrets.info, env, logDir, runDir, lock: () => lockState, maintenance: () => (maintenance ? maintenance.last : null), startedMs: Date.now() - Math.round(process.uptime() * 1000) } }));
     const port = Number(env.EMS_PORT || 8480);
     // ("localhost" would make one listener per address it resolves to; one listener, so a renewed certificate reaches every connection)
-    await app.listen({ port, host: !env.EMS_HOST || env.EMS_HOST === 'localhost' ? '127.0.0.1' : env.EMS_HOST });
+    await app.listen({ port, host: !env.EMS_HOST || /^localhost$/i.test(env.EMS_HOST) ? '127.0.0.1' : env.EMS_HOST.replace(/^\[(.*)\]$/, '$1') });
     if (stopping) return;
     // A renewed certificate file is taken up without a restart: once a minute the file is read (once) and, when its
     // content is new, judged as read. It replaces the certificate in use when it opens and is valid now — or when the
