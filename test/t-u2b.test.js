@@ -47,10 +47,16 @@ test('U2b: quick maintenance from the signal page, the banner, the screen (later
     // the banner shows at once (the snapshot is read again), before the engine's next cycle has applied it
     await seen('[data-testid=mw-band-active]');
     let w = await rowOf();
-    const hm = d => new Intl.DateTimeFormat('ko-KR', { timeZone: 'Asia/Seoul', hour12: false, hour: '2-digit', minute: '2-digit' }).format(new Date(d));
+    // a time as the screens say it: the hour today, with its date on another day (the test may run across Seoul's midnight)
+    const f = (d, o) => new Intl.DateTimeFormat('ko-KR', { timeZone: 'Asia/Seoul', hour12: false, ...o }).format(new Date(d));
+    const ymd = { year: 'numeric', month: '2-digit', day: '2-digit' };
+    const hm = d => (f(d, ymd) !== f(Date.now(), ymd) ? f(d, { month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit' }) : f(d, { hour: '2-digit', minute: '2-digit' }));
+    const re = x => x.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
     assert.deepStrictEqual([w.name, w.reason, w.scope, w.scope_id, w.created_by, (new Date(w.end_utc) - new Date(w.start_utc)) / 60e3], ['quick', '베어링 교체', 'signal', sig.id, 'op1', 60]);
     assert.strictEqual((await page.innerText('[data-testid=mw-band-active]')).trim(), `점검 중 1건 · 가장 늦은 끝 ${hm(w.end_utc)}`);
 
+    // (until the engine has looked, the screen says it is not applied yet)
+    await go('#/maintenance'); await seen('[data-testid=mw-pending]');
     // --- the engine applies it: the signal is shown as 점검, with what is real beside it; the signal page names the window and its end
     await cycle('down500');
     await go('#/signals'); await seen('[data-testid=signals-count]');
@@ -65,9 +71,10 @@ test('U2b: quick maintenance from the signal page, the banner, the screen (later
 
     // --- the screen, by the banner: the row, the warning, later
     await page.click('[data-testid=mw-band]'); await seen('[data-testid=mw-active] li');
+    assert.strictEqual(await page.locator('[data-testid=mw-pending]').count(), 0);
     assert.strictEqual(await hash(), '#/maintenance');
     let line = await page.innerText('[data-testid=mw-active] li');
-    assert.match(line, new RegExp(`^빠른 점검 · 신호 「up」 · ${hm(w.end_utc)}까지 \\(\\d+분 남음\\) · 적용 1개 · op1 · 베어링 교체 · 끝나면 신호 1개가 바로 위험으로 돌아가고 새 알림이 열립니다`));
+    assert.match(line, new RegExp(`^빠른 점검 · 신호 「up」 · ${re(hm(w.end_utc))}까지 \\(\\d+분 남음\\) · 적용 1개 · op1 · 베어링 교체 · 지금대로라면 끝난 뒤 다음 수집 주기에 신호 1개가 위험으로 돌아가고 새 알림이 열립니다`));
     await page.click('[data-testid=mw-plus-30]');
     await page.waitForFunction(end => !document.querySelector('[data-testid=mw-active] li').textContent.includes(`${end}까지`), hm(w.end_utc));
     let w2 = await rowOf();
@@ -91,7 +98,7 @@ test('U2b: quick maintenance from the signal page, the banner, the screen (later
     // --- end now: asked with what it will do; the banner goes; the engine's next cycle shows the signal red with a new alert
     await sleep(1100);
     await page.click('[data-testid=mw-end]'); await gone('[data-testid=mw-active] li');
-    assert.strictEqual(asked.pop(), '「빠른 점검」 점검을 지금 끝낼까요? 신호 1개가 바로 위험으로 돌아가고 새 알림이 열립니다.');
+    assert.strictEqual(asked.pop(), '「빠른 점검」 점검을 지금 끝낼까요? 지금대로라면 다음 수집 주기에 신호 1개가 위험으로 돌아가고 새 알림이 열립니다.');
     await gone('[data-testid=mw-band]');
     assert.match(await page.innerText('[data-testid=mw-rest]'), /빠른 점검 · 신호 「up」 · .* · 끝남 · op1 · 베어링 교체/);
     await cycle('down500');
@@ -107,7 +114,7 @@ test('U2b: quick maintenance from the signal page, the banner, the screen (later
     await c.post('/api/v1/admin/maintenance', { name: '야간 배치', reason: '정기 작업', scope: 'target', scope_id: tg.id, kind: 'once', start_utc: new Date(Date.now() + 20 * 60e3).toISOString(), end_utc: new Date(Date.now() + 80 * 60e3).toISOString() });
     await adm.goto(`${app.base}/#/maintenance`); await adm.locator('[data-testid=mw-coming] li').waitFor();
     assert.match(await adm.innerText('[data-testid=mw-coming] li'), /^야간 배치 · 대상 「press-1」 · .* ~ .* · 적용 1개 · admin · 정기 작업$/);
-    assert.match(await adm.innerText('[data-testid=mw-band-soon]'), /^1시간 안에 시작하는 점검 1건 · \d\d:\d\d$/);
+    assert.match(await adm.innerText('[data-testid=mw-band-soon]'), /^1시간 안에 시작하는 점검 1건 · .*\d\d:\d\d$/);
     assert.deepStrictEqual(await adm.locator('[data-testid=mw-scope] option').evaluateAll(os => os.map(o => o.value)), ['signal', 'target']);
     assert.strictEqual(await adm.getAttribute('[data-testid=mw-admin]', 'href'), '#/admin/maintenance');
     await adm.context().close();

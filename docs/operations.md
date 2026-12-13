@@ -100,16 +100,20 @@ is real beside it (「점검 · 실제 위험」).
 - **Quick maintenance** (operator, administrator; on that screen and on a signal's page): one signal, from now, for
   30 minutes / 1 hour / 2 hours or a number of minutes, with a reason — `POST /api/v1/maintenance/quick
   { scope: "signal", scope_id, minutes, reason }`. An operator: one signal, at most 8 hours counted from the start.
-  An administrator: also one target (`scope: "target"`), up to 7 days. It must last longer than one cycle (at least
-  5 minutes). Refused (409 `already_held`) while a running window already holds that signal. It is an ordinary
+  An administrator: also one target (`scope: "target"`), up to 7 days. It must last longer than two cycles (at least
+  5 minutes), and what it names must be something the engine can hold (a working signal, not the platform's own). Refused (409 `already_held`) while a running window already holds that signal. It is an ordinary
   one-time window named `quick` (shown as 「빠른 점검」), with its row in the audit trail.
 - **지금 끝내기 / +30분 / +1시간** on a running one-time window: `POST /api/v1/maintenance/<id>/end` and
   `…/extend { minutes: 30 | 60 }`, both with `updated_utc` as the list gave it (another value: 409 with the row as it
   is). An administrator any window; an operator only a quick window they started that is still within an operator's
   limits (an account that is renamed keeps its windows). A weekly window is not ended here — switch it off in the
   form. A window without a reason (made before reasons were asked) can be ended, not extended.
-- The change is applied by the engine at its **next cycle** (the screen says so): until then a signal that has just
-  been put in maintenance can still open an alert, and one whose maintenance was just ended is still shown as held.
+- The change is applied by the engine at its **next cycle**: until then a signal that has just been put in
+  maintenance can still open an alert, and one whose maintenance was just ended is still shown as held. A running
+  window the engine has not looked at since it was made or changed is marked 「아직 적용 전」 (`pending`). The count
+  of signals that will turn Red at the end is what the snapshot shows now, not a promise.
+- On a signal's page a window that is that signal's alone can be ended or extended; a wider one (a target, a
+  service, everything) says how many signals it covers and is changed on the `점검` screen.
 - **A reason is required** for every window made or changed (form and API). A new window without a time zone takes
   the site's display zone. Saving a window that covers everything or a whole service asks first, with the number of
   signals.

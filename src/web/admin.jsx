@@ -7,6 +7,7 @@ import { t } from './strings';
 import { api, useApi, href, wallOf, zonedToUtc, displayTz, useLeaveGuard, confirmDiscard } from './lib';
 import { ENTITY_OF } from './changes.mjs';
 import { Loading, StateBadge } from './ui';
+import { useMaint } from './maint';
 import { FORMS, NEEDS, REF, WEEKDAY_BITS, OPS, getAt, setAt, emptyOf, stripManaged, activeSignal, systemSignal } from './forms';
 
 const LISTS = ['targets', 'sources', 'signals', 'policies', 'service_groups', 'categories', 'boards'];
@@ -200,6 +201,7 @@ function PreviewPlot({ data, draft }) {
 }
 
 export function AdminTab({ tab }) {
+  const maint = useMaint();
   const spec = FORMS[tab]; const keyName = spec.key || 'id';
   const r = useApi(`/api/v1/admin/${tab}`, 0);
   const rows = useMemo(() => r.data || [], [r.data]);
@@ -277,9 +279,13 @@ export function AdminTab({ tab }) {
     const miss = missing(d);
     if (Object.keys(miss).length) { setMsg(null); show(miss, [], fieldsFor(d)); return; }
     // a window that quiets many signals at once: said, with the number, before it is saved
-    if (tab === 'maintenance' && d.enabled !== false && (d.scope === 'all' || d.scope === 'service_group')) {
-      const n = (lists.signals || []).filter(s => activeSignal(s, lists) && !systemSignal(s, lists) && (d.scope === 'all' || s.service_group_id === d.scope_id)).length;
-      if (!window.confirm(t('mw.confirm_wide', { n }))) return;
+    // (what will be stored: a field the draft does not carry is the stored row's, or the server's default — everything)
+    if (tab === 'maintenance') {
+      const eff = k => (k in d ? d[k] : editing ? base[k] : undefined); const scope = eff('scope') ?? 'all';
+      if (eff('enabled') !== false && (scope === 'all' || scope === 'service_group')) {
+        const n = (lists.signals || []).filter(s => activeSignal(s, lists) && !systemSignal(s, lists) && (scope === 'all' || s.service_group_id === eff('scope_id'))).length;
+        if (!window.confirm(lists.ready ? t('mw.confirm_wide', { n }) : t('mw.confirm_wide_unknown'))) return;
+      }
     }
     const body = { ...d };
     if (secret) body.password = secret;
@@ -293,7 +299,7 @@ export function AdminTab({ tab }) {
       const saved = stripManaged(row);
       setBase(row); setClean(saved); setErrs({}); setSummary([]);
       if (rev.current === at) { setDraft(saved); setEpoch(e => e + 1); setSecret(''); setLocalState({}); }   // typed on while it was saving: that stays, and stays unsaved
-      setMsg(t('admin.saved')); r.reload();
+      setMsg(t('admin.saved')); r.reload(); maint.reload();   // (the frame's maintenance line and the lists that count signals follow a save)
     } catch (e) {
       if (!mounted.current || gen.current !== mine) return;
       if (e.status === 409 && e.body && e.body.current) { setErrs({}); setSummary([]); setConflict(e.body.current); setFocusTick(n => n + 1); }

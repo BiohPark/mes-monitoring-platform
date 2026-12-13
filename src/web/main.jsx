@@ -140,7 +140,7 @@ function App() {
       {link('summary', t('nav.summary'))}{link('signals', t('nav.signals'))}{link('alerts', t('nav.alerts'))}{link('maintenance', t('nav.maintenance'))}
       <a href={href(['wall', 'wall-rotate'])}>{t('nav.wall')}</a>{me.role === 'admin' && link('admin', t('nav.admin'))}
       <span className="grow" /><span role="alert">{outErr && <span className="err">{t('nav.logout_failed')}</span>}</span><a className="who" href={href(['account'])} aria-current={cur === 'account' ? 'page' : undefined} title={t('account.title')}>{t('nav.user', { login: me.login, role: t(`role.${me.role}`) })}</a><button type="button" onClick={logout}>{t('nav.logout')}</button></nav>
-    <MaintProvider><MaintBanner /><main id="main" tabIndex={-1}>{r.page}</main></MaintProvider>
+    <MaintProvider key={`${me.login}:${me.role}`}><MaintBanner /><main id="main" tabIndex={-1}>{r.page}</main></MaintProvider>
   </SummaryProvider>;
 }
 

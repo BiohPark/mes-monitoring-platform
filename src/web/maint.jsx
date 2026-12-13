@@ -11,7 +11,11 @@ import { WEEKDAY_BITS } from './forms';
 const MaintCtx = createContext({ data: null, error: null, reload: () => {} });
 export function MaintProvider({ children }) {
   const m = useApi('/api/v1/maintenance', 30000);
-  const value = useMemo(() => ({ data: m.data, error: m.error, reload: m.reload }), [m.data, m.error, m.reload]);
+  // (a write that ends after the frame is gone — signed out, a wall opened — asks for nothing more)
+  const alive = useRef(true); useEffect(() => { alive.current = true; return () => { alive.current = false; }; }, []);
+  const load = m.reload;
+  const reload = useMemo(() => () => { if (alive.current) load(); }, [load]);
+  const value = useMemo(() => ({ data: m.data, error: m.error, reload }), [m.data, m.error, reload]);
   return <MaintCtx.Provider value={value}>{children}</MaintCtx.Provider>;
 }
 export const useMaint = () => useContext(MaintCtx);
@@ -40,7 +44,7 @@ export function MaintBanner() {
 
 const refusal = e => {
   const b = e.body || {};
-  if (e.status === 409 && b.error === 'already_held') return t('mw.already', { name: windowName(b.window), until: until(b.window.end_utc) });
+  if (e.status === 409 && b.error === 'already_held') return b.window.end_utc ? t('mw.already', { name: windowName(b.window), until: until(b.window.end_utc) }) : t('mw.already_endless', { name: windowName(b.window) });
   if (e.status === 409 && b.error === 'reason_required') return t('mw.no_reason');
   if (e.status === 409) return t('mw.changed');
   if (e.status === 400 && b.error === 'too_long') return t('mw.too_long');
@@ -59,7 +63,7 @@ export function QuickForm({ me, fixed = null, onDone }) {
   const [scope, setScope] = useState('signal'); const [sid, setSid] = useState(''); const [min, setMin] = useState('60'); const [custom, setCustom] = useState('');
   const [reason, setReason] = useState(''); const [busy, setBusy] = useState(false); const [msg, setMsg] = useState(null);
   const alive = useRef(true); useEffect(() => () => { alive.current = false; }, []);
-  const rows = sigs.data || [];
+  const rows = (sigs.data || []).filter(r => !(r.category === 'platform' && r.target === 'platform' && r.metric === 'self'));   // (the platform's own signal is never held)
   const targets = [...new Map(rows.map(r => [r.target_id, r.target])).entries()].sort((a, b) => a[1].localeCompare(b[1]));
   const most = admin ? 10080 : 480;
   const chosen = fixed ? [fixed] : scope === 'signal' ? rows.filter(r => String(r.id) === sid) : rows.filter(r => String(r.target_id) === sid);
@@ -120,7 +124,7 @@ export function WindowActions({ w }) {
 export function MaintPage({ me }) {
   const { data, error } = useMaint();
   const can = me.role === 'admin' || me.role === 'operator';
-  const now = Date.now();
+  const now = data ? Date.parse(data.as_of_utc) : 0;   // the server's clock, as of the reading (not this machine's)
   const ws = data ? data.windows : [];
   const active = ws.filter(w => w.phase === 'active'); const coming = ws.filter(w => w.phase === 'upcoming'); const rest = ws.filter(w => !['active', 'upcoming'].includes(w.phase));
   const who = w => (w.created_by ? ` · ${w.created_by}` : '');
@@ -134,7 +138,7 @@ export function MaintPage({ me }) {
         {!active.length ? <p className="muted">{t('mw.none_active')}</p> : <ul className="mw-list">{active.map(w => <li key={w.id} data-id={w.id}>
           <b>{windowName(w)}</b> · {scopeWord(w)} · {w.current.endless ? t('mw.endless') : t('mw.until', { until: until(w.current.end_utc), left: dur(Math.max(0, (Date.parse(w.current.end_utc) - now) / 1000)) })} · {t('mw.signals', { n: w.signals })}
           {w.kind === 'weekly' ? ` · ${weekly(w)}` : ''}{who(w)}{why(w)}
-          {w.will_alert ? <span className="warn" data-testid="mw-will-alert"> · {t('mw.will_alert', { n: w.will_alert })}</span> : null}
+          {w.pending ? <span className="warn" data-testid="mw-pending"> · {t('mw.pending')}</span> : null}{w.will_alert ? <span className="warn" data-testid="mw-will-alert"> · {t('mw.will_alert', { n: w.will_alert })}</span> : null}
           {w.kind === 'weekly' && me.role === 'admin' ? <span className="muted"> · {t('mw.weekly_end')}</span> : null}
           {' '}<WindowActions w={w} /></li>)}</ul>}
       </section>

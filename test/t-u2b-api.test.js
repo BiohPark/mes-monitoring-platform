@@ -40,6 +40,10 @@ test('Maintenance (unit): coming occurrences as exact intervals; a running stret
   const always = { enabled: true, kind: 'weekly', weekdays: 127, local_start: '00:00', duration_min: 1440, tz: 'America/New_York' };
   const c = V.cover(always, at('2026-03-07T12:00:00Z'));
   assert.ok(c.current.end - at('2026-03-07T12:00:00Z') > 5 * 86400e3, 'one unbroken stretch');
+  assert.strictEqual(c.current.endless, true);
+  // the same schedule before the autumn change: the 25-hour day leaves an hour uncovered — that is its end, three weeks away or not
+  const gap = V.cover(always, at('2026-10-12T12:00:00Z'));
+  assert.deepStrictEqual([new Date(gap.current.end).toISOString(), gap.current.endless, new Date(gap.next[0].start).toISOString()], ['2026-11-02T04:00:00.000Z', false, '2026-11-02T05:00:00.000Z']);
   const c2 = V.cover(wk, at('2026-06-08T15:00:00Z'));
   assert.deepStrictEqual([new Date(c2.current.end).toISOString(), c2.next.length, new Date(c2.next[0].start).toISOString()], ['2026-06-08T16:30:00.000Z', 3, '2026-06-10T14:30:00.000Z']);
   assert.deepStrictEqual(V.cover(wk, at('2026-06-09T00:00:00Z')).current, null);
@@ -87,6 +91,8 @@ test('U2b: the snapshot, a quick start (who, what, how long), end and extend und
       const e = await err(quick(op1, { ...ok, ...bad }));
       assert.deepStrictEqual([e.status, Object.keys(e.body.fields)], [400, [field]], JSON.stringify(bad));
     }
+    const self = (await pool.request().query("SELECT s.id FROM signal s JOIN target t ON t.id = s.target_id WHERE t.name = 'platform' AND s.metric = 'self'")).recordset[0];
+    if (self) assert.strictEqual(await st(quick(op1, { ...ok, scope_id: self.id })), 400, 'the platform\'s own signal is never held');
     for (const who of [viewer, wall]) assert.strictEqual(await st(quick(who, ok)), 403);
     assert.strictEqual((await pool.request().query('SELECT COUNT(*) AS n FROM maintenance_window')).recordset[0].n, 0, 'nothing was made');
     const w1 = await quick(op1, ok);
@@ -100,13 +106,13 @@ test('U2b: the snapshot, a quick start (who, what, how long), end and extend und
 
     // --- the snapshot: before the engine has applied it nothing is promised; after a cycle, what ending it will do
     let x = await win(op1, w1.id);
-    assert.deepStrictEqual([x.phase, x.signals, x.will_alert, x.scope_name, x.can_end, x.can_extend, x.reason, x.created_by], ['active', 1, 0, 'up', true, true, 'bearing swap', 'op1']);
+    assert.deepStrictEqual([x.phase, x.pending, x.signals, x.will_alert, x.scope_name, x.can_end, x.can_extend, x.reason, x.created_by], ['active', true, 1, 0, 'up', true, true, 'bearing swap', 'op1'], 'made after the engine last looked: not applied yet');
     assert.deepStrictEqual([new Date(x.current.end_utc).getTime(), x.next], [new Date(w1.end_utc).getTime(), []]);
     await cycle('down500');
     assert.deepStrictEqual(await state(s1.id), { state: 'gray', gray_kind: 'hold', hold_kind: 'maintenance', raw_state: 'red', hold_window_id: w1.id });
     assert.deepStrictEqual((await alerts(s1.id)).map(a => [a.status, a.resolved_reason]), [['open', null]], 'the alert of before stays as it is while the signal is held');
     x = await win(op1, w1.id);
-    assert.strictEqual(x.will_alert, 1, 'red underneath, held by this alone');
+    assert.deepStrictEqual([x.will_alert, 'pending' in x], [1, false], 'applied; red underneath, held by this alone');
     // another operator sees it and may not change it; a viewer reads the schedule, not who and why; a wall account nothing
     x = await win(op2, w1.id);
     assert.deepStrictEqual([x.can_end, x.can_extend, x.reason], [false, false, 'bearing swap']);
@@ -145,7 +151,8 @@ test('U2b: the snapshot, a quick start (who, what, how long), end and extend und
     r = (await pool.request().query(`SELECT * FROM maintenance_window WHERE id = ${w1.id}`)).recordset[0];
     assert.ok(new Date(r.end_utc) <= new Date() && new Date(r.end_utc) > new Date(r.start_utc) && r.enabled === true);
     assert.deepStrictEqual((await win(op1, w1.id)).phase, 'past');
-    assert.deepStrictEqual((await pool.request().query(`SELECT action FROM audit_log WHERE entity = 'maintenance_window' AND entity_id = '${w1.id}' ORDER BY id`)).recordset.map(a => a.action).filter(a => a !== 'create').every(a => a === 'update'), true);
+    const acts = (await pool.request().query(`SELECT actor, action FROM audit_log WHERE entity = 'maintenance_window' AND entity_id = '${w1.id}' ORDER BY id`)).recordset.map(a => `${a.actor}:${a.action}`);
+    assert.deepStrictEqual([acts[0], acts.length, new Set(acts.slice(1)).size, acts[1]], ['op1:create', 10, 1, 'op1:update'], 'one row per change: the start, eight extensions, the end');
     await cycle('down500');
     assert.deepStrictEqual([(await state(s1.id)).state, (await state(s1.id)).hold_kind], ['red', null]);
     const after = await alerts(s1.id);
@@ -183,12 +190,16 @@ test('U2b: the snapshot, a quick start (who, what, how long), end and extend und
     await act(c, legacy.id, 'end', { updated_utc: x.updated_utc });
 
     // --- ended in the second it started: it cannot end at its start (the table's rule) — it is switched off, and holds nothing
-    const flash = await quick(c, { ...ok, scope_id: s2.id, reason: 'mistake' });
-    x = await win(c, flash.id);
-    await act(c, flash.id, 'end', { updated_utc: x.updated_utc });
-    r = (await pool.request().query(`SELECT * FROM maintenance_window WHERE id = ${flash.id}`)).recordset[0];
-    assert.ok(r.enabled === false || new Date(r.end_utc) > new Date(r.start_utc));
-    assert.ok(['off', 'past'].includes((await win(c, flash.id)).phase));
+    let offSeen = false;
+    for (let i = 0; i < 6 && !offSeen; i++) {   // (start and end fall into one second most of the time; tried until they do)
+      const flash = await quick(c, { ...ok, scope_id: s2.id, reason: 'mistake' });
+      await act(c, flash.id, 'end', { updated_utc: new Date(flash.updated_utc).toISOString() });
+      r = (await pool.request().query(`SELECT * FROM maintenance_window WHERE id = ${flash.id}`)).recordset[0];
+      assert.ok(r.enabled === false ? new Date(r.end_utc) - new Date(r.start_utc) === 3600e3 : new Date(r.end_utc) > new Date(r.start_utc));
+      assert.strictEqual((await win(c, flash.id)).phase, r.enabled ? 'past' : 'off');
+      offSeen = r.enabled === false;
+    }
+    assert.ok(offSeen, 'the switched-off case was reached');
 
     // --- a renamed account keeps what it started; the old name owns nothing
     const mine = await quick(op1, { ...ok, scope_id: s2.id, reason: 'sensor swap' });

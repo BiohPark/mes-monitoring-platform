@@ -90,7 +90,8 @@ export function Signal({ id, query = {}, me = { role: 'viewer' } }) {
         {' · '}{t('signal.raw_state')} <StateBadge state={r.raw_state || 'gray'} grayKind={r.raw_state === 'gray' || !r.raw_state ? 'unknown' : null} /></p>}
       {(() => {   // the window that holds it, as the maintenance snapshot has it: its end, and ending it when that is this person's to do
         const w = r.hold_kind === 'maintenance' && r.maintenance_window && maint.data ? maint.data.windows.find(x => x.id === r.maintenance_window.id && x.current) : null;
-        return w ? <p data-testid="signal-window">{w.current.endless ? t('mw.endless') : t('mw.until_short', { until: until(w.current.end_utc) })} <WindowActions w={w} /> <a href={href(['maintenance'])}>{t('nav.maintenance')}</a></p> : null;
+        // (ending or extending here only when the window is this signal's alone: a wider one is changed on the maintenance screen, where its reach is shown)
+        return w ? <p data-testid="signal-window">{w.current.endless ? t('mw.endless') : t('mw.until_short', { until: until(w.current.end_utc) })}{w.scope !== 'signal' ? ` ${t('mw.wider', { n: w.signals })}` : ''} {w.scope === 'signal' ? <WindowActions w={w} /> : null} <a href={href(['maintenance'])}>{t('nav.maintenance')}</a></p> : null;
       })()}
       {can && !r.hold_kind ? <div className="no-print">{quick ? <QuickForm me={me} fixed={{ id: r.id, name: r.name, state: r.state }} /> : <button type="button" onClick={() => setQuick(true)} data-testid="signal-quick">{t('mw.start_here')}</button>}</div> : null}
       {r.alert && <p data-testid="signal-alert"><a href={href(['alerts'], { open: r.alert.id })}>{t('signal.alert', { id: r.alert.id })}</a> · {r.alert.status === 'ack'

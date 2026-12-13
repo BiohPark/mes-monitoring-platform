@@ -804,17 +804,19 @@ function createApi({ pool, engine, log = () => {}, cookieSecure: cookieSecureOpt
       if (role !== 'admin' && role !== 'operator') { await tx.rollback(); return reply.code(403).send({ error: 'not allowed' }); }
       // the database's now in whole seconds, as a window stores its times — cut, not rounded: a window that starts "now" has started
       const now = new Date((await txReq().query("SELECT DATEADD(second, DATEDIFF(second, '2020-01-01', SYSUTCDATETIME()), CAST('2020-01-01' AS datetime2(0))) AS n")).recordset[0].n);
-      const out = await run({ req, body, role, admin: role === 'admin', now, txReq });
+      // (the name the account has now: a rename may have been saved while this request waited for its turn)
+      const login = (await txReq().input('u', sql.Int, req.user.userId).query('SELECT login FROM app_user WHERE id = @u')).recordset[0].login;
+      const out = await run({ req, body, role, admin: role === 'admin', login, now, txReq });
       if (out.status) { await tx.rollback(); return reply.code(out.status).send(out.body); }
-      await audit(req.user.login, out.before ? 'update' : 'create', MW.table, out.after.id, out.before ? fromRow(MW, out.before) : null, fromRow(MW, out.after), txReq);
+      await audit(login, out.before ? 'update' : 'create', MW.table, out.after.id, out.before ? fromRow(MW, out.before) : null, fromRow(MW, out.after), txReq);
       await tx.commit();
       return reply.code(out.before ? 200 : 201).send(fromRow(MW, out.after));
     } catch (e) { await tx.rollback().catch(() => {}); if (isBusy(e)) return reply.code(503).send({ error: 'busy', hint: 'the database is busy; try again' }); throw e; }
   }));
   const bad = (errs, fields) => ({ status: 400, body: { error: 'invalid', errors: errs, fields } });
-  mwWrite('/api/v1/maintenance/quick', async ({ req, body, admin: isAdmin, now, txReq }) => {
+  mwWrite('/api/v1/maintenance/quick', async ({ body, admin: isAdmin, login, now, txReq }) => {
     const cycle = Number(((await txReq().query("SELECT value FROM setting WHERE [key] = 'cycle_s'")).recordset[0] || {}).value) || 60;
-    const least = Math.max(5, Math.ceil(cycle / 60) + 1);   // longer than one cycle: the engine has to see it
+    const least = Math.max(5, Math.ceil((2 * cycle) / 60) + 1);   // longer than two cycles: the engine has to see it, and then hold for a while
     const most = isAdmin ? maintView.ADMIN_MAX_MIN : maintView.OP_MAX_MIN;
     const fields = {};
     if (body.scope !== 'signal' && !(isAdmin && body.scope === 'target')) fields.scope = [isAdmin ? 'scope must be signal or target' : 'scope must be signal'];
@@ -824,25 +826,27 @@ function createApi({ pool, engine, log = () => {}, cookieSecure: cookieSecureOpt
     if (!reason || reason.length > 400) fields.reason = ['reason is required (at most 400 characters)'];
     if (Object.keys(fields).length) return bad(Object.values(fields).flat(), fields);
     // what it would hold must be there and working; and not held already (a second window would only hide when the first ends)
-    const sig = body.scope === 'signal' ? (await txReq().input('id', sql.Int, body.scope_id).query('SELECT s.id, s.target_id, s.service_group_id FROM signal s JOIN target t ON t.id = s.target_id WHERE s.id = @id AND s.enabled = 1 AND t.enabled = 1')).recordset[0]
+    // (a signal the engine works on and can hold — not its own, not one whose source is switched off: the list's rule)
+    const sig = body.scope === 'signal' ? (await txReq().input('id', sql.Int, body.scope_id).query(`${maintView.WORKING} AND s.id = @id`)).recordset[0]
       : (await txReq().input('id', sql.Int, body.scope_id).query('SELECT id FROM target WHERE id = @id AND enabled = 1')).recordset[0];
     if (!sig) return bad([`scope_id: no such ${body.scope} that is switched on`], { scope_id: [`no such ${body.scope} that is switched on`] });
-    const live = (await txReq().query('SELECT * FROM maintenance_window WITH (UPDLOCK, HOLDLOCK) WHERE enabled = 1')).recordset.filter(w => inWindow(w, now.getTime()));
+    // (no row locks: every write to these rows holds the administration lock this transaction has)
+    const live = (await txReq().input('n', sql.DateTime2(0), now).query("SELECT * FROM maintenance_window WHERE enabled = 1 AND (kind = 'weekly' OR (start_utc <= @n AND end_utc > @n))")).recordset.filter(w => inWindow(w, now.getTime()));
     const held = body.scope === 'signal' ? live.find(w => mwApplies(w, sig)) : live.find(w => w.kind === 'once' && w.scope === 'target' && w.scope_id === body.scope_id);
-    if (held) return { status: 409, body: { error: 'already_held', window: { id: held.id, name: held.name, scope: held.scope, kind: held.kind, end_utc: new Date(maintView.cover(held, now.getTime()).current.end).toISOString() } } };
+    if (held) { const cur = maintView.cover(held, now.getTime()).current; return { status: 409, body: { error: 'already_held', window: { id: held.id, name: held.name, scope: held.scope, kind: held.kind, end_utc: cur.endless ? null : new Date(cur.end).toISOString() } } }; }
     const tz = await siteTz(txReq);
     const after = (await txReq().input('r', sql.NVarChar(400), reason).input('sc', sql.NVarChar(16), body.scope).input('sid', sql.Int, body.scope_id).input('n', sql.DateTime2(0), now).input('m', sql.Int, body.minutes)
-      .input('tz', sql.NVarChar(64), tz).input('by', sql.NVarChar(64), req.user.login)
+      .input('tz', sql.NVarChar(64), tz).input('by', sql.NVarChar(64), login)
       .query(`INSERT maintenance_window (name, reason, scope, scope_id, kind, start_utc, end_utc, tz, enabled, created_by) OUTPUT inserted.*
         VALUES ('quick', @r, @sc, @sid, 'once', @n, DATEADD(minute, @m, @n), @tz, 1, @by)`)).recordset[0];
     return { after };
   });
   // a running one-time window, as the caller saw it (updated_utc): theirs to change when they are an administrator, or
   // an operator who made it and could have made it as it is now
-  const mwRunning = async ({ req, body, admin: isAdmin, now, txReq }) => {
+  const mwRunning = async ({ req, body, admin: isAdmin, login, now, txReq }) => {
     const w = (await txReq().input('id', sql.Int, Number(req.params.id)).query('SELECT * FROM maintenance_window WITH (UPDLOCK, HOLDLOCK) WHERE id = @id')).recordset[0];
     if (!w) return { status: 404, body: { error: 'not found' } };
-    if (!isAdmin && !(w.created_by === req.user.login && maintView.operatorRow(w))) return { status: 403, body: { error: 'not allowed', hint: 'an operator changes only the quick maintenance they started' } };
+    if (!isAdmin && !(w.created_by === login && maintView.operatorRow(w))) return { status: 403, body: { error: 'not allowed', hint: 'an operator changes only the quick maintenance they started' } };
     const seen = typeof body.updated_utc === 'string' ? new Date(body.updated_utc).getTime() : NaN;
     if (!Number.isFinite(seen)) return bad(['updated_utc is required (the window as the list gave it)'], { updated_utc: ['required'] });
     const refuse = error => ({ status: 409, body: { error, current: fromRow(MW, w) } });
@@ -969,7 +973,7 @@ function createApi({ pool, engine, log = () => {}, cookieSecure: cookieSecureOpt
         if (spec.table === 'app_user' && before && (after.disabled || after.pw_hash !== before.pw_hash || (before.role === 'wall' && after.role !== 'wall'))) await txReq().input('u', sql.Int, before.id).query('DELETE FROM app_session WHERE user_id = @u');
         // a renamed account keeps the alerts it has taken (they are held by login): the old name holds nothing, so
         // an account given that name later is not their owner
-        if (spec.table === 'app_user' && before && after.login !== before.login) await txReq().input('o', sql.NVarChar(64), before.login).input('n', sql.NVarChar(64), after.login).query("UPDATE alert SET assignee = @n WHERE assignee = @o AND status <> 'resolved'; UPDATE maintenance_window SET created_by = @n WHERE created_by = @o");   // (and the maintenance windows they made: theirs to end)
+        if (spec.table === 'app_user' && before && after.login !== before.login) await txReq().input('o', sql.NVarChar(64), before.login).input('n', sql.NVarChar(64), after.login).query("UPDATE alert SET assignee = @n WHERE assignee = @o AND status <> 'resolved'; UPDATE maintenance_window SET created_by = @n, updated_utc = " + NEXT_UPDATED + " WHERE created_by = @o");   // (and the maintenance windows they made: theirs to end)
         await audit(req.user.login, back ? 'revert' : before ? 'update' : 'create', spec.table, id, before ? fromRow(spec, before) : null, back ? { ...fromRow(spec, after), reverted_to: back.to } : fromRow(spec, after), txReq);
         await tx.commit();
       } catch (e) { await tx.rollback().catch(() => {}); if (isBusy(e)) return reply.code(503).send({ error: 'busy', hint: 'the database is busy; try again' }); throw e; }
