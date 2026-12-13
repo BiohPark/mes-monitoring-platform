@@ -399,7 +399,10 @@ async function monthly(pool, month) {
   const [hlo, hhi, hdef] = LIMITS.hourly_days;
   const hd = /^\d+$/.test(String(head.hd || '')) ? Math.min(hhi, Math.max(hlo, Number(head.hd))) : hdef;
   const kept = dbNow.getTime() - hd * 86400e3;
-  const history = h1.getTime() - HOUR <= kept ? 'gone' : h0.getTime() < kept ? 'partial' : 'complete';
+  // (judged by today's setting: "gone" only when no hour of the month is left to show — a setting lowered before the
+  // daily purge has run leaves them, and they are shown)
+  let history = h1.getTime() - HOUR <= kept ? 'gone' : h0.getTime() < kept ? 'partial' : 'complete';
+  if (history === 'gone' && KEYS.some(k => total.sec[k])) history = 'partial';
   const cur = monthOf(dbNow.getTime(), tz);
   return {
     month, display_tz: tz, from_utc: start.toISOString(), to_utc: next.toISOString(), as_of_utc: dbNow.toISOString(),

@@ -11,7 +11,7 @@ const st = p => p.then(() => 200, e => e.status);
 
 test('Report numbers (unit): two decimals cut, 100 %, nothing to divide by, under a minute', async () => {
   const R = await import('../src/web/report.mjs');
-  assert.deepStrictEqual([R.pct(1), R.pct(0.99999), R.pct(0.5), R.pct(0), R.pct(null), R.pct(1044 / 3600), R.pct(2088 / 3600)], ['100 %', '99.99 %', '50.00 %', '0.00 %', null, '29.00 %', '58.00 %']);
+  assert.deepStrictEqual([R.pct(1), R.pct(0.99999), R.pct(0.5), R.pct(0), R.pct(null), R.pct(1044 / 3600), R.pct(2088 / 3600), R.pct(57 / 100)], ['100 %', '99.99 %', '50.00 %', '0.00 %', null, '29.00 %', '58.00 %', '57.00 %']);
   assert.deepStrictEqual([R.span(0), R.span(30), R.span(60), R.span(3600 + 120), R.span(null)], [{ zero: true }, { lt: true }, { h: 0, m: 1 }, { h: 1, m: 2 }, null]);
   assert.deepStrictEqual(R.availRange([{ availability: null }, { availability: 0.5 }, { availability: 1 }]), { n: 2, lo: 0.5, hi: 1 });
   assert.deepStrictEqual(R.availRange([{ availability: null }]), { n: 0, lo: null, hi: null });
@@ -27,6 +27,7 @@ test('U4: report coverage and alert outcomes as of; kept history; default month;
     const mk = async name => (await c.post('/api/v1/admin/signals', { name, category_id: cats.app, target_id: tg.id, metric: name })).id;
     const a = await mk('a'); const b = await mk('b');
 
+    await c.put('/api/v1/admin/settings/hourly_days', { value: '36500' });   // (the fixtures are of 2026: kept, whenever this runs)
     // --- November 2026 in Seoul: 2026-10-31T15:00Z .. 2026-11-30T15:00Z
     await pool.request().query(`UPDATE setting SET value = '2026-12-05T00:00:00Z' WHERE [key] = 'finalized_before_utc';
       INSERT sample_hourly (signal_id, hour_utc, config_version, ok_count, target_fail_count, collector_fail_count, green_s, amber_s, red_s, hold_s, disabled_s, unknown_s, is_final) VALUES
@@ -60,8 +61,10 @@ test('U4: report coverage and alert outcomes as of; kept history; default month;
     // what is kept: hourly rows older than hourly_days are purged — a month before that boundary may have lost hours
     await c.put('/api/v1/admin/settings/hourly_days', { value: '1' });
     r = await c.get('/api/v1/reports/monthly?month=2026-11');
-    assert.strictEqual(r.history, Date.parse('2026-11-30T15:00:00Z') <= Date.now() - 86400e3 ? 'gone' : 'partial');
-    await c.put('/api/v1/admin/settings/hourly_days', { value: '730' });
+    assert.strictEqual(r.history, 'partial', 'before the boundary, but its hours are still there (the purge has not run): not "gone"');
+    await q(pool, "DELETE FROM sample_hourly WHERE hour_utc < '2026-12-01'");   // (what the daily purge does)
+    assert.strictEqual((await c.get('/api/v1/reports/monthly?month=2026-11')).history, Date.parse('2026-11-30T15:00:00Z') <= Date.now() - 86400e3 ? 'gone' : 'partial');
+    await c.put('/api/v1/admin/settings/hourly_days', { value: '36500' });
     // no month asked: the last whole month in the display zone, by the server's clock
     const cur = new Intl.DateTimeFormat('en-CA', { timeZone: 'Asia/Seoul', year: 'numeric', month: '2-digit' }).format(new Date()).slice(0, 7);
     const [cy, cm] = cur.split('-').map(Number); const last = cm === 1 ? `${cy - 1}-12` : `${cy}-${String(cm - 1).padStart(2, '0')}`;
@@ -77,10 +80,15 @@ test('U4: report coverage and alert outcomes as of; kept history; default month;
     await state(h, 'green', 1000); await state(a, 'red', 3 * 3600e3); await state(b, 'amber', 60e3); await state(g, 'green', 1000); await state(u, 'gray', 5000);
     const al = (await q(pool, `INSERT alert (dedup_key, signal_id, status, opened_utc) OUTPUT inserted.id VALUES ('${a}:${tg.id}:a', ${a}, 'open', SYSUTCDATETIME())`))[0].id;
     await c.post(`/api/v1/alerts/${al}/ack`, {});
+    // and the Amber and the unknown one acknowledged too: no list path a wall reads may carry who
+    for (const [sid, key] of [[b, 'b'], [u, 'u']]) {
+      const x = (await q(pool, `INSERT alert (dedup_key, signal_id, status, opened_utc) OUTPUT inserted.id VALUES ('${sid}:${tg.id}:${key}', ${sid}, 'open', SYSUTCDATETIME())`))[0].id;
+      await c.post(`/api/v1/alerts/${x}/ack`, {});
+    }
     const s = await c.get('/api/v1/summary');
     assert.deepStrictEqual([s.red.map(x => x.id), s.amber.map(x => x.id), s.unknown_gray.map(x => x.id)], [[a], [b], [u]]);
     assert.deepStrictEqual(s.red[0].alert, { id: al, acked: true, ack_by: 'admin' });
-    assert.strictEqual(s.amber[0].alert, null);
+    assert.deepStrictEqual([s.amber[0].alert.acked, s.amber[0].alert.ack_by, s.unknown_gray[0].alert.ack_by], [true, 'admin', 'admin']);
     assert.deepStrictEqual([s.verdict.red, s.verdict.amber, s.verdict.unknown, s.verdict.hold, s.verdict.total], [1, 1, 1, 0, 5]);
     assert.ok(Math.abs(Date.parse(s.verdict.oldest_red_since_utc) - (t0 - 3 * 3600e3)) < 60e3);
 
@@ -100,16 +108,17 @@ test('U4: report coverage and alert outcomes as of; kept history; default month;
     w = await wall.get('/api/v1/summary');
     assert.deepStrictEqual(Object.keys(w).sort(), ['amber', 'generated_utc', 'platform', 'red', 'unknown_gray', 'verdict']);
     assert.deepStrictEqual(Object.keys(w.red[0]).sort(), ['alert', 'duration_s', 'id', 'metric', 'name', 'reason_code', 'since_utc', 'target', 'value'], 'the fields a row shows, nothing else');
-    assert.ok([...w.red, ...w.amber, ...w.unknown_gray].every(x => !x.alert || (Object.keys(x.alert).join() === 'acked')));
+    assert.deepStrictEqual([...w.red, ...w.amber, ...w.unknown_gray].map(x => x.alert), [{ acked: true }, { acked: true }, { acked: true }], 'acknowledged, every one — never by whom');
     await c.post('/api/v1/admin/boards', { uid: 'w-tiles', kind: 'board', title: 'tiles', definition_json: { widgets: [{ id: 'a', kind: 'category_tiles' }] } });
     await c.put(`/api/v1/admin/users/${user.id}`, { wall_board_uid: 'w-tiles' });
     assert.deepStrictEqual(Object.keys((await wall.get('/api/v1/summary')).verdict).sort(), ['amber', 'red', 'unknown'], 'tiles only: the counts it shows, not since when');
     await c.post('/api/v1/admin/boards', { uid: 'w-gray', kind: 'board', title: 'gray', definition_json: { widgets: [{ id: 'a', kind: 'unknown_gray_list' }] } });
     await c.put(`/api/v1/admin/users/${user.id}`, { wall_board_uid: 'w-gray' });
-    assert.deepStrictEqual(Object.keys((await wall.get('/api/v1/summary')).verdict), ['unknown'], 'a list of unknowns: their count only');
+    w = await wall.get('/api/v1/summary');
+    assert.deepStrictEqual([Object.keys(w.verdict), w.unknown_gray.map(x => x.alert)], [['unknown'], [{ acked: true }]], 'a list of unknowns: their count only, and no names');
     await c.put(`/api/v1/admin/users/${user.id}`, { wall_board_uid: 'w-table' });
     w = await wall.get('/api/v1/summary');
-    assert.deepStrictEqual(Object.keys(w).sort(), ['generated_utc', 'platform'], 'a table only: no lists, no counts');
+    assert.deepStrictEqual(Object.keys(w).sort(), ['generated_utc', 'platform', 'verdict'], 'a table of every signal: no lists, the counts it shows anyway (the problem line)');
 
     // --- the board check: problem_list's options
     for (const options of [{ max: 0 }, { max: 51 }, { max: 'ten' }, { max: null }, [1]]) {

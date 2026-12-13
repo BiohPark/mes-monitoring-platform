@@ -4,7 +4,7 @@
 // A month that is not closed yet is 「잠정」; a month older than the hourly retention may have lost hours.
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { t } from './strings';
-import { api, href, full, dur, go } from './lib';
+import { api, href, full as fullTz, dur, go, displayTz, setDisplayTz } from './lib';
 import { Loading } from './ui';
 import { useSummary } from './board';
 import { pct as pctOf, span, availRange } from './report.mjs';
@@ -14,14 +14,14 @@ const hours = s => { const x = span(s); return !x ? t('report.na') : x.zero ? '0
 
 export function MonthlyReport({ query }) {
   useSummary();   // (drawn again when the display zone arrives)
-  const month = /^\d{4}-\d\d$/.test(query.month || '') ? query.month : '';
+  const month = query.month || '';   // (as given: a month the server cannot read is said so, not replaced by another)
   const [st, setSt] = useState({ busy: true, data: null, error: null, month: null });
   const [signoff, setSignoff] = useState(true);
   const seq = useRef(0);
   useEffect(() => {
     const n = ++seq.current; const ctl = new AbortController();
     setSt(s => ({ ...s, busy: true, error: null }));
-    api(`/api/v1/reports/monthly${month ? `?month=${month}` : ''}`, { signal: ctl.signal, timeoutMs: 60000 })
+    api(`/api/v1/reports/monthly${month ? `?month=${encodeURIComponent(month)}` : ''}`, { signal: ctl.signal, timeoutMs: 60000 })
       .then(data => { if (n === seq.current) setSt({ busy: false, data, error: null, month }); }, error => { if (n === seq.current && !ctl.signal.aborted) setSt({ busy: false, data: null, error, month }); });
     return () => { seq.current++; ctl.abort(); };
   }, [month]);
@@ -35,6 +35,8 @@ export function MonthlyReport({ query }) {
   }, [d]);
   if (st.error && !d) return <div className="report"><h1 className="page-title" tabIndex={-1}>{t("report.title_short")}</h1><p className="err" role="alert" data-testid="report-err">{st.error.status === 400 ? t("report.bad_month") : t("common.failed")}</p></div>;
   if (!d) return <div className="report"><h1 className="page-title" tabIndex={-1}>{t('report.title_short')}</h1><Loading /></div>;
+  // every time on the page in the report's own zone (the one its month was cut in)
+  const full = x => { const was = displayTz(); setDisplayTz(d.display_tz); try { return fullTz(x); } finally { setDisplayTz(was); } };
   const [y, mo] = d.month.split('-');
   const tot = d.total; const range = availRange(d.signals);
   const top = d.signals.filter(r => r.seconds.red > 0).sort((a, b) => b.seconds.red - a.seconds.red).slice(0, 5);

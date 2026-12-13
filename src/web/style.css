@@ -175,13 +175,13 @@ tr.acked td, tr.acked th { color: var(--muted); }
 .wall-clock { font-size: 26px; font-weight: 800; font-variant-numeric: tabular-nums; }
 .wall-body { flex: 1; min-height: 0; overflow: hidden; padding: 12px 16px; }
 .wall-body > .grid { height: 100%; grid-auto-rows: minmax(0, auto); align-content: start; }
-.wall .widget { overflow: hidden; }
+.wall .widget { overflow: hidden; } .wall .scroll { overflow: hidden; } .wall table { table-layout: fixed; } .wall td, .wall th { overflow-wrap: anywhere; }
 .report-tools { display: flex; flex-wrap: wrap; gap: 8px 16px; align-items: center; margin-bottom: 10px; }
 .report-head { display: flex; justify-content: space-between; gap: 16px; align-items: flex-start; }
 .signoff { width: auto; border: 1px solid var(--line); } .signoff th, .signoff td { border: 1px solid var(--line); text-align: center; width: 72px; } .signoff td { height: 48px; }
 .report-sum ul { margin: 0 0 8px; padding-left: 1.2em; } .report-sum h2 { font-size: 16px; } .report-sum h3 { font-size: 14px; margin: 8px 0 4px; }
 .report-table { margin-top: 12px; } .report-table td, .report-table th { white-space: nowrap; font-variant-numeric: tabular-nums; } .report-table tbody th[scope=row] { white-space: normal; overflow-wrap: anywhere; }
-.report-table tr.svc th { color: var(--text); font-weight: 700; padding-top: 10px; }
+.report-table tr.svc th { color: var(--text); font-weight: 700; padding-top: 10px; white-space: normal; overflow-wrap: anywhere; }
 .report-notes { font-size: 12px; }
 @media print {
   @page { size: A4 portrait; margin: 12mm; }

@@ -96,7 +96,7 @@ test('U4: the monthly report (screen, print), the summary verdict and links, a r
     assert.notStrictEqual(await wall.innerText('[data-testid=wall-clock]'), c1, 'the clock moves');
     // nothing scrolls and nothing reaches below the wall's body: the page, the body, every widget
     const noScroll = () => wall.evaluate(() => { const e = document.documentElement; const b = document.querySelector('.wall-body'); const bb = b.getBoundingClientRect().bottom;
-      return [e.scrollHeight - e.clientHeight, e.scrollWidth - e.clientWidth, [...document.querySelectorAll('.wall .widget')].filter(w => w.scrollHeight > w.clientHeight + 1 || w.getBoundingClientRect().bottom > bb + 1).length]; });
+      return [e.scrollHeight - e.clientHeight, e.scrollWidth - e.clientWidth, [...document.querySelectorAll('.wall .widget, .wall .scroll')].filter(w => w.scrollHeight > w.clientHeight + 1 || w.scrollWidth > w.clientWidth + 1 || w.getBoundingClientRect().bottom > bb + 1).length]; });
     await wseen('[data-testid=problems] [data-testid=list-left]');
     assert.deepStrictEqual(await noScroll(), [0, 0, 0], 'the problem board fits; the rest is counted');
     assert.match(await wall.innerText('[data-testid=problems] [data-testid=list-left]'), /^외 /);
@@ -105,6 +105,7 @@ test('U4: the monthly report (screen, print), the summary verdict and links, a r
     assert.strictEqual(await wall.innerText('[data-testid=wall-place]'), '2/2');
     await wseen('[data-testid=wall] [data-testid=list-left]');
     assert.deepStrictEqual(await noScroll(), [0, 0, 0], 'thirty long rows: what fits, then how many more');
+    assert.strictEqual(await wall.locator('[data-testid=wall] tbody tr >> nth=0').locator('[data-state]').first().getAttribute('data-state'), 'red', 'the worst first: a Red is never cut for a Green');
     // the server stops answering: 「서버에 연결할 수 없습니다」, and the wall still fits
     await wall.route('**/api/v1/**', r => r.abort());
     await wseen('[data-testid=stale-band][data-kind=unreachable]', 30000);

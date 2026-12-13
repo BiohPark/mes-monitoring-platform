@@ -464,8 +464,8 @@ function createApi({ pool, engine, log = () => {}, cookieSecure: cookieSecureOpt
   const wallRow = r => ({ id: r.id, name: r.name, target: r.target, metric: r.metric, since_utc: r.since_utc, duration_s: r.duration_s, reason_code: r.reason_code,
     ...('value' in r ? { value: r.value } : {}), alert: r.alert ? { acked: r.alert.acked } : null });
   // which counts of the problem line a wall may have: those its boards already show in some form
-  const COUNT_KINDS = { red: ['category_tiles', 'red_list', 'problem_list'], unknown: ['category_tiles', 'unknown_gray_list', 'problem_list'], amber: ['category_tiles', 'problem_list'] };
-  const VERDICT_KINDS = ['category_tiles', 'red_list', 'unknown_gray_list', 'problem_list'];
+  const COUNT_KINDS = { red: ['category_tiles', 'red_list', 'problem_list', 'signal_table'], unknown: ['category_tiles', 'unknown_gray_list', 'problem_list', 'signal_table'], amber: ['category_tiles', 'problem_list', 'signal_table'] };
+  const VERDICT_KINDS = ['category_tiles', 'red_list', 'unknown_gray_list', 'problem_list', 'signal_table'];
   const forWall = (s, kinds) => ({
     generated_utc: s.generated_utc,
     ...(kinds.has('category_tiles') ? { tiles: s.tiles } : {}),
@@ -475,11 +475,12 @@ function createApi({ pool, engine, log = () => {}, cookieSecure: cookieSecureOpt
     ...(kinds.has('unknown_gray_list') ? { hold_gray_count: s.hold_gray_count } : {}),
     // the wall's problem strip: counts its boards already show in some form; the oldest Red only with a list that shows Red
     ...(VERDICT_KINDS.some(k => kinds.has(k)) ? { verdict: { ...Object.fromEntries(Object.entries(COUNT_KINDS).filter(([, ks]) => ks.some(k => kinds.has(k))).map(([c]) => [c, s.verdict[c]])),
-      ...(kinds.has('red_list') || kinds.has('problem_list') ? { oldest_red_since_utc: s.verdict.oldest_red_since_utc } : {}) } } : {}),
+      ...(kinds.has('red_list') || kinds.has('problem_list') || kinds.has('signal_table') ? { oldest_red_since_utc: s.verdict.oldest_red_since_utc } : {}) } } : {}),
     ...(kinds.has('platform_status') ? { transitions_today: s.transitions_today, open_alerts: s.open_alerts } : {}),
     platform: Object.fromEntries((kinds.has('platform_status') ? [...WALL_BAND, 'reason_code', 'cycle_ms', 'restart_count'] : WALL_BAND).map(k => [k, s.platform[k]])),
   });
-  app.get('/api/v1/summary', { preHandler: anyRole }, async req => { const caps = await wallCaps(req.user); const s = await sharedSummary(); return caps ? forWall(s, caps.kinds) : s; });
+  // (a wall's rights are read again after the summary it waited for: a board switched off meanwhile is not shown with the new numbers)
+  app.get('/api/v1/summary', { preHandler: anyRole }, async req => { if (req.user.role !== 'wall') return sharedSummary(); const s = await sharedSummary(); const caps = await wallCaps(req.user); return forWall(s, caps.kinds); });
   app.get('/api/v1/signals', { preHandler: anyRole }, async (req, reply) => {
     const caps = await wallCaps(req.user);
     if (!caps) return signalRows(true);

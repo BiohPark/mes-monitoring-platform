@@ -30,7 +30,9 @@ export function StaleBand() {
   // ever came and asking failed; judged before the heartbeat, which an old answer cannot speak for
   const unreachable = (!d && !!error) || (receivedMono != null && performance.now() - receivedMono > 15000);
   if (unreachable) return <div className="band" role="alert" data-testid="stale-band" data-kind="unreachable">{t('band.unreachable', { at: receivedMs ? fmtSec(receivedMs) : t('band.never') })}</div>;
-  const stopped = !!d && (hb == null || Date.now() - hb > staleMs);
+  // the heartbeat's age on the server's clock (the summary's own time) plus how long ago it came — not this PC's clock
+  const age = d && hb != null ? (new Date(d.generated_utc).getTime() - hb) + (receivedMono != null ? performance.now() - receivedMono : 0) : null;
+  const stopped = !!d && (hb == null || age > staleMs);
   return stopped ? <div className="band" role="alert" data-testid="stale-band" data-kind="stopped">{t('band.stopped', { at: hb ? fmtSec(hb) : t('band.never') })}</div> : null;
 }
 
@@ -169,9 +171,12 @@ function PlatformStatus() {
 export function SignalTable({ rows }) {
   const s = useApi(rows ? null : '/api/v1/signals', 10000);
   const wall = useContext(WallCtx);
-  const data = rows || s.data;
+  // on a wall the worst first, so what is cut is never a Red under a screenful of Green
+  const RANK = { red: 0, gray: 1, amber: 2, green: 4 };
+  const given = rows || s.data;
+  const data = given && wall ? [...given].sort((a, b) => (RANK[a.state] ?? 3) + (a.gray_kind === 'hold' ? 2 : 0) - ((RANK[b.state] ?? 3) + (b.gray_kind === 'hold' ? 2 : 0))) : given;
   const [ref, n] = useFit(data ? data.length : 0, wall);
-  if (s.error && !data) throw s.error;
+  if (s.error && (!data || s.error.status === 403 || s.error.status === 404)) throw s.error;   // (refused: the old rows go)
   if (!data) return null;
   const stale = !rows && !!s.error;   // (a refresh failed: what is shown is from before — said, not hidden)
   const rest = {}; for (const r of data.slice(n)) { const k = r.state === 'gray' ? (r.gray_kind === 'hold' ? null : 'unknown') : r.state; if (k && k !== 'green') rest[k] = (rest[k] || 0) + 1; }
@@ -187,7 +192,8 @@ export function Board({ uid, onTitle }) {
   useEffect(() => { setFailing(!!b.error); }, [b.error]);
   const title = b.data && b.data.title;
   useEffect(() => { if (title && onTitle) onTitle(title); }, [title, onTitle]);
-  if (b.error && !b.data) return <p className="err" role="alert">{t('board.cannot', { uid })}</p>;
+  // refused or gone (switched off, not this account's): what was read before is not shown any more
+  if (b.error && (!b.data || b.error.status === 403 || b.error.status === 404)) return <p className="err" role="alert">{t('board.cannot', { uid })}</p>;
   if (!b.data) return <Loading />;
   return <>{b.error ? <p className="warn board-stale" role="status" data-testid="board-def-stale">{t('wall.def_stale')}</p> : null}<div className="grid" data-testid={`board-${uid}`}>
     {(b.data.definition.widgets || []).map(w => {
