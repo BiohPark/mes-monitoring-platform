@@ -62,7 +62,9 @@ function interpret(t, run) {
 }
 
 // run the script; never throws. code: ok | timeout | spawn_failed | exit_nonzero | output_too_large
-function runPowerShell({ env = process.env, exePath, spawnFn = spawn, timeoutMs = PROBE_MS } = {}) {
+// script: the one -Command text (default: the site check); extraEnv: what that script reads from its environment;
+// outMax: how much it may print
+function runPowerShell({ env = process.env, exePath, spawnFn = spawn, timeoutMs = PROBE_MS, script = SCRIPT, extraEnv = {}, outMax = OUT_MAX } = {}) {
   const root = env.SystemRoot || env.SYSTEMROOT || env.windir || 'C:\\Windows';
   const ps = path.win32.join(root, 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe');
   // what PowerShell and DPAPI need, nothing of ours (no database password reaches the child)
@@ -71,17 +73,18 @@ function runPowerShell({ env = process.env, exePath, spawnFn = spawn, timeoutMs 
   for (const k of keep) if (env[k] != null) childEnv[k] = env[k];
   childEnv.Path = [path.win32.join(root, 'System32'), root, path.win32.join(root, 'System32', 'WindowsPowerShell', 'v1.0')].join(';');
   if (exePath) childEnv.EMS_PROBE_EXE = exePath;
+  Object.assign(childEnv, extraEnv);
   const t0 = Date.now();
   return new Promise(resolve => {
     let child; const chunks = []; let size = 0; let done = false; let code = null;
     const text = () => Buffer.concat(chunks).toString('utf8');
     const finish = (c, exit = null) => { if (done) return; done = true; clearTimeout(timer); resolve({ code: c, exit, ms: Date.now() - t0, stdout: text() }); };
     try {
-      child = spawnFn(ps, ['-NoLogo', '-NoProfile', '-NonInteractive', '-Command', SCRIPT], { env: childEnv, windowsHide: true, stdio: ['ignore', 'pipe', 'ignore'] });
+      child = spawnFn(ps, ['-NoLogo', '-NoProfile', '-NonInteractive', '-Command', script], { env: childEnv, windowsHide: true, stdio: ['ignore', 'pipe', 'ignore'] });
     } catch (e) { return resolve({ code: 'spawn_failed', exit: null, ms: Date.now() - t0, stdout: '', error: e.code || e.name }); }
     const timer = setTimeout(() => { try { child.kill(); } catch { /* gone */ } finish('timeout'); }, timeoutMs);
     child.on('error', () => finish('spawn_failed'));
-    child.stdout.on('data', b => { if (code) return; size += b.length; if (size > OUT_MAX) { code = 'output_too_large'; try { child.kill(); } catch { /* gone */ } return; } chunks.push(b); });
+    child.stdout.on('data', b => { if (code) return; size += b.length; if (size > outMax) { code = 'output_too_large'; try { child.kill(); } catch { /* gone */ } return; } chunks.push(b); });
     child.on('close', exit => finish(code || (exit === 0 ? 'ok' : 'exit_nonzero'), exit));
   });
 }

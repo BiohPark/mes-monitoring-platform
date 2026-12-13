@@ -179,6 +179,56 @@ jobs:
             echo "$out" | grep -qxF "$want" || { echo "::error::missing: $want"; exit 1; }
           done
           if echo "$out" | grep -qF 'not-a-secret-ci-placeholder'; then echo '::error::secret in share text'; exit 1; fi
+      # B5b on real Windows (Windows PowerShell 5.1): ops/set-secret.ps1 writes the DPAPI file; the executable opens it,
+      # and the password in it opens a PFX exported by Windows itself — the start gets as far as the database only when
+      # the exact value came back. Then the refusals: a wrong PFX password, a damaged secrets file.
+      - name: Secrets file (DPAPI) and a Windows-exported PFX, read by the executable
+        shell: powershell
+        env:
+          EMS_DB_SERVER: 127.0.0.1
+          EMS_DB_PORT: '9'
+          EMS_DB_USER: ci
+          EMS_LOG_DIR: ${{ runner.temp }}/ems-logs-b5b
+        run: |
+          $ErrorActionPreference = 'Stop'
+          function Check($what) { if ($LASTEXITCODE -ne 0) { throw "failed: $what" } }
+          $dir = Join-Path $env:RUNNER_TEMP 'ems-b5b'
+          New-Item -ItemType Directory -Force -Path $dir | Out-Null
+          $secrets = Join-Path $dir 'secrets\secrets.bin'
+          $pw = 'ci-pfx-' + [Guid]::NewGuid().ToString('N')
+          $cert = New-SelfSignedCertificate -DnsName 'ems.ci.example' -CertStoreLocation Cert:\CurrentUser\My -KeyExportPolicy Exportable
+          $sec = ConvertTo-SecureString -String $pw -AsPlainText -Force
+          Export-PfxCertificate -Cert $cert -FilePath (Join-Path $dir 'aes.pfx') -Password $sec -CryptoAlgorithmOption AES256_SHA256 | Out-Null
+          Export-PfxCertificate -Cert $cert -FilePath (Join-Path $dir 'default.pfx') -Password $sec | Out-Null
+          $pw | & .\ops\set-secret.ps1 -Name EMS_TLS_PFX_PASSWORD -File $secrets
+          'ci-db-placeholder-not-a-secret' | & .\ops\set-secret.ps1 -Name EMS_DB_PASSWORD -File $secrets
+          'to-be-removed' | & .\ops\set-secret.ps1 -Name EMS_SRC_CI_TOKEN -File $secrets
+          & .\ops\set-secret.ps1 -Name EMS_SRC_CI_TOKEN -File $secrets -Remove
+          & .\ops\set-secret.ps1 -List -File $secrets
+          $env:EMS_SECRETS_FILE = $secrets
+          $env:EMS_TLS_PFX = Join-Path $dir 'aes.pfx'
+          # 1. the file opens, its password opens the PFX: the start reaches the database (which is not there)
+          node .github/scripts/expect.js --or-event db_connect_failed --saw secrets_loaded -- dist/ems.exe; Check 'start with the secrets file and an AES PFX'
+          # 2. what --diagnose says (names and values stay out)
+          $out = (& dist/ems.exe --diagnose) -join "`n"
+          foreach ($want in 'secrets.source: dpapi', 'secrets.count: 2', 'secrets.shadowed: 0', 'tls.mode: https') { if ($out -notmatch "(?m)^$([regex]::Escape($want))\r?$") { throw "missing in --diagnose: $want" } }
+          if ($out -match [regex]::Escape($pw) -or $out -match 'ci-db-placeholder') { throw 'a secret in the share text' }
+          # 3. the PFX as Windows exports it by default: either it opens, or it is refused as the old encryption (said, not asserted)
+          $env:EMS_TLS_PFX = Join-Path $dir 'default.pfx'
+          node .github/scripts/expect.js --exit 5 --event tls_pfx_unreadable --reason legacy_encryption --or-event db_connect_failed -- dist/ems.exe; Check 'default PFX export: opens or is named as old encryption'
+          $env:EMS_TLS_PFX = Join-Path $dir 'aes.pfx'
+          # 4. a wrong PFX password in the file: refused, exit 5
+          'not-the-password' | & .\ops\set-secret.ps1 -Name EMS_TLS_PFX_PASSWORD -File $secrets
+          node .github/scripts/expect.js --exit 5 --event tls_pfx_unreadable --reason password -- dist/ems.exe; Check 'wrong PFX password'
+          # 5. a damaged secrets file: refused, exit 5 (never the environment instead)
+          $bytes = [IO.File]::ReadAllBytes($secrets); $i = [int]($bytes.Length / 2); $bytes[$i] = $bytes[$i] -bxor 0xFF; [IO.File]::WriteAllBytes($secrets, $bytes)
+          $env:EMS_DB_PASSWORD = 'from-the-environment'
+          node .github/scripts/expect.js --exit 5 --event secrets_unreadable -- dist/ems.exe; Check 'damaged secrets file'
+          # 6. the folder set-secret.ps1 made is not inherited and not open to ordinary users
+          $acl = [IO.Directory]::GetAccessControl((Split-Path $secrets -Parent), 'Access')
+          if (-not $acl.AreAccessRulesProtected) { throw 'the secrets folder inherits permissions' }
+          foreach ($a in $acl.GetAccessRules($true, $true, [Security.Principal.SecurityIdentifier])) { if (@('S-1-1-0', 'S-1-5-11', 'S-1-5-32-545') -contains $a.IdentityReference.Value) { throw 'ordinary users are in the secrets folder ACL' } }
+          Remove-Item -Path ("Cert:\CurrentUser\My\" + $cert.Thumbprint) -ErrorAction SilentlyContinue
       # Only the build record is kept. The executable itself is not uploaded: publishing a binary is a release decision.
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:

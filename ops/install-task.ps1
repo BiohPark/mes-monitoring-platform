@@ -15,7 +15,8 @@
     and SYSTEM may write there.
 
 .EXAMPLE
-  .\install-task.ps1 -ExePath D:\ems\ems.exe -RunAs 'SVR\ems-svc' -DbServer 'db.example.local'
+  .\install-task.ps1 -ExePath D:\ems\ems.exe -RunAs 'SVR\ems-svc' -DbServer 'db.example.local' -PfxPath D:\ems\ems.pfx -HostNames ems.example.local -SecretsFile C:\ProgramData\EMS\secrets\secrets.bin
+  .\install-task.ps1 -ExePath D:\ems\ems.exe -RunAs 'SVR\ems-svc' -DbServer 'db.example.local' -Loopback
   .\install-task.ps1 -Uninstall
   .\install-task.ps1 -ExePath D:\ems\ems.exe -RunAs 'SVR\ems-svc' -DbServer 'db.example.local' -DryRun   # print the task XML only
 #>
@@ -31,6 +32,11 @@ param(
   [int]$Port = 8480,
   [string]$LogDir = 'C:\ProgramData\EMS\logs',
   [string]$RunDir = 'C:\ProgramData\EMS\run',
+  [string]$PfxPath,
+  [string]$PlainHttpProxy,
+  [switch]$Loopback,
+  [string[]]$HostNames,
+  [string]$SecretsFile,
   [switch]$Uninstall,
   [switch]$DryRun
 )
@@ -61,10 +67,21 @@ $task = New-ScheduledTask -Action $action -Trigger $boot, $watchdog -Settings $s
 if ($DryRun) { $task | Export-ScheduledTask -ErrorAction SilentlyContinue; Write-Host '(dry run — nothing registered)'; return }
 
 # machine environment: names only in this script, values typed by the operator
-$vars = @{ EMS_DB_SERVER = $DbServer; EMS_DB_PORT = "$DbPort"; EMS_DB_NAME = $DbName; EMS_DB_USER = $DbUser; EMS_PORT = "$Port"; EMS_HOST = '0.0.0.0'; EMS_LOG_DIR = $LogDir; EMS_RUN_DIR = $RunDir }
+# the web port — exactly one of: -PfxPath (HTTPS with that certificate file), -PlainHttpProxy <address> (plain HTTP for
+# the approved HTTPS proxy at that address only), -Loopback (this machine only: a proxy or tunnel on this server, or a trial)
+if (@($PfxPath, $PlainHttpProxy, $Loopback.IsPresent | Where-Object { $_ }).Count -ne 1) { throw 'say how the web port is opened: -PfxPath <file>, -PlainHttpProxy <address> or -Loopback' }
+$bind = if ($Loopback) { '127.0.0.1' } else { '0.0.0.0' }
+$vars = @{ EMS_DB_SERVER = $DbServer; EMS_DB_PORT = "$DbPort"; EMS_DB_NAME = $DbName; EMS_DB_USER = $DbUser; EMS_PORT = "$Port"; EMS_HOST = $bind; EMS_LOG_DIR = $LogDir; EMS_RUN_DIR = $RunDir }
+# the settings of the other ways are removed (both together is a start refusal)
+$vars.EMS_TLS_PFX = if ($PfxPath) { $PfxPath } else { $null }
+$vars.EMS_PLAIN_HTTP = if ($PlainHttpProxy) { '1' } else { $null }
+$vars.EMS_PROXY = if ($PlainHttpProxy) { $PlainHttpProxy } else { $null }
+if ($HostNames) { $vars.EMS_HOSTS = ($HostNames -join ',') }
+if ($SecretsFile) { $vars.EMS_SECRETS_FILE = $SecretsFile }
 foreach ($k in $vars.Keys) { [Environment]::SetEnvironmentVariable($k, $vars[$k], 'Machine') }
-foreach ($k in 'EMS_DB_PASSWORD') {
-  if (-not [Environment]::GetEnvironmentVariable($k, 'Machine')) {
+# with a secrets file (ops/set-secret.ps1, run as the task account) no password goes into the machine environment
+foreach ($k in @('EMS_DB_PASSWORD') + $(if ($PfxPath) { 'EMS_TLS_PFX_PASSWORD' })) {
+  if (-not $SecretsFile -and -not [Environment]::GetEnvironmentVariable($k, 'Machine')) {
     $s = Read-Host "$k" -AsSecureString
     $plain = [Runtime.InteropServices.Marshal]::PtrToStringAuto([Runtime.InteropServices.Marshal]::SecureStringToBSTR($s))
     [Environment]::SetEnvironmentVariable($k, $plain, 'Machine'); $plain = $null
@@ -88,5 +105,5 @@ foreach ($dir in $LogDir, $RunDir) {
 $cred = Get-Credential -UserName $RunAs -Message "Password for $RunAs (stored by Task Scheduler)"
 Register-ScheduledTask -TaskName $TaskName -InputObject $task -User $cred.UserName -Password $cred.GetNetworkCredential().Password -Force | Out-Null
 Start-ScheduledTask -TaskName $TaskName
-Write-Host "registered and started $TaskName → http://localhost:$Port/"
+Write-Host "registered and started $TaskName → $(if ($PfxPath) { 'https' } else { 'http' })://localhost:$Port/"
 Write-Host "check: Get-ScheduledTaskInfo -TaskName $TaskName ; kill test: Stop-Process -Name ems -Force, then wait 1 minute"

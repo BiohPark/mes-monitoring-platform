@@ -11,6 +11,7 @@ const T = {
   fullBackupMaxH: 7 * 24, logBackupMaxH: 24,
   finalizeBehindH: 2, finalizePendingMaxH: 1,
   clockSkewMs: 5000, clockRttMaxMs: 500,
+  certWarnDays: 30,
 };
 const HOUR = 3600e3;
 const floorHour = t => Math.floor(t / HOUR) * HOUR;
@@ -98,6 +99,16 @@ function verdict(d, { now = Date.now() } = {}) {
   // the storage server's certificate is not checked: a note on this machine, a warning when the server is another one
   if (d.config && (d.config.db_cert === 'conflict' || d.config.db_cert === 'unreadable')) add('fail', 'db_cert_config');
   else if (d.config && d.config.db_cert === 'not_verified') add('warn', 'db_cert_not_verified'); else if (d.config && d.config.trust_cert) add('info', 'trust_cert');
+  // the web port: the certificate's dates; plain HTTP on the network (the proxy exception) is said every time
+  const tl = d.config && d.config.tls;
+  if (tl && tl.mode === 'plain_network') add('warn', 'plain_http_network');
+  else if (tl && !/^(https|plain_loopback)$/.test(tl.mode || '')) add('fail', 'web_port_refused');   // --diagnose: this executable would not start with these settings
+  if (tl && tl.mode === 'https' && !tl.cert) add('info', 'tls_cert_unknown');
+  if (tl && tl.cert && tl.cert.not_yet_valid) add('fail', 'tls_cert_not_yet_valid');
+  if (tl && tl.cert) { if (num(tl.cert.days_left) != null && tl.cert.days_left < 0) add('fail', 'tls_cert_expired'); else if (num(tl.cert.days_left) != null && tl.cert.days_left < T.certWarnDays) add('warn', 'tls_cert_expiring'); }
+  // secrets: a file that could not be opened (--diagnose goes on without it); a machine variable the file already replaces
+  const sec = d.config && d.config.secrets;
+  if (sec && sec.error) add('fail', 'secrets_unreadable'); else if (sec && (sec.shadowed || []).length) add('warn', 'secrets_shadowed');
   // HTTP collection is allowed nowhere
   if (typeof set.http_allow === 'string' && set.http_allow.trim() === '') add('info', 'http_allow_empty');
   const rank = { fail: 0, warn: 1, info: 2 };

@@ -12,7 +12,8 @@ const { inSea } = require('./assets');
 const { verdict, finalizeLag } = require('./diag-rules');
 const { isReason, isEventCode } = require('./reasons');
 
-const ENV_NAMES = ['EMS_DB_CA_FILE', 'EMS_DB_SERVER', 'EMS_DB_PORT', 'EMS_DB_NAME', 'EMS_DB_USER', 'EMS_DB_PASSWORD', 'EMS_DB_TRUST_CERT', 'EMS_PORT', 'EMS_HOST', 'EMS_HOSTS', 'EMS_LOG_DIR', 'EMS_RUN_DIR',
+const { LOOPBACK } = require('./tlsconf');
+const ENV_NAMES = ['EMS_DB_CA_FILE', 'EMS_DB_SERVER', 'EMS_DB_PORT', 'EMS_DB_NAME', 'EMS_DB_USER', 'EMS_DB_PASSWORD', 'EMS_DB_TRUST_CERT', 'EMS_PORT', 'EMS_HOST', 'EMS_HOSTS', 'EMS_TLS_PFX', 'EMS_TLS_PFX_PASSWORD', 'EMS_PLAIN_HTTP', 'EMS_PROXY', 'EMS_HSTS', 'EMS_SECRETS_FILE', 'EMS_LOG_DIR', 'EMS_RUN_DIR',
   'EMS_COOKIE_SECURE', 'EMS_SHUTDOWN_MS', 'EMS_LOCK_CHECK_MS', 'EMS_ADMIN_PASSWORD', 'EMS_MIGRATE_USER', 'EMS_MIGRATE_PASSWORD', 'HTTP_PROXY', 'HTTPS_PROXY', 'NO_PROXY'];
 
 const step = async (fn, fallback = null) => { try { return await fn(); } catch (e) { return fallback === null ? { error: e.code || e.name || 'error', number: e.number } : fallback; } };
@@ -117,15 +118,17 @@ async function perfFacts(pool) {
 }
 
 // the full picture (site screen). lock: () => { state, at } from the running platform; engine, log: may be absent (--diagnose)
-async function collect({ pool, engine = null, log = null, env = process.env, logDir = null, runDir = null, lock = null, startedMs = null, light = false, host = null, maintenance = null }) {
+// tls: { mode, cert } and secrets: { source, count, ignored, shadowed } | { error } as main knows them
+async function collect({ pool, engine = null, log = null, env = process.env, logDir = null, runDir = null, lock = null, startedMs = null, light = false, host = null, maintenance = null, tls = null, secrets = null }) {
   const out = {
     at_utc: new Date().toISOString(),
     app: { ...build, sea: inSea, node: process.version, os: `${os.type()} ${os.release()} ${os.arch()}`, pid: process.pid,
       uptime_s: Math.round(process.uptime()), started_utc: startedMs ? new Date(startedMs).toISOString() : null, restart_count: engine ? engine.restartCount : null },
     config: {
       env: Object.fromEntries(ENV_NAMES.map(n => [n, env[n] != null && env[n] !== ''])),
-      port: Number(env.EMS_PORT || 8480), bind: !env.EMS_HOST || env.EMS_HOST === '127.0.0.1' || env.EMS_HOST === 'localhost' ? 'loopback' : env.EMS_HOST === '0.0.0.0' || env.EMS_HOST === '::' ? 'all' : 'address',
+      port: Number(env.EMS_PORT || 8480), bind: !env.EMS_HOST || LOOPBACK.test(env.EMS_HOST) ? 'loopback' : env.EMS_HOST === '0.0.0.0' || env.EMS_HOST === '::' ? 'all' : 'address',
       cookie_secure: env.EMS_COOKIE_SECURE === '1', trust_cert: env.EMS_DB_TRUST_CERT === '1', db_cert: dbCertState(env),
+      tls: tls ? { mode: tls.mode, cert: tls.cert ? { ...tls.cert, days_left: Math.floor((new Date(tls.cert.not_after).getTime() - Date.now()) / 86400e3) } : null } : null, secrets,
       log_dir: logDir, log_dir_state: logDir ? dirState(logDir) : null, run_dir: runDir, run_dir_state: runDir ? dirState(runDir) : null,
     },
     db: pool ? await step(() => dbFacts(pool, { light })) : { error: 'no_connection' },
@@ -245,6 +248,9 @@ function shareText(d) {
   L.push(`app.version: ${VERSION.test(String(d.app.version)) ? d.app.version : '?'}`); L.push(`app.node: ${VERSION.test(String(d.app.node).replace(/^v/, '')) ? d.app.node : '?'}`);
   if (d.app.os) L.push(`app.os: ${d.app.os}`);   // os.type() release arch: no host name
   kv('config', d.config, ['port', 'bind', 'cookie_secure', 'trust_cert', 'db_cert']);
+  // the certificate's names and the collectors' variable names are the site's: counted, not printed
+  if (d.config.tls) { const c = d.config.tls.cert; L.push(`tls.mode: ${code(d.config.tls.mode)}`); if (c) L.push(`tls.cert: days_left=${val(c.days_left)} self_signed=${!!c.self_signed} names=${(c.dns || []).length + (c.ips || []).length}`); }
+  if (d.config.secrets) { const s = d.config.secrets; L.push(s.error ? `secrets.error: ${code(s.error)}` : `secrets.source: ${code(s.source)}`); if (!s.error) { L.push(`secrets.count: ${val(s.count)}`); L.push(`secrets.ignored: ${val(s.ignored)}`); L.push(`secrets.shadowed: ${(s.shadowed || []).length}`); } }
   L.push(`config.env_set: ${Object.entries(d.config.env).filter(([, v]) => v).map(([k]) => k).join(' ') || '-'}`);
   L.push(`config.env_missing: ${Object.entries(d.config.env).filter(([, v]) => !v).map(([k]) => k).join(' ') || '-'}`);
   for (const k of ['log_dir_state', 'run_dir_state']) if (d.config[k]) L.push(`config.${k}: exists=${d.config[k].exists} writable=${d.config[k].writable} free_bytes=${val(d.config[k].free_bytes)}`);

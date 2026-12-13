@@ -184,6 +184,8 @@ function Diagnostics() {
     <section className="widget"><h2>{t('diag.app')}</h2><KV rows={[[t('diag.version'), `${x.app.version} · ${x.app.commit}${x.app.dirty ? ' (dirty)' : ''}`], [t('diag.built'), full(x.app.built_utc)],
       ['Node · OS', `${x.app.node} · ${x.app.os}`], [t('diag.uptime'), dur(x.app.uptime_s)], [t('diag.restarts'), num0(x.app.restart_count)],
       [t('diag.bind'), `${x.config.bind} :${x.config.port}`], [t('diag.log_dir'), x.config.log_dir_state ? `${x.config.log_dir} · ${x.config.log_dir_state.writable ? t('diag.writable') : t('diag.not_writable')} · ${bytes(x.config.log_dir_state.free_bytes)}` : null],
+      [t('diag.tls'), x.config.tls ? `${t(`diag.tls_${x.config.tls.mode}`)}${x.config.tls.cert ? ` · ${t('diag.cert', { until: full(x.config.tls.cert.not_after), days: x.config.tls.cert.days_left, names: [...(x.config.tls.cert.dns || []), ...(x.config.tls.cert.ips || [])].join(', ') || t('common.none') })}` : ''}` : null],
+      [t('diag.secrets'), x.config.secrets ? t(`diag.secrets_${x.config.secrets.source}`, { n: x.config.secrets.count, shadowed: (x.config.secrets.shadowed || []).join(' ') || t('common.none') }) : null],
       [t('diag.env_missing'), Object.entries(x.config.env).filter(([, v]) => !v).map(([k]) => k).join(' ') || t('common.none')]]} /></section>
     <section className="widget"><h2>{t('diag.db')}</h2>{db.error ? <p className="err">{db.error}</p> : <KV rows={[[t('diag.db_version'), `${db.version} (${db.edition})`],
       [t('diag.db_rtt'), `${db.rtt_ms} ms`], [t('diag.clock_skew'), `${db.clock_skew_ms} ms`], [t('diag.db_size'), `${bytes(db.data_bytes)}${db.express_used_pct != null ? ` · Express ${db.express_used_pct}%` : ''}`],

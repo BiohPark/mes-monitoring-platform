@@ -18,14 +18,19 @@ const { hashPassword } = require('./auth');
 const { BOARDS } = require('./presets');
 const { inSea } = require('./assets');
 const { createControl } = require('./control');
-const { collect: collectDiagnostics, shareText, logTail } = require('./diagnostics');
+const { collect: collectAll, shareText, logTail } = require('./diagnostics');
 const { build } = require('./build-info');
 const { probeHost } = require('./hostcheck');
 const { verdict } = require('./diag-rules');
+const { loadSecrets } = require('./secrets');
+const { tlsMode, readPfx, stampOf } = require('./tlsconf');
 
-// exit codes: 0 stopped cleanly or migrated · 1 fatal / shutdown timeout · 3 schema refused or locked (migration, another instance) · 4 no administrator · 5 login too privileged or missing grants
+// exit codes: 0 stopped cleanly or migrated · 1 fatal / shutdown timeout · 3 schema refused or locked (migration, another instance) · 4 no administrator · 5 login too privileged or missing grants,
+// or a setting EMS will not run with (storage certificate, secrets file, web port without HTTPS)
 const EXIT = { fatal: 1, schema: 3, admin: 4, access: 5 };
-const env = process.env;
+// the environment everything reads its settings and secrets from: the process's own, and once the secrets file is
+// opened (boot) that object with the file's values over it. process.env itself is never written.
+let env = process.env;
 const baseDir = inSea ? path.dirname(process.execPath) : process.cwd();
 const logDir = path.resolve(baseDir, env.EMS_LOG_DIR || 'logs');
 const runDir = path.resolve(baseDir, env.EMS_RUN_DIR || 'run');
@@ -62,6 +67,32 @@ function storageConfig(e = env) {
     if (x.code === 'db_cert_config_conflict') throw new Refused(EXIT.access, x.code, { hint: 'EMS_DB_CA_FILE verifies the server; remove EMS_DB_TRUST_CERT (it switches the check off)' });
     if (x.code === 'db_ca_file_unreadable') throw new Refused(EXIT.access, x.code, { hint: 'EMS_DB_CA_FILE must be a readable PEM file with the certificate(s) of the CA' });
     throw x;
+  }
+}
+
+// the secrets file and the web port's settings, before anything connects or listens: each problem is a start refusal
+// that names what to do (exit 5)
+const SECRET_HINTS = { not_windows: 'EMS_SECRETS_FILE works on Windows only (DPAPI)', file_missing: 'EMS_SECRETS_FILE names a file that is not there',
+  ps_language: 'Windows PowerShell runs in a restricted language mode for this account: DPAPI cannot be called' };
+async function openSecrets() {
+  try { return await loadSecrets({ env }); } catch (x) {
+    if (x.code !== 'secrets_unreadable') throw x;
+    throw new Refused(EXIT.access, 'secrets_unreadable', { reason: x.reason, hint: SECRET_HINTS[x.reason] || (x.reason === 'file' ? 'the account EMS runs as cannot read the secrets file: ops/set-secret.ps1 -Account <that account>' : /^dpapi_/.test(x.reason) ? 'Windows could not open the secrets file (written on another machine, or damaged): write it again with ops/set-secret.ps1'
+      : /^ps_/.test(x.reason) ? 'Windows PowerShell could not be run to open the file (blocked or too slow): see the site check under diagnostics' : 'the secrets file is damaged: write it again with ops/set-secret.ps1') });
+  }
+}
+const TLS_HINTS = { plain_http_refused: 'EMS_HOST is a network address: give EMS_TLS_PFX (HTTPS), or EMS_PLAIN_HTTP=1 with EMS_PROXY when an approved proxy in front speaks HTTPS, or leave EMS_HOST unset (this machine only)',
+  plain_http_needs_proxy: 'EMS_PLAIN_HTTP=1 needs EMS_PROXY=<the address of the proxy>: only that address is answered',
+  tls_config_conflict: 'EMS_TLS_PFX and EMS_PLAIN_HTTP=1 are both set: remove one',
+  tls_pfx_unreadable: { file: 'EMS_TLS_PFX cannot be read by this account', password: 'EMS_TLS_PFX_PASSWORD does not open the file', legacy_encryption: 'the PFX uses an old encryption (RC2/RC4): export it again with AES256-SHA256',
+    no_key: 'the PFX has no private key: export the certificate with its key', format: 'EMS_TLS_PFX is not a PKCS#12 file' } };
+function webPort() {
+  try {
+    const mode = tlsMode(env);
+    return { mode, tls: mode === 'https' ? readPfx(env.EMS_TLS_PFX, env.EMS_TLS_PFX_PASSWORD || '') : null };
+  } catch (x) {
+    if (!TLS_HINTS[x.code]) throw x;
+    throw new Refused(EXIT.access, x.code, { ...(x.reason ? { reason: x.reason } : {}), hint: typeof TLS_HINTS[x.code] === 'string' ? TLS_HINTS[x.code] : TLS_HINTS[x.code][x.reason] });
   }
 }
 
@@ -102,6 +133,11 @@ async function diagnose() {
 }
 async function diagnoseRun(progress) {
   let pool = null; let d = null; let host = null;
+  // the secrets file first (the database password may be in it); when it cannot be opened that is said and the run
+  // goes on with the environment alone
+  let secrets; try { const s = await loadSecrets({ env }); env = s.env; secrets = s.info; } catch (x) { secrets = { error: x.reason || 'error' }; }
+  let tls = null; try { const w = webPort(); tls = { mode: w.mode, cert: w.tls ? w.tls.facts : null }; } catch (x) { tls = { mode: x.event || 'error', cert: null }; }
+  const collectDiagnostics = o => collectAll({ ...o, tls, secrets });
   try {
     // the host first, without the database: what Windows says is known even when the database is not (D2).
     // --probe-host also starts the PowerShell check (DPAPI, language mode, elevation, ACL)
@@ -126,7 +162,7 @@ async function diagnoseRun(progress) {
 }
 
 async function main() {
-  let pool = null, apiPool = null, engine = null, app = null, maintenance = null, mt = null, mRun = null, stopping = null, booting = null, lock = null, lt = null, lockState = null;
+  let pool = null, apiPool = null, engine = null, app = null, maintenance = null, tt = null, mt = null, mRun = null, stopping = null, booting = null, lock = null, lt = null, lockState = null;
   const ac = new AbortController();
 
   // shutdown: once, whatever asks for it. A deadline guards against anything that does not finish; it does not keep
@@ -137,7 +173,7 @@ async function main() {
     const kill = setTimeout(() => { log({ event: 'shutdown_timeout', ms: limit }); process.exit(EXIT.fatal); }, limit).unref();
     ac.abort();
     await booting?.catch(() => {});   // start-up stops at its next step (it checks `stopping`); nothing is closed under it
-    clearTimeout(mt); mt = null; clearTimeout(lt); lt = null;
+    clearTimeout(mt); mt = null; clearTimeout(lt); lt = null; clearInterval(tt); tt = null;
     const closing = app ? app.close().catch(() => {}) : null;
     const dropped = engine ? await engine.stop() : null;
     if (engine && pool && !/lock_lost|superseded|schema/.test(reason) && await engine.owns()) await markStopped(pool).catch(e => log({ event: 'stop_mark_failed', code: e.code || e.name }));   // an upgrade right after this is not blocked (not after a lost lock: another platform may be running)
@@ -166,6 +202,15 @@ async function main() {
   await booting;
 
   async function boot() {
+    const secrets = await openSecrets();
+    env = secrets.env;
+    if (secrets.info.source === 'dpapi') log({ event: 'secrets_loaded', count: secrets.info.count, ignored: secrets.info.ignored, shadowed: secrets.info.shadowed.length });
+    if (stopping) return;
+    const web = webPort();
+    if (web.mode === 'plain_network') log({ event: 'plain_http_network', hint: 'the web port speaks plain HTTP to the proxy in EMS_PROXY (EMS_PLAIN_HTTP=1)' });
+    // a certificate that is over (or not valid yet) does not stop the start — the engine must run; it is said, and so is one about to end
+    const expired = f => { if (!f) return; if (f.days_left < 0) log({ event: 'tls_cert_expired', days: -f.days_left }); else if (f.not_yet_valid) log({ event: 'tls_cert_not_yet_valid' }); else if (f.days_left < 30) log({ event: 'tls_cert_expiring', days_left: f.days_left }); };
+    if (web.tls) expired(web.tls.facts);
     const dbCfg = storageConfig();
     // another server whose certificate is not checked: allowed (a stock SQL Server has nothing a CA file could verify),
     // but said at every start and in diagnostics
@@ -256,11 +301,29 @@ async function main() {
     watchLock();
     // changes are accepted only while the database locks are known to be ours (as the engine's writes are)
     const owner = () => !!lockState && (lockState.state === 'held' || lockState.state === 'retaken') && !needSchema;
-    ({ app } = createApi({ pool: apiPool, engine, log, cookieSecure: env.EMS_COOKIE_SECURE === '1', hosts: String(env.EMS_HOSTS || '').split(','), owner, diag: { env, logDir, runDir, lock: () => lockState, maintenance: () => (maintenance ? maintenance.last : null), startedMs: Date.now() - Math.round(process.uptime() * 1000) } }));
+    let reloadTls;
+    ({ app, reloadTls } = createApi({ pool: apiPool, engine, log, cookieSecure: env.EMS_COOKIE_SECURE === '1', hosts: String(env.EMS_HOSTS || '').split(','), owner,
+      tls: web.tls, hsts: env.EMS_HSTS === '1', proxy: web.mode !== 'https' && env.EMS_PROXY ? env.EMS_PROXY : null, diag: { tlsMode: web.mode, secrets: secrets.info, env, logDir, runDir, lock: () => lockState, maintenance: () => (maintenance ? maintenance.last : null), startedMs: Date.now() - Math.round(process.uptime() * 1000) } }));
     const port = Number(env.EMS_PORT || 8480);
-    await app.listen({ port, host: env.EMS_HOST || '127.0.0.1' });
+    // ("localhost" would make one listener per address it resolves to; one listener, so a renewed certificate reaches every connection)
+    await app.listen({ port, host: !env.EMS_HOST || env.EMS_HOST === 'localhost' ? '127.0.0.1' : env.EMS_HOST });
     if (stopping) return;
-    log({ event: 'ready', version: build.version, commit: build.commit, port: app.server.address().port, sea: inSea, run_id: control.runId, startup_ms: Math.round(Number(process.hrtime.bigint() - t0) / 1e6), restart_count: engine.restartCount });
+    // a renewed certificate file is taken up without a restart (looked at once a minute); one that cannot be used
+    // leaves the certificate in use and is said once. An expired certificate is said once a day.
+    if (web.tls) {
+      let stamp = web.tls.stamp; let badStamp = null; let saidDay = new Date().toISOString().slice(0, 10); let facts = web.tls.facts;
+      tt = setInterval(() => {
+        const now = stampOf(env.EMS_TLS_PFX);   // the file's content: null while it cannot be read (tried again next time)
+        if (now && now !== stamp && now !== badStamp) {
+          try { const next = readPfx(env.EMS_TLS_PFX, env.EMS_TLS_PFX_PASSWORD || ''); reloadTls(next); stamp = next.stamp; badStamp = null; facts = next.facts; log({ event: 'tls_reloaded', days_left: facts ? facts.days_left : null }); expired(facts); }
+          catch (e) { badStamp = now; log({ event: 'tls_reload_failed', reason: e.reason || e.code || 'error' }); }
+        }
+        const day = new Date().toISOString().slice(0, 10);
+        if (day !== saidDay) { saidDay = day; if (facts) expired({ ...facts, not_yet_valid: false, days_left: Math.floor((new Date(facts.not_after).getTime() - Date.now()) / 86400e3) }); }
+      }, Number(env.EMS_TLS_CHECK_MS || 60000));
+      tt.unref();
+    }
+    log({ event: 'ready', tls: web.mode, version: build.version, commit: build.commit, port: app.server.address().port, sea: inSea, run_id: control.runId, startup_ms: Math.round(Number(process.hrtime.bigint() - t0) / 1e6), restart_count: engine.restartCount });
   }
 }
 

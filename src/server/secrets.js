@@ -1,0 +1,66 @@
+'use strict';
+// Where secrets come from (A2). Everything that needs one reads it from the environment object main passes on; this
+// module makes that object:
+//   - the process environment (development; a site that keeps machine variables), and, when EMS_SECRETS_FILE is set,
+//   - a DPAPI-protected file (scope LocalMachine: it opens on this machine only — a copy of the file or of a backup is
+//     worth nothing elsewhere — and, on this machine, for whoever the file's ACL lets read it: the task's account,
+//     Administrators, SYSTEM). The machine scope needs no loaded user profile and no interactive logon of the task's
+//     account, so an administrator writes the file (ops/set-secret.ps1) and it opens at boot under any task logon type.
+//     It holds UTF-8 JSON { "v": 1, "values": { "<NAME>": "<value>" } }.
+// The file is opened once at start by one Windows PowerShell (as the site check does: one -Command, fixed text, .NET
+// calls only, a minimal environment); the clear text comes back on its standard output and never touches disk. A file
+// that is configured but cannot be opened is a start refusal — never a silent fall back to the environment.
+// process.env is not written: a child process must not inherit a secret.
+const fs = require('node:fs');
+const { runPowerShell } = require('./hostcheck');
+
+const ALLOWED = /^(EMS_DB_PASSWORD|EMS_TLS_PFX_PASSWORD|EMS_SRC_[A-Z0-9_]{1,64})$/;
+const VALUE_MAX = 4096; const OUT_MAX = 1024 * 1024; const READ_MS = 20000;
+
+// one -Command argument, single quotes only (see hostcheck.js for why). The path comes in through the environment.
+const SCRIPT = [
+  "$ErrorActionPreference = 'Stop'",
+  "'EMS_LANG=' + $ExecutionContext.SessionState.LanguageMode",
+  "try { [void][Reflection.Assembly]::Load('System.Security, Version=4.0.0.0, Culture=neutral, PublicKeyToken=b03f5f7f11d50a3a') } catch { 'EMS_ERR=load'; exit 0 }",
+  "try { $b = [IO.File]::ReadAllBytes($env:EMS_SECRETS_PATH) } catch { 'EMS_ERR=file'; exit 0 }",
+  "try { $d = [Security.Cryptography.ProtectedData]::Unprotect($b, $null, 'LocalMachine') } catch { $h = $_.Exception.HResult; if ($_.Exception.InnerException) { $h = $_.Exception.InnerException.HResult }; 'EMS_ERR=dpapi_' + ('{0:X8}' -f $h); exit 0 }",
+  // written by .NET itself, as one line whatever its length (not through PowerShell's output formatting)
+  "[Console]::Out.WriteLine('EMS_SECRETS=' + [Convert]::ToBase64String($d))",
+  "'EMS_DONE=1'",
+  'exit 0',
+].join('; ');
+
+const refuse = reason => Object.assign(new Error('secrets_unreadable'), { code: 'secrets_unreadable', reason });
+
+// -> { env, info: { source: 'env' | 'dpapi', count, ignored, shadowed } }; throws { code: 'secrets_unreadable', reason }
+// reason: not_windows | file_missing | ps_<run code> | ps_language | load | file | dpapi_<HRESULT> | format
+// count: names taken from the file; ignored: names in it that are not a secret EMS reads; shadowed: names that are
+// also machine variables (the file's value is used — remove the variable).
+async function loadSecrets({ env = process.env, platform = process.platform, run = runPowerShell, exists = fs.existsSync } = {}) {
+  const file = env.EMS_SECRETS_FILE;
+  if (!file) return { env, info: { source: 'env', count: 0, ignored: 0, shadowed: [] } };
+  if (platform !== 'win32') throw refuse('not_windows');
+  if (!exists(file)) throw refuse('file_missing');
+  const r = await run({ env, script: SCRIPT, extraEnv: { EMS_SECRETS_PATH: file }, outMax: OUT_MAX, timeoutMs: READ_MS });
+  const line = name => { const m = new RegExp(`^EMS_${name}=([A-Za-z0-9+/=_]*)\\r?$`, 'm').exec(String(r.stdout || '')); return m ? m[1] : null; };
+  if (r.code !== 'ok') throw refuse(`ps_${r.code}`);
+  const err = line('ERR');
+  if (err) throw refuse(/^(load|file|dpapi_[0-9A-F]{8})$/.test(err) ? err : 'format');
+  const b64 = line('SECRETS');
+  if (b64 == null || line('DONE') !== '1') throw refuse(line('LANG') && line('LANG') !== 'FullLanguage' ? 'ps_language' : 'format');
+  let values;
+  try {
+    const doc = JSON.parse(Buffer.from(b64, 'base64').toString('utf8').replace(/^﻿/, ''));
+    if (!doc || doc.v !== 1 || !doc.values || typeof doc.values !== 'object' || Array.isArray(doc.values)) throw new Error('shape');
+    values = doc.values;
+  } catch { throw refuse('format'); }
+  const out = { ...env }; const shadowed = []; let count = 0; let ignored = 0;
+  for (const [k, v] of Object.entries(values)) {
+    if (!ALLOWED.test(k) || typeof v !== 'string' || !v.length || v.length > VALUE_MAX) { ignored++; continue; }
+    if (env[k] != null && env[k] !== '') shadowed.push(k);
+    out[k] = v; count++;
+  }
+  return { env: out, info: { source: 'dpapi', count, ignored, shadowed } };
+}
+
+module.exports = { loadSecrets, SCRIPT, ALLOWED };

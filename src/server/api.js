@@ -83,11 +83,24 @@ const idParam = (name, max = 2147483647) => ({ params: { type: 'object', require
 // hosts: names this server is opened by, besides its addresses, `localhost` and the machine's own name (EMS_HOSTS).
 // owner: whether this process still holds the database (main's runtime lock); changes are refused while it does not.
 // limiter, sourceOf, kdfMax, kdfQueue, auditPerMin: the login limit's numbers (tests make them small).
-function createApi({ pool, engine, log = () => {}, cookieSecure = false, diag = {}, hosts = [], owner = () => true, limiter: limiterOpts = {}, sourceOf = req => sourceKey(req.socket.remoteAddress),
+// tls: { pfx, passphrase, facts } — HTTPS is spoken (and nothing else on this port); hsts: say so to browsers for a year
+// (the whole host name, every port: only for a name that is EMS's own). proxy: the address of the approved
+// TLS-terminating proxy in front (plain HTTP on the network): only it and this machine are answered, the browser's side
+// is HTTPS (Secure cookie), and the last X-Forwarded-For entry — the one the proxy adds — says where a sign-in comes from.
+function createApi({ pool, engine, log = () => {}, cookieSecure: cookieSecureOpt = false, diag = {}, hosts = [], owner = () => true, limiter: limiterOpts = {}, tls = null, hsts = false, proxy = null, sourceOf: sourceOfOpt = null, peerOf = req => req.socket.remoteAddress,
   kdfMax = 2, kdfQueue = 16, kdfPerSource = 4, auditPerMin = 60, verify = verifyPassword, requestTimeoutMs = 30000 }) {
   // a request must arrive (headers and body) within 30 s; Node looks for late ones every 5 s. No limit on the answer: a
   // source test may take as long as the source's own time limit.
-  const app = Fastify({ logger: false, bodyLimit: 1048576, requestTimeout: requestTimeoutMs, http: { requestTimeout: requestTimeoutMs, headersTimeout: requestTimeoutMs, connectionsCheckingInterval: Math.min(5000, requestTimeoutMs) } });
+  const limits = { requestTimeout: requestTimeoutMs, headersTimeout: requestTimeoutMs, connectionsCheckingInterval: Math.min(5000, requestTimeoutMs) };
+  const app = Fastify({ logger: false, bodyLimit: 1048576, requestTimeout: requestTimeoutMs,
+    ...(tls ? { https: { pfx: tls.pfx, passphrase: tls.passphrase, minVersion: 'TLSv1.2', handshakeTimeout: Math.min(10000, requestTimeoutMs), ...limits } } : { http: limits }) });
+  const cookieSecure = cookieSecureOpt || !!tls || !!proxy;
+  const proxyKey = proxy ? sourceKey(proxy) : null;
+  const sourceOf = sourceOfOpt || (req => {
+    const from = sourceKey(peerOf(req));
+    if (proxyKey && from === proxyKey) { const last = String(req.headers['x-forwarded-for'] || '').split(',').pop().trim(); if (net.isIP(last)) return sourceKey(last); }   // what the proxy itself added: the last entry
+    return from;
+  });
   const routes = []; app.addHook('onRoute', r => { for (const m of [].concat(r.method)) routes.push({ method: m, url: r.url }); });
   const limiter = createLimiter(limiterOpts);
 
@@ -101,10 +114,18 @@ function createApi({ pool, engine, log = () => {}, cookieSecure = false, diag = 
   // send JSON without a preflight, which this server never answers; a browser that says where the request comes from
   // (Origin, Sec-Fetch-Site) is also believed. The name check keeps a foreign name pointed at this address (DNS
   // rebinding) from being "the same origin".
+  // (a certificate's names are not taken as names of this server: a shared or wildcard certificate names other things too)
   const NAMES = new Set(['localhost', os.hostname(), ...hosts].map(h => String(h).trim().toLowerCase()).filter(Boolean));
+  let tlsFacts = tls ? tls.facts : null;
+  // a renewed certificate: connections made from now on get it
+  const reloadTls = next => { app.server.setSecureContext({ pfx: next.pfx, passphrase: next.passphrase, minVersion: 'TLSv1.2' }); tlsFacts = next.facts; };
+  if (tls && hsts) app.addHook('onSend', async (req, reply) => { reply.header('strict-transport-security', 'max-age=31536000'); });
+  const LOCAL = new Set(['127.0.0.1', sourceKey('::1')]);
   const nameOf = h => { const b = /^\[([^\]]+)\](?::\d+)?$/.exec(h); return b ? b[1] : h.replace(/:\d+$/, ''); };
   const hostOk = h => { const n = nameOf(String(h || '').toLowerCase()); return net.isIP(n) !== 0 || NAMES.has(n); };
   app.addHook('onRequest', async (req, reply) => {
+    // the proxy exception: plain HTTP is for the proxy (and this machine) only
+    if (proxyKey) { const from = sourceKey(peerOf(req)); if (from !== proxyKey && !LOCAL.has(from)) return reply.code(403).send({ error: 'proxy_only' }); }
     if (!hostOk(req.headers.host)) return reply.code(421).send({ error: 'unknown_host', hint: 'open EMS by the address or the name of its server; any other name must be listed in EMS_HOSTS' });
     // every request that is not a read, whatever its path looks like (the router decodes a path; this hook does not)
     if (req.method === 'GET' || req.method === 'HEAD') return undefined;
@@ -112,7 +133,7 @@ function createApi({ pool, engine, log = () => {}, cookieSecure = false, diag = 
     const o = req.headers.origin;
     if (o != null) {
       // host and port as the origin's scheme reads them (":80" of http and ":443" of https are the same as none)
-      let same = false; try { const u = new URL(o); same = /^https?:$/.test(u.protocol) && u.host === new URL(`${u.protocol}//${req.headers.host}`).host; } catch { /* "null", or not an origin */ }
+      let same = false; try { const u = new URL(o); same = (tls ? u.protocol === 'https:' : /^https?:$/.test(u.protocol)) && u.host === new URL(`${u.protocol}//${req.headers.host}`).host; } catch { /* "null", or not an origin */ }
       if (!same) return reply.code(403).send({ error: 'cross_origin' });
     }
     const site = req.headers['sec-fetch-site'];
@@ -769,7 +790,7 @@ function createApi({ pool, engine, log = () => {}, cookieSecure = false, diag = 
   let hostPassive = null; let hostChecked = null; let hostChecking = false;
   const hostFacts = async () => hostChecked || await (hostPassive ||= probeHost({ active: false, env: diag.env || process.env, sea: inSea }).catch(() => null));
   const diagnose = async () => collectDiagnostics({ pool, engine, log, env: diag.env || process.env, logDir: diag.logDir, runDir: diag.runDir, lock: diag.lock, startedMs: diag.startedMs,
-    host: await hostFacts(), maintenance: diag.maintenance });
+    host: await hostFacts(), maintenance: diag.maintenance, tls: diag.tlsMode ? { mode: diag.tlsMode, cert: tlsFacts } : null, secrets: diag.secrets || null });
   app.get('/api/v1/admin/diagnostics', { preHandler: admin }, async (req, reply) => { reply.header('cache-control', 'no-store'); return diagnose(); });
   app.get('/api/v1/admin/diagnostics/share', { preHandler: admin }, async (req, reply) => reply.header('cache-control', 'no-store').type('text/plain; charset=utf-8').send(shareText(await diagnose())));
   // D2: the site environment check (one Windows PowerShell: DPAPI, language mode, elevation, executable ACL). It starts a
@@ -999,7 +1020,7 @@ function createApi({ pool, engine, log = () => {}, cookieSecure = false, diag = 
     return reply.type(typeOf(name)).send(buf);
   });
 
-  return { app, summary, routes, limiter };
+  return { app, summary, routes, limiter, reloadTls, tlsFacts: () => tlsFacts };
 }
 
 module.exports = { createApi, WIDGETS, SETTING_LIMITS };

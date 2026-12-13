@@ -1,0 +1,113 @@
+<#
+.SYNOPSIS
+  Put a secret into (or take one out of) the EMS secrets file: a DPAPI-protected file that opens on this machine only,
+  for the account EMS runs as and for administrators.
+
+.DESCRIPTION
+  Run in an elevated PowerShell (an administrator). The task's account does not have to log on for this.
+    .\set-secret.ps1 -Name EMS_DB_PASSWORD -Account 'SVR\ems-svc'
+  The value is typed (not shown, not on the command line, not in the history), or comes from the pipeline, or
+  (-FromStdin) is one line on standard input.
+
+  The file holds JSON { "v": 1, "values": { NAME: value } }, protected as a whole with the machine's key (DPAPI,
+  LocalMachine): a copy of it, or of a backup that contains it, cannot be opened on another machine. On this machine
+  it can be opened by whoever may read it, so it lives in a folder of its own whose permissions are set here and not
+  inherited: Administrators and SYSTEM full control, the -Account read. Nobody else can read, replace or add a file.
+  Each run opens the file, changes one name, protects it again and replaces the file (one run at a time).
+
+  EMS reads the file once at start (machine variable EMS_SECRETS_FILE = this path, set by install-task.ps1
+  -SecretsFile): after a change, stop and start EMS.
+  Names EMS reads from it: EMS_DB_PASSWORD, EMS_TLS_PFX_PASSWORD and the collectors' EMS_SRC_<NAME>.
+  Only names are printed, never values.
+
+.EXAMPLE
+  .\set-secret.ps1 -Name EMS_DB_PASSWORD -Account 'SVR\ems-svc'
+  .\set-secret.ps1 -Name EMS_SRC_READER_PASSWORD
+  .\set-secret.ps1 -Name EMS_SRC_OLD_TOKEN -Remove
+  .\set-secret.ps1 -List
+#>
+[CmdletBinding()]
+param(
+  [string]$Name,
+  [string]$File = $(if ($f = [Environment]::GetEnvironmentVariable('EMS_SECRETS_FILE', 'Machine')) { $f } else { 'C:\ProgramData\EMS\secrets\secrets.bin' }),
+  [string]$Account,
+  [switch]$Remove,
+  [switch]$List,
+  [switch]$FromStdin,
+  [Parameter(ValueFromPipeline = $true)][string]$Value
+)
+begin { $piped = $null }
+process { if ($PSBoundParameters.ContainsKey('Value')) { $piped = $Value } }
+end {
+  $ErrorActionPreference = 'Stop'
+  [void][Reflection.Assembly]::Load('System.Security, Version=4.0.0.0, Culture=neutral, PublicKeyToken=b03f5f7f11d50a3a')
+  $utf8 = New-Object Text.UTF8Encoding($false)
+  $File = [IO.Path]::GetFullPath($File)
+  $dir = [IO.Path]::GetDirectoryName($File)
+
+  $mutex = New-Object Threading.Mutex($false, 'Global\ems-set-secret')
+  [void]$mutex.WaitOne()
+  try {
+    # the folder: made here with its permissions (not inherited), or — when it exists — given the -Account's read right
+    $admins = New-Object Security.Principal.SecurityIdentifier 'S-1-5-32-544'
+    $system = New-Object Security.Principal.SecurityIdentifier 'S-1-5-18'
+    $inherit = [Security.AccessControl.InheritanceFlags]'ContainerInherit, ObjectInherit'
+    $rule = { param($who, $right) New-Object Security.AccessControl.FileSystemAccessRule($who, $right, $inherit, 'None', 'Allow') }
+    if (-not [IO.Directory]::Exists($dir)) {
+      $acl = New-Object Security.AccessControl.DirectorySecurity
+      $acl.SetAccessRuleProtection($true, $false)
+      $acl.SetOwner($admins)
+      $acl.AddAccessRule((& $rule $admins 'FullControl')); $acl.AddAccessRule((& $rule $system 'FullControl'))
+      if ($Account) { $acl.AddAccessRule((& $rule (New-Object Security.Principal.NTAccount $Account) 'ReadAndExecute')) }
+      [void][IO.Directory]::CreateDirectory($dir, $acl)
+      Write-Host "made $dir (Administrators, SYSTEM$(if ($Account) { ", $Account read" }))"
+    } elseif ($Account) {
+      $acl = [IO.Directory]::GetAccessControl($dir, 'Access')
+      $acl.AddAccessRule((& $rule (New-Object Security.Principal.NTAccount $Account) 'ReadAndExecute'))
+      [IO.Directory]::SetAccessControl($dir, $acl)
+    }
+    # a folder ordinary users can write into is no place for this file
+    $open = @('S-1-1-0', 'S-1-5-11', 'S-1-5-32-545')
+    foreach ($a in [IO.Directory]::GetAccessControl($dir, 'Access').GetAccessRules($true, $true, [Security.Principal.SecurityIdentifier])) {
+      if ($a.AccessControlType -eq 'Allow' -and ($open -contains $a.IdentityReference.Value) -and ([int64]$a.FileSystemRights -band 0xD0156)) {
+        throw "ordinary users can write in $dir. Use a folder of its own (the default is C:\ProgramData\EMS\secrets), or remove that permission."
+      }
+    }
+
+    # what is in the file now (nothing when there is no file)
+    $values = [ordered]@{}
+    if ([IO.File]::Exists($File)) {
+      try { $clear = [Security.Cryptography.ProtectedData]::Unprotect([IO.File]::ReadAllBytes($File), $null, 'LocalMachine') }
+      catch { throw "cannot open ${File}: it was written on another machine or is damaged. Delete it and enter every secret again." }
+      $doc = $utf8.GetString($clear) | ConvertFrom-Json
+      if ($doc.v -ne 1) { throw 'unknown secrets file version' }
+      foreach ($p in $doc.values.PSObject.Properties) { $values[$p.Name] = [string]$p.Value }
+    }
+    if ($List) { Write-Host "${File} ($($values.Count) name(s))"; foreach ($k in $values.Keys) { Write-Host "  $k" }; return }
+
+    if ($Name -cnotmatch '^(EMS_DB_PASSWORD|EMS_TLS_PFX_PASSWORD|EMS_SRC_[A-Z0-9_]{1,64})$') { throw '-Name must be EMS_DB_PASSWORD, EMS_TLS_PFX_PASSWORD or EMS_SRC_<NAME> (A-Z, 0-9, _)' }
+    if ($Remove) {
+      if (-not $values.Contains($Name)) { Write-Host "$Name is not in ${File}"; return }
+      $values.Remove($Name)
+    } else {
+      if ($FromStdin) { $plain = [Console]::In.ReadLine() }   # for a caller that is not PowerShell: one line on standard input
+      elseif ($null -ne $piped) { $plain = $piped }
+      else {
+        $s = Read-Host "$Name" -AsSecureString
+        $b = [Runtime.InteropServices.Marshal]::SecureStringToBSTR($s)
+        try { $plain = [Runtime.InteropServices.Marshal]::PtrToStringBSTR($b) } finally { [Runtime.InteropServices.Marshal]::ZeroFreeBSTR($b) }
+      }
+      if (-not $plain -or $plain.Length -gt 4096) { throw 'the value must be 1 to 4096 characters' }
+      $values[$Name] = $plain; $plain = $null
+    }
+
+    $json = [ordered]@{ v = 1; values = $values } | ConvertTo-Json -Compress -Depth 3
+    $blob = [Security.Cryptography.ProtectedData]::Protect($utf8.GetBytes($json), $null, 'LocalMachine')
+    $json = $null
+    # written beside the file (inside the protected folder, so with its permissions) and moved over it: EMS never reads half a file
+    $tmp = "$File.$PID.tmp"
+    [IO.File]::WriteAllBytes($tmp, $blob)
+    if ([IO.File]::Exists($File)) { [IO.File]::Replace($tmp, $File, [NullString]::Value) } else { [IO.File]::Move($tmp, $File) }
+    Write-Host "${File}: $(if ($Remove) { 'removed' } else { 'set' }) $Name ($($values.Count) name(s) in the file). Stop and start EMS to use it."
+  } finally { $mutex.ReleaseMutex(); $mutex.Dispose() }
+}
