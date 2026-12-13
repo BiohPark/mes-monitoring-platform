@@ -51,7 +51,7 @@ export function MonthlyReport({ query }) {
       <div>
         <h1 className="page-title" tabIndex={-1} data-testid="report-title">{t('report.title', { y, m: Number(mo) })}</h1>
         <p className="muted" data-testid="report-meta">{t('report.meta', { from: full(d.from_utc), to: full(d.to_utc), tz: d.display_tz, at: full(d.as_of_utc) })}</p>
-        {d.provisional ? <p className="warn" data-testid="report-provisional"><b>{t('report.provisional', { at: full(d.closed_before_utc || d.as_of_utc) })}</b></p> : null}
+        {d.provisional ? <p className="warn" data-testid="report-provisional"><b>{d.closed_before_utc ? t('report.provisional', { at: full(d.closed_before_utc) }) : t('report.provisional_none')}</b></p> : null}
         {d.history !== 'complete' ? <p className="warn" data-testid="report-history">{t(`report.history.${d.history}`, { from: full(d.kept_from_utc) })}</p> : null}
       </div>
       {signoff ? <table className="signoff" data-testid="report-signoff"><thead><tr>{['write', 'review', 'approve'].map(k => <th key={k} scope="col">{t(`report.sign.${k}`)}</th>)}</tr></thead><tbody><tr><td /><td /><td /></tr></tbody></table> : null}

@@ -158,7 +158,7 @@ is real beside it (「점검 · 실제 위험」).
 - **Wall**: one screen, never scrolled — a list shows the rows that fit and counts the rest by state. A clock to the
   second (a frozen browser stops it), 「받음」 (when the last summary came), the place in a rotation (2/3), and, while
   anything is Red or unknown, a line with the counts above whatever board is shown. A wall account gets no names of
-  who acknowledged and no alert numbers; the counts only when one of its boards shows tiles or a problem list.
+  who acknowledged and no alert numbers, and of the counts only those its boards already show (tiles or a problem list: all three; a Red list: Red; an unknown list: unknown).
 
 ## Accounts, sessions and roles
 - **Roles**: `admin` everything; `operator` reads, works the alerts (acknowledge, note, take) and starts a quick maintenance on one signal; `viewer` reads; `wall` shows its board (or the boards of its rotation) and gets from the server only what the widgets on those boards show — nothing else of the API. Every person changes their own password under their name in the navigation (`#/account`); a wall account's password is set by an administrator. Turning a wall account into another role takes a new password (the old one was on a screen in the hall) and ends its sessions.

@@ -393,8 +393,9 @@ function createApi({ pool, engine, log = () => {}, cookieSecure: cookieSecureOpt
       WHERE s.enabled = 1 AND t.enabled = 1 AND (s.source_id IS NULL OR src.enabled = 1)
         AND NOT (c.code = 'platform' AND t.name = 'platform' AND s.metric = 'capacity_pct')   -- an alarm shown in the platform block, not a site signal
       ORDER BY c.sort, t.name, s.name;
-      ${alerts ? "SELECT id, signal_id, status, ack_by, ack_expires_utc FROM alert WHERE status <> 'resolved' ORDER BY id" : ''}`);
-    const by = alerts ? new Map(rs.recordsets[1].map(a => [a.signal_id, { id: a.id, status: a.status, ack_by: a.ack_by, ack_expires_utc: a.ack_expires_utc }])) : null;
+      ${alerts ? "SELECT id, signal_id, status, ack_by, ack_expires_utc FROM alert WHERE status <> 'resolved'" : ''}`);
+    // (the newest of a signal's open alerts wins: ordered here, the set is small)
+    const by = alerts ? new Map([...rs.recordsets[1]].sort((x, y) => Number(x.id) - Number(y.id)).map(a => [a.signal_id, { id: a.id, status: a.status, ack_by: a.ack_by, ack_expires_utc: a.ack_expires_utc }])) : null;
     return rs.recordsets[0].map(({ maintenance_window_id: mwId, maintenance_window: mwName, ...r }) => ({ ...r, maintenance_window: mwId != null ? { id: mwId, name: mwName } : null, state: r.state || 'gray', gray_kind: r.state ? r.gray_kind : 'unknown', last_reason_code: r.state ? r.last_reason_code : 'no_data' , ...(by ? { alert: by.get(r.id) || null } : {}) }));
   }
 
@@ -460,16 +461,20 @@ function createApi({ pool, engine, log = () => {}, cookieSecure: cookieSecureOpt
   const WALL_BAND = ['state', 'last_heartbeat_utc', 'self_stale_s', 'display_tz', 'health'];
   const WALL_SIGNAL = ['id', 'name', 'category', 'target', 'state', 'gray_kind', 'last_value', 'last_reason_code', 'last_sample_utc'];
   // a list row as a wall shows it: whether it is acknowledged, not by whom, and no alert number (a wall cannot open one)
-  const wallRow = r => { const { alert, ...rest } = r; return { ...rest, alert: alert ? { acked: alert.acked } : null }; };
+  const wallRow = r => ({ id: r.id, name: r.name, target: r.target, metric: r.metric, since_utc: r.since_utc, duration_s: r.duration_s, reason_code: r.reason_code,
+    ...('value' in r ? { value: r.value } : {}), alert: r.alert ? { acked: r.alert.acked } : null });
+  // which counts of the problem line a wall may have: those its boards already show in some form
+  const COUNT_KINDS = { red: ['category_tiles', 'red_list', 'problem_list'], unknown: ['category_tiles', 'unknown_gray_list', 'problem_list'], amber: ['category_tiles', 'problem_list'] };
   const VERDICT_KINDS = ['category_tiles', 'red_list', 'unknown_gray_list', 'problem_list'];
   const forWall = (s, kinds) => ({
     generated_utc: s.generated_utc,
     ...(kinds.has('category_tiles') ? { tiles: s.tiles } : {}),
     ...(kinds.has('red_list') || kinds.has('problem_list') ? { red: s.red.map(wallRow) } : {}),
     ...(kinds.has('problem_list') ? { amber: s.amber.map(wallRow) } : {}),
-    ...(kinds.has('unknown_gray_list') || kinds.has('problem_list') ? { unknown_gray: s.unknown_gray.map(wallRow), hold_gray_count: s.hold_gray_count } : {}),
+    ...(kinds.has('unknown_gray_list') || kinds.has('problem_list') ? { unknown_gray: s.unknown_gray.map(wallRow) } : {}),
+    ...(kinds.has('unknown_gray_list') ? { hold_gray_count: s.hold_gray_count } : {}),
     // the wall's problem strip: counts its boards already show in some form; the oldest Red only with a list that shows Red
-    ...(VERDICT_KINDS.some(k => kinds.has(k)) ? { verdict: { red: s.verdict.red, unknown: s.verdict.unknown, amber: s.verdict.amber,
+    ...(VERDICT_KINDS.some(k => kinds.has(k)) ? { verdict: { ...Object.fromEntries(Object.entries(COUNT_KINDS).filter(([, ks]) => ks.some(k => kinds.has(k))).map(([c]) => [c, s.verdict[c]])),
       ...(kinds.has('red_list') || kinds.has('problem_list') ? { oldest_red_since_utc: s.verdict.oldest_red_since_utc } : {}) } } : {}),
     ...(kinds.has('platform_status') ? { transitions_today: s.transitions_today, open_alerts: s.open_alerts } : {}),
     platform: Object.fromEntries((kinds.has('platform_status') ? [...WALL_BAND, 'reason_code', 'cycle_ms', 'restart_count'] : WALL_BAND).map(k => [k, s.platform[k]])),
@@ -714,7 +719,7 @@ function createApi({ pool, engine, log = () => {}, cookieSecure: cookieSecureOpt
           for (const w of Array.isArray(d.widgets) ? d.widgets : []) {
             if (!w || typeof w !== 'object' || Array.isArray(w)) { errs.push('definition.widgets: every widget is an object'); continue; }
             if (!WIDGETS.includes(w.kind)) errs.push(`widget kind "${w.kind}" is not one of ${WIDGETS.join(', ')}`);
-            if (w.kind === 'problem_list' && w.options != null && (typeof w.options !== 'object' || Array.isArray(w.options) || (w.options.max != null && !isInt(w.options.max, 1, 50)))) errs.push('problem_list: options.max must be 1..50');
+            if (w.kind === 'problem_list' && w.options != null && (typeof w.options !== 'object' || Array.isArray(w.options) || (w.options.max !== undefined && !isInt(w.options.max, 1, 50)))) errs.push('problem_list: options.max must be 1..50');
             if (w.w != null && !isInt(w.w, 1, 12)) errs.push('widget w must be 1..12');
             for (const k of ['id', 'title']) if (w[k] != null && typeof w[k] !== 'string') errs.push(`widget ${k} must be text`);   // (the screen prints them)
           }

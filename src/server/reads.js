@@ -4,7 +4,7 @@
 // here, by the local start of each UTC hour in the validated display_tz (any offset, also 30/45 minutes and DST): an
 // hour belongs to the day/month in which it starts locally, and seconds are never split at local midnight.
 const { sql } = require('./db');
-const { stateSeconds, keyOf, localParts, HOUR, SYSTEM_SIGNAL } = require('./retention');
+const { stateSeconds, keyOf, localParts, HOUR, SYSTEM_SIGNAL, LIMITS } = require('./retention');
 const { localToUtc } = require('./maintenance');
 
 const DAY = 24 * HOUR;
@@ -379,10 +379,10 @@ async function monthly(pool, month) {
       SUM(CASE WHEN opened_utc >= @a THEN 1 ELSE 0 END) AS n,
       SUM(CASE WHEN opened_utc >= @a AND resolved_utc <= @n AND resolved_reason = 'recovered' THEN 1 ELSE 0 END) AS rec,
       SUM(CASE WHEN opened_utc >= @a AND resolved_utc <= @n AND resolved_reason = 'recovered' THEN CAST(DATEDIFF_BIG(millisecond, opened_utc, resolved_utc) AS float) ELSE 0 END) AS ms,
-      SUM(CASE WHEN opened_utc >= @a AND resolved_utc <= @n AND resolved_reason <> 'recovered' THEN 1 ELSE 0 END) AS other,
+      SUM(CASE WHEN opened_utc >= @a AND resolved_utc <= @n AND ISNULL(resolved_reason, '') <> 'recovered' THEN 1 ELSE 0 END) AS other,
       SUM(CASE WHEN opened_utc >= @a AND (resolved_utc IS NULL OR resolved_utc > @n) THEN 1 ELSE 0 END) AS [open],
       SUM(CASE WHEN opened_utc < @a THEN 1 ELSE 0 END) AS carried
-    FROM alert WHERE (opened_utc >= @a AND opened_utc < @b) OR (opened_utc < @a AND (resolved_utc IS NULL OR resolved_utc > @a)) GROUP BY signal_id`)).recordset.map(r => [r.signal_id, r]));
+    FROM alert WHERE (opened_utc >= @a AND opened_utc < @b AND opened_utc <= @n) OR (opened_utc < @a AND (resolved_utc IS NULL OR resolved_utc > @a)) GROUP BY signal_id`)).recordset.map(r => [r.signal_id, r]));
   const rows = []; const byCat = new Map(); const byGroup = new Map(); const total = { sec: zero(), al: noAlerts() };
   const fold = (map, key, label, s, a) => { if (!map.has(key)) map.set(key, { key, label, sec: zero(), al: noAlerts() }); const o = map.get(key); addSec(o.sec, s); addAl(o.al, a); };
   for (const s of sigs) {
@@ -395,9 +395,11 @@ async function monthly(pool, month) {
   const group = map => [...map.values()].map(o => ({ key: o.key, name: o.label, ...measures(o.sec, o.al) }));
   // what is kept of the month: finalized hours older than hourly_days are purged (retention.js) — before that
   // boundary the month may have lost hours; a month that ends before it has lost them all
-  const hd = /^\d+$/.test(String(head.hd || '')) ? Number(head.hd) : 730;
+  // (as retention reads the setting, and by the hours that are the month's: [h0, h1))
+  const [hlo, hhi, hdef] = LIMITS.hourly_days;
+  const hd = /^\d+$/.test(String(head.hd || '')) ? Math.min(hhi, Math.max(hlo, Number(head.hd))) : hdef;
   const kept = dbNow.getTime() - hd * 86400e3;
-  const history = next.getTime() <= kept ? 'gone' : start.getTime() < kept ? 'partial' : 'complete';
+  const history = h1.getTime() - HOUR <= kept ? 'gone' : h0.getTime() < kept ? 'partial' : 'complete';
   const cur = monthOf(dbNow.getTime(), tz);
   return {
     month, display_tz: tz, from_utc: start.toISOString(), to_utc: next.toISOString(), as_of_utc: dbNow.toISOString(),

@@ -1,5 +1,5 @@
 // Boards: the summary shared by widgets, the "data stopped" band (decided in the browser, FR-SELF-3), widgets, the wall.
-import { Component, createContext, useContext, useEffect, useMemo, useRef, useState } from 'react';
+import { Component, createContext, useContext, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { t } from './strings';
 import { reg, useApi, useInterval, setDisplayTz, hhmm, full, dur, href, until, go, displayTz } from './lib';
 import { StateBadge, Shape, stateCls, stateLabel, Loading } from './ui';
@@ -9,24 +9,26 @@ const fmtSec = d => new Intl.DateTimeFormat('ko-KR', { timeZone: displayTz(), ho
 export const useSummary = () => useContext(SummaryCtx);   // (a screen that reads it is drawn again when the display zone or a site rule arrives)
 export function SummaryProvider({ children, band = false }) {   // band: the caller places the band itself (the wall)
   const s = useApi('/api/v1/summary', 5000);
-  const last = useRef(null); const got = useRef(null);
-  if (s.data && s.data !== last.current) { last.current = s.data; got.current = Date.now(); setDisplayTz(s.data.platform.display_tz); }
+  const last = useRef(null); const got = useRef(null); const gotMono = useRef(null);
+  if (s.data && s.data !== last.current) { last.current = s.data; got.current = Date.now(); gotMono.current = performance.now(); setDisplayTz(s.data.platform.display_tz); }
   const d = last.current;
-  // receivedMs: when this browser last got a summary — the screen's own age, whatever the server's clock says
-  const value = useMemo(() => ({ data: d, error: s.error, receivedMs: got.current }), [d, s.error]);
+  // receivedMs: when this browser last got a summary (shown); receivedMono: the same on a clock that a time
+  // correction does not move (judged)
+  const value = useMemo(() => ({ data: d, error: s.error, receivedMs: got.current, receivedMono: gotMono.current }), [d, s.error]);
   return <SummaryCtx.Provider value={value}>{band ? null : <StaleBand />}{children}</SummaryCtx.Provider>;
 }
 // its own 1-second clock, so only the band re-renders every second
 // Two different troubles, two different things to do: this browser gets no answer (the network, the server), or the
 // server answers but its collection has stopped (an old heartbeat).
 export function StaleBand() {
-  const { data: d, error, receivedMs } = useContext(SummaryCtx);
+  const { data: d, error, receivedMs, receivedMono } = useContext(SummaryCtx);
   const [, tick] = useState(0);
   useInterval(() => tick(x => x + 1), 1000);
   const hb = d && d.platform.last_heartbeat_utc ? new Date(d.platform.last_heartbeat_utc).getTime() : null;
   const staleMs = ((d && d.platform.self_stale_s) || 30) * 1000;
-  // no answer for 15 s (one is asked for every 5 s: three missed), or none ever came — whatever the heartbeat's own limit is
-  const unreachable = (!d && !!error) || (!!error && receivedMs != null && Date.now() - receivedMs > 15000);
+  // no answer for 15 s (one is asked for every 5 s: three missed — a request that hangs counts as missed), or none
+  // ever came and asking failed; judged before the heartbeat, which an old answer cannot speak for
+  const unreachable = (!d && !!error) || (receivedMono != null && performance.now() - receivedMono > 15000);
   if (unreachable) return <div className="band" role="alert" data-testid="stale-band" data-kind="unreachable">{t('band.unreachable', { at: receivedMs ? fmtSec(receivedMs) : t('band.never') })}</div>;
   const stopped = !!d && (hb == null || Date.now() - hb > staleMs);
   return stopped ? <div className="band" role="alert" data-testid="stale-band" data-kind="stopped">{t('band.stopped', { at: hb ? fmtSec(hb) : t('band.never') })}</div> : null;
@@ -80,18 +82,26 @@ const ackMark = r => (r.alert && r.alert.acked ? <span className="acked"> · {r.
 // Rows that fit the box they are in (a wall does not scroll): all of them first, then as many as fit once laid out;
 // what is left is counted by state. Elsewhere every row is shown.
 function useFit(n, enabled) {
-  const ref = useRef(null); const [fit, setFit] = useState(n);
-  useEffect(() => { setFit(n); }, [n]);
+  const ref = useRef(null); const [fit, setFit] = useState(n); const [room, setRoom] = useState(0);
+  // the rows start again from all of them when the number changes or the room does (a resize of the wall's body —
+  // observed there, not on the box being cut, which would undo every cut)
+  useEffect(() => { setFit(n); }, [n, room]);
   useEffect(() => {
     if (!enabled || !ref.current) return undefined;
-    const box = ref.current.closest('.widget') || ref.current;
-    const check = () => { if (box.scrollHeight > box.clientHeight + 1) setFit(f => Math.max(0, f - 1)); };
-    check();
-    const ro = new ResizeObserver(() => { setFit(n); });
-    ro.observe(box);
+    const body = ref.current.closest('.wall-body'); if (!body) return undefined;
+    let last = `${body.clientWidth}x${body.clientHeight}`;
+    const ro = new ResizeObserver(() => { const now = `${body.clientWidth}x${body.clientHeight}`; if (now !== last) { last = now; setRoom(x => x + 1); } });
+    ro.observe(body);
     return () => ro.disconnect();
+  }, [enabled]);
+  // then one row fewer while the box overflows itself or reaches below the wall's body
+  useLayoutEffect(() => {
+    if (!enabled || !ref.current || fit <= 0) return;
+    const box = ref.current.closest('.widget') || ref.current; const body = ref.current.closest('.wall-body');
+    const over = box.scrollHeight > box.clientHeight + 1 || (body && box.getBoundingClientRect().bottom > body.getBoundingClientRect().bottom + 1);
+    if (over) setFit(f => Math.max(0, f - 1));
   });
-  return [ref, enabled ? fit : n];
+  return [ref, enabled ? Math.min(fit, n) : n];
 }
 const left = rest => [['red', 'problems.left_red'], ['unknown', 'problems.left_unknown'], ['amber', 'problems.left_amber']]
   .filter(([k]) => rest[k]).map(([k, w]) => t(w, { n: rest[k] })).join(' · ');
@@ -111,7 +121,7 @@ function ProblemList({ max = 10 }) {
   const d = needSummary(); const wall = useContext(WallCtx);
   const all = d && d.red ? [...ORDER.flatMap(k => ((k === 'unknown' ? d.unknown_gray : d[k]) || []).map(r => ({ ...r, k })))] : [];
   all.sort((a, b) => ORDER.indexOf(a.k) - ORDER.indexOf(b.k) || (a.alert && a.alert.acked ? 1 : 0) - (b.alert && b.alert.acked ? 1 : 0) || new Date(a.since_utc || 0) - new Date(b.since_utc || 0));
-  const cap = Math.min(all.length, max);
+  const cap = Math.min(all.length, Number.isInteger(max) && max > 0 ? max : 10);
   const [ref, n] = useFit(cap, wall);
   if (!d || !d.red) return null;
   if (!all.length) return <p data-testid="problems-none">{t('problems.none')}</p>;
@@ -123,13 +133,14 @@ function ProblemList({ max = 10 }) {
   </tbody></table>{n < all.length ? <p className="more" data-testid="list-left">{t('problems.left', { list: left(rest) })}</p> : null}</div>;
 }
 // the summary in one line: is anything wrong, and how long the oldest Red has been so
-export function Verdict({ v, at }) {
-  if (!v) return null;
+export function Verdict({ v: given, at }) {
+  if (!given) return null;
+  const v = { red: 0, unknown: 0, amber: 0, ...given };   // (a wall gets only the counts its boards show)
   const word = v.total === 0 ? t('verdict.none') : v.red + v.unknown + v.amber === 0 ? (v.hold === v.total ? t('verdict.all_held', { n: v.total }) : t('verdict.ok', { n: v.total }))
     : [v.red ? t('verdict.red', { n: v.red }) : null, v.unknown ? t('verdict.unknown', { n: v.unknown }) : null, v.amber ? t('verdict.amber', { n: v.amber }) : null].filter(Boolean).join(' · ')
       + (v.oldest_red_since_utc ? ` — ${t('verdict.oldest', { d: dur((Date.now() - new Date(v.oldest_red_since_utc)) / 1000) })}` : '');
   const bad = v.red + v.unknown > 0;
-  return <p className={`verdict${bad ? ' bad' : ''}`} data-testid="verdict">{word}{at ? <span className="muted"> · {t('verdict.at', { at: fmtSec(at) })}</span> : null}</p>;
+  return <p className={`sum-verdict${bad ? ' bad' : ''}`} data-testid="verdict">{word}{at ? <span className="muted"> · {t('verdict.at', { at: fmtSec(at) })}</span> : null}</p>;
 }
 export function SummaryVerdict() {
   const { data } = useContext(SummaryCtx);
@@ -171,12 +182,14 @@ export function SignalTable({ rows }) {
 const WIDGETS = { category_tiles: CategoryTiles, red_list: RedList, unknown_gray_list: GrayList, problem_list: ProblemList, platform_status: PlatformStatus, signal_table: () => <SignalTable /> };
 
 export function Board({ uid, onTitle }) {
-  const b = useApi(`/api/v1/boards/${encodeURIComponent(uid)}`, 60000);
+  const [failing, setFailing] = useState(false);
+  const b = useApi(`/api/v1/boards/${encodeURIComponent(uid)}`, failing ? 15000 : 60000);
+  useEffect(() => { setFailing(!!b.error); }, [b.error]);
   const title = b.data && b.data.title;
   useEffect(() => { if (title && onTitle) onTitle(title); }, [title, onTitle]);
   if (b.error && !b.data) return <p className="err" role="alert">{t('board.cannot', { uid })}</p>;
   if (!b.data) return <Loading />;
-  return <div className="grid" data-testid={`board-${uid}`}>
+  return <>{b.error ? <p className="warn board-stale" role="status" data-testid="board-def-stale">{t('wall.def_stale')}</p> : null}<div className="grid" data-testid={`board-${uid}`}>
     {(b.data.definition.widgets || []).map(w => {
       const C = WIDGETS[w.kind];
       const title = w.title || t(`w.${w.kind}`);
@@ -184,7 +197,7 @@ export function Board({ uid, onTitle }) {
       if (!C) return <section key={w.id} className="widget failed" style={style}>{t('board.unknown_widget', { kind: w.kind })}</section>;
       return <Boundary key={w.id} title={title} style={style}><section className="widget" style={style} data-widget={w.kind}><h2>{title}</h2><C {...(w.options || {})} /></section></Boundary>;
     })}
-  </div>;
+  </div></>;
 }
 
 // the wall: a rotation shows its boards in turn, a plain board stays; while the definition cannot be read it tries again
@@ -210,7 +223,7 @@ function WallFrame({ uid, exit }) {
     return () => window.removeEventListener('keydown', onKey);
   }, [exit]);
   const v = data && data.verdict;
-  const strip = v && v.red + v.unknown > 0;
+  const strip = !!v && (v.red || 0) + (v.unknown || 0) > 0;
   const cur = list.length ? list[i % list.length] : '';
   return <div className="wall" data-testid="wall" data-board={cur}>
     <StaleBand />
@@ -223,12 +236,10 @@ function WallFrame({ uid, exit }) {
     {r.error && r.data ? <p className="warn" role="status" data-testid="wall-def-stale">{t('wall.def_stale')}</p> : null}
     <div className="wall-body">
       {r.error && !r.data ? <p className="err" role="alert">{t('wall.cannot', { uid })} — {t('common.retrying')}</p>
-        : !list.length ? <Loading /> : <WallCtx.Provider value={true}><Board key={cur} uid={cur} /></WallCtx.Provider>}
+        : !list.length ? <Loading /> : <Boundary title={t('page.wall')}><WallCtx.Provider value={true}><Board key={cur} uid={cur} /></WallCtx.Provider></Boundary>}
     </div>
     {exit && <a className="wall-exit" href={href(['summary'])}>{t('wall.exit')}</a>}
   </div>;
 }
-// (a failure anywhere in it is retried like a widget's, not a blank screen for good)
-export function Wall({ uid, exit }) {
-  return <Boundary title={t('page.wall')}><WallFrame uid={uid} exit={exit} /></Boundary>;
-}
+// (a failure in what it shows is retried like a widget's; the band, the clock and the way out stay)
+export const Wall = WallFrame;

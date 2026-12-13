@@ -11,7 +11,7 @@ const st = p => p.then(() => 200, e => e.status);
 
 test('Report numbers (unit): two decimals cut, 100 %, nothing to divide by, under a minute', async () => {
   const R = await import('../src/web/report.mjs');
-  assert.deepStrictEqual([R.pct(1), R.pct(0.99999), R.pct(0.5), R.pct(0), R.pct(null)], ['100 %', '99.99 %', '50.00 %', '0.00 %', null]);
+  assert.deepStrictEqual([R.pct(1), R.pct(0.99999), R.pct(0.5), R.pct(0), R.pct(null), R.pct(1044 / 3600), R.pct(2088 / 3600)], ['100 %', '99.99 %', '50.00 %', '0.00 %', null, '29.00 %', '58.00 %']);
   assert.deepStrictEqual([R.span(0), R.span(30), R.span(60), R.span(3600 + 120), R.span(null)], [{ zero: true }, { lt: true }, { h: 0, m: 1 }, { h: 1, m: 2 }, null]);
   assert.deepStrictEqual(R.availRange([{ availability: null }, { availability: 0.5 }, { availability: 1 }]), { n: 2, lo: 0.5, hi: 1 });
   assert.deepStrictEqual(R.availRange([{ availability: null }]), { n: 0, lo: null, hi: null });
@@ -48,8 +48,15 @@ test('U4: report coverage and alert outcomes as of; kept history; default month;
     assert.deepStrictEqual([rb.new_alerts, rb.recovered_alerts, rb.still_open, rb.coverage], [1, 0, 1, 1], 'outcomes as of the report, not by a status written later');
     assert.deepStrictEqual([r.total.new_alerts, r.total.carried_open, r.total.observed_s], [4, 1, 7200]);
     assert.deepStrictEqual([r.history, r.prev, r.next], ['complete', '2026-10', '2026-12']);
-    // the month in which nothing was watched has no ratio, and says so by null — not 0, not 100
-    assert.strictEqual(r.signals.every(x => x.coverage === null || (x.coverage >= 0 && x.coverage <= 1)), true);
+    // a signal that was only held or switched off in the month: nothing watched, no ratio — null, not 0, not 100
+    const h = await mk('h');
+    await q(pool, `INSERT sample_hourly (signal_id, hour_utc, config_version, ok_count, target_fail_count, collector_fail_count, green_s, hold_s, disabled_s, is_final) VALUES (${h}, '2026-11-15T00:00:00', 1, 0, 0, 0, 0, 1800, 1800, 1)`);
+    const rh = (await c.get('/api/v1/reports/monthly?month=2026-11')).signals.find(x => x.signal_id === h);
+    assert.deepStrictEqual([rh.watched_s, rh.coverage, rh.availability], [0, null, null]);
+    // a resolved alert without a reason is an outcome too ("ended otherwise"): the outcomes add up to the alerts opened
+    await q(pool, `INSERT alert (dedup_key, signal_id, status, opened_utc, resolved_utc, resolved_reason) VALUES ('k6', ${h}, 'resolved', '2026-11-16T00:00:00', '2026-11-16T01:00:00', NULL)`);
+    r = await c.get('/api/v1/reports/monthly?month=2026-11');
+    assert.ok(r.signals.every(x => x.new_alerts === x.recovered_alerts + x.ended_other + x.still_open), 'opened = recovered + other + open');
     // what is kept: hourly rows older than hourly_days are purged — a month before that boundary may have lost hours
     await c.put('/api/v1/admin/settings/hourly_days', { value: '1' });
     r = await c.get('/api/v1/reports/monthly?month=2026-11');
@@ -67,14 +74,14 @@ test('U4: report coverage and alert outcomes as of; kept history; default month;
     const t0 = Date.now();
     const state = (id, s, agoMs) => q(pool, `INSERT signal_state (signal_id, state, gray_kind, since_utc) VALUES (${id}, '${s}', ${s === 'gray' ? "'unknown'" : 'NULL'}, DATEADD(millisecond, -${agoMs}, SYSUTCDATETIME()))`);
     const g = await mk('g'); const u = await mk('u');
-    await state(a, 'red', 3 * 3600e3); await state(b, 'amber', 60e3); await state(g, 'green', 1000); await state(u, 'gray', 5000);
+    await state(h, 'green', 1000); await state(a, 'red', 3 * 3600e3); await state(b, 'amber', 60e3); await state(g, 'green', 1000); await state(u, 'gray', 5000);
     const al = (await q(pool, `INSERT alert (dedup_key, signal_id, status, opened_utc) OUTPUT inserted.id VALUES ('${a}:${tg.id}:a', ${a}, 'open', SYSUTCDATETIME())`))[0].id;
     await c.post(`/api/v1/alerts/${al}/ack`, {});
     const s = await c.get('/api/v1/summary');
     assert.deepStrictEqual([s.red.map(x => x.id), s.amber.map(x => x.id), s.unknown_gray.map(x => x.id)], [[a], [b], [u]]);
     assert.deepStrictEqual(s.red[0].alert, { id: al, acked: true, ack_by: 'admin' });
     assert.strictEqual(s.amber[0].alert, null);
-    assert.deepStrictEqual([s.verdict.red, s.verdict.amber, s.verdict.unknown, s.verdict.hold, s.verdict.total], [1, 1, 1, 0, 4]);
+    assert.deepStrictEqual([s.verdict.red, s.verdict.amber, s.verdict.unknown, s.verdict.hold, s.verdict.total], [1, 1, 1, 0, 5]);
     assert.ok(Math.abs(Date.parse(s.verdict.oldest_red_since_utc) - (t0 - 3 * 3600e3)) < 60e3);
 
     // --- a wall account: what its boards show, and never who acknowledged or the alert's number
@@ -88,20 +95,24 @@ test('U4: report coverage and alert outcomes as of; kept history; default month;
     assert.deepStrictEqual(Object.keys(w).sort(), ['generated_utc', 'platform', 'red', 'verdict']);
     assert.deepStrictEqual(w.red[0].alert, { acked: true }, 'acknowledged — not by whom, no number');
     assert.ok(!JSON.stringify(w).includes('admin'));
-    assert.deepStrictEqual(Object.keys(w.verdict).sort(), ['amber', 'oldest_red_since_utc', 'red', 'unknown']);
+    assert.deepStrictEqual(Object.keys(w.verdict).sort(), ['oldest_red_since_utc', 'red'], 'a Red list: the Red count and since when, not the others');
     await c.put(`/api/v1/admin/users/${user.id}`, { wall_board_uid: 'w-prob' });
     w = await wall.get('/api/v1/summary');
-    assert.deepStrictEqual(Object.keys(w).sort(), ['amber', 'generated_utc', 'hold_gray_count', 'platform', 'red', 'unknown_gray', 'verdict']);
+    assert.deepStrictEqual(Object.keys(w).sort(), ['amber', 'generated_utc', 'platform', 'red', 'unknown_gray', 'verdict']);
+    assert.deepStrictEqual(Object.keys(w.red[0]).sort(), ['alert', 'duration_s', 'id', 'metric', 'name', 'reason_code', 'since_utc', 'target', 'value'], 'the fields a row shows, nothing else');
     assert.ok([...w.red, ...w.amber, ...w.unknown_gray].every(x => !x.alert || (Object.keys(x.alert).join() === 'acked')));
     await c.post('/api/v1/admin/boards', { uid: 'w-tiles', kind: 'board', title: 'tiles', definition_json: { widgets: [{ id: 'a', kind: 'category_tiles' }] } });
     await c.put(`/api/v1/admin/users/${user.id}`, { wall_board_uid: 'w-tiles' });
     assert.deepStrictEqual(Object.keys((await wall.get('/api/v1/summary')).verdict).sort(), ['amber', 'red', 'unknown'], 'tiles only: the counts it shows, not since when');
+    await c.post('/api/v1/admin/boards', { uid: 'w-gray', kind: 'board', title: 'gray', definition_json: { widgets: [{ id: 'a', kind: 'unknown_gray_list' }] } });
+    await c.put(`/api/v1/admin/users/${user.id}`, { wall_board_uid: 'w-gray' });
+    assert.deepStrictEqual(Object.keys((await wall.get('/api/v1/summary')).verdict), ['unknown'], 'a list of unknowns: their count only');
     await c.put(`/api/v1/admin/users/${user.id}`, { wall_board_uid: 'w-table' });
     w = await wall.get('/api/v1/summary');
     assert.deepStrictEqual(Object.keys(w).sort(), ['generated_utc', 'platform'], 'a table only: no lists, no counts');
 
     // --- the board check: problem_list's options
-    for (const options of [{ max: 0 }, { max: 51 }, { max: 'ten' }, [1]]) {
+    for (const options of [{ max: 0 }, { max: 51 }, { max: 'ten' }, { max: null }, [1]]) {
       assert.strictEqual(await st(c.post('/api/v1/admin/boards', { uid: 'w-bad', kind: 'board', title: 'x', definition_json: { widgets: [{ id: 'a', kind: 'problem_list', options }] } })), 400, JSON.stringify(options));
     }
     // a new database's summary board shows the problem list

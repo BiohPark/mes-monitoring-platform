@@ -75,7 +75,7 @@ const ko = {
   'verdict.oldest': '가장 오래된 위험 {d}', 'verdict.at': '{at} 기준', 'board.stale': '새로 읽지 못했습니다. 아래는 앞서 읽은 내용입니다.',
   'wall.received': '받음 {at}', 'wall.place': '{i}/{n}', 'wall.def_stale': '전시 정의를 새로 읽지 못했습니다 — 앞서 읽은 것으로 보여 줍니다.',
   'nav.reports': '보고', 'report.title_short': '월간 보고', 'report.title': '월간 보고 · {y}년 {m}월', 'report.meta': '{from} ~ {to} ({tz}) · 만든 시각 {at}',
-  'report.provisional': '잠정 — {at}까지 확정. 그 뒤는 아직 닫히지 않은 시간으로 계산한 값입니다.', 'report.history.partial': '보관 기간이 지나 이 달의 앞부분 기록이 일부 지워졌을 수 있습니다({from} 이전).', 'report.history.gone': '보관 기간이 지나 이 달의 시간별 기록은 지워졌습니다. 아래는 남은 알림만입니다.',
+  'report.provisional': '잠정 — {at}까지 확정. 그 뒤는 아직 닫히지 않은 시간으로 계산한 값입니다.', 'report.history.partial': '보관 기간이 지나 이 달의 앞부분 기록이 일부 지워졌을 수 있습니다({from} 이전).', 'report.history.gone': '보관 기간이 지나 이 달의 시간별 기록은 지워졌습니다({from} 이전). 시간 값은 남은 것만입니다.', 'report.provisional_none': '잠정 — 아직 확정된 시간이 없습니다. 모든 값은 닫히지 않은 시간으로 계산한 값입니다.',
   'report.prev': '이전 달', 'report.next': '다음 달', 'report.print': '인쇄', 'report.signoff_on': '결재란 넣기', 'report.sign.write': '작성', 'report.sign.review': '검토', 'report.sign.approve': '승인',
   'report.bad_month': '이 달은 볼 수 없습니다(형식이 다르거나 아직 오지 않은 달).', 'report.none': '이 달의 보관된 기록이 없습니다.', 'report.na': '산정 불가', 'report.lt_min': '1분 미만', 'report.hm': '{h}시간 {m}분', 'report.m': '{m}분',
   'report.sum': '요약', 'report.sum.signals': '신호 {n}개 — 가용률을 낼 수 있는 신호 {with}개, 위험이 있었던 신호 {red}개',

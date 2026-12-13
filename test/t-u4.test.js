@@ -26,7 +26,7 @@ test('U4: the monthly report (screen, print), the summary verdict and links, a r
       WHEN MATCHED THEN UPDATE SET state = '${s}', gray_kind = ${s === 'gray' ? "'unknown'" : 'NULL'}, since_utc = DATEADD(millisecond, -${agoMs}, SYSUTCDATETIME())
       WHEN NOT MATCHED THEN INSERT (signal_id, state, gray_kind, since_utc) VALUES (${id}, '${s}', ${s === 'gray' ? "'unknown'" : 'NULL'}, DATEADD(millisecond, -${agoMs}, SYSUTCDATETIME()));`);
     for (let i = 0; i < 30; i++) await state(sigs[i], i < 12 ? 'red' : i < 16 ? 'gray' : i < 22 ? 'amber' : 'green', (30 - i) * 60e3);
-    await state(sigs[0], 'red', 50 * 3600e3);   // two days: its start shows its date
+    await state(sigs[0], 'red', 50.5 * 3600e3);   // two days: its start shows its date
     // last month: one signal with Red, one held all month (no ratio), an alert carried in
     const cur = new Intl.DateTimeFormat('en-CA', { timeZone: 'Asia/Seoul', year: 'numeric', month: '2-digit' }).format(new Date()).slice(0, 7);
     const [cy, cm] = cur.split('-').map(Number); const last = cm === 1 ? `${cy - 1}-12` : `${cy}-${String(cm - 1).padStart(2, '0')}`;
@@ -58,7 +58,7 @@ test('U4: the monthly report (screen, print), the summary verdict and links, a r
     assert.strictEqual(await page.locator('[data-testid=report-next]').count(), 0);
     await page.click('[data-testid=report-prev]'); await seen(`[data-testid=report-table] tr[data-id="${sigs[0]}"]`);
     // on paper: A4 width, nothing sticks out, no navigation or controls; the sign-off box only when asked for
-    await page.setViewportSize({ width: 794, height: 1123 });
+    await page.setViewportSize({ width: 703, height: 1000 });   // (A4 less 12 mm margins on each side)
     await page.emulateMedia({ media: 'print' });
     const paper = await page.evaluate(() => ({ over: document.documentElement.scrollWidth - document.documentElement.clientWidth,
       nav: getComputedStyle(document.querySelector('nav')).display, tools: getComputedStyle(document.querySelector('.report-tools')).display,
@@ -94,7 +94,9 @@ test('U4: the monthly report (screen, print), the summary verdict and links, a r
     assert.match(await wall.innerText('[data-testid=wall-strip]'), /^위험 12 · 모름 4 · 주의 6 — 가장 오래된 위험 2일 2시간/);
     const c1 = await wall.innerText('[data-testid=wall-clock]'); await sleep(1500);
     assert.notStrictEqual(await wall.innerText('[data-testid=wall-clock]'), c1, 'the clock moves');
-    const noScroll = () => wall.evaluate(() => { const e = document.documentElement; return [e.scrollHeight - e.clientHeight, e.scrollWidth - e.clientWidth, [...document.querySelectorAll('.wall .widget')].filter(w => w.scrollHeight > w.clientHeight + 1).length]; });
+    // nothing scrolls and nothing reaches below the wall's body: the page, the body, every widget
+    const noScroll = () => wall.evaluate(() => { const e = document.documentElement; const b = document.querySelector('.wall-body'); const bb = b.getBoundingClientRect().bottom;
+      return [e.scrollHeight - e.clientHeight, e.scrollWidth - e.clientWidth, [...document.querySelectorAll('.wall .widget')].filter(w => w.scrollHeight > w.clientHeight + 1 || w.getBoundingClientRect().bottom > bb + 1).length]; });
     await wseen('[data-testid=problems] [data-testid=list-left]');
     assert.deepStrictEqual(await noScroll(), [0, 0, 0], 'the problem board fits; the rest is counted');
     assert.match(await wall.innerText('[data-testid=problems] [data-testid=list-left]'), /^외 /);
@@ -107,7 +109,8 @@ test('U4: the monthly report (screen, print), the summary verdict and links, a r
     await wall.route('**/api/v1/**', r => r.abort());
     await wseen('[data-testid=stale-band][data-kind=unreachable]', 30000);
     assert.match(await wall.innerText('[data-testid=stale-band]'), /^서버에 연결할 수 없습니다 — 마지막 수신 \d\d:\d\d:\d\d$/);
-    assert.deepStrictEqual((await noScroll()).slice(0, 2), [0, 0]);
+    assert.deepStrictEqual(await noScroll(), [0, 0, 0], 'with the band showing too');
+    await pool.request().query("INSERT heartbeat (at_utc, cycle_ms, sources_run, target_fail, collector_fail, process_start_utc, restart_count) VALUES (SYSUTCDATETIME(), 10, 0, 0, 0, SYSUTCDATETIME(), 0)");   // (alive again when it comes back)
     await wall.unroute('**/api/v1/**');
     await wall.locator('[data-testid=stale-band]').waitFor({ state: 'detached', timeout: 20000 });
     // collection stops (an old heartbeat): 「수집이 멈췄습니다」

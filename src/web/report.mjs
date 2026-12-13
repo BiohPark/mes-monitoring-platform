@@ -4,7 +4,7 @@
 export function pct(v) {
   if (v == null || !Number.isFinite(v)) return null;
   if (v >= 1) return '100 %';
-  return `${(Math.floor(v * 10000) / 100).toFixed(2)} %`;   // (cut, not rounded: 99.999 % is not 100 %)
+  return `${(Math.min(9999, Math.floor(v * 10000 + 1e-9)) / 100).toFixed(2)} %`;   // (cut, not rounded: 99.999 % is not 100 %; 0.29 stays 29.00)
 }
 // -> null (nothing to say) | { zero } | { lt } (under a minute) | { h, m }
 export function span(s) {
