@@ -29,22 +29,31 @@ const spanOf = (a, now = Date.now()) => dur(((a.resolved_utc ? Date.parse(a.reso
 // what is being typed for an alert stays with that alert while this browser tab lives (closing the panel, another
 // alert, back and forward lose nothing); another person signing in starts empty
 const drafts = new Map(); let draftsOf = null;
-const unloadAsk = e => { if ([...drafts.values()].some(v => v.trim())) { e.preventDefault(); e.returnValue = ''; } };
+export function clearDrafts() { drafts.clear(); draftsOf = null; }
+// asked before the page is unloaded while something typed is unsent — on whatever screen that happens (one listener for the life of the page)
+window.addEventListener('beforeunload', e => { if ([...drafts.values()].some(v => v.trim())) { e.preventDefault(); e.returnValue = ''; } });
+// a change that is on its way, by alert: a panel opened again meanwhile waits for it like the one that sent it
+const inFlight = new Map();
 
 export function Alerts({ query, me }) {
   useSummary();
-  if (draftsOf !== me.login) { drafts.clear(); draftsOf = me.login; }
-  useEffect(() => { window.addEventListener('beforeunload', unloadAsk); return () => window.removeEventListener('beforeunload', unloadAsk); }, []);
+  const can = me.role === 'admin' || me.role === 'operator';
+  if (draftsOf !== me.login || !can) { drafts.clear(); draftsOf = me.login; }   // (somebody who cannot send a note keeps none)
   const tab = TABS.includes(query.tab) ? query.tab : 'open';
   const openId = tab === 'handover' ? null : alertId(query.open);
   const act = useApi(tab === 'handover' ? null : '/api/v1/alerts?status=active', 10000);
-  const can = me.role === 'admin' || me.role === 'operator';
   const rows = act.data || [];
   const here = patch => href(['alerts'], { ...query, ...patch });
+  // the panel closed: the focus goes back to the row it was opened from (or to the tabs)
+  const was = useRef(openId);
+  useEffect(() => {
+    if (was.current && !openId) { const el = document.querySelector(`[data-open="${was.current}"]`) || document.querySelector('[data-testid=alerts-tab-open]'); if (el) el.focus(); }
+    was.current = openId;
+  }, [openId]);
   return <Page title={t('page.alerts')}>
     <nav aria-label={t('alerts.tabs')} className="tabs no-print">{TABS.map(k => <a key={k} href={href(['alerts'], { tab: k === 'open' ? '' : k })} aria-current={tab === k ? 'page' : undefined} data-testid={`alerts-tab-${k}`}>
       {k === 'open' && act.data ? t('alerts.tab.open_n', { n: rows.length, u: rows.filter(a => a.status === 'open').length }) : t(`alerts.tab.${k}`)}</a>)}</nav>
-    {openId && <Panel key={openId} id={openId} row={rows.find(a => sameId(a, openId)) || null} active={rows} me={me} can={can} reload={act.reload} closeHref={here({ open: '' })} />}
+    {openId && <Panel key={openId} id={openId} row={rows.find(a => sameId(a, openId)) || null} active={rows} listTick={act.data} me={me} can={can} reload={act.reload} closeHref={here({ open: '' })} />}
     {tab === 'open' ? <Queue act={act} rows={rows} query={query} me={me} here={here} openId={openId} />
       : tab === 'history' ? <History here={here} openId={openId} /> : <Handover query={query} can={can} />}
   </Page>;
@@ -62,7 +71,7 @@ function Queue({ act, rows, query, me, here, openId }) {
         <caption>{t('alerts.caption', { n: shown.length, total: rows.length })}</caption>
         <thead><tr>{['id', 'now', 'signal', 'reason', 'opened', 'ack', 'assignee', 'notes'].map(c => <th key={c} scope="col">{t(`alerts.col.${c}`)}</th>)}</tr></thead>
         <tbody>{shown.map(a => <tr key={a.id} data-id={a.id} data-group={a.status === 'ack' ? 'ack' : a.ack_ended ? 'again' : 'new'} className={a.status === 'ack' ? 'acked' : undefined}>
-          <th scope="row"><a href={here({ open: a.id })} aria-current={openId && sameId(a, openId) ? 'true' : undefined} data-testid="alert-open">#{a.id}</a></th>
+          <th scope="row"><a href={here({ open: a.id })} aria-current={openId && sameId(a, openId) ? 'true' : undefined} data-testid="alert-open" data-open={a.id}>#{a.id}</a></th>
           <td><StateBadge state={a.state} grayKind={a.gray_kind} /></td>
           <td><a href={href(['signals', String(a.signal_id)])}>{a.signal_name}</a> <span className="muted">{a.target_name}</span></td>
           <td><code>{a.reason_code || ''}</code></td>
@@ -81,22 +90,36 @@ function eventText(e) {
   return `${head}${tail}`;
 }
 
-function Panel({ id, row, active, me, can, reload, closeHref }) {
+function Panel({ id, row, active, listTick, me, can, reload, closeHref }) {
   const sum = useSummary();
   const rule = sum.data && typeof sum.data.platform.ack_expire_h === 'number' ? sum.data.platform.ack_expire_h : null;
   const [one, setOne] = useState(null); const [oneErr, setOneErr] = useState(null);
   const [story, setStory] = useState(null);
   const [text, setTextRaw] = useState(drafts.get(id) || '');
   const [exp, setExp] = useState(''); const [custom, setCustom] = useState('');
-  const [busy, setBusy] = useState(false); const [msg, setMsg] = useState(null);
-  const run = useRef({ alive: true, busy: false, ctl: new AbortController(), seq: 0 });
-  useEffect(() => { const r = run.current; r.alive = true; return () => { r.alive = false; r.ctl.abort(); }; }, []);
+  const [busy, setBusy] = useState(inFlight.has(id)); const [msg, setMsg] = useState(null);
+  const run = useRef({ alive: true, ctl: new AbortController(), seq: 0, oneSeq: 0 });
+  const head = useRef(null);
   const setText = v => { setTextRaw(v); if (v) drafts.set(id, v); else drafts.delete(id); };
-  const loadOne = useCallback(() => { const r = run.current; return api(`/api/v1/alerts/${id}`, { signal: r.ctl.signal }).then(v => { if (r.alive) { setOne(v); setOneErr(null); } }, e => { if (r.alive && !r.ctl.signal.aborted) setOneErr(e); }); }, [id]);
-  // not among the open ones (it ended, or the address named it): read by itself
-  const listed = !!row;
-  useEffect(() => { if (!listed) loadOne(); }, [listed, loadOne]);
+  const loadOne = useCallback(() => {
+    const r = run.current; const n = ++r.oneSeq;
+    return api(`/api/v1/alerts/${id}`, { signal: r.ctl.signal }).then(v => { if (r.alive && n === r.oneSeq) { setOne(v); setOneErr(null); } }, e => { if (r.alive && n === r.oneSeq && !r.ctl.signal.aborted) setOneErr(e); });
+  }, [id]);
+  // what follows a change that was sent, whichever panel is open for this alert when its answer comes
+  const settle = useCallback(() => { const r = run.current; if (!r.alive) return; setBusy(false); setTextRaw(drafts.get(id) || ''); reload(); loadOne(); }, [id, reload, loadOne]);
+  useEffect(() => {
+    const r = run.current; r.alive = true;
+    if (inFlight.has(id)) inFlight.get(id).then(settle);
+    // opened from a row (the focus is on its link): the focus moves into the panel, so Tab and Esc work there
+    if (document.activeElement && document.activeElement.closest && document.activeElement.closest('[data-open]') && head.current) head.current.focus();
+    return () => { r.alive = false; r.ctl.abort(); };
+  }, []);   // eslint-disable-line react-hooks/exhaustive-deps
+  // not among the open ones (it ended, or the address named it): read by itself — and again with every reading of
+  // the list until it is known to have ended (what was read while it was open is not kept as how it is)
+  const listed = !!row; const ended = !!one && one.status === 'resolved';
+  useEffect(() => { if (!listed && !ended) loadOne(); }, [listed, ended, listTick, loadOne]);
   const a = row || one;
+  const unsure = !listed && !!one && !ended && !!listTick;   // the list no longer has it, and how it ended is not read yet
   // its story: what people did and what the signal showed, from when it opened to when it ended (or now). Read again
   // when the facts of the alert change.
   const sig = a ? [a.signal_id, a.opened_utc, a.resolved_utc || '', a.status, a.ack_utc || '', a.assignee || '', a.note_count].join('|') : null;
@@ -123,58 +146,62 @@ function Panel({ id, row, active, me, can, reload, closeHref }) {
   };
   const send = async (name, body, clears) => {
     const r = run.current;
-    if (r.busy) return;
-    r.busy = true; setBusy(true); setMsg(null);
-    try {
-      await api(`/api/v1/alerts/${id}/${name}`, { method: 'POST', body: JSON.stringify(body) });
-      if (clears) drafts.delete(id);
-      if (r.alive) { if (clears) setTextRaw(''); setMsg({ ok: t(`alerts.done.${name}`) }); }
-    } catch (e) { if (r.alive) setMsg(refusal(name, e)); } finally {
-      r.busy = false;
-      if (r.alive) { setBusy(false); reload(); loadOne(); }
-    }
+    if (inFlight.has(id)) return;
+    setBusy(true); setMsg(null);
+    const sent = drafts.get(id) || '';   // (the note box cannot be typed in while this is on its way)
+    const p = api(`/api/v1/alerts/${id}/${name}`, { method: 'POST', body: JSON.stringify(body) }).then(() => {
+      if (clears && (drafts.get(id) || '') === sent) drafts.delete(id);
+      if (r.alive) setMsg({ ok: t(`alerts.done.${name}`) });
+    }, e => { if (r.alive) setMsg(refusal(name, e)); }).then(() => { inFlight.delete(id); });
+    inFlight.set(id, p);
+    await p; settle();
   };
   const note = () => { const v = text.trim(); if (v) send('note', { text: v }, true); };
   const ack = () => {
     const body = {}; const v = text.trim();
     if (v) body.note = v;
-    if (exp === 'never') body.expires_in_h = 0;
-    else if (exp === 'custom') { const h = Number(custom); if (!Number.isInteger(h) || h < 1 || h > choices.max) { setMsg({ err: t('alerts.bad_hours', { max: choices.max }) }); return; } body.expires_in_h = h; } else if (exp) body.expires_in_h = Number(exp);
+    if (rule == null) return;
+    if (expNow === 'never') body.expires_in_h = 0;
+    else if (expNow === 'custom') { const h = Number(custom); if (!Number.isInteger(h) || h < 1 || h > choices.max) { setMsg({ err: t('alerts.bad_hours', { max: choices.max }) }); return; } body.expires_in_h = h; } else if (expNow) body.expires_in_h = Number(expNow);
     send('ack', body, !!v);
   };
   const choices = expiryChoices(rule == null ? 8 : rule, me.role === 'admin');
+  // (a choice made before the site's rule was known, or under another rule, is not sent)
+  const expNow = exp === '' || exp === 'custom' || (exp === 'never' ? choices.never : choices.hours.includes(Number(exp))) ? exp : '';
   const onKey = e => { if (e.key === 'Escape') { e.preventDefault(); go(closeHref); } };
   const noteKey = e => { if (e.key === 'Enter' && (e.ctrlKey || e.metaKey)) { e.preventDefault(); note(); } };   // always a note, never an acknowledgement
 
-  if (!a) return <section className="widget alert-panel" data-testid="alert-panel"><h2>{t('alerts.panel', { id })}</h2>
+  if (!a) return <section className="widget alert-panel" data-testid="alert-panel" onKeyDown={onKey}><h2 tabIndex={-1} ref={head}>{t('alerts.panel', { id })}</h2>
     {oneErr ? <p className="err" role="alert">{oneErr.status === 404 ? t('alerts.gone') : t('common.failed')}</p> : <Loading />}<p><a href={closeHref}>{t('alerts.close')}</a></p></section>;
   const closed = a.status === 'resolved';
   const newer = closed ? active.find(x => x.signal_id === a.signal_id && !sameId(x, id)) : null;
   const other = a.assignee && a.assignee !== me.login ? a.assignee : null;
   const lines = story ? timeline(a, story.events, story.changes) : null;
   return <section className="widget alert-panel" data-testid="alert-panel" data-id={id} data-status={a.status} onKeyDown={onKey}>
-    <h2>{t('alerts.panel', { id })} · {a.signal_name} <span className="muted">{a.target_name}</span></h2>
+    <h2 tabIndex={-1} ref={head}>{t('alerts.panel', { id })} · {a.signal_name} <span className="muted">{a.target_name}</span></h2>
+    {oneErr && !listed ? <p className="warn" role="alert" data-testid="alert-stale">{t('alerts.one_failed')} <button type="button" onClick={loadOne}>{t('alerts.retry')}</button></p> : null}
     <p><StateBadge state={a.state} grayKind={a.gray_kind} /> {t('alerts.now_state')} · {t('alerts.opened_at', { at: full(a.opened_utc), d: spanOf(a) })} · <code>{a.reason_code || ''}</code></p>
     <p data-testid="alert-facts">{closed ? <b>{t('alerts.ended_at', { how: endWord(a), at: full(a.resolved_utc) })}</b> : <b>{ackWord(a)}</b>}
       {!closed ? ` · ${a.assignee ? t('alerts.held_by', { who: a.assignee }) : t('alerts.held_none')}` : ''}</p>
     {newer ? <p className="warn" data-testid="alert-newer">{t('alerts.newer')} <a href={href(['alerts'], { open: newer.id })}>{t('alerts.newer_link', { id: newer.id })}</a></p> : null}
     <p className="no-print"><a href={href(['signals', String(a.signal_id)], alertWindow(a, Date.now()))} data-testid="alert-chart">{t('alerts.chart')}</a> · <a href={closeHref} data-testid="alert-close">{t('alerts.close')}</a></p>
     {can ? <div className="alert-form no-print">
-      <label>{closed ? t('alerts.note_closed') : t('alerts.note')}<textarea value={text} maxLength={NOTE_MAX} rows={3} onChange={e => setText(e.target.value)} onKeyDown={noteKey} data-testid="alert-note" /></label>
+      <label>{closed ? t('alerts.note_closed') : t('alerts.note')}<textarea value={text} maxLength={NOTE_MAX} rows={3} readOnly={busy} onChange={e => setText(e.target.value)} onKeyDown={noteKey} data-testid="alert-note" /></label>
       <p className="muted hint">{t('alerts.note_left', { n: NOTE_MAX - text.length })}</p>
       <div className="row">
-        {a.status === 'open' ? <>
-          <label>{t('alerts.expires')} <select value={exp} onChange={e => setExp(e.target.value)} data-testid="alert-expires">
+        {a.status === 'open' && !unsure ? <>
+          <label>{t('alerts.expires')} <select value={expNow} onChange={e => setExp(e.target.value)} data-testid="alert-expires">
             <option value="">{rule == null ? t('alerts.exp.rule') : rule === 0 ? t('alerts.exp.rule_never') : t('alerts.exp.rule_h', { h: rule })}</option>
             {choices.hours.map(h => <option key={h} value={h}>{t('alerts.exp.h', { h })}</option>)}
             <option value="custom">{t('alerts.exp.custom')}</option>{choices.never ? <option value="never">{t('alerts.exp.never')}</option> : null}</select></label>
-          {exp === 'custom' ? <label>{t('alerts.exp.hours', { max: choices.max })} <input type="number" min={1} max={choices.max} step={1} value={custom} onChange={e => setCustom(e.target.value)} data-testid="alert-hours" /></label> : null}
-          <button type="button" className="primary" disabled={busy} onClick={ack} data-testid="alert-ack">{t('alerts.do.ack')}</button></> : null}
+          {expNow === 'custom' ? <label>{t('alerts.exp.hours', { max: choices.max })} <input type="number" min={1} max={choices.max} step={1} value={custom} onChange={e => setCustom(e.target.value)} data-testid="alert-hours" /></label> : null}
+          <button type="button" className="primary" disabled={busy || rule == null} onClick={ack} data-testid="alert-ack">{t('alerts.do.ack')}</button>
+          {rule == null ? <span className="muted">{t('alerts.rule_wait')}</span> : null}</> : null}
         <button type="button" disabled={busy || !text.trim()} onClick={note} data-testid="alert-note-save">{t('alerts.do.note')}</button>
-        {a.status === 'ack' ? <button type="button" disabled={busy} data-testid="alert-unack" onClick={() => window.confirm(t('alerts.ask.unack', { by: a.ack_by || '' })) && send('unack', { ack_utc: new Date(a.ack_utc).toISOString() })}>{t('alerts.do.unack')}</button> : null}
-        {!closed && !a.assignee ? <button type="button" disabled={busy} data-testid="alert-take" onClick={() => send('take', {})}>{t('alerts.do.take')}</button> : null}
-        {!closed && a.assignee === me.login ? <button type="button" disabled={busy} data-testid="alert-release" onClick={() => send('release', {})}>{t('alerts.do.release')}</button> : null}
-        {!closed && other && me.role === 'admin' ? <>
+        {a.status === 'ack' && !unsure ? <button type="button" disabled={busy} data-testid="alert-unack" onClick={() => window.confirm(t('alerts.ask.unack', { by: a.ack_by || '' })) && send('unack', { ack_utc: new Date(a.ack_utc).toISOString() })}>{t('alerts.do.unack')}</button> : null}
+        {!closed && !unsure && !a.assignee ? <button type="button" disabled={busy} data-testid="alert-take" onClick={() => send('take', {})}>{t('alerts.do.take')}</button> : null}
+        {!closed && !unsure && a.assignee === me.login ? <button type="button" disabled={busy} data-testid="alert-release" onClick={() => send('release', {})}>{t('alerts.do.release')}</button> : null}
+        {!closed && !unsure && other && me.role === 'admin' ? <>
           <button type="button" disabled={busy} data-testid="alert-take-over" onClick={() => window.confirm(t('alerts.ask.take', { who: other })) && send('take', { from: other })}>{t('alerts.do.take_over')}</button>
           <button type="button" disabled={busy} data-testid="alert-release-for" onClick={() => window.confirm(t('alerts.ask.release', { who: other })) && send('release', { from: other })}>{t('alerts.do.release_for')}</button></> : null}
       </div>
@@ -197,15 +224,17 @@ function Panel({ id, row, active, me, can, reload, closeHref }) {
 // closed alerts, newest by number (the order they opened in), a page at a time
 function History({ here, openId }) {
   const [st, setSt] = useState({ rows: [], next: null, more: false, error: null, busy: true });
-  const seq = useRef(0);
+  const seq = useRef(0); const ctl = useRef(null);
   const load = (before, prev) => {
     const n = ++seq.current;
+    if (ctl.current) ctl.current.abort();
+    ctl.current = new AbortController();
     setSt(s => ({ ...s, rows: prev, busy: true, error: null }));
-    api(`/api/v1/alerts?status=resolved&limit=${PAGE}${before ? `&before_id=${before}` : ''}`, { raw: 'json' }).then(r => {
+    api(`/api/v1/alerts?status=resolved&limit=${PAGE}${before ? `&before_id=${before}` : ''}`, { raw: 'json', signal: ctl.current.signal }).then(r => {
       if (n === seq.current) setSt({ rows: [...prev, ...r.data], next: r.headers.get('x-next-before-id'), more: r.headers.get('x-has-more') === 'true', error: null, busy: false });
     }, e => { if (n === seq.current) setSt(s => ({ ...s, busy: false, error: e })); });
   };
-  useEffect(() => { load(null, []); return () => { seq.current++; }; }, []);   // eslint-disable-line react-hooks/exhaustive-deps
+  useEffect(() => { load(null, []); return () => { seq.current++; if (ctl.current) ctl.current.abort(); }; }, []);   // eslint-disable-line react-hooks/exhaustive-deps
   const rows = st.rows;
   return <section className="widget">
     <p className="row no-print"><button type="button" disabled={st.busy} onClick={() => load(null, [])} data-testid="history-reload">{t('alerts.reload')}</button><span className="muted">{t('alerts.history_hint')}</span></p>
@@ -213,7 +242,7 @@ function History({ here, openId }) {
     {rows.length ? <div className="scroll"><table data-testid="alerts-history">
       <thead><tr>{['id', 'signal', 'opened', 'ended', 'length', 'how', 'notes'].map(c => <th key={c} scope="col">{t(`alerts.col.${c}`)}</th>)}</tr></thead>
       <tbody>{rows.map(a => <tr key={a.id} data-id={a.id}>
-        <th scope="row"><a href={here({ open: a.id })} aria-current={openId && sameId(a, openId) ? 'true' : undefined}>#{a.id}</a></th>
+        <th scope="row"><a href={here({ open: a.id })} aria-current={openId && sameId(a, openId) ? 'true' : undefined} data-open={a.id}>#{a.id}</a></th>
         <td><a href={href(['signals', String(a.signal_id)])}>{a.signal_name}</a> <span className="muted">{a.target_name}</span></td>
         <td>{full(a.opened_utc)}</td><td>{full(a.resolved_utc)}</td><td>{spanOf(a)}</td><td>{endWord(a)}</td><td>{a.note_count || ''}</td></tr>)}</tbody></table></div>
       : st.busy ? <Loading /> : !st.error ? <p data-testid="history-none">{t('alerts.history_none')}</p> : null}
@@ -225,54 +254,58 @@ function History({ here, openId }) {
 const HOURS = [8, 12, 24];
 const oneLine = s => String(s).replace(/\s+/g, ' ').trim();
 function Handover({ query, can }) {
-  const sum = useSummary();
+  useSummary();
   const h = HOURS.includes(Number(query.h)) ? Number(query.h) : 12;
   const [st, setSt] = useState({ busy: true });
   const [notes, setNotes] = useState(false); const [copied, setCopied] = useState(null);
-  const seq = useRef(0); const box = useRef(null);
+  const seq = useRef(0); const box = useRef(null); const ctl = useRef(null);
   const load = useCallback(() => {
     const n = ++seq.current; const to = new Date(); const from = new Date(to.getTime() - h * 3600e3);
     setSt(s => ({ ...s, busy: true, error: null })); setCopied(null);
-    Promise.all([api('/api/v1/alerts?status=active&include=last_note'),
-      api(`/api/v1/alerts?status=resolved&limit=200&include=last_note&from=${encodeURIComponent(from.toISOString())}&to=${encodeURIComponent(to.toISOString())}`, { raw: 'json' }),
-      api('/api/v1/signals')]).then(([act, res, sigs]) => {
-      if (n === seq.current) setSt({ busy: false, at: to, from, act: sortActive(act), closed: res.data, more: res.headers.get('x-has-more') === 'true', held: sigs.filter(s => s.hold_kind) });
+    if (ctl.current) ctl.current.abort();
+    const signal = (ctl.current = new AbortController()).signal;
+    // (the platform's line is read with the rest: the page is of one moment)
+    Promise.all([api('/api/v1/alerts?status=active&include=last_note', { signal }),
+      api(`/api/v1/alerts?status=resolved&limit=200&include=last_note&from=${encodeURIComponent(from.toISOString())}&to=${encodeURIComponent(to.toISOString())}`, { raw: 'json', signal }),
+      api('/api/v1/signals', { signal }), api('/api/v1/summary', { signal }).then(x => x.platform, () => null)]).then(([act, res, sigs, platform]) => {
+      if (n === seq.current) setSt({ busy: false, h, at: to, from, act: sortActive(act), closed: res.data, more: res.headers.get('x-has-more') === 'true', held: sigs.filter(s => s.hold_kind), platform });
     }, error => { if (n === seq.current) setSt(s => ({ ...s, busy: false, error })); });
   }, [h]);
-  useEffect(() => { load(); return () => { seq.current++; }; }, [load]);
+  useEffect(() => { load(); return () => { seq.current++; if (ctl.current) ctl.current.abort(); }; }, [load]);
   useEffect(() => { if (copied === 'box' && box.current) { box.current.focus(); box.current.select(); } }, [copied]);
   const head = <nav className="tabs no-print" aria-label={t('handover.hours')}>{HOURS.map(x => <a key={x} href={href(['alerts'], { tab: 'handover', h: x === 12 ? '' : x })} aria-current={x === h ? 'true' : undefined}>{t('handover.h', { h: x })}</a>)}</nav>;
   if (!st.at) return <section className="widget">{head}{st.error ? <p className="err" role="alert">{t('common.failed')} <button type="button" onClick={load}>{t('alerts.reload')}</button></p> : <Loading />}</section>;
-  const now = st.at.getTime();
+  const now = st.at.getTime(); const hr = st.h;   // (the hours of what is on the screen — another choice is being read)
   const noteOf = a => (notes && a.last_note ? ` · ${t('handover.note', { by: a.last_note.by, at: until(a.last_note.at_utc), text: oneLine(a.last_note.text) })}` : '');
-  const p = sum.data && sum.data.platform;
+  const p = st.platform;
   const parts = [
     { key: 'open', title: t('handover.open', { n: st.act.length }), none: t('handover.open_none'),
       lines: st.act.map(a => `#${a.id} ${a.signal_name} (${a.target_name}) · ${t('handover.opened', { at: full(a.opened_utc), d: spanOf(a, now) })} · ${ackWord(a, now)}${a.assignee ? ` · ${t('alerts.held_by', { who: a.assignee })}` : ''}${a.note_count ? ` · ${t('handover.notes', { n: a.note_count })}` : ''}${noteOf(a)}`) },
-    { key: 'closed', title: t('handover.closed', { h, n: st.closed.length }), none: t('handover.closed_none'), more: st.more,
+    { key: 'closed', title: t('handover.closed', { h: hr, n: st.closed.length }), none: t('handover.closed_none'), more: st.more,
       lines: st.closed.map(a => `#${a.id} ${a.signal_name} (${a.target_name}) · ${full(a.opened_utc)} ~ ${full(a.resolved_utc)} (${spanOf(a)}) · ${endWord(a)}${a.note_count ? ` · ${t('handover.notes', { n: a.note_count })}` : ''}${noteOf(a)}`) },
     { key: 'held', title: t('handover.held', { n: st.held.length }), none: t('handover.held_none'),
       lines: st.held.map(s => `${s.name} (${s.target}) · ${s.hold_kind === 'maintenance' ? t('signal.held_maintenance', { name: s.maintenance_window ? s.maintenance_window.name : '' }) : t('signal.held')}`) },
     { key: 'platform', title: t('handover.platform'), none: t('handover.platform_none'),
       lines: p ? [t('handover.platform_line', { state: stateLabel(p.state, null), at: p.last_heartbeat_utc ? full(p.last_heartbeat_utc) : t('common.none') })] : [] },
   ];
-  const title = t('handover.title', { at: full(st.at), tz: displayTz(), h });
-  const textOut = [title, '', ...parts.flatMap(x => [`■ ${x.title}`, ...(x.lines.length ? x.lines.map(l => `- ${l}`) : [`- ${x.none}`]), ...(x.more ? [`- ${t('handover.more')}`] : []), ''])].join('\n').trimEnd();
+  const title = t('handover.title', { at: full(st.at), tz: displayTz(), h: hr });
+  const fresh = !st.busy && hr === h;
+  const textOut = [title, t('handover.inside'), '', ...parts.flatMap(x => [`■ ${x.title}`, ...(x.lines.length ? x.lines.map(l => `- ${l}`) : [`- ${x.none}`]), ...(x.more ? [`- ${t('handover.more')}`] : []), ''])].join('\n').trimEnd();
   const copy = async () => {
     try { if (!navigator.clipboard || !navigator.clipboard.writeText) throw new Error('no clipboard'); await navigator.clipboard.writeText(textOut); setCopied('ok'); } catch { setCopied('box'); }
   };
   return <section className="widget handover" data-testid="handover">{head}
     <div className="row no-print">
       <button type="button" disabled={st.busy} onClick={load} data-testid="handover-reload">{t('alerts.reload')}</button>
-      <button type="button" onClick={() => window.print()}>{t('handover.print')}</button>
-      <button type="button" onClick={copy} data-testid="handover-copy">{t('handover.copy')}</button>
+      <button type="button" disabled={!fresh} onClick={() => window.print()}>{t('handover.print')}</button>
+      <button type="button" disabled={!fresh} onClick={copy} data-testid="handover-copy">{t('handover.copy')}</button>
       {can ? <label className="check"><input type="checkbox" checked={notes} onChange={e => { setNotes(e.target.checked); setCopied(null); }} data-testid="handover-notes" /> {t('handover.with_notes')}</label> : null}
     </div>
-    <p className="muted hint no-print">{t('handover.inside')}</p>
     <div role="status" className="no-print">{copied === 'ok' ? <p className="ok" data-testid="handover-copied">{t('handover.copied')}</p> : null}
       {copied === 'box' ? <><p className="warn" data-testid="handover-nocopy">{t('handover.copy_failed')}</p><textarea ref={box} readOnly rows={10} value={textOut} data-testid="handover-box" aria-label={t('handover.copy')} /></> : null}</div>
     {st.error ? <p className="warn" role="status">{t('alerts.stale')}</p> : null}
     <p data-testid="handover-title"><b>{title}</b></p>
+    <p className="muted hint">{t('handover.inside')}</p>
     {parts.map(x => <div key={x.key} data-testid={`handover-${x.key}`}><h3>{x.title}</h3>
       {x.lines.length ? <ul>{x.lines.map((l, i) => <li key={i}>{l}</li>)}</ul> : <p className="muted">{x.none}</p>}
       {x.more ? <p className="warn">{t('handover.more')}</p> : null}</div>)}

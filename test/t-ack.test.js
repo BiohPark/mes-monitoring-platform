@@ -125,9 +125,12 @@ test('Ack: ends after the setting (or what the request says), the engine reopens
     assert.strictEqual((await row(a)).assignee, 'op1');
     await c.post(`/api/v1/alerts/${a}/take`, { from: 'op1' });
     assert.strictEqual((await row(a)).assignee, 'admin', 'an administrator takes over');
+    // naming a holder is a condition: it is not that one any more (it is the administrator's own now) — nothing happens
+    assert.deepStrictEqual([await st(c.post(`/api/v1/alerts/${a}/release`, { from: 'op1' })), await st(c.post(`/api/v1/alerts/${a}/take`, { from: 'op1' })), (await row(a)).assignee], [409, 409, 'admin']);
     await c.post(`/api/v1/alerts/${a}/release`, {});
     assert.strictEqual((await row(a)).assignee, null);
     assert.strictEqual(await st(op1.post(`/api/v1/alerts/${a}/release`, {})), 409, 'nobody has it');
+    assert.deepStrictEqual([await st(c.post(`/api/v1/alerts/${a}/take`, { from: 'op1' })), (await row(a)).assignee], [409, null], 'given back meanwhile: not taken "from" somebody who no longer has it');
     await op2.post(`/api/v1/alerts/${a}/take`, {});
     assert.strictEqual(await st(c.post(`/api/v1/alerts/${a}/release`, {})), 409, 'without saying for whom');
     assert.strictEqual(await st(c.post(`/api/v1/alerts/${a}/release`, { from: 'op1' })), 409);

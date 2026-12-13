@@ -40,17 +40,17 @@ export function Signals({ query }) {
 
 // The state periods of the window the chart shows, newest first — from the same answer as the band above the chart,
 // so the table and the picture say the same thing.
-function Periods({ win }) {
+function Periods({ win, sliding }) {
   const [n, setN] = useState(100);
   const band = win.band;
   if (!band) return win.bandError || win.seriesError ? <p className="err" role="alert">{t('common.failed')}</p> : <Loading />;
-  const rows = periodsOf(band).reverse();
+  const rows = periodsOf(band, sliding).reverse();
   if (!rows.length) return <p data-testid="periods-none">{t('signal.periods_none')}</p>;
-  return <><table data-testid="periods"><caption>{t('signal.periods_caption')}</caption>
+  return <>{band.meta.truncated ? <p className="warn" data-testid="periods-cut">{t('signal.periods_cut')}</p> : null}<table data-testid="periods"><caption>{t('signal.periods_caption')}</caption>
     <thead><tr><th scope="col">{t('col.state')}</th><th scope="col">{t('col.from')}</th><th scope="col">{t('col.to')}</th><th scope="col">{t('col.duration')}</th><th scope="col">{t('col.reason')}</th></tr></thead>
     <tbody>{rows.slice(0, n).map(p => <tr key={p.key} data-cut={p.cut ? 'true' : undefined}>
       <td>{p.cut ? t('signal.history_cut') : p.none ? t('signal.history_start') : <StateBadge state={p.state} grayKind={p.grayKind} />}</td>
-      <td>{p.from ? full(p.from) : t('common.none')}</td><td>{p.open ? t('signal.now') : full(p.to)}</td>
+      <td>{p.from ? `${full(p.from)}${p.earlier ? ` ${t('signal.earlier')}` : ''}` : t('common.none')}</td><td>{p.open ? t('signal.now') : full(p.to)}</td>
       <td>{p.from ? dur((Date.parse(p.to) - Date.parse(p.from)) / 1000) : t('common.none')}</td><td><code>{p.reason || ''}</code></td></tr>)}</tbody></table>
     {rows.length > n ? <button type="button" data-testid="periods-more" onClick={() => setN(n + 100)}>{t('signal.periods_more', { n: rows.length - n })}</button> : null}</>;
 }
@@ -95,7 +95,7 @@ export function Signal({ id, query = {} }) {
       <SignalChart win={win} range={range} changes={chg.data} changesFailed={!!chg.error} />
     </section>
     <section className="widget"><h2>{t('signal.periods')}</h2>
-      <Periods win={win} />
+      <Periods win={win} sliding={!fx} />
     </section>
     <section className="widget"><h2>{t('signal.daily')}</h2>
       {displayTz() !== 'Asia/Seoul' && <p className="muted">{t('signal.tz_note', { tz: displayTz() })}</p>}

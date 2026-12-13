@@ -38,10 +38,13 @@ test('U2a: list fields (state now, ack_ended, last_note), filters, one alert, no
     // --- ack_ended: only when the last thing that happened to the acknowledgement was its end by time
     await op1.post(`/api/v1/alerts/${a}/ack`, { expires_in_h: 1, note: 'pump 3 is being replaced' });
     assert.strictEqual((await one(viewer, a)).ack_ended, null, 'acknowledged');
-    await expire(a);
+    // (the deadline was two hours ago: what is told is when the engine ended it — the row of the trail — not the deadline)
+    await pool.request().input('id', sql.BigInt, a).query('UPDATE alert SET ack_expires_utc = DATEADD(hour, -2, SYSUTCDATETIME()) WHERE id = @id'); await app.engine.runCycle();
     x = await one(viewer, a);
     assert.deepStrictEqual([x.status, x.ack_ended.by], ['open', 'op1'], 'it ran out: unacknowledged again, and whose it was');
-    assert.ok(Math.abs(Date.parse(x.ack_ended.at_utc) - Date.now()) < 60e3, 'when the engine ended it');
+    const endRow = (await pool.request().input('id', sql.NVarChar(64), String(a)).query("SELECT TOP (1) at_utc FROM audit_log WHERE entity = 'alert' AND entity_id = @id AND action = 'ack_expired' ORDER BY id DESC")).recordset[0];
+    assert.strictEqual(new Date(x.ack_ended.at_utc).getTime(), new Date(endRow.at_utc).getTime(), 'when the engine ended it');
+    assert.ok(Date.now() - new Date(x.ack_ended.at_utc) < 60e3);
     await op1.post(`/api/v1/alerts/${a}/ack`, { expires_in_h: 1 });
     assert.strictEqual((await one(viewer, a)).ack_ended, null, 'acknowledged again');
     await op1.post(`/api/v1/alerts/${a}/unack`, { ack_utc: new Date((await one(viewer, a)).ack_utc).toISOString() });
@@ -72,6 +75,14 @@ test('U2a: list fields (state now, ack_ended, last_note), filters, one alert, no
     assert.ok(!/SMUGGLED/.test(evb), evb);
     await hand(b, 'ack', null, { status: 'ack', text: 'SMUGGLED-ACK-TEXT', note: 'a real note of an ack' });
     assert.strictEqual((await withNotes(op1, b)).last_note.text, 'a real note of an ack');
+    // acknowledgements without a note (any number of them) do not hide the note before them
+    for (let i = 0; i < 7; i++) await hand(b, 'ack', null, { status: 'ack', expires_utc: 'not a time' });
+    assert.strictEqual((await withNotes(op1, b)).last_note.text, 'a real note of an ack');
+    // a time that is not one is told as "none" (a screen formats what it gets)
+    assert.deepStrictEqual((await op1.get(`/api/v1/alerts/${b}/events?limit=1`)).map(e => [e.action, e.expires_utc]), [['ack', null]]);
+    // a note that would never be shown (a text that is itself JSON) is not taken
+    for (const t of ['{"a":1}', ' [1, 2] ']) assert.deepStrictEqual([await st(op1.post(`/api/v1/alerts/${b}/note`, { text: t })), await st(op1.post(`/api/v1/alerts/${b}/ack`, { note: t }))], [400, 400], t);
+    assert.strictEqual(await st(op1.post(`/api/v1/alerts/${b}/note`, { text: '{ not json, just braces' })), 200);
     // a long note comes back cut in the list (300), whole in the history for those who work — a viewer keeps the first 400
     const long = 'x'.repeat(1990) + ' the end';
     await op1.post(`/api/v1/alerts/${a}/note`, { text: long });
@@ -103,9 +114,15 @@ test('U2a: list fields (state now, ack_ended, last_note), filters, one alert, no
     assert.deepStrictEqual(await ended('from=2026-03-01T00:00:00Z&to=2026-03-02T00:00:00Z&limit=2'), [r3, r2].map(Number), 'paged as before');
     x = (await c.get('/api/v1/alerts?status=resolved&limit=1'))[0];
     assert.deepStrictEqual([x.resolved_reason, x.ack_ended], ['recovered', null]);
-    for (const bad of ['status=active&from=2026-03-01T10:00:00Z', 'from=2026-03-01T10:00:00Z', 'status=resolved&from=yesterday', 'status=resolved&to=2026-02-30T00:00:00Z', 'signal_id=1', 'status=active&include=everything', 'status=active&x=1']) {
+    for (const bad of ['status=active&from=2026-03-01T10:00:00Z', 'from=2026-03-01T10:00:00Z', 'status=resolved&from=yesterday', 'status=resolved&to=2026-02-30T00:00:00Z', 'status=resolved&from=2026-03-01T10:00:00Z&to=2026-03-01T10:00:00Z', 'signal_id=1', 'status=active&include=everything', 'status=active&x=1']) {
       assert.strictEqual(await st(c.get(`/api/v1/alerts?${bad}`)), 400, bad);
     }
+
+    // --- a short window long ago: raw samples are gone, the hours are still there — they are what is answered
+    await pool.request().query(`INSERT sample_hourly (signal_id, hour_utc, config_version, ok_count, value_sum, value_min, value_max, target_fail_count, collector_fail_count, is_final) VALUES (${sigOf[a]}, '2026-03-01T10:00:00', 1, 2, 10, 4, 6, 0, 0, 1)`);
+    const old = await c.get(`/api/v1/signals/${sigOf[a]}/series?from=2026-03-01T09:00:00Z&to=2026-03-01T12:00:00Z`);
+    assert.deepStrictEqual([old.meta.step, old.points.length], ['hour', 1]);
+    assert.strictEqual((await c.get(`/api/v1/signals/${sigOf[a]}/series?from=2026-03-02T09:00:00Z&to=2026-03-02T12:00:00Z`)).meta.step, 'raw', 'nothing at all: as before');
 
     // --- the site's rule, where the form can read it before it is drawn — not for a wall account
     const rule = async who => (await who.get('/api/v1/summary')).platform.ack_expire_h;

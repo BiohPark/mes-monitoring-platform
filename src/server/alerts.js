@@ -94,13 +94,13 @@ function createAlerts({ pool, logDir, log = () => {} }) {
   // ack -> open, by a person: the acknowledgement that person saw (ackUtc) — not one made after it
   const unack = (id, ackUtc, req = () => pool.request()) => req().input('id', sql.BigInt, id).input('u', sql.DateTime2(3), ackUtc)
     .query(`UPDATE alert SET status = 'open', ack_utc = NULL, ack_by = NULL, ack_expires_utc = NULL OUTPUT inserted.id, deleted.ack_by, deleted.ack_expires_utc WHERE id = @id AND status = 'ack' AND ack_utc = @u`).then(one);
-  // an alert that is not closed, taken by `login`: when nobody has it or `login` has it already; from somebody else
-  // only when the caller names who has it (`from`: an administrator who saw that name) and it is still that one
+  // an alert that is not closed, taken by `login`: when nobody has it or `login` has it already; or, when the caller
+  // names who has it (`from`: an administrator who saw that name), only while it is exactly that one
   const take = (id, login, from, req = () => pool.request()) => req().input('id', sql.BigInt, id).input('l', sql.NVarChar(64), login).input('f', sql.NVarChar(64), from || null)
-    .query(`UPDATE alert SET assignee = @l OUTPUT inserted.id, deleted.assignee AS was WHERE id = @id AND status <> 'resolved' AND (assignee IS NULL OR assignee = @l OR assignee = @f)`).then(one);
+    .query(`UPDATE alert SET assignee = @l OUTPUT inserted.id, deleted.assignee AS was WHERE id = @id AND status <> 'resolved' AND ((@f IS NULL AND (assignee IS NULL OR assignee = @l)) OR assignee = @f)`).then(one);
   // given back: by the one who has it, or for the one named (`from`, as above)
   const release = (id, login, from, req = () => pool.request()) => req().input('id', sql.BigInt, id).input('l', sql.NVarChar(64), login).input('f', sql.NVarChar(64), from || null)
-    .query(`UPDATE alert SET assignee = NULL OUTPUT inserted.id, deleted.assignee AS was WHERE id = @id AND status <> 'resolved' AND assignee IS NOT NULL AND (assignee = @l OR assignee = @f)`).then(one);
+    .query(`UPDATE alert SET assignee = NULL OUTPUT inserted.id, deleted.assignee AS was WHERE id = @id AND status <> 'resolved' AND assignee IS NOT NULL AND ((@f IS NULL AND assignee = @l) OR assignee = @f)`).then(one);
   // a note (the text is the audit row's): any alert, also a closed one
   const note = (id, req = () => pool.request()) => req().input('id', sql.BigInt, id).query('UPDATE alert SET note_count = note_count + 1 OUTPUT inserted.id WHERE id = @id').then(one);
   // the alert's row, locked for the caller's transaction: what an action is decided on does not change under it

@@ -379,9 +379,10 @@ function createApi({ pool, engine, log = () => {}, cookieSecure: cookieSecureOpt
   // --- read side
   // the site's rule for how long an acknowledgement lasts: the setting as a whole number in its range — anything else stored there (a blank, a word) is 8
   const ackRule = raw => (typeof raw === 'string' && /^\d{1,3}$/.test(raw) && Number(raw) <= 168 ? Number(raw) : 8);
-  async function signalRows() {
+  // alerts: also each signal's alert that is not closed (the newest), read in the same batch — one connection
+  async function signalRows(alerts = false) {
     // the signals the engine works on (engine.js active()): signal, target and its source switched on
-    return (await pool.request().query(`SELECT s.id, s.name, c.code AS category, c.name AS category_name, s.target_id, t.name AS target, s.metric, s.source_id, s.hold_reason, s.enabled,
+    const rs = await pool.request().query(`SELECT s.id, s.name, c.code AS category, c.name AS category_name, s.target_id, t.name AS target, s.metric, s.source_id, s.hold_reason, s.enabled,
         s.unit, s.service_group_id, g.name AS service_group,
         st.state, st.gray_kind, st.since_utc, st.last_quality, st.last_reason_code, st.last_value, st.last_sample_utc, st.pending_state, st.pending_count,
         st.hold_kind, CASE WHEN st.hold_kind IS NOT NULL THEN st.raw_state END AS raw_state, st.hold_window_id AS maintenance_window_id, mw.name AS maintenance_window
@@ -389,7 +390,10 @@ function createApi({ pool, engine, log = () => {}, cookieSecure: cookieSecureOpt
         LEFT JOIN source src ON src.id = s.source_id LEFT JOIN service_group g ON g.id = s.service_group_id LEFT JOIN maintenance_window mw ON mw.id = st.hold_window_id
       WHERE s.enabled = 1 AND t.enabled = 1 AND (s.source_id IS NULL OR src.enabled = 1)
         AND NOT (c.code = 'platform' AND t.name = 'platform' AND s.metric = 'capacity_pct')   -- an alarm shown in the platform block, not a site signal
-      ORDER BY c.sort, t.name, s.name`)).recordset.map(({ maintenance_window_id: mwId, maintenance_window: mwName, ...r }) => ({ ...r, maintenance_window: mwId != null ? { id: mwId, name: mwName } : null, state: r.state || 'gray', gray_kind: r.state ? r.gray_kind : 'unknown', last_reason_code: r.state ? r.last_reason_code : 'no_data' }));
+      ORDER BY c.sort, t.name, s.name;
+      ${alerts ? "SELECT id, signal_id, status, ack_by, ack_expires_utc FROM alert WHERE status <> 'resolved' ORDER BY id" : ''}`);
+    const by = alerts ? new Map(rs.recordsets[1].map(a => [a.signal_id, { id: a.id, status: a.status, ack_by: a.ack_by, ack_expires_utc: a.ack_expires_utc }])) : null;
+    return rs.recordsets[0].map(({ maintenance_window_id: mwId, maintenance_window: mwName, ...r }) => ({ ...r, maintenance_window: mwId != null ? { id: mwId, name: mwName } : null, state: r.state || 'gray', gray_kind: r.state ? r.gray_kind : 'unknown', last_reason_code: r.state ? r.last_reason_code : 'no_data' , ...(by ? { alert: by.get(r.id) || null } : {}) }));
   }
 
   const bothSettled = async ps => { const r = await Promise.allSettled(ps); const bad = r.find(x => x.status === 'rejected'); if (bad) throw bad.reason; return r.map(x => x.value); };
@@ -455,12 +459,7 @@ function createApi({ pool, engine, log = () => {}, cookieSecure: cookieSecureOpt
   app.get('/api/v1/summary', { preHandler: anyRole }, async req => { const caps = await wallCaps(req.user); const s = await sharedSummary(); return caps ? forWall(s, caps.kinds) : s; });
   app.get('/api/v1/signals', { preHandler: anyRole }, async (req, reply) => {
     const caps = await wallCaps(req.user);
-    if (!caps) {
-      // for people: each signal's alert that is not closed (the newest), so a screen that shows the signal can say it
-      const [rows, al] = await bothSettled([signalRows(), pool.request().query("SELECT id, signal_id, status, ack_by, ack_expires_utc FROM alert WHERE status <> 'resolved' ORDER BY id")]);
-      const by = new Map(al.recordset.map(a => [a.signal_id, { id: a.id, status: a.status, ack_by: a.ack_by, ack_expires_utc: a.ack_expires_utc }]));
-      return rows.map(r => ({ ...r, alert: by.get(r.id) || null }));
-    }
+    if (!caps) return signalRows(true);
     if (!caps.kinds.has('signal_table')) return reply.code(403).send({ error: 'not allowed', hint: 'no board of this wall account has a signal table' });
     return (await signalRows()).map(r => Object.fromEntries(WALL_SIGNAL.map(k => [k, r[k]])));
   });
@@ -479,7 +478,8 @@ function createApi({ pool, engine, log = () => {}, cookieSecure: cookieSecureOpt
   // alerts.js) and its row in the trail. 404: no such alert; 409: the rule did not hold (the answer says how it is now).
   const shift = need(['admin', 'operator']);
   const ALERT_ID = idParam('id', Number.MAX_SAFE_INTEGER);
-  const noteOf = v => (typeof v === 'string' && v.trim().length >= 1 && v.trim().length <= reads.NOTE_MAX ? v.trim() : null);
+  // (plain text: a text that is itself a JSON object or list is never shown as a note — reads.js — so it is not taken as one)
+  const noteOf = v => (typeof v === 'string' && v.trim().length >= 1 && v.trim().length <= reads.NOTE_MAX && !reads.jsonText(v.trim()) ? v.trim() : null);
   const works = req => req.user.role === 'admin' || req.user.role === 'operator';   // reads notes whole, and the last note in a list
   const alertAction = (name, run) => app.post(`/api/v1/alerts/:id/${name}`, { preValidation: shift, schema: ALERT_ID }, async (req, reply) => {
     const b = req.body && typeof req.body === 'object' && !Array.isArray(req.body) ? req.body : {};
@@ -504,7 +504,7 @@ function createApi({ pool, engine, log = () => {}, cookieSecure: cookieSecureOpt
   });
   alertAction('ack', async ({ id, user, body, txReq }) => {
     const invalid = {};
-    if (body.note != null && !noteOf(body.note)) invalid.note = [`note must be 1..${reads.NOTE_MAX} characters`];
+    if (body.note != null && !noteOf(body.note)) invalid.note = [`note must be 1..${reads.NOTE_MAX} characters of plain text`];
     if (body.expires_in_h != null && !isInt(body.expires_in_h, 0, 168)) invalid.expires_in_h = ['expires_in_h must be 0..168 (0: the acknowledgement does not end)'];
     if (Object.keys(invalid).length) return { invalid };
     const rule = ackRule(((await txReq().query("SELECT value FROM setting WHERE [key] = 'ack_expire_h'")).recordset[0] || {}).value);
@@ -540,7 +540,7 @@ function createApi({ pool, engine, log = () => {}, cookieSecure: cookieSecureOpt
   });
   alertAction('note', async ({ id, body, txReq }) => {
     const text = noteOf(body.text);
-    if (!text) return { invalid: { text: [`text must be 1..${reads.NOTE_MAX} characters`] } };
+    if (!text) return { invalid: { text: [`text must be 1..${reads.NOTE_MAX} characters of plain text`] } };
     return { row: await engine.alerts.note(id, txReq), after: { text } };
   });
   app.get('/api/v1/alerts/:id/events', { preValidation: reader, schema: ALERT_ID }, readsRoute((req, reply) => reads.alertEvents(pool, reply, req.params.id, req.query, works(req))));

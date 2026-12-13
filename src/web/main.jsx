@@ -6,7 +6,7 @@ import { api, go, href, useRoute, useInterval, confirmDiscard } from './lib';
 import { Page } from './ui';
 import { SummaryProvider, Board, Wall } from './board';
 import { Signals, Signal, Admin, ADMIN_TABS } from './pages';
-import { Alerts } from './alerts';
+import { Alerts, clearDrafts } from './alerts';
 
 function Login({ onDone, expired }) {
   const [login, setLogin] = useState(''); const [password, setPassword] = useState(''); const [err, setErr] = useState('');
@@ -111,6 +111,7 @@ function App() {
     window.addEventListener('ems-logout', out); window.addEventListener('ems-recheck', again);
     return () => { window.removeEventListener('ems-logout', out); window.removeEventListener('ems-recheck', again); };
   }, [recheck, setMe]);
+  useEffect(() => { if (me === null) clearDrafts(); }, [me]);   // signed out: nothing typed for an alert is kept for whoever signs in next
   const r = me ? resolve(route, me) : null;
   useEffect(() => { if (r && r.redirect) go(r.redirect, { replace: true }); });
   // the page changed (not a filter, not the first load): focus its heading so a screen reader starts there

@@ -54,7 +54,7 @@ export function useApi(path, refreshMs) {
       e => { if (n === seq.current) { busy.current = false; if (!ctl.signal.aborted) setSt(s => ({ data: s.path === path ? s.data : null, error: e, path })); } });
   }, [path]);
   useEffect(() => { load(); return () => { seq.current++; busy.current = false; if (ctlRef.current) ctlRef.current.abort(); }; }, [load]);
-  useInterval(() => load(true), refreshMs, [load]);
+  useInterval(() => load(true), path ? refreshMs : 0, [load]);   // (nothing to ask: no timer)
   return st.path === path ? { ...st, reload: load } : { data: null, error: null, reload: load };
 }
 
@@ -118,7 +118,7 @@ export const validTz = z => { try { new Intl.DateTimeFormat('en', { timeZone: z 
 export function setDisplayTz(z) { tz = z ? validTz(z) : DEFAULT_TZ; }
 export const displayTz = () => tz;
 function fmt(d, opts) {
-  if (!d) return t('common.none');
+  if (!d || Number.isNaN(new Date(d).getTime())) return t('common.none');   // (no time, or a text that is not one)
   const k = tz + JSON.stringify(opts);
   if (!fmts.has(k)) fmts.set(k, new Intl.DateTimeFormat('ko-KR', { timeZone: tz, hour12: false, ...opts }));
   return fmts.get(k).format(new Date(d));

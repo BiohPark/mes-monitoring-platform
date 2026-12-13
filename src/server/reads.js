@@ -57,7 +57,9 @@ async function series(pool, id, q) {
   let step = q.step; let rawRows = null; let rows = null;
   if (!step || step === 'raw') {
     if (step === 'raw' || to - from <= 2 * DAY) rawRows = await readRaw();
-    if (rawRows && rawRows.length <= CAP) step = 'raw';
+    // nothing raw in a range that was not asked for as raw (raw samples are kept for days, hours for much longer): the hours, when there are any
+    if (!step && rawRows && !rawRows.length) { rows = await readHours(); if (!rows.length) step = 'raw'; }
+    else if (rawRows && rawRows.length <= CAP) step = 'raw';
     else if (step === 'raw') { rows = await readHours(); throw new Bad(400, { error: 'too_many_points', use: rows.length <= CAP ? 'hour' : 'day' }); }
   }
   if (step !== 'raw' && step !== 'day') {
@@ -167,8 +169,9 @@ function trail(r, noteMax = NOTE_MAX) {
   const out = { id: r.id, at_utc: r.at_utc, actor: r.actor, action: r.action };
   const note = r.action === 'note' ? text(a.text, noteMax) : r.action === 'ack' ? text(a.note, noteMax) : undefined;
   if (note !== undefined) out.text = note;
-  if (r.action === 'ack') out.expires_utc = text(a.expires_utc) ?? null;
-  if (r.action === 'ack_expired' || r.action === 'unack') { out.ack_by = text(b.ack_by) ?? null; out.expires_utc = text(b.expires_utc) ?? null; }
+  const time = v => (typeof v === 'string' && v.length <= 40 && Number.isFinite(Date.parse(v)) ? v : null);   // (a time a screen can show, or none)
+  if (r.action === 'ack') out.expires_utc = time(a.expires_utc);
+  if (r.action === 'ack_expired' || r.action === 'unack') { out.ack_by = text(b.ack_by) ?? null; out.expires_utc = time(b.expires_utc); }
   if (r.action === 'take' || r.action === 'release') { out.assignee = text(a.assignee) ?? null; out.was = text(b.assignee) ?? null; }
   return out;
 }
@@ -178,15 +181,15 @@ function alertRow({ e_action: act, e_at: at, e_before: before, ...r }) {
   const ended = r.status === 'open' && act === 'ack_expired' ? { by: trail({ action: act, before_json: before }).ack_by, at_utc: at } : null;
   return { ...r, state: r.state || 'gray', gray_kind: r.state ? r.gray_kind : 'unknown', ack_ended: ended };
 }
-// the newest note of each alert (a note, or the note that came with an acknowledgement): looked for in the newest
-// five such rows of each alert that has notes
+// the newest note of each alert (a note, or the note that came with an acknowledgement — an acknowledgement without
+// one is not looked at): the newest five such rows of each alert that has notes, the first that reads as a note
 async function lastNotes(pool, rows) {
   const ids = rows.filter(r => r.note_count > 0).map(r => String(r.id)).filter(x => /^\d+$/.test(x));
   const by = new Map();
   if (ids.length) {
     const rs = (await pool.request().query(`SELECT x.entity_id, x.id, x.at_utc, x.actor, x.action, x.after_json FROM (
         SELECT l.entity_id, l.id, l.at_utc, l.actor, l.action, l.after_json, ROW_NUMBER() OVER (PARTITION BY l.entity_id ORDER BY l.id DESC) AS rn
-        FROM audit_log l WHERE l.entity = 'alert' AND l.action IN ('note', 'ack') AND l.entity_id IN (${ids.map(x => `'${x}'`).join(', ')})) x
+        FROM audit_log l WHERE l.entity = 'alert' AND (l.action = 'note' OR (l.action = 'ack' AND l.after_json LIKE '%"note":%')) AND l.entity_id IN (${ids.map(x => `'${x}'`).join(', ')})) x
       WHERE x.rn <= 5 ORDER BY x.id DESC`)).recordset;
     for (const r of rs) { if (by.has(r.entity_id)) continue; const t = trail(r, 300); if (t.text !== undefined) by.set(r.entity_id, { text: t.text, by: r.actor, at_utc: r.at_utc }); }
   }
@@ -204,10 +207,11 @@ async function alertList(pool, reply, q, notes = false) {
   const from = time('from'); const to = time('to');
   // when an alert ended, [from, to): a question about closed alerts only
   if ((from || to) && status !== 'resolved') throw new Bad(400, { error: 'bad_parameter', hint: 'from and to go with status=resolved' });
+  if (from && to && to <= from) throw new Bad(400, { error: 'bad_to', hint: 'to must be after from' });
   const { limit, before } = pageArgs(q);
   const active = async () => (await pool.request().query(`SELECT ${ALERT_COLS} ${ALERT_FROM} WHERE a.status ${status === 'open' ? "= 'open'" : status === 'ack' ? "= 'ack'" : "<> 'resolved'"} ORDER BY a.id DESC`)).recordset;
   const resolved = async () => paged(reply, (await pool.request().input('n', sql.Int, limit + 1).input('b', sql.BigInt, before).input('f', sql.DateTime2(3), from).input('t', sql.DateTime2(3), to)
-    .query(`SELECT TOP (@n) ${ALERT_COLS} ${ALERT_FROM} WHERE a.status = 'resolved' AND (@b IS NULL OR a.id < @b) AND (@f IS NULL OR a.resolved_utc >= @f) AND (@t IS NULL OR a.resolved_utc < @t) ORDER BY a.id DESC`)).recordset, limit);
+    .query(`SELECT TOP (@n) ${ALERT_COLS} ${ALERT_FROM} WHERE a.status = 'resolved' AND (@b IS NULL OR a.id < @b) AND (@f IS NULL OR a.resolved_utc >= @f) AND (@t IS NULL OR a.resolved_utc < @t) ORDER BY a.id DESC OPTION (RECOMPILE)`)).recordset, limit);
   let rows;
   if (status === 'resolved' || (status === 'all' && before)) rows = await resolved();
   else if (status !== 'all') { reply.header('x-has-more', 'false'); rows = await active(); }
@@ -378,4 +382,4 @@ async function monthly(pool, month) {
   };
 }
 
-module.exports = { series, states, transitions, alertList, alertOne, alertEvents, NOTE_MAX, auditArgs, auditRows, auditList, monthly, Bad, signalChanges };
+module.exports = { series, states, transitions, alertList, alertOne, alertEvents, NOTE_MAX, jsonText, auditArgs, auditRows, auditList, monthly, Bad, signalChanges };

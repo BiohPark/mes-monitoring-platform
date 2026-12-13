@@ -26,7 +26,9 @@ export function fixedWindow(q, now) {
   if (q.from == null && q.to == null) return null;
   if (!UTC.test(q.from || '') || !UTC.test(q.to || '')) return { bad: true };
   const f = Date.parse(q.from); const t = Date.parse(q.to);
-  if (!Number.isFinite(f) || !Number.isFinite(t) || !(f < t)) return { bad: true };
+  if (!Number.isFinite(f) || !Number.isFinite(t) || !(f < t) || !(f < now)) return { bad: true };   // (a window that begins after now shows nothing)
+  // what the server takes as a time: a real calendar day, years 2000..2999
+  for (const [v, ms] of [[q.from, f], [q.to, t]]) { const d = new Date(ms); if (d.toISOString().slice(0, 10) !== v.slice(0, 10) || d.getUTCFullYear() < 2000 || d.getUTCFullYear() > 2999) return { bad: true }; }
   const from = Math.floor(f / HOUR) * HOUR; const to = Math.min(Math.ceil(t / MIN) * MIN, Math.ceil(now / MIN) * MIN);
   if (!(to - from >= MIN) || to - from > FIXED_MAX) return { bad: true };
   return { from, to };
@@ -35,7 +37,7 @@ export function fixedWindow(q, now) {
 // ended, not after now; the newest FIXED_MAX of it when it is longer
 export function alertWindow(a, now) {
   const start = Date.parse(a.opened_utc); const end = a.resolved_utc ? Date.parse(a.resolved_utc) : now;
-  const pad = Math.max(10 * MIN, (end - start) / 10);
+  const pad = Math.min(Math.max(10 * MIN, (end - start) / 10), FIXED_MAX / 10);   // (most of a window is always the alert itself)
   const to = Math.min(end + pad, now); let from = Math.floor((start - pad) / HOUR) * HOUR;
   if (Math.ceil(to / MIN) * MIN - from > FIXED_MAX) from = Math.ceil((Math.ceil(to / MIN) * MIN - FIXED_MAX) / HOUR) * HOUR;
   return { from: new Date(from).toISOString(), to: new Date(Math.ceil(to / MIN) * MIN).toISOString() };
@@ -49,22 +51,24 @@ export function timeline(a, events, changes) {
   for (const e of events || []) lines.push({ key: `e${e.id}`, kind: 'event', at: e.at_utc, rank: 2, e });
   for (const c of changes || []) { const at = Date.parse(c.at_utc); if (at >= start && at <= end) lines.push({ key: `s${c.id}`, kind: 'state', at: c.at_utc, rank: 1, c }); }
   if (a.resolved_utc) lines.push({ key: 'resolved', kind: 'resolved', at: a.resolved_utc, rank: 3 });
-  // the opening first and the ending last, whatever was written at the very same instant
-  return lines.sort((x, y) => (x.rank === 0 ? -1 : y.rank === 0 ? 1 : x.rank === 3 ? 1 : y.rank === 3 ? -1 : Date.parse(x.at) - Date.parse(y.at) || x.rank - y.rank));
+  // by time; at the very same instant the opening first, then what the signal showed, what people did (in the order
+  // it was written), the ending. A note written after the end comes after it.
+  return lines.sort((x, y) => Date.parse(x.at) - Date.parse(y.at) || x.rank - y.rank || (x.e && y.e ? Number(x.e.id) - Number(y.e.id) : 0));
 }
 
-// the state periods a band answer describes, oldest first: the state at the start, then each change to the next one
-// (or to `end`, the earlier of the window's end and the time the answer was made)
-export function periodsOf(band) {
+// the state periods a band answer describes, oldest first, inside the band's own window: the state at its start (from
+// the window's start — `earlier` says it began before), then each change to the next one, the last to `end` (the
+// earlier of the window's end and the time the answer was made). sliding: the window follows now, so its last
+// period is still running (`open`); a fixed window's last period just ends with the window.
+export function periodsOf(band, sliding = true) {
   if (!band) return [];
   const end = Math.min(Date.parse(band.meta.to), Date.parse(band.meta.as_of_utc));
   const out = [];
   const first = band.changes[0] ? band.changes[0].at_utc : new Date(end).toISOString();
-  if (band.start) out.push({ key: 'start', state: band.start.state, grayKind: band.start.gray_kind, reason: band.start.reason_code, from: band.start.since_utc, to: first });
+  if (band.start) out.push({ key: 'start', state: band.start.state, grayKind: band.start.gray_kind, reason: band.start.reason_code, from: band.meta.from, earlier: true, to: first });
   else if (band.meta.truncated) out.push({ key: 'cut', cut: true, from: null, to: first });
-  else if (band.changes.length) out.push({ key: 'none', none: true, from: null, to: first });   // nothing recorded before the window
+  else if (band.changes.length && Date.parse(first) > Date.parse(band.meta.from)) out.push({ key: 'none', none: true, from: null, to: first });   // nothing recorded before the first change
   band.changes.forEach((c, i) => out.push({ key: c.id, state: c.to_state, grayKind: c.gray_kind, reason: c.reason_code, from: c.at_utc, to: band.changes[i + 1] ? band.changes[i + 1].at_utc : null }));
-  // the last one runs to the end of what is known; `open` when that is now (the window reaches past the answer's time)
-  if (out.length) { const last = out[out.length - 1]; if (last.to == null) last.to = new Date(end).toISOString(); last.open = Date.parse(band.meta.as_of_utc) < Date.parse(band.meta.to); }
+  if (out.length) { const last = out[out.length - 1]; if (last.to == null) last.to = new Date(end).toISOString(); last.open = !!sliding && Date.parse(band.meta.as_of_utc) < Date.parse(band.meta.to); }
   return out;
 }

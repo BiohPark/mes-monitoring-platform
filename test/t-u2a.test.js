@@ -35,19 +35,27 @@ test('Alerts (unit): order of the queue, choices for the end, fixed window, an a
   assert.deepStrictEqual(w, { from: '2026-06-10T12:00:00.000Z', to: '2026-06-10T12:35:00.000Z' }, 'open: to now');
   w = A.alertWindow({ opened_utc: '2025-01-01T00:00:00Z', resolved_utc: null }, now);
   assert.ok(!A.fixedWindow(w, now).bad && Date.parse(w.to) - Date.parse(w.from) <= A.FIXED_MAX, 'a very long one: its newest sixty days');
+  // long, and ended long ago: the window is still mostly the alert (its last weeks), not the time after it
+  w = A.alertWindow({ opened_utc: '2024-01-01T00:00:00Z', resolved_utc: '2026-03-01T00:00:00Z' }, now);
+  assert.ok(!A.fixedWindow(w, now).bad && Date.parse(w.to) <= Date.parse('2026-03-07T00:00:00Z') && Date.parse(w.from) < Date.parse('2026-01-10T00:00:00Z'), JSON.stringify(w));
+  assert.deepStrictEqual(A.fixedWindow({ from: '2026-06-10T12:40:00Z', to: '2026-06-10T12:50:00Z' }, now), { bad: true }, 'begins after now');
+  for (const bad of [{ from: '1999-12-31T00:00:00Z', to: '2000-01-02T00:00:00Z' }, { from: '2026-02-30T00:00:00Z', to: '2026-03-05T00:00:00Z' }]) assert.deepStrictEqual(A.fixedWindow(bad, now), { bad: true }, JSON.stringify(bad));
+  assert.deepStrictEqual(A.periodsOf({ meta: { from: '2026-06-10T00:00:00Z', to: '2026-06-10T06:00:00Z', as_of_utc: '2026-06-10T12:00:00Z', truncated: false }, start: null, changes: [{ id: '1', at_utc: '2026-06-10T00:00:00Z', to_state: 'red' }] }).length, 1, 'a first change at the very start: no row for a time before it');
   // the story: opened first, ended last, events and state changes between by time; changes after the end are not its
   const a = { opened_utc: '2026-06-10T02:00:00Z', resolved_utc: '2026-06-10T05:00:00Z' };
-  const tl = A.timeline(a, [{ id: 9, at_utc: '2026-06-10T04:00:00Z', action: 'note' }, { id: 8, at_utc: '2026-06-10T02:00:00Z', action: 'ack' }],
+  const tl = A.timeline(a, [{ id: 12, at_utc: '2026-06-10T06:00:00Z', action: 'note' }, { id: 11, at_utc: '2026-06-10T04:00:00Z', action: 'take' }, { id: 9, at_utc: '2026-06-10T04:00:00Z', action: 'note' }, { id: 8, at_utc: '2026-06-10T02:00:00Z', action: 'ack' }],
     [{ id: 's1', at_utc: '2026-06-10T02:00:00Z' }, { id: 's2', at_utc: '2026-06-10T03:00:00Z' }, { id: 's3', at_utc: '2026-06-10T05:00:00Z' }, { id: 's4', at_utc: '2026-06-10T05:00:00.001Z' }, { id: 's0', at_utc: '2026-06-10T01:59:59Z' }]);
-  assert.deepStrictEqual(tl.map(l => l.key), ['opened', 'ss1', 'e8', 'ss2', 'e9', 'ss3', 'resolved']);
+  assert.deepStrictEqual(tl.map(l => l.key), ['opened', 'ss1', 'e8', 'ss2', 'e9', 'e11', 'ss3', 'resolved', 'e12']);
   assert.deepStrictEqual(A.timeline({ opened_utc: a.opened_utc, resolved_utc: null }, null, null).map(l => l.key), ['opened']);
   // periods of a band answer
   const band = (start, changes, extra = {}) => ({ meta: { from: '2026-06-10T00:00:00Z', to: '2026-06-10T06:00:00Z', as_of_utc: '2026-06-10T12:00:00Z', truncated: false, ...extra }, start, changes });
   const ch = (id, at, to) => ({ id, at_utc: at, to_state: to, gray_kind: null, reason_code: 'r' });
   let p = A.periodsOf(band({ state: 'green', gray_kind: null, reason_code: null, since_utc: '2026-06-09T20:00:00Z' }, [ch('1', '2026-06-10T02:00:00Z', 'red'), ch('2', '2026-06-10T03:00:00Z', 'green')]));
-  assert.deepStrictEqual(p.map(x => [x.state, x.from, x.to, !!x.open]), [['green', '2026-06-09T20:00:00Z', '2026-06-10T02:00:00Z', false], ['red', '2026-06-10T02:00:00Z', '2026-06-10T03:00:00Z', false], ['green', '2026-06-10T03:00:00Z', '2026-06-10T06:00:00.000Z', false]]);
+  assert.deepStrictEqual(p.map(x => [x.state, x.from, x.to, !!x.open]), [['green', '2026-06-10T00:00:00Z', '2026-06-10T02:00:00Z', false], ['red', '2026-06-10T02:00:00Z', '2026-06-10T03:00:00Z', false], ['green', '2026-06-10T03:00:00Z', '2026-06-10T06:00:00.000Z', false]]);
+  assert.ok(p[0].earlier && !p[1].earlier, 'the first began before the window: counted from the window\'s start, and said so');
   p = A.periodsOf(band(null, [ch('1', '2026-06-10T02:00:00Z', 'red')], { to: '2026-06-10T13:00:00Z' }));
   assert.deepStrictEqual(p.map(x => [x.none || x.state, x.to, !!x.open]), [[true, '2026-06-10T02:00:00Z', false], ['red', '2026-06-10T12:00:00.000Z', true]], 'nothing recorded before; the last one runs to now');
+  assert.deepStrictEqual(A.periodsOf(band(null, [ch('1', '2026-06-10T02:00:00Z', 'red')], { to: '2026-06-10T13:00:00Z' }), false).map(x => !!x.open), [false, false], 'a fixed window never says "now"');
   p = A.periodsOf(band(null, [ch('1', '2026-06-10T02:00:00Z', 'red')], { truncated: true }));
   assert.deepStrictEqual(p.map(x => !!x.cut), [true, false]);
   assert.deepStrictEqual([A.periodsOf(band(null, [])), A.periodsOf(null)], [[], []]);
@@ -176,7 +184,7 @@ test('U2a: the console — order, one alert (acknowledge, note, take back, take)
     // --- the alert ends under the open panel and the signal opens a new one: the panel says so and points at it
     await page.click(`tr[data-id="${A}"] [data-testid=alert-open]`); await seen(`${panel}[data-id="${A}"][data-status=ack]`);
     await page.fill('[data-testid=alert-note]', 'after it ended');
-    const endAt = new Date(Date.now() - H);   // (the engine closes an alert at the time of the transition that recovers it)
+    const endAt = new Date(new Date((await row(A)).opened_utc).getTime() + 2 * H);   // two hours after it opened, about an hour ago (the engine closes an alert at the time of the transition that recovers it)
     await pool.request().input('id', sql.BigInt, A).input('t', sql.DateTime2(3), endAt).query("UPDATE alert SET status = 'resolved', resolved_utc = @t, resolved_reason = 'recovered' WHERE id = @id");
     await tr(sigs[A], 'amber', 'green', H, endAt);
     const A2 = String(await alertOn(sigs[A], 'pump_a', 1000));
@@ -187,8 +195,9 @@ test('U2a: the console — order, one alert (acknowledge, note, take back, take)
     assert.strictEqual(await page.inputValue('[data-testid=alert-note]'), 'after it ended');
     await page.click('[data-testid=alert-note-save]'); await seen('[data-testid=alert-done]');   // a closed alert takes a note — said as such
     assert.strictEqual((await row(A)).note_count, 1);
+    await seen('[data-testid=alert-story] li[data-kind=resolved] ~ li[data-kind=note]');   // written after the end: listed after it
     const ended = await page.locator('[data-testid=alert-story] li').evaluateAll(ls => ls.map(l => l.dataset.kind));
-    assert.deepStrictEqual([ended[0], ended[ended.length - 1], ended.filter(k => k === 'state').length], ['opened', 'resolved', 3], 'opened first, ended last, with what the signal showed (red, amber, the recovery)');
+    assert.deepStrictEqual([ended[0], ended.indexOf('resolved') < ended.indexOf('note'), ended[ended.length - 1], ended.filter(k => k === 'state').length], ['opened', true, 'note', 3], 'opened first, then what the signal showed (red, amber, the recovery) and what people did, its end, and the note written after it');
     await page.click('[data-testid=alert-newer] a'); await seen(`${panel}[data-id="${A2}"][data-status=open]`);
     assert.match(await page.innerText('[data-testid=alert-facts]'), /^미확인/);
     assert.strictEqual(await page.inputValue('[data-testid=alert-note]'), '', 'a new alert, nothing typed for it');
@@ -202,6 +211,8 @@ test('U2a: the console — order, one alert (acknowledge, note, take back, take)
     await page.click('[data-testid=alert-chart]'); await seen('[data-testid=chart-fixed]'); await seen('[data-testid=periods]');
     assert.match(await hash(), new RegExp(`^#/signals/${sigs[A]}\\?from=.*Z&to=.*Z$`));
     await seen('[data-testid=chart-band] rect');
+    for (let i = 0; i < 50 && asked.length < 3; i++) await new Promise(r => setTimeout(r, 100));
+    await new Promise(r => setTimeout(r, 500));   // (and nothing more follows)
     const first = asked.splice(0);
     assert.deepStrictEqual(first.map(u => /(series|states|changes)/.exec(u)[1]).sort(), ['changes', 'series', 'states']);
     assert.ok(first.every(u => /from=[^&]+&to=[^&]+/.test(u)) && new Set(first.map(u => u.split('?')[1])).size === 1, `one window for all three: ${first.join(' ')}`);
@@ -233,7 +244,7 @@ test('U2a: the console — order, one alert (acknowledge, note, take back, take)
     assert.ok(!(await page.innerText('[data-testid=handover]')).includes('밸브 교체 중'));
     await page.click('[data-testid=handover-copy]'); await seen('[data-testid=handover-copied]');
     let text = await page.evaluate(() => navigator.clipboard.readText());
-    assert.match(text, /^인계 · .*\n\n■ 지금 열린 알림 3건\n- #\d+ pump-b/); assert.match(text, /■ 플랫폼\n- 상태 /); assert.ok(!text.includes('밸브'));
+    assert.match(text, /^인계 · .*\n사람 이름과 .*사이트 안에서만 쓰세요\.\n\n■ 지금 열린 알림 3건\n- #\d+ pump-b/); assert.match(text, /■ 플랫폼\n- 상태 /); assert.ok(!text.includes('밸브'));
     await page.check('[data-testid=handover-notes]');
     assert.match((await page.locator('[data-testid=handover-open] li').allInnerTexts())[2], / · 마지막 메모\(op1, .*\): 밸브 교체 중 14시에 부품 도착$/, 'one line');
     // the clipboard refuses, or is not there: the text is shown, selected
