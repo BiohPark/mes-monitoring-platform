@@ -200,7 +200,11 @@ jobs:
           $sec = ConvertTo-SecureString -String $pw -AsPlainText -Force
           Export-PfxCertificate -Cert $cert -FilePath (Join-Path $dir 'aes.pfx') -Password $sec -CryptoAlgorithmOption AES256_SHA256 | Out-Null
           Export-PfxCertificate -Cert $cert -FilePath (Join-Path $dir 'default.pfx') -Password $sec | Out-Null
-          $pw | & .\ops\set-secret.ps1 -Name EMS_TLS_PFX_PASSWORD -File $secrets
+          # a standard local account stands for the task's account: it gets the read permission, nobody else does
+          $task = 'emsci' + (Get-Random -Maximum 99999)
+          New-LocalUser -Name $task -Password (ConvertTo-SecureString -String ('Tk!9' + [Guid]::NewGuid().ToString('N')) -AsPlainText -Force) | Out-Null
+          $taskSid = (New-Object Security.Principal.NTAccount "$env:COMPUTERNAME\$task").Translate([Security.Principal.SecurityIdentifier]).Value
+          $pw | & .\ops\set-secret.ps1 -Name EMS_TLS_PFX_PASSWORD -File $secrets -Account "$env:COMPUTERNAME\$task"
           'ci-db-placeholder-not-a-secret' | & .\ops\set-secret.ps1 -Name EMS_DB_PASSWORD -File $secrets
           'to-be-removed' | & .\ops\set-secret.ps1 -Name EMS_SRC_CI_TOKEN -File $secrets
           & .\ops\set-secret.ps1 -Name EMS_SRC_CI_TOKEN -File $secrets -Remove
@@ -224,10 +228,28 @@ jobs:
           $bytes = [IO.File]::ReadAllBytes($secrets); $i = [int]($bytes.Length / 2); $bytes[$i] = $bytes[$i] -bxor 0xFF; [IO.File]::WriteAllBytes($secrets, $bytes)
           $env:EMS_DB_PASSWORD = 'from-the-environment'
           node .github/scripts/expect.js --exit 5 --event secrets_unreadable -- dist/ems.exe; Check 'damaged secrets file'
-          # 6. the folder set-secret.ps1 made is not inherited and not open to ordinary users
-          $acl = [IO.Directory]::GetAccessControl((Split-Path $secrets -Parent), 'Access')
+          # 6. permissions, after several replacements of the file: the folder is not inherited; folder and file name exactly
+          #    Administrators, SYSTEM (full) and the task account (read) — the file through the folder, nothing of its own
+          $folder = Split-Path $secrets -Parent
+          $acl = [IO.Directory]::GetAccessControl($folder, 'Access')
           if (-not $acl.AreAccessRulesProtected) { throw 'the secrets folder inherits permissions' }
-          foreach ($a in $acl.GetAccessRules($true, $true, [Security.Principal.SecurityIdentifier])) { if (@('S-1-1-0', 'S-1-5-11', 'S-1-5-32-545') -contains $a.IdentityReference.Value) { throw 'ordinary users are in the secrets folder ACL' } }
+          foreach ($target in 'folder', 'file') {
+            $rules = if ($target -eq 'folder') { $acl.GetAccessRules($true, $true, [Security.Principal.SecurityIdentifier]) } else { [IO.File]::GetAccessControl($secrets, 'Access').GetAccessRules($true, $true, [Security.Principal.SecurityIdentifier]) }
+            $who = @($rules | ForEach-Object { $_.IdentityReference.Value } | Sort-Object -Unique)
+            $want = @('S-1-5-18', 'S-1-5-32-544', $taskSid) | Sort-Object
+            if (($who -join ' ') -ne ($want -join ' ')) { throw "the $target ACL names: $($who -join ' ')" }
+            $t = @($rules | Where-Object { $_.IdentityReference.Value -eq $taskSid })
+            if ($t.Count -ne 1 -or ([int64]$t[0].FileSystemRights -band 0xD0156)) { throw "the task account can write the $target" }
+            if ($target -eq 'file' -and @($rules | Where-Object { -not $_.IsInherited }).Count) { throw 'the file has permissions of its own' }
+          }
+          # an existing folder open to ordinary users is refused without -Account, and put right with it
+          $open = Join-Path $dir 'open\secrets.bin'
+          New-Item -ItemType Directory -Force -Path (Split-Path $open -Parent) | Out-Null
+          $refused = $false; try { 'x' | & .\ops\set-secret.ps1 -Name EMS_SRC_CI_TOKEN -File $open } catch { $refused = $true }
+          if (-not $refused -or (Test-Path $open)) { throw 'a folder that inherits permissions was accepted' }
+          'x' | & .\ops\set-secret.ps1 -Name EMS_SRC_CI_TOKEN -File $open -Account "$env:COMPUTERNAME\$task"
+          if (-not [IO.Directory]::GetAccessControl((Split-Path $open -Parent), 'Access').AreAccessRulesProtected) { throw '-Account did not set the folder permissions' }
+          Remove-LocalUser -Name $task
           Remove-Item -Path ("Cert:\CurrentUser\My\" + $cert.Thumbprint) -ErrorAction SilentlyContinue
       # Only the build record is kept. The executable itself is not uploaded: publishing a binary is a release decision.
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2

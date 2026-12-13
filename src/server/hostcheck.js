@@ -61,10 +61,10 @@ function interpret(t, run) {
   };
 }
 
-// run the script; never throws. code: ok | timeout | spawn_failed | exit_nonzero | output_too_large
+// run the script; never throws. code: ok | timeout | spawn_failed | exit_nonzero | output_too_large | aborted
 // script: the one -Command text (default: the site check); extraEnv: what that script reads from its environment;
 // outMax: how much it may print
-function runPowerShell({ env = process.env, exePath, spawnFn = spawn, timeoutMs = PROBE_MS, script = SCRIPT, extraEnv = {}, outMax = OUT_MAX } = {}) {
+function runPowerShell({ env = process.env, exePath, spawnFn = spawn, timeoutMs = PROBE_MS, script = SCRIPT, extraEnv = {}, outMax = OUT_MAX, signal = null } = {}) {
   const root = env.SystemRoot || env.SYSTEMROOT || env.windir || 'C:\\Windows';
   const ps = path.win32.join(root, 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe');
   // what PowerShell and DPAPI need, nothing of ours (no database password reaches the child)
@@ -83,6 +83,8 @@ function runPowerShell({ env = process.env, exePath, spawnFn = spawn, timeoutMs 
       child = spawnFn(ps, ['-NoLogo', '-NoProfile', '-NonInteractive', '-Command', script], { env: childEnv, windowsHide: true, stdio: ['ignore', 'pipe', 'ignore'] });
     } catch (e) { return resolve({ code: 'spawn_failed', exit: null, ms: Date.now() - t0, stdout: '', error: e.code || e.name }); }
     const timer = setTimeout(() => { try { child.kill(); } catch { /* gone */ } finish('timeout'); }, timeoutMs);
+    // a stop while it runs: the child is ended, the run says so
+    if (signal) { const stop = () => { try { child.kill(); } catch { /* gone */ } finish('aborted'); }; if (signal.aborted) stop(); else signal.addEventListener('abort', stop, { once: true }); }
     child.on('error', () => finish('spawn_failed'));
     child.stdout.on('data', b => { if (code) return; size += b.length; if (size > outMax) { code = 'output_too_large'; try { child.kill(); } catch { /* gone */ } return; } chunks.push(b); });
     child.on('close', exit => finish(code || (exit === 0 ? 'ok' : 'exit_nonzero'), exit));

@@ -24,6 +24,9 @@ function tlsMode(env = process.env) {
   return 'plain_network';
 }
 
+// the dates as of now (a certificate read once is judged again whenever it is looked at)
+const validity = (f, now = Date.now()) => ({ days_left: Math.floor((new Date(f.not_after).getTime() - now) / DAY), not_yet_valid: new Date(f.not_before).getTime() > now });
+const usable = (f, now = Date.now()) => { if (!f) return true; const v = validity(f, now); return v.days_left >= 0 && !v.not_yet_valid; };
 // what the leaf certificate says (no key material): names it is for, until when
 function certFacts(pfx, passphrase, now = Date.now()) {
   try {
@@ -34,8 +37,8 @@ function certFacts(pfx, passphrase, now = Date.now()) {
     const cn = (/(?:^|\n)CN=([^\n]+)/.exec(x.subject || '') || [])[1] || null;
     const dns = alt.filter(s => /^DNS:/.test(s)).map(s => s.slice(4).toLowerCase());
     const notAfter = new Date(x.validTo).getTime(); const notBefore = new Date(x.validFrom).getTime();
-    return { cn, dns, ips: alt.filter(s => /^IP Address:/.test(s)).map(s => s.slice(11)), not_after: new Date(notAfter).toISOString(), days_left: Math.floor((notAfter - now) / DAY),
-      not_yet_valid: notBefore > now, self_signed: x.issuer === x.subject, serial: x.serialNumber };
+    return { cn, dns, ips: alt.filter(s => /^IP Address:/.test(s)).map(s => s.slice(11)), not_before: new Date(notBefore).toISOString(), not_after: new Date(notAfter).toISOString(),
+      ...validity({ not_before: notBefore, not_after: notAfter }, now), self_signed: x.issuer === x.subject, serial: x.serialNumber };
   } catch { return null; }
 }
 
@@ -44,14 +47,17 @@ function certFacts(pfx, passphrase, now = Date.now()) {
 function readPfx(file, passphrase = '') {
   let pfx;
   try { pfx = fs.readFileSync(file); } catch { throw refuse('tls_pfx_unreadable', 'file'); }
+  return openPfx(pfx, passphrase);
+}
+// the same for bytes already read (the reload reads the file once and judges exactly what it read)
+function openPfx(pfx, passphrase = '') {
   try { tls.createSecureContext({ pfx, passphrase }); } catch (e) {
     const m = String(e && e.message);
     throw refuse('tls_pfx_unreadable', e && e.code === 'ERR_CRYPTO_UNSUPPORTED_OPERATION' ? 'legacy_encryption' : /mac verify failure|bad decrypt|password/i.test(m) ? 'password' : /key/i.test(m) ? 'no_key' : 'format');
   }
   return { pfx, passphrase, stamp: stampOfBytes(pfx), facts: certFacts(pfx, passphrase) };
 }
-// what the file holds now, as one value to compare (its content, not its date: a copy can keep the date); null while it cannot be read
+// what a file holds, as one value to compare (its content, not its date: a copy can keep the date)
 const stampOfBytes = b => crypto.createHash('sha256').update(b).digest('hex');
-const stampOf = file => { try { return stampOfBytes(fs.readFileSync(file)); } catch { return null; } };
 
-module.exports = { tlsMode, readPfx, certFacts, stampOf, LOOPBACK };
+module.exports = { tlsMode, readPfx, openPfx, certFacts, validity, usable, stampOfBytes, LOOPBACK };

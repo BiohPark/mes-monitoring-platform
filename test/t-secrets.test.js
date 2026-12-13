@@ -31,6 +31,13 @@ test('Secrets: the environment by default; a DPAPI file wins over it, name by na
   assert.strictEqual(seen.script, SCRIPT);
   assert.deepStrictEqual(seen.extraEnv, { EMS_SECRETS_PATH: fileEnv.EMS_SECRETS_FILE });
   assert.ok(!SCRIPT.includes('"') && /Unprotect\(\$b, \$null, 'LocalMachine'\)/.test(SCRIPT) && !/secrets\.bin/.test(SCRIPT));
+  // the result reads through to the environment it was given (on Windows that finds a variable whatever its case —
+  // here an environment that does the same), lists both, and can be spread
+  const winEnv = new Proxy({ ems_db_server: 'db.example', EMS_SECRETS_FILE: 'C:\\x\\s.bin' }, { get: (t, k) => (typeof k === 'string' ? t[Object.keys(t).find(x => x.toLowerCase() === k.toLowerCase())] : undefined) });
+  const w = await loadSecrets({ env: winEnv, ...base, run: run(out({ EMS_DB_PASSWORD: SECRET })) });
+  assert.deepStrictEqual([w.env.EMS_DB_SERVER, w.env.EMS_DB_PASSWORD, w.env.NOT_SET, 'EMS_DB_PASSWORD' in w.env], ['db.example', SECRET, undefined, true]);
+  assert.deepStrictEqual(Object.keys({ ...w.env }).sort(), ['EMS_DB_PASSWORD', 'EMS_SECRETS_FILE', 'ems_db_server']);
+  assert.strictEqual({ ...w.env, EMS_DB_PASSWORD: 'over' }.EMS_DB_PASSWORD, 'over');
   for (const n of ['EMS_DB_PASSWORD', 'EMS_TLS_PFX_PASSWORD', 'EMS_SRC_A', 'EMS_SRC_READER_PASSWORD_2']) assert.ok(ALLOWED.test(n), n);
   for (const n of ['EMS_DB_USER', 'EMS_ADMIN_PASSWORD', 'EMS_MIGRATE_PASSWORD', 'EMS_SRC_', 'EMS_SRC_a', 'PATH', ' EMS_DB_PASSWORD']) assert.ok(!ALLOWED.test(n), n);
 });
@@ -73,4 +80,16 @@ test('Secrets: the PowerShell child gets the path and a minimal environment — 
   assert.strictEqual(got.env.EMS_SECRETS_PATH, 'C:\\x\\secrets.bin');
   assert.ok(!JSON.stringify(got.env).includes(SECRET) && !JSON.stringify(got.args).includes(SECRET), 'no secret in the child\'s environment or arguments');
   assert.deepStrictEqual(got.stdio, ['ignore', 'pipe', 'ignore']);
+});
+
+test('Secrets: a stop while PowerShell runs ends the child at once', async () => {
+  const { EventEmitter } = require('node:events');
+  let killed = 0;
+  const hang = () => { const c = new EventEmitter(); c.stdout = new EventEmitter(); c.kill = () => { killed++; }; return c; };
+  const ac = new AbortController();
+  const t0 = Date.now();
+  const p = loadSecrets({ env: { EMS_SECRETS_FILE: 'C:\\x\\s.bin' }, ...base, signal: ac.signal, run: o => runPowerShell({ ...o, spawnFn: hang }) });
+  setTimeout(() => ac.abort(), 50);
+  assert.strictEqual(await why(p), 'ps_aborted');
+  assert.ok(killed === 1 && Date.now() - t0 < 2000);
 });

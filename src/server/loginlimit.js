@@ -100,4 +100,15 @@ function sourceKey(addr) {
   return `${full.slice(0, 4).map(x => x.replace(/^0+(?=.)/, '')).join(':')}::/64`;
 }
 
-module.exports = { createLimiter, sourceKey, LIMITS };
+// One address in one spelling, whole (no grouping): IPv4 also when mapped into IPv6, IPv6 compressed the standard way.
+// For "is this the proxy / this machine" — the limiter's /64 grouping must not make a neighbour the proxy.
+function addrKey(addr) {
+  const a = String(addr || '').toLowerCase().replace(/%.*$/, '');
+  const m = /^::ffff:(\d+\.\d+\.\d+\.\d+)$/.exec(a);
+  if (m) return m[1];
+  if (!a.includes(':')) return a;
+  try { return new URL(`http://[${a}]/`).hostname.slice(1, -1); } catch { return a; }
+}
+const isLoopback = addr => { const a = addrKey(addr); return a === '::1' || /^127\.\d+\.\d+\.\d+$/.test(a); };
+
+module.exports = { createLimiter, sourceKey, addrKey, isLoopback, LIMITS };

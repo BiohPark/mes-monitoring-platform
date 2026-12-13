@@ -30,18 +30,31 @@ const SCRIPT = [
   'exit 0',
 ].join('; ');
 
+// The file's values over the environment, without copying the environment: on Windows process.env finds a variable
+// whatever its case (a machine variable typed as ems_db_server works) and a copy would lose that. Reads fall through
+// to `env`; listing gives both; nothing is written to `env`.
+function overlay(env, values) {
+  const own = Object.assign(Object.create(null), values);
+  return new Proxy(own, {
+    get: (t, k) => (typeof k === 'string' && k in t ? t[k] : env[k]),
+    has: (t, k) => k in t || k in env,
+    ownKeys: t => [...new Set([...Reflect.ownKeys(t), ...Object.keys(env)])],
+    getOwnPropertyDescriptor: (t, k) => (k in t || k in env ? { value: k in t ? t[k] : env[k], enumerable: true, configurable: true, writable: true } : undefined),
+  });
+}
+
 const refuse = reason => Object.assign(new Error('secrets_unreadable'), { code: 'secrets_unreadable', reason });
 
 // -> { env, info: { source: 'env' | 'dpapi', count, ignored, shadowed } }; throws { code: 'secrets_unreadable', reason }
 // reason: not_windows | file_missing | ps_<run code> | ps_language | load | file | dpapi_<HRESULT> | format
 // count: names taken from the file; ignored: names in it that are not a secret EMS reads; shadowed: names that are
 // also machine variables (the file's value is used — remove the variable).
-async function loadSecrets({ env = process.env, platform = process.platform, run = runPowerShell, exists = fs.existsSync } = {}) {
+async function loadSecrets({ env = process.env, platform = process.platform, run = runPowerShell, exists = fs.existsSync, signal = null } = {}) {
   const file = env.EMS_SECRETS_FILE;
   if (!file) return { env, info: { source: 'env', count: 0, ignored: 0, shadowed: [] } };
   if (platform !== 'win32') throw refuse('not_windows');
   if (!exists(file)) throw refuse('file_missing');
-  const r = await run({ env, script: SCRIPT, extraEnv: { EMS_SECRETS_PATH: file }, outMax: OUT_MAX, timeoutMs: READ_MS });
+  const r = await run({ env, script: SCRIPT, extraEnv: { EMS_SECRETS_PATH: file }, outMax: OUT_MAX, timeoutMs: READ_MS, signal });
   const line = name => { const m = new RegExp(`^EMS_${name}=([A-Za-z0-9+/=_]*)\\r?$`, 'm').exec(String(r.stdout || '')); return m ? m[1] : null; };
   if (r.code !== 'ok') throw refuse(`ps_${r.code}`);
   const err = line('ERR');
@@ -54,13 +67,13 @@ async function loadSecrets({ env = process.env, platform = process.platform, run
     if (!doc || doc.v !== 1 || !doc.values || typeof doc.values !== 'object' || Array.isArray(doc.values)) throw new Error('shape');
     values = doc.values;
   } catch { throw refuse('format'); }
-  const out = { ...env }; const shadowed = []; let count = 0; let ignored = 0;
+  const taken = {}; const shadowed = []; let count = 0; let ignored = 0;
   for (const [k, v] of Object.entries(values)) {
     if (!ALLOWED.test(k) || typeof v !== 'string' || !v.length || v.length > VALUE_MAX) { ignored++; continue; }
     if (env[k] != null && env[k] !== '') shadowed.push(k);
-    out[k] = v; count++;
+    taken[k] = v; count++;
   }
-  return { env: out, info: { source: 'dpapi', count, ignored, shadowed } };
+  return { env: overlay(env, taken), info: { source: 'dpapi', count, ignored, shadowed } };
 }
 
 module.exports = { loadSecrets, SCRIPT, ALLOWED };

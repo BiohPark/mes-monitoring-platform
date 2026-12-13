@@ -23,7 +23,8 @@ const { build } = require('./build-info');
 const { probeHost } = require('./hostcheck');
 const { verdict } = require('./diag-rules');
 const { loadSecrets } = require('./secrets');
-const { tlsMode, readPfx, stampOf } = require('./tlsconf');
+const fs = require('node:fs');
+const { tlsMode, readPfx, openPfx, validity, usable, stampOfBytes } = require('./tlsconf');
 
 // exit codes: 0 stopped cleanly or migrated · 1 fatal / shutdown timeout · 3 schema refused or locked (migration, another instance) · 4 no administrator · 5 login too privileged or missing grants,
 // or a setting EMS will not run with (storage certificate, secrets file, web port without HTTPS)
@@ -74,8 +75,9 @@ function storageConfig(e = env) {
 // that names what to do (exit 5)
 const SECRET_HINTS = { not_windows: 'EMS_SECRETS_FILE works on Windows only (DPAPI)', file_missing: 'EMS_SECRETS_FILE names a file that is not there',
   ps_language: 'Windows PowerShell runs in a restricted language mode for this account: DPAPI cannot be called' };
-async function openSecrets() {
-  try { return await loadSecrets({ env }); } catch (x) {
+async function openSecrets(signal) {
+  try { return await loadSecrets({ env, signal }); } catch (x) {
+    if (signal && signal.aborted) return null;   // asked to stop while PowerShell was running: not a refusal
     if (x.code !== 'secrets_unreadable') throw x;
     throw new Refused(EXIT.access, 'secrets_unreadable', { reason: x.reason, hint: SECRET_HINTS[x.reason] || (x.reason === 'file' ? 'the account EMS runs as cannot read the secrets file: ops/set-secret.ps1 -Account <that account>' : /^dpapi_/.test(x.reason) ? 'Windows could not open the secrets file (written on another machine, or damaged): write it again with ops/set-secret.ps1'
       : /^ps_/.test(x.reason) ? 'Windows PowerShell could not be run to open the file (blocked or too slow): see the site check under diagnostics' : 'the secrets file is damaged: write it again with ops/set-secret.ps1') });
@@ -202,7 +204,8 @@ async function main() {
   await booting;
 
   async function boot() {
-    const secrets = await openSecrets();
+    const secrets = await openSecrets(ac.signal);
+    if (!secrets || stopping) return;
     env = secrets.env;
     if (secrets.info.source === 'dpapi') log({ event: 'secrets_loaded', count: secrets.info.count, ignored: secrets.info.ignored, shadowed: secrets.info.shadowed.length });
     if (stopping) return;
@@ -308,18 +311,25 @@ async function main() {
     // ("localhost" would make one listener per address it resolves to; one listener, so a renewed certificate reaches every connection)
     await app.listen({ port, host: !env.EMS_HOST || env.EMS_HOST === 'localhost' ? '127.0.0.1' : env.EMS_HOST });
     if (stopping) return;
-    // a renewed certificate file is taken up without a restart (looked at once a minute); one that cannot be used
-    // leaves the certificate in use and is said once. An expired certificate is said once a day.
+    // A renewed certificate file is taken up without a restart: once a minute the file is read (once) and, when its
+    // content is new, judged as read. It replaces the certificate in use when it opens and is valid now — or when the
+    // one in use is no longer valid anyway. What cannot be used leaves the certificate in service, is said once per
+    // content (an unreadable file: once until it reads again) and is tried again; an expired certificate is said daily.
     if (web.tls) {
-      let stamp = web.tls.stamp; let badStamp = null; let saidDay = new Date().toISOString().slice(0, 10); let facts = web.tls.facts;
+      let stamp = web.tls.stamp; let facts = web.tls.facts; let said = null; let saidDay = new Date().toISOString().slice(0, 10);
+      const fail = (key, reason) => { if (said !== key) { said = key; log({ event: 'tls_reload_failed', reason }); } };
       tt = setInterval(() => {
-        const now = stampOf(env.EMS_TLS_PFX);   // the file's content: null while it cannot be read (tried again next time)
-        if (now && now !== stamp && now !== badStamp) {
-          try { const next = readPfx(env.EMS_TLS_PFX, env.EMS_TLS_PFX_PASSWORD || ''); reloadTls(next); stamp = next.stamp; badStamp = null; facts = next.facts; log({ event: 'tls_reloaded', days_left: facts ? facts.days_left : null }); expired(facts); }
-          catch (e) { badStamp = now; log({ event: 'tls_reload_failed', reason: e.reason || e.code || 'error' }); }
-        }
+        let buf = null; try { buf = fs.readFileSync(env.EMS_TLS_PFX); } catch { fail('file', 'file'); }
+        const now = buf && stampOfBytes(buf);
+        if (now && now !== stamp) {
+          try {
+            const next = openPfx(buf, env.EMS_TLS_PFX_PASSWORD || '');
+            if (!usable(next.facts) && usable(facts)) fail(now, validity(next.facts).not_yet_valid ? 'not_yet_valid' : 'expired');   // (tried again every minute: its time may come)
+            else { reloadTls(next); stamp = next.stamp; facts = next.facts; said = null; log({ event: 'tls_reloaded', days_left: facts ? facts.days_left : null }); expired(facts); }
+          } catch (e) { fail(now, e.reason || e.code || 'error'); }
+        } else if (now) said = null;
         const day = new Date().toISOString().slice(0, 10);
-        if (day !== saidDay) { saidDay = day; if (facts) expired({ ...facts, not_yet_valid: false, days_left: Math.floor((new Date(facts.not_after).getTime() - Date.now()) / 86400e3) }); }
+        if (day !== saidDay) { saidDay = day; if (facts) expired({ ...facts, ...validity(facts) }); }
       }, Number(env.EMS_TLS_CHECK_MS || 60000));
       tt.unref();
     }

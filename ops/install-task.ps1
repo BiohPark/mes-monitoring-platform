@@ -70,14 +70,16 @@ if ($DryRun) { $task | Export-ScheduledTask -ErrorAction SilentlyContinue; Write
 # the web port — exactly one of: -PfxPath (HTTPS with that certificate file), -PlainHttpProxy <address> (plain HTTP for
 # the approved HTTPS proxy at that address only), -Loopback (this machine only: a proxy or tunnel on this server, or a trial)
 if (@($PfxPath, $PlainHttpProxy, $Loopback.IsPresent | Where-Object { $_ }).Count -ne 1) { throw 'say how the web port is opened: -PfxPath <file>, -PlainHttpProxy <address> or -Loopback' }
-$bind = if ($Loopback) { '127.0.0.1' } else { '0.0.0.0' }
+# (a proxy given as an IPv6 address reaches EMS over IPv6: every address of both families then)
+$bind = if ($Loopback) { '127.0.0.1' } elseif ($PlainHttpProxy -match ':') { '::' } else { '0.0.0.0' }
 $vars = @{ EMS_DB_SERVER = $DbServer; EMS_DB_PORT = "$DbPort"; EMS_DB_NAME = $DbName; EMS_DB_USER = $DbUser; EMS_PORT = "$Port"; EMS_HOST = $bind; EMS_LOG_DIR = $LogDir; EMS_RUN_DIR = $RunDir }
 # the settings of the other ways are removed (both together is a start refusal)
 $vars.EMS_TLS_PFX = if ($PfxPath) { $PfxPath } else { $null }
 $vars.EMS_PLAIN_HTTP = if ($PlainHttpProxy) { '1' } else { $null }
 $vars.EMS_PROXY = if ($PlainHttpProxy) { $PlainHttpProxy } else { $null }
 if ($HostNames) { $vars.EMS_HOSTS = ($HostNames -join ',') }
-if ($SecretsFile) { $vars.EMS_SECRETS_FILE = $SecretsFile }
+# without -SecretsFile the setting is removed (an installation made with one before would otherwise still demand the file)
+$vars.EMS_SECRETS_FILE = if ($SecretsFile) { $SecretsFile } else { $null }
 foreach ($k in $vars.Keys) { [Environment]::SetEnvironmentVariable($k, $vars[$k], 'Machine') }
 # with a secrets file (ops/set-secret.ps1, run as the task account) no password goes into the machine environment
 foreach ($k in @('EMS_DB_PASSWORD') + $(if ($PfxPath) { 'EMS_TLS_PFX_PASSWORD' })) {

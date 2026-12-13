@@ -21,18 +21,23 @@ const { connect, dbConfig, migrate } = require('../src/server/db');
 const PW = 'pfx-test-password';
 const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'ems-tls-'));
 const ssl = (...a) => execFileSync('openssl', a, { stdio: ['ignore', 'pipe', 'pipe'] });
-// a self-signed certificate for `names` (DNS) and 127.0.0.1, valid `days` from now (negative: already over), as a PFX
-function makePfx(name, { names = ['ems.plant.example'], days = 30, password = PW, legacy = false } = {}) {
+// a self-signed certificate for `names` (DNS) and 127.0.0.1, valid until `days` from now (negative: already over), as a PFX
+// from: days from now the certificate starts being valid (default: it already is)
+function makePfx(name, { names = ['ems.plant.example'], days = 30, from = null, password = PW, legacy = false } = {}) {
   const key = path.join(dir, `${name}.key`); const crt = path.join(dir, `${name}.crt`); const pfx = path.join(dir, `${name}.pfx`);
   const san = [...names.map(n => `DNS:${n}`), 'IP:127.0.0.1'].join(',');
-  if (days > 0) ssl('req', '-x509', '-newkey', 'rsa:2048', '-nodes', '-keyout', key, '-out', crt, '-days', String(days), '-subj', `/CN=${names[0]}`, '-addext', `subjectAltName=${san}`);
+  if (days > 0 && !from) ssl('req', '-x509', '-newkey', 'rsa:2048', '-nodes', '-keyout', key, '-out', crt, '-days', String(days), '-subj', `/CN=${names[0]}`, '-addext', `subjectAltName=${san}`);
   else {
-    // over since yesterday: a request, signed with its own key for an explicit period in the past
-    const csr = path.join(dir, `${name}.csr`); const ext = path.join(dir, `${name}.ext`);
-    fs.writeFileSync(ext, `subjectAltName=${san}\n`);
+    // explicit dates (already over, or not valid yet): a request signed with its own key through `openssl ca`, which
+    // every openssl version lets say when a certificate starts and ends
+    const w = path.join(dir, `${name}.ca`); fs.mkdirSync(path.join(w, 'new'), { recursive: true });
+    fs.writeFileSync(path.join(w, 'index.txt'), ''); fs.writeFileSync(path.join(w, 'serial'), `${(Date.now() % 0xffffff).toString(16).padStart(6, '0')}\n`);
+    fs.writeFileSync(path.join(w, 'ca.cnf'), `[ca]\ndefault_ca = c\n[c]\ndatabase = ${w}/index.txt\nnew_certs_dir = ${w}/new\nserial = ${w}/serial\ndefault_md = sha256\npolicy = p\nunique_subject = no\n[p]\ncommonName = supplied\n`);
+    fs.writeFileSync(path.join(w, 'ext'), `subjectAltName=${san}\n`);
+    const csr = path.join(w, 'r.csr');
     ssl('req', '-newkey', 'rsa:2048', '-nodes', '-keyout', key, '-out', csr, '-subj', `/CN=${names[0]}`);
-    const d = t => new Date(t).toISOString().replace(/[-:T]/g, '').slice(0, 14) + 'Z';
-    ssl('x509', '-req', '-in', csr, '-signkey', key, '-out', crt, '-not_before', d(Date.now() - 10 * 86400e3), '-not_after', d(Date.now() + days * 86400e3), '-extfile', ext);
+    const d = t => new Date(t).toISOString().replace(/[-:T]/g, '').slice(2, 14) + 'Z';
+    ssl('ca', '-batch', '-selfsign', '-config', path.join(w, 'ca.cnf'), '-keyfile', key, '-in', csr, '-out', crt, '-startdate', d(Date.now() + (from ?? -10) * 86400e3), '-enddate', d(Date.now() + days * 86400e3), '-extfile', path.join(w, 'ext'), '-notext');
   }
   ssl('pkcs12', '-export', '-inkey', key, '-in', crt, '-out', pfx, '-passout', `pass:${password}`, ...(legacy ? ['-legacy'] : []));
   return { pfx, crt: fs.readFileSync(crt, 'utf8'), key };
@@ -158,6 +163,13 @@ test('Proxy exception: plain HTTP is answered for the proxy and this machine onl
     // the browser's side of the proxy is HTTPS: the cookie is Secure
     const ok = await fetch(`${app.base}/api/v1/login`, { method: 'POST', headers: { 'content-type': 'application/json', 'x-forwarded-for': '10.5.5.5' }, body: JSON.stringify({ login: 'admin', password: ADMIN_PW }) });
     assert.match(ok.headers.get('set-cookie'), /; Secure/);
+    // behind the proxy the browser's origin is HTTPS: a plain-HTTP origin of the same name is not this site
+    peer = '10.9.9.9';
+    const host = new URL(app.base).host;
+    const outVia = o => fetch(`${app.base}/api/v1/logout`, { method: 'POST', headers: { 'content-type': 'application/json', origin: o }, body: '{}' }).then(r => r.status);
+    assert.deepStrictEqual([await outVia(`https://${host}`), await outVia(`http://${host}`)], [200, 403]);
+    peer = '127.0.0.1';
+    assert.strictEqual(await outVia(`http://${host}`), 200, 'a browser on the server itself speaks plain HTTP to it');
     // this machine itself (health checks, an operator on the console): answered, and its header is not believed
     peer = '127.0.0.1';
     for (let i = 0; i < 5; i++) assert.strictEqual(await post(`10.3.3.${i}`, 'other'), 401);
@@ -169,6 +181,17 @@ test('Proxy exception: plain HTTP is answered for the proxy and this machine onl
     }
     peer = '::ffff:10.9.9.9';
     assert.notStrictEqual((await fetch(`${app.base}/api/v1/health`)).status, 403, 'the proxy, as an IPv6 socket reports it');
+    // "may I send the body?" (Expect: 100-continue) from somebody who is not the proxy: refused before any body is invited
+    const expect = p => new Promise(res => { peer = p; const sock = net.connect(Number(new URL(app.base).port), '127.0.0.1', () => sock.write('POST /api/v1/login HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\nContent-Length: 2\r\nExpect: 100-continue\r\n\r\n')); let t = ''; sock.on('data', d => { t += d; if (/\r\n\r\n/.test(t)) { sock.destroy(); res(t.split('\r\n')[0]); } }); sock.on('error', () => res('error')); });
+    assert.match(await expect('10.8.8.8'), / 403 /);
+    assert.match(await expect('10.9.9.9'), / 100 /);
+    // an IPv6 proxy is one address: its neighbour in the same /64 (one key for the sign-in limit) is not the proxy
+    const six = createApi({ pool, engine: app.engine, proxy: 'fd00:1::10', peerOf: () => peer });
+    await six.app.listen({ port: 0, host: '127.0.0.1' });
+    try {
+      const st = async p => { peer = p; return (await fetch(`http://127.0.0.1:${six.app.server.address().port}/api/v1/health`)).status; };
+      assert.deepStrictEqual([await st('fd00:1::10') === 403, await st('fd00:1:0:0:0:0:0:10') === 403, await st('fd00:1::20'), await st('::1') === 403], [false, false, 403, false]);
+    } finally { await six.app.close(); }
     // HSTS: only with EMS_HSTS=1
     const h = await get(withHsts.app.server.address().port, '/api/v1/health', { ca: a.crt });
     assert.strictEqual(h.headers['strict-transport-security'], 'max-age=31536000');
@@ -214,11 +237,21 @@ test('Start: a network address needs HTTPS or the proxy exception; with a PFX th
       assert.ok(p.events.some(e => e.event === 'tls_cert_expired' && e.days >= 1));
       await assert.rejects(get(ready.port, '/api/v1/health', { ca: old.crt }), /expired/i, 'a client sees that it is over');
       fs.writeFileSync(live, 'half a file');
-      await p.wait('tls_reload_failed');
+      assert.strictEqual((await p.wait('tls_reload_failed')).reason, 'format');
       await sleep(900);
       assert.strictEqual(p.events.filter(e => e.event === 'tls_reload_failed').length, 1, 'said once for that file');
       fs.copyFileSync(a.pfx, live);
       await p.wait('tls_reloaded');
+      // now a valid certificate is in service: a file that is over, or not valid yet, does not replace it
+      const future = makePfx('future', { names: ['ems.plant.example'], from: 5, days: 30 });
+      for (const [file, reason] of [[old.pfx, 'expired'], [future.pfx, 'not_yet_valid']]) {
+        const n = p.events.length;
+        fs.copyFileSync(file, live);
+        for (let i = 0; i < 40 && !p.events.slice(n).some(e => e.event === 'tls_reload_failed' && e.reason === reason); i++) await sleep(100);
+        assert.ok(p.events.slice(n).some(e => e.event === 'tls_reload_failed' && e.reason === reason), reason);
+        assert.ok([200, 503].includes((await get(ready.port, '/api/v1/health', { ca: a.crt })).status), 'the valid certificate is still the one shown');
+      }
+      assert.strictEqual(p.events.filter(e => e.event === 'tls_reloaded').length, 1);
       const r = await get(ready.port, '/api/v1/health', { ca: a.crt });
       assert.ok([200, 503].includes(r.status));
     } finally { await p.kill(); }

@@ -12,7 +12,7 @@ const { inSea } = require('./assets');
 const { verdict, finalizeLag } = require('./diag-rules');
 const { isReason, isEventCode } = require('./reasons');
 
-const { LOOPBACK } = require('./tlsconf');
+const { LOOPBACK, validity } = require('./tlsconf');
 const ENV_NAMES = ['EMS_DB_CA_FILE', 'EMS_DB_SERVER', 'EMS_DB_PORT', 'EMS_DB_NAME', 'EMS_DB_USER', 'EMS_DB_PASSWORD', 'EMS_DB_TRUST_CERT', 'EMS_PORT', 'EMS_HOST', 'EMS_HOSTS', 'EMS_TLS_PFX', 'EMS_TLS_PFX_PASSWORD', 'EMS_PLAIN_HTTP', 'EMS_PROXY', 'EMS_HSTS', 'EMS_SECRETS_FILE', 'EMS_LOG_DIR', 'EMS_RUN_DIR',
   'EMS_COOKIE_SECURE', 'EMS_SHUTDOWN_MS', 'EMS_LOCK_CHECK_MS', 'EMS_ADMIN_PASSWORD', 'EMS_MIGRATE_USER', 'EMS_MIGRATE_PASSWORD', 'HTTP_PROXY', 'HTTPS_PROXY', 'NO_PROXY'];
 
@@ -128,7 +128,7 @@ async function collect({ pool, engine = null, log = null, env = process.env, log
       env: Object.fromEntries(ENV_NAMES.map(n => [n, env[n] != null && env[n] !== ''])),
       port: Number(env.EMS_PORT || 8480), bind: !env.EMS_HOST || LOOPBACK.test(env.EMS_HOST) ? 'loopback' : env.EMS_HOST === '0.0.0.0' || env.EMS_HOST === '::' ? 'all' : 'address',
       cookie_secure: env.EMS_COOKIE_SECURE === '1', trust_cert: env.EMS_DB_TRUST_CERT === '1', db_cert: dbCertState(env),
-      tls: tls ? { mode: tls.mode, cert: tls.cert ? { ...tls.cert, days_left: Math.floor((new Date(tls.cert.not_after).getTime() - Date.now()) / 86400e3) } : null } : null, secrets,
+      tls: tls ? { mode: tls.mode, cert: tls.cert ? { ...tls.cert, ...validity(tls.cert) } : null } : null, secrets,
       log_dir: logDir, log_dir_state: logDir ? dirState(logDir) : null, run_dir: runDir, run_dir_state: runDir ? dirState(runDir) : null,
     },
     db: pool ? await step(() => dbFacts(pool, { light })) : { error: 'no_connection' },

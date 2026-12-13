@@ -5,7 +5,7 @@ const net = require('node:net');
 const os = require('node:os');
 const Fastify = require('fastify');
 const { sql, storeDown } = require('./db');
-const { createLimiter, sourceKey } = require('./loginlimit');
+const { createLimiter, sourceKey, addrKey, isLoopback } = require('./loginlimit');
 const { collect: collectDiagnostics, shareText } = require('./diagnostics');
 const { hashPassword, verifyPassword } = require('./auth');
 const { adapters } = require('./collectors');
@@ -95,10 +95,11 @@ function createApi({ pool, engine, log = () => {}, cookieSecure: cookieSecureOpt
   const app = Fastify({ logger: false, bodyLimit: 1048576, requestTimeout: requestTimeoutMs,
     ...(tls ? { https: { pfx: tls.pfx, passphrase: tls.passphrase, minVersion: 'TLSv1.2', handshakeTimeout: Math.min(10000, requestTimeoutMs), ...limits } } : { http: limits }) });
   const cookieSecure = cookieSecureOpt || !!tls || !!proxy;
-  const proxyKey = proxy ? sourceKey(proxy) : null;
+  const proxyKey = proxy ? addrKey(proxy) : null;   // the proxy is one address, compared whole
+  const fromProxy = req => !!proxyKey && addrKey(peerOf(req)) === proxyKey;
   const sourceOf = sourceOfOpt || (req => {
     const from = sourceKey(peerOf(req));
-    if (proxyKey && from === proxyKey) { const last = String(req.headers['x-forwarded-for'] || '').split(',').pop().trim(); if (net.isIP(last)) return sourceKey(last); }   // what the proxy itself added: the last entry
+    if (fromProxy(req)) { const last = String(req.headers['x-forwarded-for'] || '').split(',').pop().trim(); if (net.isIP(last)) return sourceKey(last); }   // what the proxy itself added: the last entry
     return from;
   });
   const routes = []; app.addHook('onRoute', r => { for (const m of [].concat(r.method)) routes.push({ method: m, url: r.url }); });
@@ -120,12 +121,14 @@ function createApi({ pool, engine, log = () => {}, cookieSecure: cookieSecureOpt
   // a renewed certificate: connections made from now on get it
   const reloadTls = next => { app.server.setSecureContext({ pfx: next.pfx, passphrase: next.passphrase, minVersion: 'TLSv1.2' }); tlsFacts = next.facts; };
   if (tls && hsts) app.addHook('onSend', async (req, reply) => { reply.header('strict-transport-security', 'max-age=31536000'); });
-  const LOCAL = new Set(['127.0.0.1', sourceKey('::1')]);
+  // the proxy exception: plain HTTP is for the proxy (and this machine) only
+  const peerOk = req => !proxyKey || fromProxy(req) || isLoopback(peerOf(req));
+  // (a request that asks "may I send the body?" is answered by Node before any hook runs: the same rule there)
+  if (proxyKey) app.server.on('checkContinue', (req, res) => { if (!peerOk(req)) { res.writeHead(403, { 'content-type': 'application/json', connection: 'close' }); return res.end('{"error":"proxy_only"}'); } res.writeContinue(); return app.server.emit('request', req, res); });
   const nameOf = h => { const b = /^\[([^\]]+)\](?::\d+)?$/.exec(h); return b ? b[1] : h.replace(/:\d+$/, ''); };
   const hostOk = h => { const n = nameOf(String(h || '').toLowerCase()); return net.isIP(n) !== 0 || NAMES.has(n); };
   app.addHook('onRequest', async (req, reply) => {
-    // the proxy exception: plain HTTP is for the proxy (and this machine) only
-    if (proxyKey) { const from = sourceKey(peerOf(req)); if (from !== proxyKey && !LOCAL.has(from)) return reply.code(403).send({ error: 'proxy_only' }); }
+    if (!peerOk(req)) return reply.code(403).send({ error: 'proxy_only' });
     if (!hostOk(req.headers.host)) return reply.code(421).send({ error: 'unknown_host', hint: 'open EMS by the address or the name of its server; any other name must be listed in EMS_HOSTS' });
     // every request that is not a read, whatever its path looks like (the router decodes a path; this hook does not)
     if (req.method === 'GET' || req.method === 'HEAD') return undefined;
@@ -133,7 +136,11 @@ function createApi({ pool, engine, log = () => {}, cookieSecure: cookieSecureOpt
     const o = req.headers.origin;
     if (o != null) {
       // host and port as the origin's scheme reads them (":80" of http and ":443" of https are the same as none)
-      let same = false; try { const u = new URL(o); same = (tls ? u.protocol === 'https:' : /^https?:$/.test(u.protocol)) && u.host === new URL(`${u.protocol}//${req.headers.host}`).host; } catch { /* "null", or not an origin */ }
+      let same = false; try {
+        const u = new URL(o);
+        // the browser's side is HTTPS under TLS and behind the proxy (there, plain only for a browser on this machine itself)
+        const https = tls || (proxyKey && !isLoopback(peerOf(req)));
+        same = (https ? u.protocol === 'https:' : /^https?:$/.test(u.protocol)) && u.host === new URL(`${u.protocol}//${req.headers.host}`).host; } catch { /* "null", or not an origin */ }
       if (!same) return reply.code(403).send({ error: 'cross_origin' });
     }
     const site = req.headers['sec-fetch-site'];
