@@ -4,7 +4,8 @@
 // against the signal's last 24 hours.
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { t } from './strings';
-import { api, useApi, wallOf, zonedToUtc, displayTz, useLeaveGuard, confirmDiscard } from './lib';
+import { api, useApi, href, wallOf, zonedToUtc, displayTz, useLeaveGuard, confirmDiscard } from './lib';
+import { ENTITY_OF } from './changes.mjs';
 import { Loading, StateBadge } from './ui';
 import { FORMS, NEEDS, REF, WEEKDAY_BITS, OPS, getAt, setAt, emptyOf, stripManaged, activeSignal, systemSignal } from './forms';
 
@@ -295,6 +296,30 @@ export function AdminTab({ tab }) {
       else { setErrs({}); setSummary([e.message]); setFocusTick(n => n + 1); }
     } finally { if (mounted.current && gen.current === mine) setBusy(false); }
   };
+  // a board back to what the product came with: a new version, decided on the version this form holds. Not with
+  // unsaved work on the form; while it is asked nothing else is saved, and an answer for a draft that has been replaced
+  // meanwhile only reads the list again.
+  const toPreset = async () => {
+    if (dirty) { setErrs({}); setSummary([t('form.revert_dirty')]); setFocusTick(n => n + 1); return; }
+    if (!window.confirm(t('form.revert_confirm'))) return;
+    const at = rev.current; const mine = gen.current;
+    setBusy(true); setMsg(null); setConflict(null);
+    try {
+      const row = await api(`/api/v1/admin/boards/${encodeURIComponent(base.uid)}/revert`, { method: 'POST', body: JSON.stringify({ expected_version: base.version, to: { preset: true } }) });
+      if (!mounted.current) return;
+      if (gen.current !== mine) { r.reload(); return; }
+      const saved = stripManaged(row);
+      setBase(row); setClean(saved); setErrs({}); setSummary([]);
+      if (rev.current === at) { setDraft(saved); setEpoch(e => e + 1); setLocalState({}); }
+      setMsg(t('form.reverted', { v: row.version })); r.reload();
+    } catch (e) {
+      if (!mounted.current || gen.current !== mine) return;
+      if (e.status === 409 && e.body && e.body.current) { setErrs({}); setSummary([]); setConflict(e.body.current); }
+      else { setErrs({}); setSummary([e.body && e.body.error === 'nothing_to_revert' ? t('form.revert_same') : e.message]); }
+      setFocusTick(n => n + 1);
+    } finally { if (mounted.current && gen.current === mine) setBusy(false); }
+  };
+  const presetOf = editing && tab === 'boards' && base.origin !== 'preset' && rows.some(x => x.uid === base.uid && x.has_preset);
   const takeCurrent = () => { const d = stripManaged(conflict); start(conflict, d, d); r.reload(); };
 
   // collect the draft once, nothing saved (read-only requests only; the server refuses the rest)
@@ -344,6 +369,7 @@ export function AdminTab({ tab }) {
     <section className="widget form" ref={formRef} aria-labelledby="form-title">
       <h2 id="form-title">{editing ? t('admin.editing', { k: nameOf(base) }) : clean == null ? t('form.copy_title') : t('admin.new')}</h2>
       <p className="muted">{t('form.hint')}</p>
+      {editing && ENTITY_OF[tab] ? <p><a data-testid="history-link" href={href(['admin', 'audit'], { entity: ENTITY_OF[tab], entity_id: base[keyName] })}>{t('form.history')}</a></p> : null}
       <div className="form-errors" role="alert" tabIndex={-1}>
         {summary.length ? <ul className="err">{summary.map((m, i) => <li key={i}>{m}</li>)}</ul> : null}
         {conflict ? <p className="err">{t('form.conflict')} <button type="button" onClick={takeCurrent}>{t('form.load_current')}</button></p> : null}
@@ -360,7 +386,8 @@ export function AdminTab({ tab }) {
       </details>}
       <div className="row"><button type="button" className="primary" disabled={busy} onClick={save}>{t('admin.save')}</button>
         {spec.test ? <button type="button" disabled={probing} onClick={test}>{probing ? t('form.testing') : t('form.test')}</button> : null}
-        <button type="button" onClick={fresh}>{t('admin.reset')}</button></div>
+        <button type="button" onClick={fresh}>{t('admin.reset')}</button>
+        {presetOf ? <button type="button" disabled={busy} data-testid="to-preset" onClick={toPreset}>{t('form.to_preset')}</button> : null}</div>
       <div role="status">{msg ? <p className="ok">{msg}</p> : null}
         {spec.test ? <div data-testid="draft-test">{probe ? <><ProbeResult r={probe} />{probe.cut ? <p className="muted">{t('form.test_cut')}</p> : null}</> : null}</div> : null}</div>
     </section>

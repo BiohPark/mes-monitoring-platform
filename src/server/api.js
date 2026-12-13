@@ -36,7 +36,9 @@ const SETTING_LIMITS = {
   accept_hours: [24, 72],   // samples for older hours are late (not summarized); raising it never reopens a closed hour
 };
 const SYSTEM_SETTINGS = ['finalized_before_utc', 'finalize_pending_utc', 'engine_generation', 'last_purge_local_date', 'stopped_utc'];
-const { SECRETISH, maskText, changedKeys, csvCell } = require('./redact');
+const { SECRETISH, maskDeep, maskText, changedKeys, csvCell } = require('./redact');
+const { BOARDS: PRESETS } = require('./presets');
+const PRESET_UIDS = new Set(PRESETS.map(b => b.uid.toLowerCase()));
 
 class Invalid extends Error { constructor(errors, fields = {}) { super('invalid'); this.errors = errors; this.fields = fields; } }
 
@@ -462,6 +464,7 @@ function createApi({ pool, engine, log = () => {}, cookieSecure: cookieSecureOpt
   app.get('/api/v1/signals/:id/series', { preValidation: reader, schema: idParam('id') }, readsRoute(req => reads.series(pool, req.params.id, req.query)));
   app.get('/api/v1/signals/:id/states', { preValidation: reader, schema: idParam('id') }, readsRoute(req => reads.states(pool, req.params.id, req.query)));
   app.get('/api/v1/reports/monthly', { preHandler: reader }, readsRoute(req => reads.monthly(pool, req.query.month)));
+  app.get('/api/v1/signals/:id/changes', { preValidation: reader, schema: idParam('id') }, readsRoute(req => reads.signalChanges(pool, req.params.id, req.query, req.user.role === 'admin')));
   app.get('/api/v1/signals/:id/daily', { preValidation: reader, schema: idParam('id') }, async req => daily(pool, req.params.id));
   app.get('/api/v1/alerts', { preHandler: reader }, readsRoute((req, reply) => reads.alertList(pool, reply, req.query)));
   // --- what a shift does with an alert (B5c): acknowledge (with an end), take back the acknowledgement, take, give
@@ -627,7 +630,8 @@ function createApi({ pool, engine, log = () => {}, cookieSecure: cookieSecureOpt
     policies: { table: 'rag_policy', cols: { signal_id: 'int', direction: 'str', amber_on: 'float', red_on: 'float', inclusive: 'bit', enter_n: 'int', exit_n: 'int', target_fail_state: 'str', gray_escalate_s: 'int', version: 'int' },
       defaults: { direction: 'high', inclusive: true, enter_n: 3, exit_n: 2, target_fail_state: 'red', gray_escalate_s: 900, amber_on: null, red_on: null, version: 1 },
       async check(o, errs, before, actor, { req }) {
-        if (!(await exists('signal', o.signal_id, req))) errs.push('signal_id does not exist');
+        if (before && Number(o.signal_id) !== before.signal_id) errs.push('signal_id cannot change: a policy stays with its signal');
+        else if (!(await exists('signal', o.signal_id, req))) errs.push('signal_id does not exist');
         if (!['high', 'low'].includes(o.direction)) errs.push('direction must be high or low');
         if (!['red', 'amber'].includes(o.target_fail_state)) errs.push('target_fail_state must be red or amber');
         if (!isInt(o.enter_n, 1, 100)) errs.push('enter_n must be 1..100');
@@ -657,11 +661,14 @@ function createApi({ pool, engine, log = () => {}, cookieSecure: cookieSecureOpt
       defaults: { kind: 'board', enabled: true, version: 1, origin: 'user' },
       async check(o, errs, before, actor, { req }) {
         if (!/^[a-z0-9-]{1,64}$/.test(o.uid || '')) errs.push('uid must be lowercase letters, digits or -');
-        if (!o.title) errs.push('title is required');
-        const d = o.definition_json || {};
+        if (!o.title || typeof o.title !== 'string') errs.push('title is required'); else if (o.title.length > 128) errs.push('title must be at most 128 characters');
+        const d = o.definition_json && typeof o.definition_json === 'object' && !Array.isArray(o.definition_json) ? o.definition_json : {};
+        // every signed-in account reads a board: nothing secret-looking belongs in one
+        if (JSON.stringify(maskDeep(d)) !== JSON.stringify(d)) errs.push('definition: a board holds no passwords, tokens or keys');
         if (o.kind === 'board') {
           if (!Array.isArray(d.widgets) || !d.widgets.length) errs.push('definition.widgets must be a non-empty list');
-          for (const w of d.widgets || []) {
+          for (const w of Array.isArray(d.widgets) ? d.widgets : []) {
+            if (!w || typeof w !== 'object' || Array.isArray(w)) { errs.push('definition.widgets: every widget is an object'); continue; }
             if (!WIDGETS.includes(w.kind)) errs.push(`widget kind "${w.kind}" is not one of ${WIDGETS.join(', ')}`);
             if (w.w != null && !isInt(w.w, 1, 12)) errs.push('widget w must be 1..12');
           }
@@ -751,14 +758,16 @@ function createApi({ pool, engine, log = () => {}, cookieSecure: cookieSecureOpt
     const keyType = key === 'id' ? sql.Int : sql.NVarChar(64);
     const getOne = async (id, req = poolReq, lock = false) => (await req().input('k', keyType, key === 'id' ? Number(id) : id)
       .query(`SELECT * FROM ${spec.table}${lock ? ' WITH (UPDLOCK, HOLDLOCK)' : ''} WHERE ${key === 'uid' ? 'uid' : 'id'} = @k`)).recordset[0];
-    app.get(`/api/v1/admin/${name}`, { preHandler: admin }, async () => (await pool.request().query(`SELECT * FROM ${spec.table}`)).recordset.map(r => fromRow(spec, r)));
+    app.get(`/api/v1/admin/${name}`, { preHandler: admin }, async () => (await pool.request().query(`SELECT * FROM ${spec.table}`)).recordset.map(r => (spec.table === 'board' ? { ...fromRow(spec, r), has_preset: PRESET_UIDS.has(String(r.uid).toLowerCase()) } : fromRow(spec, r))));
 
     // One transaction: the row is read again under an update lock (S-32: never merged into a copy read before), the
     // editor's copy is compared with it when the editor sends what it read (expected_updated_utc, or expected_version for
     // boards and policies) — a save over someone else's change is refused with 409 and the current row — then checked
     // (the checks read through the same transaction), written, and audited.
-    async function save(req, reply, k) {
-      const body = req.body && typeof req.body === 'object' ? req.body : {};
+    // revert (boards): after the row is locked and the version compared, `revert(before, txReq)` gives what to write —
+    // { cols, origin, to } — or { status, body } to answer with. Everything else is the save it always was.
+    async function save(req, reply, k, { revert = null } = {}) {
+      let body = req.body && typeof req.body === 'object' ? req.body : {};
       const pwHash = spec.table === 'app_user' && typeof body.password === 'string' && body.password.length >= 12 && body.password.length <= 1024 ? await hashPassword(body.password) : null;
       // whether the password sent is the one the account has now (checked here, outside the transaction; `had` is the
       // hash it was checked against — the save goes on only if the row still carries it)
@@ -784,6 +793,12 @@ function createApi({ pool, engine, log = () => {}, cookieSecure: cookieSecureOpt
             || (body.expected_version != null && before.version != null && Number(body.expected_version) !== before.version);
           if (stale) { await tx.rollback(); return reply.code(409).send({ error: 'conflict', current: fromRow(spec, before) }); }
         }
+        let back = null;
+        if (revert) {
+          back = await revert(before, txReq);
+          if (back.status) { await tx.rollback(); return reply.code(back.status).send(back.body); }
+          body = back.cols;
+        }
         const o = before ? { ...fromRow({ ...spec, hidden: [] }, before) } : { ...(spec.defaults || {}) };
         // (a hidden column — the password hash — is never taken from a request: only `password` sets it; nor are the
         // version counters, which the checks keep)
@@ -795,6 +810,11 @@ function createApi({ pool, engine, log = () => {}, cookieSecure: cookieSecureOpt
         if (had != null && before && before.pw_hash !== had) { await tx.rollback(); return reply.code(409).send({ error: 'conflict', current: fromRow(spec, before) }); }
         await spec.check(o, errs, before, req.user.login, { req: txReq, pwHash, samePw });
         if (errs.length) throw new Invalid(errs, fieldsOf(spec.cols, errs, 'config_json' in spec.cols ? 'config_json' : null));
+        if (back) {
+          o.origin = back.origin;
+          // what the board has already (as the checks leave it): nothing to write, no new version
+          if (['title', 'kind', 'origin'].every(c => o[c] === before[c]) && JSON.stringify(o.definition_json) === JSON.stringify(fromRow(spec, before).definition_json)) { await tx.rollback(); return reply.code(400).send({ error: 'nothing_to_revert', hint: 'the board already has this content' }); }
+        }
         const cols = Object.keys(spec.cols).filter(c => c in o && !(key === 'id' && c === 'id'));
         const r = txReq();
         for (const c of cols) {
@@ -835,7 +855,7 @@ function createApi({ pool, engine, log = () => {}, cookieSecure: cookieSecureOpt
         // a renamed account keeps the alerts it has taken (they are held by login): the old name holds nothing, so
         // an account given that name later is not their owner
         if (spec.table === 'app_user' && before && after.login !== before.login) await txReq().input('o', sql.NVarChar(64), before.login).input('n', sql.NVarChar(64), after.login).query("UPDATE alert SET assignee = @n WHERE assignee = @o AND status <> 'resolved'");
-        await audit(req.user.login, before ? 'update' : 'create', spec.table, id, before ? fromRow(spec, before) : null, fromRow(spec, after), txReq);
+        await audit(req.user.login, back ? 'revert' : before ? 'update' : 'create', spec.table, id, before ? fromRow(spec, before) : null, back ? { ...fromRow(spec, after), reverted_to: back.to } : fromRow(spec, after), txReq);
         await tx.commit();
       } catch (e) { await tx.rollback().catch(() => {}); if (isBusy(e)) return reply.code(503).send({ error: 'busy', hint: 'the database is busy; try again' }); throw e; }
       // a collection waiting in line is not started on what was read before this save (engine.js)
@@ -845,6 +865,31 @@ function createApi({ pool, engine, log = () => {}, cookieSecure: cookieSecureOpt
     }
     app.post(`/api/v1/admin/${name}`, { preHandler: admin }, (req, reply) => adminGate(reply, () => save(req, reply, null)));
     app.put(`/api/v1/admin/${name}/:k`, { preValidation: admin, schema: key === 'id' ? idParam('k') : undefined }, (req, reply) => adminGate(reply, () => save(req, reply, req.params.k)));
+    // A board as it was (U3b): an earlier version out of the trail, or its preset — written as a new version, so
+    // nothing is lost by it. Whether the board is shown (enabled) is not part of a version: it stays as it is.
+    if (spec.table === 'board') app.post('/api/v1/admin/boards/:k/revert', { preValidation: admin }, (req, reply) => {
+      const b = req.body && typeof req.body === 'object' && !Array.isArray(req.body) ? req.body : {};
+      const to = b.to && typeof b.to === 'object' && !Array.isArray(b.to) ? b.to : {};
+      const errs = [];
+      if (!(Number.isInteger(b.expected_version) && b.expected_version >= 1)) errs.push('expected_version is required: the version of the board this was decided on');
+      const byAudit = typeof to.audit_id === 'string' && /^[1-9]\d{0,18}$/.test(to.audit_id) && BigInt(to.audit_id) <= 9223372036854775807n;
+      if ((to.preset === true) === byAudit || Object.keys(to).length !== 1) errs.push('to is { "audit_id": "<id>" } or { "preset": true }');
+      if (errs.length) throw new Invalid(errs);
+      return adminGate(reply, () => save(req, reply, req.params.k, { revert: async (before, txReq) => {
+        if (to.preset) {
+          const p = PRESETS.find(x => x.uid.toLowerCase() === String(before.uid).toLowerCase());
+          return p ? { cols: { title: p.title, kind: p.kind, definition_json: JSON.parse(JSON.stringify(p.definition)) }, origin: 'preset', to: 'preset' } : { status: 404, body: { error: 'no_preset', hint: 'this board did not come with the product' } };
+        }
+        // the row of this board's own history (the stored uid; the database compares uids its way), whole and typed
+        const row = (await txReq().input('id', sql.BigInt, to.audit_id).input('u', sql.NVarChar(64), before.uid).query("SELECT after_json FROM audit_log WHERE id = @id AND entity = 'board' AND entity_id = @u")).recordset[0];
+        let v = null; try { v = row && row.after_json ? JSON.parse(row.after_json) : null; } catch { /* not a version */ }
+        const d = v && v.definition_json;
+        const whole = v && typeof v === 'object' && typeof v.title === 'string' && ['board', 'rotation'].includes(v.kind) && d && typeof d === 'object' && !Array.isArray(d);
+        // (a definition with something secret-looking in it never was one this product saved: not brought back to where every account reads it)
+        if (!whole || JSON.stringify(maskDeep(d)) !== JSON.stringify(d)) return { status: 404, body: { error: 'no_such_version', hint: 'not a version of this board' } };
+        return { cols: { title: v.title, kind: v.kind, definition_json: d }, origin: 'user', to: String(to.audit_id) };
+      } }));
+    });
   }
   // --- diagnostics (D1): the full view for the site's screen; the share text (safe fields only) for a support conversation;
   // one source collected now with its saved settings, nothing saved (one at a time)
@@ -1073,7 +1118,7 @@ function createApi({ pool, engine, log = () => {}, cookieSecure: cookieSecureOpt
   // rows and `exportBytes` of CSV, newest first. The row in the trail is committed before a byte is sent. redact: a copy that leaves the site —
   // no values (which fields changed, by the names this product gives them), people as user-<n>, no identifiers that
   // are names. One at a time.
-  const KNOWN_KEYS = new Set([...Object.values(ENTITIES).flatMap(e => Object.keys(e.cols)), 'status', 'assignee', 'expires_utc', 'note', 'text', 'value', 'source', 'method', 'ack_by', 'ack_utc', 'by', 'filters', 'rows', 'redact', 'password', 'id', 'created_utc', 'updated_utc']);
+  const KNOWN_KEYS = new Set([...Object.values(ENTITIES).flatMap(e => Object.keys(e.cols)), 'status', 'assignee', 'expires_utc', 'note', 'text', 'value', 'source', 'method', 'ack_by', 'ack_utc', 'by', 'filters', 'rows', 'redact', 'reverted_to', 'password', 'id', 'created_utc', 'updated_utc']);
   // identifiers the database gave (a number that says nothing); a board's is a name somebody chose, a user's is a person
   const NUMBERED = new Set([...Object.values(ENTITIES).filter(e => !e.key && e.table !== 'app_user').map(e => e.table), 'alert']);
   const EXPORT_BATCH = 25;   // rows read at a time: what is in memory is the CSV so far and one batch, not the trail twice

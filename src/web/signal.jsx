@@ -1,8 +1,10 @@
 // Signal detail chart (U1b): values over a sliding range, today's thresholds, the recorded state band and the time
 // without samples. The arithmetic is in chart.mjs; this file is the data window and the drawing.
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { t } from './strings';
-import { api, useInterval, href, full, displayTz } from './lib';
+import { api, useApi, useInterval, href, full, displayTz } from './lib';
+import { FORMS } from './forms';
+import { TABS, text, clip } from './changes.mjs';
 import * as C from './chart.mjs';
 
 export const RANGE_KEYS = Object.keys(C.RANGES);
@@ -46,6 +48,32 @@ export function useWindow(id, range) {
   useEffect(() => { const r = run.current; load(); return () => { r.seq++; r.busy = false; if (r.ctl) r.ctl.abort(); setSt({ key: null }); }; }, [load]);
   useInterval(load, C.REFRESH_MS[range], [load]);
   return st.key === key ? st : { key };
+}
+
+// What was changed in the signal and its rule inside the range (U3b): asked when the signal or the range changes and
+// again every five minutes (the start of the request moves in steps of five minutes) — not with every refresh of the
+// values.
+export function useChanges(id, range) {
+  const [tick, setTick] = useState(0);
+  useInterval(() => setTick(n => n + 1), 300e3, []);
+  const from = useMemo(() => Math.floor((Date.now() - C.RANGES[range]) / 300e3) * 300e3 - (C.RANGES[range] >= C.DAY ? C.HOUR : 0), [range, tick]);   // eslint-disable-line react-hooks/exhaustive-deps
+  return useApi(`/api/v1/signals/${id}/changes?from=${encodeURIComponent(iso(from))}`, 0);
+}
+const chgLabel = (entity, field) => { const f = (FORMS[TABS[entity]].fields || []).find(x => x.key === field); return f ? t(f.label) : field; };
+const chgValue = v => (v == null || v === '' ? t('common.none') : typeof v === 'boolean' ? t(v ? 'v.on' : 'v.off') : clip(text(v), 40));
+// the list is what is read (the marks on the chart only show where); an administrator gets the values and the way to the trail
+// (which target or source: a number says nothing here — the trail has the names)
+const chgField = (c, f) => ('after' in f && !/_id$/.test(f.field) ? `${chgLabel(c.entity, f.field)} ${chgValue(f.before)} → ${chgValue(f.after)}` : chgLabel(c.entity, f.field));
+function ChangeList({ list, truncated, failed }) {
+  if (failed) return <p className="warn" data-testid="chart-changes-failed">{t('chg.failed')}</p>;
+  if (!list.length) return null;
+  return <div data-testid="chart-changes"><h3>{t('chg.title', { n: list.length })}</h3>
+    <ul className="chg-list">{list.slice(0, 5).map(c => <li key={c.id}>{full(c.at_utc)} · {t(`chg.entity.${c.entity}`)} · {c.action === 'create' ? t('chg.created')
+      : c.changes.map(f => chgField(c, f)).join(', ')}
+      {c.action !== 'create' && c.changes.every(f => !('after' in f) || /_id$/.test(f.field)) ? ` ${t('chg.changed')}` : ''}{c.actor ? <> · {c.actor} · <a href={href(['admin', 'audit'], { at: c.id })}>{t('chg.open')}</a></> : null}</li>)}</ul>
+    {list.length > 5 ? <p className="muted">{t('chg.more', { n: list.length - 5 })}</p> : null}
+    {truncated ? <p className="muted">{t('chg.truncated')}</p> : null}
+    <p className="muted">{t('chg.note')}</p></div>;
 }
 
 export function RangeTabs({ id, range }) {
@@ -94,7 +122,7 @@ function useWidth() {
 
 const ML = 52; const MR = 10; const BAND = 14; const GAP = 6; const TOP = BAND + GAP + 8; const PH = 190; const AX = 22;
 
-export function SignalChart({ win, range }) {
+export function SignalChart({ win, range, changes = null, changesFailed = false }) {
   const [ref, W] = useWidth();
   const [pick, setPick] = useState(null);
   const s = win.series; const band = win.band;
@@ -137,10 +165,12 @@ export function SignalChart({ win, range }) {
   };
   const vals = hourly ? cols.filter(c => c.min != null) : points.filter(p => p.q === 'ok' && typeof p.v === 'number');
   const vmin = vals.length ? Math.min(...vals.map(x => (hourly ? x.min : x.v))) : null; const vmax = vals.length ? Math.max(...vals.map(x => (hourly ? x.max : x.v))) : null;
-  const label = t('chart.aria', { range: t(`chart.range.${range}`), n: points.length, min: num(vmin), max: num(vmax) });
+  // changes inside the window that is drawn (the values' own window, not the one the changes were asked for)
+  const chg = ((changes && changes.changes) || []).filter(c => Date.parse(c.at_utc) >= from && Date.parse(c.at_utc) < to);
+  const chgX = [...new Set(chg.map(c => Math.round(C.xOf(Date.parse(c.at_utc), from, to, w))))];
+  const label = `${t('chart.aria', { range: t(`chart.range.${range}`), n: points.length, min: num(vmin), max: num(vmax) })}${chg.length ? ` ${t('chart.aria_changes', { n: chg.length })}` : ''}`;
   const used = [...new Set(rects.map(r => r.key))].sort((a, b) => C.STATE_ORDER.indexOf(a) - C.STATE_ORDER.indexOf(b));
   const pol = meta.policy;
-  const polIn = pol && Date.parse(pol.updated_utc) >= from && Date.parse(pol.updated_utc) < to;
   const fails = points.some(p => (hourly ? p.tf + p.cf > 0 : p.q !== 'ok'));
   const colT = c => from + (c / w) * (to - from);
   const gapText = gaps.slice(-4).map(g => `${full(colT(g.x0))} ~ ${full(Math.min(colT(g.x1), end))}`).join(', ');
@@ -168,6 +198,7 @@ export function SignalChart({ win, range }) {
         {dots && <path d={dots} className="dot" data-testid="chart-dots" />}
         {dom && dom.lines.map(l => <g key={l.kind} data-testid={`chart-th-${l.kind}`}><line x1={0} x2={w} y1={C.yOf(l.value, dom, PH)} y2={C.yOf(l.value, dom, PH)} className={`th th-${l.kind}`} />
           <text x={w - 4} y={C.yOf(l.value, dom, PH) < 14 ? C.yOf(l.value, dom, PH) + 13 : C.yOf(l.value, dom, PH) - 4} textAnchor="end" className="th-text">{t(`chart.th.${l.kind}`, { v: num(l.value) })}</text></g>)}
+        {chgX.length > 0 && <path d={chgX.map(x => `M${x + 0.5} 0V${PH}`).join('')} className="chg" data-testid="chart-change" data-n={chgX.length} />}
         {tri && <path d={tri} className="mark-tf" data-testid="chart-tf" />}
         {cross && <path d={cross} className="mark-cf" data-testid="chart-cf" />}
         {selX != null && <line x1={selX} x2={selX} y1={-TOP} y2={PH} className="cursor" />}
@@ -189,12 +220,13 @@ export function SignalChart({ win, range }) {
       {gaps.length > 0 && <li><Swatch k="gap" /> {stateWord('gap')}</li>}
       {tri && <li><svg className="swatch" viewBox="0 0 12 12" width="12" height="12" aria-hidden="true"><path d="M2 11L10 11L6 3Z" className="mark-tf" /></svg> {t('col.target_fail')}</li>}
       {cross && <li><svg className="swatch" viewBox="0 0 12 12" width="12" height="12" aria-hidden="true"><path d="M2 2l8 8m0 -8l-8 8" className="mark-cf" /></svg> {t('col.collector_fail')}</li>}
+      {chgX.length > 0 && <li><svg className="swatch" viewBox="0 0 12 12" width="12" height="12" aria-hidden="true"><line x1="6" x2="6" y1="0" y2="12" className="chg" /></svg> {t('chg.legend')}</li>}
       {provX != null && <li><svg className="swatch" viewBox="0 0 18 12" width="18" height="12" aria-hidden="true"><rect width="18" height="12" className="prov edge" /></svg> {t('chart.prov')}</li>}
     </ul>}
     <p className="muted">{t('chart.band_note')}</p>
     {pol && (rule('amber') || rule('red')) && <p className="muted" data-testid="chart-rule">{t('chart.rule_now')} {[rule('amber'), rule('red')].filter(Boolean).join(' · ')}
       {dom && dom.off.map(o => ` · ${t(`chart.off.${o.side}`, { name: t(`state.${o.kind}`), v: num(o.value) })}`)}</p>}
-    {polIn && <p className="muted" data-testid="chart-rule-saved">{t('chart.rule_saved', { at: full(pol.updated_utc) })}</p>}
+    <ChangeList list={chg} truncated={!!(changes && changes.truncated)} failed={changesFailed && !changes} />
     {points.length > 0 && <details data-testid="chart-samples"><summary>{t('chart.samples', { n: Math.min(100, points.length), total: points.length })}</summary>
       <table><thead><tr>{(hourly || meta.step === 'day' ? ['time', 'min', 'avg', 'max', 'count', 'target_fail', 'collector_fail'] : ['time', 'value', 'status_q']).map(c => <th key={c} scope="col">{t(`col.${c}`)}</th>)}</tr></thead>
         <tbody>{points.slice(-100).reverse().map((p, i) => <tr key={i}>{meta.step === 'raw'

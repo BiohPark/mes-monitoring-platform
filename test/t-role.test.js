@@ -12,7 +12,7 @@ const ENTITIES = ['targets', 'sources', 'signals', 'policies', 'channels', 'boar
 const TABLE = {
   'GET /api/v1/health': 'public', 'POST /api/v1/login': 'public', 'POST /api/v1/logout': 'public', 'GET /*': 'public',
   'GET /api/v1/me': ALL, 'GET /api/v1/boards': ALL, 'GET /api/v1/boards/:uid': ALL, 'GET /api/v1/summary': ALL, 'GET /api/v1/signals': ALL,
-  'GET /api/v1/signals/:id/transitions': PEOPLE, 'GET /api/v1/signals/:id/series': PEOPLE, 'GET /api/v1/signals/:id/states': PEOPLE, 'GET /api/v1/signals/:id/daily': PEOPLE,
+  'GET /api/v1/signals/:id/transitions': PEOPLE, 'GET /api/v1/signals/:id/series': PEOPLE, 'GET /api/v1/signals/:id/states': PEOPLE, 'GET /api/v1/signals/:id/daily': PEOPLE, 'GET /api/v1/signals/:id/changes': PEOPLE, 'POST /api/v1/admin/boards/:k/revert': ADMIN,
   'GET /api/v1/reports/monthly': PEOPLE, 'GET /api/v1/alerts': PEOPLE, 'POST /api/v1/me/password': PEOPLE,
   ...Object.fromEntries(['ack', 'unack', 'take', 'release', 'note'].map(a => [`POST /api/v1/alerts/:id/${a}`, ['operator', 'admin']])), 'GET /api/v1/alerts/:id/events': PEOPLE, 'POST /api/v1/admin/audit/export': ADMIN,
   ...Object.fromEntries(ENTITIES.flatMap(e => [[`GET /api/v1/admin/${e}`, ADMIN], [`POST /api/v1/admin/${e}`, ADMIN], [`PUT /api/v1/admin/${e}/:k`, ADMIN]])),

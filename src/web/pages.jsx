@@ -4,7 +4,8 @@ import { t } from './strings';
 import { api, useApi, go, href, full, dur, displayTz } from './lib';
 import { Page, StateBadge, stateKey, Loading } from './ui';
 import { SignalTable } from './board';
-import { useWindow, rangeOf, RangeTabs, SignalChart } from './signal';
+import { useWindow, useChanges, rangeOf, RangeTabs, SignalChart } from './signal';
+import { AuditPage } from './audit';
 import { AdminTab, ProbeResult } from './admin';
 
 const STATES = ['red', 'amber', 'green', 'gray', 'hold'];
@@ -59,6 +60,7 @@ const num = v => (v == null ? t('common.none') : String(Math.round(v * 1000) / 1
 export function Signal({ id, query = {} }) {
   const range = rangeOf(query);
   const win = useWindow(id, range);
+  const chg = useChanges(id, range);
   const off = win.series && win.series.meta.signal;   // a signal that is switched off is not in the list; the series still knows it
   const sig = useApi('/api/v1/signals', 10000);
   const tr = useApi(`/api/v1/signals/${id}/transitions`, 30000);
@@ -77,7 +79,7 @@ export function Signal({ id, query = {} }) {
     </section>}
     <section className="widget"><h2>{t('chart.title')}</h2>
       <RangeTabs id={id} range={range} />
-      <SignalChart win={win} range={range} />
+      <SignalChart win={win} range={range} changes={chg.data} changesFailed={!!chg.error} />
     </section>
     <section className="widget"><h2>{t('signal.periods')}</h2>
       {tr.error && !tr.data ? <p className="err" role="alert">{t('common.failed')}</p> : !tr.data ? <Loading /> : <table data-testid="periods"><caption>{t('signal.periods_caption')}</caption>
@@ -116,11 +118,11 @@ export function Alerts({ query }) {
   </Page>;
 }
 
-export const ADMIN_TABS = ['targets', 'sources', 'signals', 'policies', 'service_groups', 'maintenance', 'channels', 'boards', 'users', 'diagnostics'];
-export function Admin({ tab }) {
+export const ADMIN_TABS = ['targets', 'sources', 'signals', 'policies', 'service_groups', 'maintenance', 'channels', 'boards', 'users', 'audit', 'diagnostics'];
+export function Admin({ tab, query = {} }) {
   return <Page title={t('page.admin', { tab: t(`admin.tab.${tab}`) })}>
     <nav aria-label={t('admin.tabs')} className="tabs">{ADMIN_TABS.map(k => <a key={k} href={href(['admin', k])} aria-current={k === tab ? 'page' : undefined}>{t(`admin.tab.${k}`)}</a>)}</nav>
-    {tab === 'diagnostics' ? <Diagnostics /> : <AdminTab key={tab} tab={tab} />}
+    {tab === 'diagnostics' ? <Diagnostics /> : tab === 'audit' ? <AuditPage query={query} /> : <AdminTab key={tab} tab={tab} />}
   </Page>;
 }
 // --- diagnostics (D1): the full view for this screen; 「공유용 복사」 copies the share text (safe fields only) for support

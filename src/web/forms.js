@@ -11,7 +11,7 @@ export const HTTP_HEADERS = ['accept', 'accept-language', 'cache-control', 'user
 export const OPS = ['==', '!=', '<', '<=', '>', '>=', 'contains'];
 
 // never part of a draft: the row's identity, its concurrency tokens and what the server computes
-export const MANAGED = ['id', 'updated_utc', 'created_utc', 'version', 'config_version', 'created_by', 'updated_by', 'secret_env_names', 'origin', 'expected_updated_utc', 'expected_version', 'pw_hash', 'password'];
+export const MANAGED = ['has_preset', 'id', 'updated_utc', 'created_utc', 'version', 'config_version', 'created_by', 'updated_by', 'secret_env_names', 'origin', 'expected_updated_utc', 'expected_version', 'pw_hash', 'password'];
 
 const http = d => d.source_type === 'http_check';
 const sqls = d => d.source_type === 'sql_scan';

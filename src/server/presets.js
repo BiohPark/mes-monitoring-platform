@@ -1,4 +1,5 @@
 'use strict';
+const { sql } = require('./db');
 // Preset boards (inserted only when the UID is missing) and SQL DMV queries for DB-server OS numbers.
 
 const BOARDS = [
@@ -31,4 +32,26 @@ const DMV = {
   },
 };
 
-module.exports = { BOARDS, DMV };
+// FR-BRD-2: a preset board is inserted only when its UID is missing; an edited board is never overwritten. The board
+// and the first row of its history (the audit trail is the version history, U3b) are written together or not at all.
+async function ensurePresets(pool, log = () => {}) {
+  for (const b of BOARDS) {
+    const tx = new sql.Transaction(pool);
+    await tx.begin();
+    try {
+      const row = (await new sql.Request(tx).input('u', sql.NVarChar(64), b.uid).input('k', sql.NVarChar(16), b.kind).input('t', sql.NVarChar(128), b.title).input('d', sql.NVarChar(sql.MAX), JSON.stringify(b.definition))
+        .query(`DECLARE @new TABLE (uid nvarchar(64), kind nvarchar(16), title nvarchar(128), version int, origin nvarchar(8), enabled bit, updated_by nvarchar(64), updated_utc datetime2(3));
+          INSERT board (uid, kind, title, definition_json, origin, updated_by) OUTPUT inserted.uid, inserted.kind, inserted.title, inserted.version, inserted.origin, inserted.enabled, inserted.updated_by, inserted.updated_utc INTO @new
+            SELECT @u, @k, @t, @d, 'preset', 'system' WHERE NOT EXISTS (SELECT 1 FROM board WITH (UPDLOCK, HOLDLOCK) WHERE uid = @u);
+          SELECT * FROM @new`)).recordset[0];
+      if (row) {
+        await new sql.Request(tx).input('id', sql.NVarChar(64), row.uid).input('af', sql.NVarChar(sql.MAX), JSON.stringify({ ...row, definition_json: b.definition }))
+          .query("INSERT audit_log (actor, action, entity, entity_id, after_json) VALUES ('system', 'create', 'board', @id, @af)");
+      }
+      await tx.commit();
+      if (row) log({ event: 'preset_inserted', uid: b.uid });
+    } catch (e) { await tx.rollback().catch(() => {}); throw e; }
+  }
+}
+
+module.exports = { BOARDS, DMV, ensurePresets };

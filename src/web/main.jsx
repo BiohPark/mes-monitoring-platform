@@ -79,7 +79,7 @@ function resolve({ parts, query }, me) {
   if (a === 'admin') {
     if (me.role !== 'admin') return { key: 'forbidden', page: <NotFound text={t('common.forbidden')} /> };
     if (!b) return { redirect: href(['admin', 'signals']) };
-    if (ADMIN_TABS.includes(b) && !rest.length) return { key: `admin/${b}`, page: <Admin tab={b} /> };
+    if (ADMIN_TABS.includes(b) && !rest.length) return { key: `admin/${b}`, page: <Admin tab={b} query={query} /> };
   }
   return { key: 'notfound', page: <NotFound /> };
 }
@@ -129,7 +129,7 @@ function App() {
   if (r.wall) return <SummaryProvider><main id="main" className="wall-main" tabIndex={-1}><Page title={t('page.wall')}><Wall key={r.wall} uid={r.wall} exit={me.role !== 'wall'} /></Page></main></SummaryProvider>;
   const cur = route.parts[0] || 'summary';
   // the current admin tab stays when 관리 is clicked again (an alias would remount the form and lose an edit)
-  const link = (to, label) => <a href={to === 'admin' && cur === 'admin' ? href(route.parts) : href([to])} aria-current={cur === to ? 'page' : undefined}>{label}</a>;
+  const link = (to, label) => <a href={to === 'admin' && cur === 'admin' ? href(route.parts, route.query) : href([to])} aria-current={cur === to ? 'page' : undefined}>{label}</a>;
   return <SummaryProvider>
     <a className="skip" href="#main" onClick={e => { e.preventDefault(); document.getElementById('main').focus(); }}>{t('nav.skip')}</a>
     <nav aria-label={t('nav.main')}><b>{t('app.name')}</b>

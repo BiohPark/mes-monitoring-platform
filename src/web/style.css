@@ -131,3 +131,13 @@ details.adv { margin: 12px 0; } details.adv > summary { cursor: pointer; color: 
   .chart .th-amber, .chart .th-red { stroke: #000; } .chart .th-red { stroke-width: 2.5; } .chart [data-testid=chart-band] rect { stroke: #000; stroke-width: .5; } .chart .ln { stroke: #000; } .chart .hb { fill: #000; fill-opacity: .2; } }
 @media (forced-colors: active) { .chart .ln { stroke: CanvasText; } }
 .account { max-width: 420px; display: grid; gap: 10px; }
+
+/* U3b: the audit trail, change marks on the chart */
+.audit .filters { display: grid; grid-template-columns: repeat(auto-fit, minmax(170px, 1fr)); gap: 8px 12px; align-items: end; }
+.audit .filters label { display: grid; gap: 2px; } .audit .filters .row { grid-column: 1 / -1; align-items: center; }
+.audit-rows { list-style: none; margin: 0; padding: 0; } .audit-rows > li { border-top: 1px solid var(--line); padding: 6px 0; }
+.audit-rows summary { cursor: pointer; } .audit-rows .line { padding-left: 1em; } .audit-rows .when { color: var(--muted); font-variant-numeric: tabular-nums; }
+.audit-rows .was { text-decoration: line-through; color: var(--muted); } .audit-rows button { margin: 4px 0 0 1em; }
+table.diff { margin: 6px 0 4px 1em; } table.diff td { overflow-wrap: anywhere; max-width: 40ch; } table.diff th[scope=row] { font-weight: 400; }
+.chart .chg { stroke: var(--edge); stroke-width: 1.5; stroke-dasharray: 5 3; } .chg-list { margin: 4px 0; padding-left: 1.2em; }
+@media print { .audit .filters, .audit-rows button { display: none; } }

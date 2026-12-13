@@ -15,7 +15,7 @@ const { createApi } = require('./api');
 const { createLogger } = require('./logger');
 const { createMaintenance } = require('./retention');
 const { hashPassword } = require('./auth');
-const { BOARDS } = require('./presets');
+const { ensurePresets } = require('./presets');
 const { inSea } = require('./assets');
 const { createControl } = require('./control');
 const { collect: collectAll, shareText, logTail } = require('./diagnostics');
@@ -51,15 +51,6 @@ async function checkAdmin(pool) {
   const n = (await pool.request().query("SELECT COUNT(*) AS n FROM app_user WHERE role = 'admin' AND disabled = 0")).recordset[0].n;
   if (!n) throw new Refused(EXIT.admin, 'admin_missing', { hint: 'run --migrate-only with EMS_ADMIN_PASSWORD, or re-enable an administrator (docs/operations.md)' });
   if (env.EMS_ADMIN_PASSWORD) log({ event: 'admin_password_env_left', hint: 'remove EMS_ADMIN_PASSWORD from the machine environment' });
-}
-
-// FR-BRD-2: preset boards are inserted only when their UID is missing; edited boards are never overwritten.
-async function ensurePresets(pool) {
-  for (const b of BOARDS) {
-    const r = await pool.request().input('u', sql.NVarChar(64), b.uid).input('k', sql.NVarChar(16), b.kind).input('t', sql.NVarChar(128), b.title).input('d', sql.NVarChar(sql.MAX), JSON.stringify(b.definition))
-      .query("IF NOT EXISTS (SELECT 1 FROM board WHERE uid = @u) BEGIN INSERT board (uid, kind, title, definition_json, origin, updated_by) VALUES (@u, @k, @t, @d, 'preset', 'system'); SELECT 1 AS inserted END ELSE SELECT 0 AS inserted");
-    if (r.recordset[0].inserted) log({ event: 'preset_inserted', uid: b.uid });
-  }
 }
 
 // the storage connection settings, read once; a certificate setting that cannot be used is a start refusal (exit 5)
@@ -249,7 +240,7 @@ async function main() {
     if (await platformAlive(() => pool.request(), 120)) throw new Refused(EXIT.schema, 'instance_running', { reason: 'heartbeat_recent', hint: 'another EMS wrote its heartbeat moments ago; after a crash, wait two cycles' });
     await checkAdmin(pool);
     if (stopping) return;
-    await ensurePresets(pool);
+    await ensurePresets(pool, log);
     if (stopping) return;
 
     // the schema lock must stay ours: lost (a migration got in after a reconnect) or retaken onto a changed schema -> stop,

@@ -184,6 +184,41 @@ async function alertEvents(pool, reply, id, q) {
   });
 }
 
+// --- what was changed in a signal and in its rule (U3b), out of the trail: newest first. Named fields only. Everybody
+// who reads signals gets when and which fields; values and who are the administrator's (a name or a hold reason of
+// the past is not everybody's). At most CHANGE_ROWS rows of the trail are looked at: `truncated` says there were more.
+const CHANGE_FIELDS = { signal: ['name', 'metric', 'unit', 'target_id', 'source_id', 'stale_after_s', 'hold_reason', 'enabled'],
+  rag_policy: ['direction', 'amber_on', 'red_on', 'inclusive', 'enter_n', 'exit_n', 'target_fail_state', 'gray_escalate_s'] };
+const CHANGE_ROWS = 500;
+// (a text that is itself JSON is not a value this product wrote into one of these fields)
+const plain = v => (v == null || typeof v === 'number' || typeof v === 'boolean' ? v ?? null : typeof v === 'string' && !/^\s*[{[]/.test(v) ? v.slice(0, 200) : undefined);
+async function signalChanges(pool, id, q, full) {
+  const extra = Object.keys(q || {}).filter(k => k !== 'from' && k !== 'to');
+  if (extra.length) throw new Bad(400, { error: 'bad_parameter', hint: 'from, to' });
+  const time = k => { const v = q[k]; if (v == null || v === '') return null; try { return utcParam(v, k); } catch { throw new Bad(400, { error: `bad_${k}` }); } };
+  const from = time('from'); const to = time('to');
+  if (from && to && to <= from) throw new Bad(400, { error: 'bad_to', hint: 'to is after from' });
+  if (!(await pool.request().input('s', sql.Int, id).query('SELECT 1 AS x FROM signal WHERE id = @s')).recordset.length) throw new Bad(404, { error: 'not found' });
+  const rows = (await pool.request().input('s', sql.NVarChar(64), String(id)).input('si', sql.Int, id).input('n', sql.Int, CHANGE_ROWS + 1).input('from', sql.DateTime2(3), from).input('to', sql.DateTime2(3), to)
+    .query(`SELECT TOP (@n) a.id, a.at_utc, a.actor, a.action, a.entity, a.before_json, a.after_json FROM audit_log a
+      WHERE ((a.entity = 'signal' AND a.entity_id = @s) OR (a.entity = 'rag_policy' AND a.entity_id IN (SELECT CAST(p.id AS nvarchar(64)) FROM rag_policy p WHERE p.signal_id = @si)))
+        AND a.action IN ('create', 'update') AND (@from IS NULL OR a.at_utc >= @from) AND (@to IS NULL OR a.at_utc < @to) ORDER BY a.id DESC OPTION (RECOMPILE)`)).recordset;
+  const truncated = rows.length > CHANGE_ROWS; if (truncated) rows.pop();
+  const obj = text => { try { const o = JSON.parse(text); return o && typeof o === 'object' && !Array.isArray(o) ? o : {}; } catch { return {}; } };
+  const changes = [];
+  for (const r of rows) {
+    const b = obj(r.before_json); const a = obj(r.after_json);
+    const fields = [];
+    for (const f of CHANGE_FIELDS[r.entity] || []) {
+      const x = plain(b[f]); const y = plain(a[f]);
+      if (x === undefined || y === undefined || x === y || (r.action === 'create' && y == null)) continue;
+      fields.push(full ? { field: f, before: r.action === 'create' ? null : x, after: y } : { field: f });
+    }
+    if (fields.length) changes.push({ id: String(r.id), at_utc: r.at_utc, entity: r.entity, action: r.action, ...(full ? { actor: r.actor } : {}), changes: fields });
+  }
+  return { truncated, changes };
+}
+
 // --- the audit trail: filters (all optional), newest first, paged by id. from/to: UTC instants, [from, to).
 const AUDIT_KEYS = ['entity', 'entity_id', 'actor', 'action', 'from', 'to', 'limit', 'before_id'];
 function auditArgs(q, maxLimit = 500) {
@@ -292,4 +327,4 @@ async function monthly(pool, month) {
   };
 }
 
-module.exports = { series, states, transitions, alertList, alertEvents, auditArgs, auditRows, auditList, monthly, Bad };
+module.exports = { series, states, transitions, alertList, alertEvents, auditArgs, auditRows, auditList, monthly, Bad, signalChanges };

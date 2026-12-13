@@ -8,7 +8,7 @@ const { dbConfig, connect, migrate, sql } = require('../src/server/db');
 const { createEngine } = require('../src/server/engine');
 const { createApi } = require('../src/server/api');
 const { hashPassword } = require('../src/server/auth');
-const { BOARDS } = require('../src/server/presets');
+const { ensurePresets } = require('../src/server/presets');
 
 const ADMIN_PW = 'test-admin-password-1';
 const dbEnv = () => ({
@@ -27,8 +27,7 @@ async function freshDb(name) {
   const pool = await connect(dbConfig({ ...dbEnv(), EMS_DB_NAME: db }), { retries: 1 });
   await migrate(pool, { dir: path.join(__dirname, '../db/migrations') });
   await pool.request().input('h', sql.NVarChar(256), await hashPassword(ADMIN_PW)).query("INSERT app_user (login, pw_hash, role) VALUES ('admin', @h, 'admin')");
-  for (const b of BOARDS) await pool.request().input('u', sql.NVarChar(64), b.uid).input('k', sql.NVarChar(16), b.kind).input('t', sql.NVarChar(128), b.title).input('d', sql.NVarChar(sql.MAX), JSON.stringify(b.definition))
-    .query("INSERT board (uid, kind, title, definition_json, origin) VALUES (@u, @k, @t, @d, 'preset')");
+  await ensurePresets(pool);
   return pool;
 }
 
