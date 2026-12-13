@@ -126,7 +126,7 @@ async function diagnoseRun(progress) {
 }
 
 async function main() {
-  let pool = null, engine = null, app = null, maintenance = null, mt = null, mRun = null, stopping = null, booting = null, lock = null, lt = null, lockState = null;
+  let pool = null, apiPool = null, engine = null, app = null, maintenance = null, mt = null, mRun = null, stopping = null, booting = null, lock = null, lt = null, lockState = null;
   const ac = new AbortController();
 
   // shutdown: once, whatever asks for it. A deadline guards against anything that does not finish; it does not keep
@@ -143,6 +143,7 @@ async function main() {
     if (engine && pool && !/lock_lost|superseded|schema/.test(reason) && await engine.owns()) await markStopped(pool).catch(e => log({ event: 'stop_mark_failed', code: e.code || e.name }));   // an upgrade right after this is not blocked (not after a lost lock: another platform may be running)
     await mRun;   // a maintenance run in progress finishes its batch
     await closing;
+    if (apiPool) await apiPool.close().catch(() => {});   // after the HTTP server has closed: no request is left on it
     if (pool) await pool.close().catch(() => {});
     if (lock) await lock.close();
     if (control) control.clear();
@@ -230,6 +231,13 @@ async function main() {
     };
     // another engine started on this database while this one could not reach it: stop, exit 3, and do not mark a clean stop
     const onSuperseded = () => { process.exitCode = EXIT.schema; shutdown('engine_superseded').then(() => { process.exitCode = EXIT.schema; }); };
+    // the API reads and writes through its own connections: screens asking a slow database cannot take the ones the
+    // engine saves with. A request waits at most 5 s for one (then 503: the
+    // screen's own limit is 10 s). Opened before the engine starts: nothing collects while there is no API.
+    try {
+      apiPool = await connect({ ...dbCfg, pool: { max: 8, min: 0, acquireTimeoutMillis: 5000 } }, { log, signal: ac.signal });
+    } catch (e) { if (e.code === 'stopped') return; throw e; }
+    if (stopping) return;
     engine = createEngine({ pool, log, env, logDir, stopping: () => !!stopping, fence: () => checkLock().then(r => r.ok, () => false), onSuperseded });
     await engine.startup();
     if (stopping) return;
@@ -243,7 +251,9 @@ async function main() {
       if (!stopping && !r.bad) watchLock();
     }, Number(env.EMS_LOCK_CHECK_MS || 5000)); };   // short: while the lock is gone another platform or a migration could get in
     watchLock();
-    ({ app } = createApi({ pool, engine, log, cookieSecure: env.EMS_COOKIE_SECURE === '1', diag: { env, logDir, runDir, lock: () => lockState, maintenance: () => (maintenance ? maintenance.last : null), startedMs: Date.now() - Math.round(process.uptime() * 1000) } }));
+    // changes are accepted only while the database locks are known to be ours (as the engine's writes are)
+    const owner = () => !!lockState && (lockState.state === 'held' || lockState.state === 'retaken') && !needSchema;
+    ({ app } = createApi({ pool: apiPool, engine, log, cookieSecure: env.EMS_COOKIE_SECURE === '1', hosts: String(env.EMS_HOSTS || '').split(','), owner, diag: { env, logDir, runDir, lock: () => lockState, maintenance: () => (maintenance ? maintenance.last : null), startedMs: Date.now() - Math.round(process.uptime() * 1000) } }));
     const port = Number(env.EMS_PORT || 8480);
     await app.listen({ port, host: env.EMS_HOST || '127.0.0.1' });
     if (stopping) return;

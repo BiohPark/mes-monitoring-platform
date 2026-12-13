@@ -30,6 +30,7 @@ GRANT INSERT, UPDATE ON dbo.maintenance_window TO ems_runtime;
 -- live state
 GRANT INSERT, UPDATE ON dbo.signal_state TO ems_runtime;
 GRANT INSERT, UPDATE ON dbo.alert TO ems_runtime;
+GRANT INSERT, UPDATE, DELETE ON dbo.app_session TO ems_runtime;   -- delete: logout, a disabled account, ended sessions
 GRANT INSERT, UPDATE, DELETE ON dbo.notify_outbox TO ems_runtime;   -- delete: done rows after 30 days
 -- samples, rollup and retention
 GRANT INSERT, DELETE ON dbo.sample_raw TO ems_runtime;

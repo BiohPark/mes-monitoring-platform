@@ -22,6 +22,37 @@ function Login({ onDone, expired }) {
     <button type="submit">{t('login.submit')}</button><div role="alert">{err && <p className="err">{err}</p>}</div></form></main>;
 }
 
+// the signed-in person's own password
+function Account() {
+  const [v, setV] = useState({ cur: '', nw: '', again: '' }); const [err, setErr] = useState({}); const [done, setDone] = useState(false); const [busy, setBusy] = useState(false);
+  const set = k => e => { const x = e.target.value; setV(o => ({ ...o, [k]: x })); };
+  const submit = async e => {
+    e.preventDefault(); setDone(false);
+    const f = {};
+    if (!v.cur) f.cur = t('account.need_current');
+    if (v.nw.length < 12 || v.nw.length > 1024) f.nw = t('account.length'); else if (v.nw === v.cur) f.nw = t('account.same');
+    if (v.again !== v.nw) f.again = t('account.mismatch');
+    setErr(f);
+    if (Object.keys(f).length) return;
+    setBusy(true);
+    try {
+      await api('/api/v1/me/password', { method: 'POST', body: JSON.stringify({ current_password: v.cur, new_password: v.nw }) });
+      setV({ cur: '', nw: '', again: '' }); setDone(true);
+    } catch (x) {
+      setErr(x.body && x.body.error === 'wrong_password' ? { cur: t('account.wrong') } : { form: x.status === 429 ? t('account.wait') : x.status === 409 ? t('account.changed') : x.message });
+    } finally { setBusy(false); }
+  };
+  const field = (k, label, auto) => <label className="block">{label}
+    <input type="password" value={v[k]} onChange={set(k)} autoComplete={auto} aria-invalid={err[k] ? 'true' : undefined} aria-describedby={err[k] ? `acc-${k}-err` : undefined} />
+    {err[k] && <span className="err" id={`acc-${k}-err`}>{err[k]}</span>}</label>;
+  return <Page title={t('account.title')}><form className="account" onSubmit={submit} noValidate>
+    <p className="muted">{t('account.hint')}</p>
+    {field('cur', t('account.current'), 'current-password')}{field('nw', t('account.new'), 'new-password')}{field('again', t('account.again'), 'new-password')}
+    <button type="submit" disabled={busy}>{t('account.submit')}</button>
+    <div role="alert">{err.form && <p className="err">{err.form}</p>}</div><div role="status">{done && <p className="ok">{t('account.done')}</p>}</div>
+  </form></Page>;
+}
+
 function SummaryPage() {
   const [title, setTitle] = useState(null);
   return <Page title={title || t('page.summary')}><Board uid="t1-summary" onTitle={setTitle} /></Page>;
@@ -44,6 +75,7 @@ function resolve({ parts, query }, me) {
   if (a === 'signals' && !b) return { key: 'signals', page: <Signals query={query} /> };
   if (a === 'signals' && /^[1-9]\d{0,9}$/.test(b || '') && Number(b) <= 2147483647 && !rest.length) return { key: `signal/${b}`, page: <Signal key={b} id={b} query={query} /> };
   if (a === 'alerts' && !b) return { key: 'alerts', page: <Alerts query={query} /> };
+  if (a === 'account' && !b) return { key: 'account', page: <Account /> };
   if (a === 'admin') {
     if (me.role !== 'admin') return { key: 'forbidden', page: <NotFound text={t('common.forbidden')} /> };
     if (!b) return { redirect: href(['admin', 'signals']) };
@@ -53,16 +85,18 @@ function resolve({ parts, query }, me) {
 }
 
 function App() {
-  const [me, setMeRaw] = useState(undefined); const [expired, setExpired] = useState(false);
+  const [me, setMeRaw] = useState(undefined); const [expired, setExpired] = useState(false); const [waiting, setWaiting] = useState(false); const [outErr, setOutErr] = useState(false);
   const route = useRoute();
   // who is signed in: every change gets a number, and a /me answer that started before a later change is dropped
   const meSeq = useRef(0);
   const setMe = useCallback(v => { meSeq.current++; setMeRaw(v); }, []);
   const recheck = useCallback(() => {
     const n = ++meSeq.current;
-    api('/api/v1/me').then(v => { if (n === meSeq.current) setMeRaw(v); }, e => { if (n === meSeq.current) setMeRaw(m => (e.status === 401 || m === undefined ? null : m)); });   // a network blip keeps the session
+    // only "not signed in" (401) shows the login. A server that cannot answer just now (network, storage away, restart)
+    // keeps the session, and a screen that was opened meanwhile waits and asks again — a wall comes back by itself
+    api('/api/v1/me').then(v => { if (n === meSeq.current) { setWaiting(false); setMeRaw(v); } }, e => { if (n === meSeq.current) { if (e.status === 401) { setWaiting(false); setMeRaw(null); } else setWaiting(true); } });
   }, []);
-  useInterval(recheck, me ? 60000 : 0, [recheck]);   // a role changed under 관리 (viewer -> wall) applies within a minute
+  useInterval(recheck, me ? 60000 : me === undefined ? 5000 : 0, [recheck]);   // a role changed under 관리 (viewer -> wall) applies within a minute
   useEffect(() => {
     recheck();
     const out = () => { setExpired(true); setMe(null); };
@@ -79,10 +113,12 @@ function App() {
     if (pageKey) prevKey.current = pageKey;
     else if (me === null) prevKey.current = 'login';   // back from the login: the page heading gets the focus again
   }, [pageKey, me]);
-  if (me === undefined) return null;
+  if (me === undefined) return waiting ? <main id="main"><p className="band-info" role="status">{t('login.waiting')}</p></main> : null;
   if (!me) return <Login expired={expired} onDone={u => { setExpired(false); setMe(u); }} />;
   if (!r || r.redirect) return null;
-  const logout = () => confirmDiscard() && api('/api/v1/logout', { method: 'POST' }).finally(() => { setExpired(false); setMe(null); });
+  // signed out only when the server has ended the session (or says there is none)
+  const out = () => { setOutErr(false); setExpired(false); setMe(null); };
+  const logout = () => confirmDiscard() && api('/api/v1/logout', { method: 'POST' }).then(out, e => (e.status === 401 ? out() : setOutErr(true)));
   if (r.wall) return <SummaryProvider><main id="main" className="wall-main" tabIndex={-1}><Page title={t('page.wall')}><Wall key={r.wall} uid={r.wall} exit={me.role !== 'wall'} /></Page></main></SummaryProvider>;
   const cur = route.parts[0] || 'summary';
   // the current admin tab stays when 관리 is clicked again (an alias would remount the form and lose an edit)
@@ -92,7 +128,7 @@ function App() {
     <nav aria-label={t('nav.main')}><b>{t('app.name')}</b>
       {link('summary', t('nav.summary'))}{link('signals', t('nav.signals'))}{link('alerts', t('nav.alerts'))}
       <a href={href(['wall', 'wall-rotate'])}>{t('nav.wall')}</a>{me.role === 'admin' && link('admin', t('nav.admin'))}
-      <span className="grow" /><span className="muted">{t('nav.user', { login: me.login, role: t(`role.${me.role}`) })}</span><button type="button" onClick={logout}>{t('nav.logout')}</button></nav>
+      <span className="grow" /><span role="alert">{outErr && <span className="err">{t('nav.logout_failed')}</span>}</span><a className="who" href={href(['account'])} aria-current={cur === 'account' ? 'page' : undefined} title={t('account.title')}>{t('nav.user', { login: me.login, role: t(`role.${me.role}`) })}</a><button type="button" onClick={logout}>{t('nav.logout')}</button></nav>
     <main id="main" tabIndex={-1}>{r.page}</main>
   </SummaryProvider>;
 }

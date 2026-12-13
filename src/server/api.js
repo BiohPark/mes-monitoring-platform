@@ -1,8 +1,11 @@
 'use strict';
 // HTTP API: login/session, summary, boards, signals, alerts, admin CRUD (validated, audited, no deletes — disable instead).
 const crypto = require('node:crypto');
+const net = require('node:net');
+const os = require('node:os');
 const Fastify = require('fastify');
-const { sql } = require('./db');
+const { sql, storeDown } = require('./db');
+const { createLimiter, sourceKey } = require('./loginlimit');
 const { collect: collectDiagnostics, shareText } = require('./diagnostics');
 const { hashPassword, verifyPassword } = require('./auth');
 const { adapters } = require('./collectors');
@@ -16,8 +19,11 @@ const { daily, writerLock, SYSTEM_SIGNAL } = require('./retention');
 const reads = require('./reads');
 const POLICY_DEFAULT = { direction: 'high', amber_on: null, red_on: null, inclusive: true, enter_n: 3, exit_n: 2, target_fail_state: 'red', gray_escalate_s: 900 };   // as the engine's (engine.js DEFAULT_POLICY)
 
-const SESSION_MS = 12 * 3600 * 1000;
-const FAILS_SWEEP = 500; const FAILS_MAX = 5000;   // failed-login memory: swept past 500 names, never more than 5 000
+// Sessions (B5a), in seconds: a person's ends 12 h after its last use and at most 7 days after the login; a wall
+// account's ends 30 days after its last use (a wall screen must not fall to the login by itself). `renew`: the end is
+// moved only when it would move by more than this — one write per session per 5 minutes (per day for a wall screen).
+const SESSION = { person: { idle: 12 * 3600, max: 7 * 86400, renew: 300, cap: 20, cookie: 7 * 86400 }, wall: { idle: 30 * 86400, max: 0, renew: 86400, cap: 100, cookie: 400 * 86400 } };
+const sha = v => crypto.createHash('sha256').update(v).digest();
 const WIDGETS = ['category_tiles', 'red_list', 'unknown_gray_list', 'platform_status', 'signal_table'];
 // whole-number settings: [min, max]. Lower limits keep retention from deleting unrolled data or looping on DELETE TOP (0).
 const SETTING_LIMITS = {
@@ -73,41 +79,98 @@ const isInt = (v, lo, hi) => Number.isInteger(v) && v >= lo && v <= hi;
 // numeric route ids are checked before the handler: "abc", "-1", "1.5" or out of range is 400, never a SQL type error (500)
 const idParam = (name, max = 2147483647) => ({ params: { type: 'object', required: [name], properties: { [name]: { type: 'integer', minimum: 1, maximum: max } } } });
 
-function createApi({ pool, engine, log = () => {}, cookieSecure = false, diag = {}, failsSweep = FAILS_SWEEP, failsMax = FAILS_MAX }) {
-  const app = Fastify({ logger: false, bodyLimit: 1048576 });
-  const sessions = new Map();
-  const fails = new Map();
-  const userFails = new Map();   // failures per existing account (by id): as many entries as accounts, never refused for want of room
+// hosts: names this server is opened by, besides its addresses, `localhost` and the machine's own name (EMS_HOSTS).
+// owner: whether this process still holds the database (main's runtime lock); changes are refused while it does not.
+// limiter, sourceOf, kdfMax, kdfQueue, auditPerMin: the login limit's numbers (tests make them small).
+function createApi({ pool, engine, log = () => {}, cookieSecure = false, diag = {}, hosts = [], owner = () => true, limiter: limiterOpts = {}, sourceOf = req => sourceKey(req.socket.remoteAddress),
+  kdfMax = 2, kdfQueue = 16, kdfPerSource = 4, auditPerMin = 60, verify = verifyPassword, requestTimeoutMs = 30000 }) {
+  // a request must arrive (headers and body) within 30 s; Node looks for late ones every 5 s. No limit on the answer: a
+  // source test may take as long as the source's own time limit.
+  const app = Fastify({ logger: false, bodyLimit: 1048576, requestTimeout: requestTimeoutMs, http: { requestTimeout: requestTimeoutMs, headersTimeout: requestTimeoutMs, connectionsCheckingInterval: Math.min(5000, requestTimeoutMs) } });
+  const routes = []; app.addHook('onRoute', r => { for (const m of [].concat(r.method)) routes.push({ method: m, url: r.url }); });
+  const limiter = createLimiter(limiterOpts);
 
   // req: request factory of the caller's transaction, so a change and its audit row commit together
   const audit = (actor, action, entity, id, before, after, req = () => pool.request()) => req().input('a', sql.NVarChar(64), actor).input('ac', sql.NVarChar(32), action).input('e', sql.NVarChar(32), entity)
     .input('id', sql.NVarChar(64), id == null ? null : String(id)).input('b', sql.NVarChar(sql.MAX), before ? JSON.stringify(before) : null).input('af', sql.NVarChar(sql.MAX), after ? JSON.stringify(after) : null)
     .query('INSERT audit_log (actor, action, entity, entity_id, before_json, after_json) VALUES (@a, @ac, @e, @id, @b, @af)');
 
+  // --- every request: the name it was sent to; and for a request that changes something, where it comes from.
+  // A page of another origin (another site, or another port of this machine, which SameSite does not tell apart) cannot
+  // send JSON without a preflight, which this server never answers; a browser that says where the request comes from
+  // (Origin, Sec-Fetch-Site) is also believed. The name check keeps a foreign name pointed at this address (DNS
+  // rebinding) from being "the same origin".
+  const NAMES = new Set(['localhost', os.hostname(), ...hosts].map(h => String(h).trim().toLowerCase()).filter(Boolean));
+  const nameOf = h => { const b = /^\[([^\]]+)\](?::\d+)?$/.exec(h); return b ? b[1] : h.replace(/:\d+$/, ''); };
+  const hostOk = h => { const n = nameOf(String(h || '').toLowerCase()); return net.isIP(n) !== 0 || NAMES.has(n); };
+  app.addHook('onRequest', async (req, reply) => {
+    if (!hostOk(req.headers.host)) return reply.code(421).send({ error: 'unknown_host', hint: 'open EMS by the address or the name of its server; any other name must be listed in EMS_HOSTS' });
+    if (req.method === 'GET' || req.method === 'HEAD' || !req.url.startsWith('/api/')) return undefined;
+    if (String(req.headers['content-type'] || '').split(';')[0].trim().toLowerCase() !== 'application/json') return reply.code(415).send({ error: 'json_required' });
+    const o = req.headers.origin;
+    if (o != null) { let h = null; try { h = new URL(o).host; } catch { /* "null", or not an origin */ } if (h !== String(req.headers.host).toLowerCase()) return reply.code(403).send({ error: 'cross_origin' }); }
+    const site = req.headers['sec-fetch-site'];
+    if (site != null && site !== 'same-origin' && site !== 'none') return reply.code(403).send({ error: 'cross_origin' });
+    // another platform has this database, or the lock is not held just now: nothing is changed from here
+    if (engine.superseded || !owner()) return reply.code(503).header('retry-after', '5').send({ error: 'storage_unavailable' });
+    return undefined;
+  });
+
   function cookieOf(req) { const m = /(?:^|;\s*)ems_sid=([A-Za-z0-9_-]+)/.exec(req.headers.cookie || ''); return m && m[1]; }
-  // A session holds only who logged in; role, disabled and the password are read from the account on every request,
-  // so a role change applies at once and a disabled account or a changed password ends the session.
-  async function session(req) {
-    const sid = cookieOf(req); const s = sid && sessions.get(sid);
-    if (!s) return null;
-    if (s.expires < Date.now()) { sessions.delete(sid); return null; }
-    const u = (await pool.request().input('id', sql.Int, s.userId).query('SELECT id, login, role, disabled, pw_hash, wall_board_uid FROM app_user WHERE id = @id')).recordset[0];
-    if (!u || u.disabled || u.pw_hash !== s.pwHash) { sessions.delete(sid); return null; }
-    return { login: u.login, role: u.role, userId: u.id, wallBoard: u.wall_board_uid };
+  const cookie = (sid, maxAge) => `ems_sid=${sid}; Path=/; HttpOnly; SameSite=Strict; Max-Age=${maxAge}${cookieSecure ? '; Secure' : ''}`;
+  const kindOf = role => (role === 'wall' ? SESSION.wall : SESSION.person);
+  // A session row holds who signed in and with which password; role and disabled are read from the account on every
+  // request, so a role change applies at once and a disabled account or a changed password ends the session. Only the
+  // database clock decides whether it has ended.
+  async function session(req, reply) {
+    const sid = cookieOf(req); if (!sid) return null;
+    const h = sha(sid);
+    const r = (await pool.request().input('h', sql.VarBinary(32), h).query(`SELECT u.id, u.login, u.role, u.disabled, u.pw_hash, u.wall_board_uid, s.pw_mark,
+        DATEDIFF(second, SYSUTCDATETIME(), s.expires_utc) AS left_s, DATEDIFF(second, s.created_utc, SYSUTCDATETIME()) AS age_s
+      FROM app_session s JOIN app_user u ON u.id = s.user_id WHERE s.sid_hash = @h AND s.expires_utc > SYSUTCDATETIME()`)).recordset[0];
+    if (!r) return null;
+    const k = kindOf(r.role);
+    if (r.disabled || !sha(r.pw_hash).equals(r.pw_mark) || (k.max && r.age_s >= k.max)) {
+      await pool.request().input('h', sql.VarBinary(32), h).query('DELETE FROM app_session WHERE sid_hash = @h').catch(() => {});
+      return null;
+    }
+    // sliding end: one statement that moves the end only for a session still alive, only forward, and only when it
+    // moves by more than `renew` (requests arriving together write once; at the 7-day end nothing is written)
+    if (r.left_s < k.idle - k.renew) {
+      const moved = await pool.request().input('h', sql.VarBinary(32), h).input('idle', sql.Int, k.idle).input('max', sql.Int, k.max).input('renew', sql.Int, k.renew)
+        .query(`UPDATE s SET expires_utc = x.e FROM app_session s
+          CROSS APPLY (SELECT CASE WHEN @max = 0 OR DATEADD(second, @idle, SYSUTCDATETIME()) < DATEADD(second, @max, s.created_utc) THEN DATEADD(second, @idle, SYSUTCDATETIME()) ELSE DATEADD(second, @max, s.created_utc) END AS e) x
+          WHERE s.sid_hash = @h AND s.expires_utc > SYSUTCDATETIME() AND s.expires_utc < DATEADD(second, -@renew, x.e)`).then(x => x.rowsAffected[0] > 0, () => false);
+      // a wall screen's cookie is sent again (once a day) so the browser keeps it; a person's lasts as long as the session can
+      if (moved && r.role === 'wall' && reply) reply.header('set-cookie', cookie(sid, k.cookie));
+    }
+    return { login: r.login, role: r.role, userId: r.id, wallBoard: r.wall_board_uid, sidHash: h };
   }
-  const dropSessions = userId => { for (const [sid, s] of sessions) if (s.userId === userId) sessions.delete(sid); };
+  // a new session row for an account (inside the caller's transaction, after it has locked the account row): ended rows
+  // of the account go, then the least recently used ones beyond the account's number
+  async function openSession(txReq, userId, role, pwHash) {
+    const sid = crypto.randomBytes(32).toString('base64url'); const k = kindOf(role);
+    await txReq().input('u', sql.Int, userId).input('cap', sql.Int, k.cap).input('h', sql.VarBinary(32), sha(sid)).input('m', sql.VarBinary(32), sha(pwHash)).input('idle', sql.Int, k.idle)
+      .query(`DELETE FROM app_session WHERE user_id = @u AND expires_utc <= SYSUTCDATETIME();
+        WITH x AS (SELECT ROW_NUMBER() OVER (ORDER BY expires_utc DESC, created_utc DESC) AS rn FROM app_session WHERE user_id = @u) DELETE FROM x WHERE rn >= @cap;
+        INSERT app_session (sid_hash, user_id, pw_mark, expires_utc) VALUES (@h, @u, @m, DATEADD(second, @idle, SYSUTCDATETIME()))`);
+    return cookie(sid, k.cookie);
+  }
   const need = roles => async (req, reply) => {
-    const s = await session(req);
+    const s = await session(req, reply);
     if (!s) return reply.code(401).send({ error: 'login required' });
     if (roles && !roles.includes(s.role)) return reply.code(403).send({ error: 'not allowed' });
     req.user = s;
   };
-  const anyRole = need(null); const admin = need(['admin']);
+  const anyRole = need(null); const admin = need(['admin']); const person = need(['admin', 'operator', 'viewer']);
 
   app.setErrorHandler((e, req, reply) => {
     if (e instanceof Invalid) return reply.code(400).send({ error: 'invalid', errors: e.errors, fields: e.fields });
     if (e.validation) return reply.code(400).send({ error: 'invalid', errors: [e.message] });
     if (e.statusCode && e.statusCode < 500) return reply.code(e.statusCode).send({ error: e.code || 'bad request' });
+    // the storage cannot be reached (or no connection came free in time): said as that — the screen stays as it is and
+    // asks again; it is not a reason to sign anybody out
+    if (storeDown(e)) { log({ event: 'api_storage_unavailable', route: req.routeOptions && req.routeOptions.url, code: e.code || e.name }); return reply.code(503).header('retry-after', '5').send({ error: 'storage_unavailable' }); }
     log({ event: 'api_error', route: req.routeOptions && req.routeOptions.url, code: e.code || e.name, number: e.number });
     return reply.code(500).send({ error: 'internal' });
   });
@@ -134,40 +197,129 @@ function createApi({ pool, engine, log = () => {}, cookieSecure = false, diag = 
   });
 
   // --- auth
+  // password checks (scrypt) for sign-in: a few at a time, a short line, the rest are told to come back. The
+  // collectors' name lookups and the alert file use the same threads.
+  // One source holds at most `kdfPerSource` places (running or waiting), so one machine cannot fill the line.
+  const kdf = { active: 0, wait: [], by: new Map() };
+  const kdfEnter = source => {
+    const mine = kdf.by.get(source) || 0;
+    if (mine >= kdfPerSource || (kdf.active >= kdfMax && kdf.wait.length >= kdfQueue)) return Promise.resolve(false);
+    kdf.by.set(source, mine + 1);
+    if (kdf.active < kdfMax) { kdf.active++; return Promise.resolve(true); }
+    return new Promise(r => kdf.wait.push(r));
+  };
+  const kdfLeave = source => { const n = (kdf.by.get(source) || 1) - 1; if (n > 0) kdf.by.set(source, n); else kdf.by.delete(source); const next = kdf.wait.shift(); if (next) next(true); else kdf.active--; };
+  let dummy = null;   // what a name that is no account is checked against: the same work, the same answer
+  // failed sign-ins in the audit trail (which nobody can empty): at most so many rows a minute for the whole platform
+  const spent = { n: 0, at: 0, told: false };
+  const auditRoom = () => { const t = Date.now(); if (t - spent.at >= 60000) { spent.n = 0; spent.at = t; spent.told = false; } if (spent.n < auditPerMin) { spent.n++; return true; } if (!spent.told) { spent.told = true; log({ event: 'login_audit_suppressed' }); } return false; };
+  const refuse = async (reply, b, actor, source) => {
+    if (b.first && auditRoom()) await audit(actor, 'login_throttled', 'app_user', null, null, { source, by: b.refused }).catch(() => {});
+    return reply.code(429).header('retry-after', String(b.retryAfterS)).send({ error: 'too many attempts, wait a minute' });
+  };
+  const failed = async (token, actor, account, source, action = 'login_failed') => {
+    const f = limiter.fail(token, account);
+    if (f.many) { log({ event: 'login_many_failures' }); await audit(actor, 'login_many_failures', 'app_user', account, null, null).catch(() => {}); }
+    if (f.audit && auditRoom()) await audit(actor, action, 'app_user', account, null, { source });
+  };
   app.post('/api/v1/login', async (req, reply) => {
     const { login, password } = req.body || {};
     if (typeof login !== 'string' || typeof password !== 'string') return reply.code(400).send({ error: 'login and password required' });
     // a login name is at most 64 characters (the column): anything longer is not an account and is not remembered
     if (!login || login.length > 64 || password.length > 1024) return reply.code(401).send({ error: 'wrong login or password' });
     // the name as the database compares it (no case, no trailing blanks): Admin, ADMIN and 'admin ' are one account
-    const who = login.trimEnd().toLowerCase();
-    const u = (await pool.request().input('l', sql.NVarChar(64), login).query('SELECT id, login, pw_hash, role, disabled, wall_board_uid FROM app_user WHERE login = @l')).recordset[0];
-    // an account that exists is counted under its id, in a map as large as the number of accounts: it is throttled
-    // however many other names are being tried. Names that are no account share the bounded map.
-    const f = u ? userFails.get(u.id) : fails.get(who);
-    if (f && f.count >= 5 && Date.now() - f.at < 60000) return reply.code(429).send({ error: 'too many attempts, wait a minute' });
-    const ok = u && !u.disabled && (await verifyPassword(password, u.pw_hash));
-    if (!ok) {
-      // the map holds the last minute only: older entries mean nothing and are swept. When it is full all the same, a new
-      // name is simply not remembered — a name that is being throttled is never pushed out to make room
-      if (fails.size > failsSweep) { const cut = Date.now() - 60000; for (const [k, v] of fails) if (v.at < cut) fails.delete(k); }
-      const next = { count: (f && Date.now() - f.at < 60000 ? f.count : 0) + 1, at: Date.now() };
-      if (u) userFails.set(u.id, next);
-      else if (fails.has(who) || fails.size < failsMax) fails.set(who, next);
-      await audit(login.slice(0, 64), 'login_failed', 'app_user', null, null, null);
-      return reply.code(401).send({ error: 'wrong login or password' });
-    }
-    userFails.delete(u.id);
-    const sid = crypto.randomBytes(32).toString('base64url');
-    sessions.set(sid, { userId: u.id, pwHash: u.pw_hash, expires: Date.now() + SESSION_MS });
-    await audit(u.login, 'login', 'app_user', u.id, null, null);
-    reply.header('set-cookie', `ems_sid=${sid}; Path=/; HttpOnly; SameSite=Strict; Max-Age=${SESSION_MS / 1000}${cookieSecure ? '; Secure' : ''}`);
-    return { login: u.login, role: u.role, ...(u.role === 'wall' ? { wall_board_uid: wallHome({ role: u.role, wallBoard: u.wall_board_uid }) } : {}) };
+    const who = login.trimEnd().toLowerCase(); const source = sourceOf(req);
+    // counted before anything else is done (no database, no password check for a refused attempt)
+    const b = limiter.begin({ name: who, source });
+    if (b.refused) return refuse(reply, b, login, source);
+    if (!(await kdfEnter(source))) { limiter.release(b.token); return reply.code(429).header('retry-after', '2').send({ error: 'busy', hint: 'too many sign-ins at once; try again' }); }
+    let settled = false;
+    try {
+      const u = (await pool.request().input('l', sql.NVarChar(64), login).query('SELECT id, login, pw_hash, role, disabled, wall_board_uid FROM app_user WHERE login = @l')).recordset[0];
+      const real = u && !u.disabled;
+      const right = (await verify(password, real ? u.pw_hash : (dummy ||= await hashPassword(crypto.randomBytes(18).toString('base64'))))) && real;
+      let set = null;
+      if (right) {
+        // the session is made for the account as it is now, under its row lock: a password reset or a switch-off that
+        // came in while the password was being checked leaves no session behind
+        const tx = new sql.Transaction(pool);
+        await tx.begin();
+        try {
+          const txReq = () => new sql.Request(tx);
+          const now = (await txReq().input('id', sql.Int, u.id).query('SELECT pw_hash, disabled, role FROM app_user WITH (UPDLOCK, HOLDLOCK) WHERE id = @id')).recordset[0];
+          if (now && !now.disabled && now.pw_hash === u.pw_hash) {
+            u.role = now.role;
+            // the session this browser came with (the same or another account) ends: one cookie, one session
+            const had = cookieOf(req);
+            if (had) await txReq().input('h', sql.VarBinary(32), sha(had)).query('DELETE FROM app_session WHERE sid_hash = @h');
+            set = await openSession(txReq, u.id, u.role, u.pw_hash);
+            await audit(u.login, 'login', 'app_user', u.id, null, { source }, txReq);
+          }
+          await tx.commit();
+        } catch (e) { await tx.rollback().catch(() => {}); throw e; }
+      }
+      if (!set) {
+        settled = true;
+        await failed(b.token, login, u ? u.id : null, source);
+        return reply.code(401).send({ error: 'wrong login or password' });
+      }
+      settled = true; limiter.ok(b.token);
+      reply.header('set-cookie', set);
+      return { login: u.login, role: u.role, ...(u.role === 'wall' ? { wall_board_uid: wallHome({ role: u.role, wallBoard: u.wall_board_uid }) } : {}) };
+    } finally { kdfLeave(source); if (!settled) limiter.release(b.token); }
   });
   app.post('/api/v1/logout', async (req, reply) => {
-    const sid = cookieOf(req); if (sid) sessions.delete(sid);
-    reply.header('set-cookie', 'ems_sid=; Path=/; HttpOnly; SameSite=Strict; Max-Age=0');
+    const sid = cookieOf(req);
+    if (sid) await pool.request().input('h', sql.VarBinary(32), sha(sid)).query('DELETE FROM app_session WHERE sid_hash = @h');
+    reply.header('set-cookie', cookie('', 0));
     return { ok: true };
+  });
+  // The signed-in person's own password. Checked and hashed outside any transaction; then, in the administration
+  // saves' turn and under the account's row lock, written only if the account still has the password that was checked.
+  // Every session of the account ends and this browser gets a new one in the same transaction (a copy of the old
+  // cookie is worth nothing afterwards).
+  app.post('/api/v1/me/password', { preHandler: person }, async (req, reply) => {
+    const b = req.body;
+    if (!b || typeof b !== 'object' || Array.isArray(b)) return reply.code(415).send({ error: 'json_body_required' });
+    const cur = b.current_password; const nw = b.new_password; const fields = {};
+    if (typeof cur !== 'string' || !cur || cur.length > 1024) fields.current_password = ['current_password is required'];
+    if (typeof nw !== 'string' || nw.length < 12 || nw.length > 1024) fields.new_password = ['new_password must be 12..1024 characters'];
+    else if (nw === cur) fields.new_password = ['new_password must differ from the current one'];
+    if (Object.keys(fields).length) throw new Invalid(Object.values(fields).flat(), fields);
+    const source = sourceOf(req); const who = req.user.login.toLowerCase();
+    const lb = limiter.begin({ name: who, source });
+    if (lb.refused) return refuse(reply, lb, req.user.login, source);
+    if (!(await kdfEnter(source))) { limiter.release(lb.token); return reply.code(429).header('retry-after', '2').send({ error: 'busy', hint: 'try again' }); }
+    let settled = false; let checked; let pwHash;
+    try {
+      checked = (await pool.request().input('id', sql.Int, req.user.userId).query('SELECT pw_hash FROM app_user WHERE id = @id')).recordset[0].pw_hash;
+      if (!(await verify(cur, checked))) {
+        settled = true;
+        await failed(lb.token, req.user.login, req.user.userId, source, 'password_change_failed');
+        const m = 'current_password is wrong';
+        return reply.code(400).send({ error: 'wrong_password', errors: [m], fields: { current_password: [m] } });   // not 403: that is "this role may not"
+      }
+      pwHash = await hashPassword(nw);
+      settled = true; limiter.ok(lb.token);
+    } finally { kdfLeave(source); if (!settled) limiter.release(lb.token); }
+    return adminGate(reply, async () => {
+      const tx = new sql.Transaction(pool);
+      await tx.begin();
+      try {
+        const txReq = () => new sql.Request(tx);
+        if (!(await adminLock(txReq))) { await tx.rollback(); return reply.code(503).send({ error: 'busy', hint: 'another change is being saved; try again' }); }
+        const u = (await txReq().input('id', sql.Int, req.user.userId).query('SELECT id, login, role, disabled, pw_hash FROM app_user WITH (UPDLOCK, HOLDLOCK) WHERE id = @id')).recordset[0];
+        const live = u && (await txReq().input('h', sql.VarBinary(32), req.user.sidHash).query('SELECT 1 AS x FROM app_session WHERE sid_hash = @h AND expires_utc > SYSUTCDATETIME()')).recordset.length === 1;
+        if (!u || u.disabled || u.role === 'wall' || u.pw_hash !== checked || !live) { await tx.rollback(); return reply.code(409).send({ error: 'conflict', hint: 'the account changed meanwhile; sign in again' }); }
+        await txReq().input('id', sql.Int, u.id).input('h', sql.NVarChar(256), pwHash).query(`UPDATE app_user SET pw_hash = @h, updated_utc = ${NEXT_UPDATED} WHERE id = @id`);
+        await txReq().input('u', sql.Int, u.id).query('DELETE FROM app_session WHERE user_id = @u');
+        const set = await openSession(txReq, u.id, u.role, pwHash);
+        await audit(u.login, 'password_change', 'app_user', u.id, null, null, txReq);
+        await tx.commit();
+        reply.header('set-cookie', set);
+        return { ok: true };
+      } catch (e) { await tx.rollback().catch(() => {}); throw e; }
+    });
   });
   app.get('/api/v1/me', { preHandler: anyRole }, async req => ({ login: req.user.login, role: req.user.role, ...(req.user.role === 'wall' ? { wall_board_uid: wallHome(req.user) } : {}) }));
 
@@ -186,17 +338,17 @@ function createApi({ pool, engine, log = () => {}, cookieSecure = false, diag = 
   }
 
   async function summary() {
-    const [cats, sigs, hb, st, tr, al, sys] = await Promise.all([
-      pool.request().query("SELECT id, code, name, sort FROM signal_category WHERE code <> 'platform' ORDER BY sort"),
-      signalRows(),
-      pool.request().query('SELECT TOP (1) at_utc, cycle_ms, sources_run, target_fail, collector_fail, skipped, process_start_utc, restart_count FROM heartbeat ORDER BY id DESC'),
-      pool.request().query("SELECT [key], value FROM setting WHERE [key] IN ('self_stale_s', 'display_tz')"),
-      pool.request().query(`SELECT COUNT(*) AS n FROM state_transition WHERE kind = 'shown' AND at_utc >= CAST(CAST(CAST((SYSUTCDATETIME() AT TIME ZONE 'UTC') AT TIME ZONE 'Korea Standard Time' AS date) AS datetime2) AT TIME ZONE 'Korea Standard Time' AT TIME ZONE 'UTC' AS datetime2)`),
-      pool.request().query("SELECT COUNT(*) AS n FROM alert WHERE status <> 'resolved'"),
-      // the engine's own signals by their fixed key (enabled or not; a site signal in the platform category is not them)
-      pool.request().query(`SELECT s.metric, st.state, st.last_reason_code, st.last_value, st.last_sample_utc FROM signal s JOIN signal_category c ON c.id = s.category_id
-        JOIN target tg ON tg.id = s.target_id LEFT JOIN signal_state st ON st.signal_id = s.id WHERE ${SYSTEM_SIGNAL}`),
-    ]);
+    // two connections: the signal rows, and the six small reads as one batch
+    const [sigs, small] = await Promise.all([signalRows(), pool.request().query(`
+      SELECT id, code, name, sort FROM signal_category WHERE code <> 'platform' ORDER BY sort;
+      SELECT TOP (1) at_utc, cycle_ms, sources_run, target_fail, collector_fail, skipped, process_start_utc, restart_count FROM heartbeat ORDER BY id DESC;
+      SELECT [key], value FROM setting WHERE [key] IN ('self_stale_s', 'display_tz');
+      SELECT COUNT(*) AS n FROM state_transition WHERE kind = 'shown' AND at_utc >= CAST(CAST(CAST((SYSUTCDATETIME() AT TIME ZONE 'UTC') AT TIME ZONE 'Korea Standard Time' AS date) AS datetime2) AT TIME ZONE 'Korea Standard Time' AT TIME ZONE 'UTC' AS datetime2);
+      SELECT COUNT(*) AS n FROM alert WHERE status <> 'resolved';
+      -- the engine's own signals by their fixed key (enabled or not; a site signal in the platform category is not them)
+      SELECT s.metric, st.state, st.last_reason_code, st.last_value, st.last_sample_utc FROM signal s JOIN signal_category c ON c.id = s.category_id
+        JOIN target tg ON tg.id = s.target_id LEFT JOIN signal_state st ON st.signal_id = s.id WHERE ${SYSTEM_SIGNAL};`)]);
+    const [cats, hb, st, tr, al, sys] = small.recordsets.map(recordset => ({ recordset }));
     const set = Object.fromEntries(st.recordset.map(r => [r.key, r.value]));
     const nowMs = Date.now();
     const tiles = cats.recordset.map(c => {
@@ -227,18 +379,38 @@ function createApi({ pool, engine, log = () => {}, cookieSecure = false, diag = 
       },
     };
   }
-  app.get('/api/v1/summary', { preHandler: anyRole }, summary);
-  app.get('/api/v1/signals', { preHandler: anyRole }, signalRows);
+  // One summary is computed at a time, whatever the number of screens asking. A request that arrives while one is being
+  // computed gets the next one (started after it arrived, so never older than the request), shared with the others waiting.
+  let sumNow = null; let sumNext = null;
+  const startSummary = () => (sumNow = summary().finally(() => { sumNow = null; }));
+  const sharedSummary = () => (!sumNow ? startSummary() : (sumNext ||= sumNow.then(() => {}, () => {}).then(() => { sumNext = null; return startSummary(); })));
+  // a wall account gets what the widgets of its boards show, and the few fields the "data stopped" band needs
+  const WALL_SIGNAL = ['id', 'name', 'category', 'target', 'state', 'gray_kind', 'last_value', 'last_reason_code', 'last_sample_utc'];
+  const forWall = (s, kinds) => ({
+    generated_utc: s.generated_utc,
+    ...(kinds.has('category_tiles') ? { tiles: s.tiles } : {}),
+    ...(kinds.has('red_list') ? { red: s.red } : {}),
+    ...(kinds.has('unknown_gray_list') ? { unknown_gray: s.unknown_gray, hold_gray_count: s.hold_gray_count } : {}),
+    ...(kinds.has('platform_status') ? { transitions_today: s.transitions_today, open_alerts: s.open_alerts, platform: s.platform }
+      : { platform: { state: s.platform.state, last_heartbeat_utc: s.platform.last_heartbeat_utc, self_stale_s: s.platform.self_stale_s, display_tz: s.platform.display_tz, health: s.platform.health } }),
+  });
+  app.get('/api/v1/summary', { preHandler: anyRole }, async req => { const caps = await wallCaps(req.user); const s = await sharedSummary(); return caps ? forWall(s, caps.kinds) : s; });
+  app.get('/api/v1/signals', { preHandler: anyRole }, async (req, reply) => {
+    const caps = await wallCaps(req.user);
+    if (!caps) return signalRows();
+    if (!caps.kinds.has('signal_table')) return reply.code(403).send({ error: 'not allowed', hint: 'no board of this wall account has a signal table' });
+    return (await signalRows()).map(r => Object.fromEntries(WALL_SIGNAL.map(k => [k, r[k]])));
+  });
   // query contract v0.1 (reads.js): paged lists keep their array body, paging is in headers (X-Has-More, X-Next-Before-Id)
   const readsRoute = fn => async (req, reply) => { try { return await fn(req, reply); } catch (e) { if (e instanceof reads.Bad) return reply.code(e.status).send(e.body); throw e; } };
-  const reader = need(['admin', 'operator', 'viewer']);   // series and reports: not the wall account (it shows its board)
-  app.get('/api/v1/signals/:id/transitions', { preValidation: anyRole, schema: idParam('id') }, readsRoute((req, reply) => reads.transitions(pool, reply, req.params.id, req.query)));
+  const reader = person;   // history, series, reports and alerts: not the wall account (it shows its board)
+  app.get('/api/v1/signals/:id/transitions', { preValidation: reader, schema: idParam('id') }, readsRoute((req, reply) => reads.transitions(pool, reply, req.params.id, req.query)));
   app.get('/api/v1/signals/:id/series', { preValidation: reader, schema: idParam('id') }, readsRoute(req => reads.series(pool, req.params.id, req.query)));
   app.get('/api/v1/signals/:id/states', { preValidation: reader, schema: idParam('id') }, readsRoute(req => reads.states(pool, req.params.id, req.query)));
   app.get('/api/v1/reports/monthly', { preHandler: reader }, readsRoute(req => reads.monthly(pool, req.query.month)));
-  app.get('/api/v1/signals/:id/daily', { preValidation: anyRole, schema: idParam('id') }, async req => daily(pool, req.params.id));
-  app.get('/api/v1/alerts', { preHandler: anyRole }, readsRoute((req, reply) => reads.alertList(pool, reply, req.query)));
-  app.post('/api/v1/alerts/:id/ack', { preValidation: admin, schema: idParam('id', Number.MAX_SAFE_INTEGER) }, async (req, reply) => {
+  app.get('/api/v1/signals/:id/daily', { preValidation: reader, schema: idParam('id') }, async req => daily(pool, req.params.id));
+  app.get('/api/v1/alerts', { preHandler: reader }, readsRoute((req, reply) => reads.alertList(pool, reply, req.query)));
+  app.post('/api/v1/alerts/:id/ack', { preValidation: need(['admin', 'operator']), schema: idParam('id', Number.MAX_SAFE_INTEGER) }, async (req, reply) => {
     const tx = new sql.Transaction(pool);
     await tx.begin();
     try {
@@ -253,14 +425,25 @@ function createApi({ pool, engine, log = () => {}, cookieSecure = false, diag = 
   // a wall account reads only its own board (and, for a rotation, the boards it shows); board data (summary, signals)
   // is the same for every role. No board assigned: the default wall rotation
   const wallHome = user => (user.role === 'wall' ? user.wallBoard || 'wall-rotate' : null);
-  async function wallBoards(user) {
+  // what a wall account may read: its board and, for a rotation, the boards it shows (uids), and the widget kinds on
+  // those of them that are switched on (kinds). Kept 10 s per home; a board save empties it.
+  const capsKept = new Map();
+  async function wallCaps(user) {
     if (user.role !== 'wall') return null;
-    const home = wallHome(user);
-    const b = (await pool.request().input('u', sql.NVarChar(64), home).query('SELECT uid, kind, definition_json FROM board WHERE uid = @u')).recordset[0];
-    const out = new Set([home.toLowerCase()]);   // board uids compare without case, as the database does
-    if (b && b.kind === 'rotation') { try { for (const u of JSON.parse(b.definition_json).boards || []) out.add(String(u).toLowerCase()); } catch { /* none */ } }
-    return out;
+    const home = wallHome(user).toLowerCase();   // board uids compare without case, as the database does
+    const kept = capsKept.get(home);
+    if (kept && Date.now() - kept.at < 10000) return kept;
+    const rows = (await pool.request().query('SELECT uid, kind, definition_json, enabled FROM board')).recordset;
+    const by = new Map(rows.map(r => { let d = {}; try { d = JSON.parse(r.definition_json) || {}; } catch { /* none */ } return [r.uid.toLowerCase(), { ...r, d }]; }));
+    const uids = new Set([home]); const b = by.get(home);
+    if (b && b.kind === 'rotation') for (const u of b.d.boards || []) uids.add(String(u).toLowerCase());
+    const kinds = new Set();
+    if (b && b.enabled) for (const u of uids) { const x = by.get(u); if (x && x.enabled && x.kind === 'board') for (const w of x.d.widgets || []) kinds.add(w && w.kind); }
+    const caps = { at: Date.now(), uids, kinds };
+    capsKept.set(home, caps);
+    return caps;
   }
+  const wallBoards = async user => { const c = await wallCaps(user); return c && c.uids; };
   app.get('/api/v1/boards', { preHandler: anyRole }, async req => {
     const rows = (await pool.request().query('SELECT uid, kind, title, version, origin, enabled FROM board ORDER BY kind, uid')).recordset;
     const only = await wallBoards(req.user);
@@ -407,6 +590,9 @@ function createApi({ pool, engine, log = () => {}, cookieSecure = false, diag = 
           const wb = (await req().input('u', sql.NVarChar(64), String(o.wall_board_uid)).query('SELECT uid FROM board WHERE uid = @u')).recordset[0];
           if (!wb) errs.push('wall_board_uid: no such board'); else o.wall_board_uid = wb.uid;   // stored as the board has it
         }
+        // a wall account's password is on a screen in the hall: an account that stops being one gets a new password (and
+        // its sessions end, below)
+        if (before && before.role === 'wall' && o.role !== 'wall' && o.password == null) errs.push('password is required when a wall account gets another role');
         if (o.password != null) {
           if (typeof o.password !== 'string' || o.password.length < 12 || o.password.length > 1024) errs.push('password must be 12..1024 characters');   // what login accepts
           else o.pw_hash = pwHash;   // hashed before the transaction: scrypt is slow and must not hold the user lock
@@ -532,13 +718,15 @@ function createApi({ pool, engine, log = () => {}, cookieSecure = false, diag = 
           await txReq().input('id', sql.Int, id).query('UPDATE signal SET config_version = config_version + 1 WHERE source_id = @id');
         }
         after = await getOne(id, txReq);
+        // switched off, a new password, or no longer a wall account: that account's sessions end with this save
+        // (session() also checks the first two on every request; the role is read live)
+        if (spec.table === 'app_user' && before && (after.disabled || after.pw_hash !== before.pw_hash || (before.role === 'wall' && after.role !== 'wall'))) await txReq().input('u', sql.Int, before.id).query('DELETE FROM app_session WHERE user_id = @u');
         await audit(req.user.login, before ? 'update' : 'create', spec.table, id, before ? fromRow(spec, before) : null, fromRow(spec, after), txReq);
         await tx.commit();
       } catch (e) { await tx.rollback().catch(() => {}); if (isBusy(e)) return reply.code(503).send({ error: 'busy', hint: 'the database is busy; try again' }); throw e; }
       // a collection waiting in line is not started on what was read before this save (engine.js)
       if (['source', 'signal', 'target'].includes(spec.table) && engine.configChanged) engine.configChanged();
-      // disabled or new password: end that user's sessions now (session() also checks on every request; role is read live)
-      if (spec.table === 'app_user' && before && (after.disabled || after.pw_hash !== before.pw_hash)) dropSessions(before.id);
+      if (spec.table === 'board') capsKept.clear();
       return reply.code(before ? 200 : 201).send(fromRow(spec, after));
     }
     app.post(`/api/v1/admin/${name}`, { preHandler: admin }, (req, reply) => adminGate(reply, () => save(req, reply, null)));
@@ -779,7 +967,7 @@ function createApi({ pool, engine, log = () => {}, cookieSecure = false, diag = 
     return reply.type(typeOf(name)).send(buf);
   });
 
-  return { app, summary, sessions, fails, userFails };
+  return { app, summary, routes, limiter };
 }
 
 module.exports = { createApi, WIDGETS, SETTING_LIMITS };

@@ -45,7 +45,7 @@ function needSummary() {
 const signalLink = r => <a href={href(['signals', String(r.id)])}>{r.name}</a>;
 function CategoryTiles() {
   const d = needSummary();
-  if (!d) return <Loading />;
+  if (!d || !d.tiles) return <Loading />;   // (a wall account's summary has only what its boards show: a widget added just now waits for the next one)
   return <div className="tiles">
     {d.tiles.map(x => (
       <div key={x.code} className={`tile ${stateCls(x.state, x.gray_kind)}`} data-testid={`tile-${x.code}`} data-state={x.state}>
@@ -58,7 +58,7 @@ function CategoryTiles() {
 }
 function RedList() {
   const d = needSummary();
-  if (!d) return null;
+  if (!d || !d.red) return null;
   if (!d.red.length) return <p>{t('red.none')}</p>;
   return <table><thead><tr><th scope="col">{t('col.signal')}</th><th scope="col">{t('col.target')}</th><th scope="col">{t('col.since')}</th><th scope="col">{t('col.duration')}</th><th scope="col">{t('col.value_reason')}</th></tr></thead><tbody>
     {d.red.map(r => <tr key={r.id}><td><StateBadge state="red" /> {signalLink(r)}</td><td>{r.target}</td><td>{hhmm(r.since_utc)}</td><td>{dur(r.duration_s)}</td><td>{r.value ?? ''} <code>{r.reason_code || ''}</code></td></tr>)}
@@ -66,7 +66,7 @@ function RedList() {
 }
 function GrayList() {
   const d = needSummary();
-  if (!d) return null;
+  if (!d || !d.unknown_gray) return null;
   return <>
     {!d.unknown_gray.length ? <p>{t('gray.none')}</p> : <table><thead><tr><th scope="col">{t('col.signal')}</th><th scope="col">{t('col.target')}</th><th scope="col">{t('col.reason')}</th><th scope="col">{t('col.from')}</th></tr></thead><tbody>
       {d.unknown_gray.map(r => <tr key={r.id}><td><StateBadge state="gray" /> {signalLink(r)}</td><td>{r.target}</td><td><code>{r.reason_code}</code></td><td>{hhmm(r.since_utc)}</td></tr>)}
@@ -76,7 +76,7 @@ function GrayList() {
 }
 function PlatformStatus() {
   const d = needSummary();
-  if (!d) return null;
+  if (!d || !('open_alerts' in d)) return null;
   const p = d.platform;
   return <p>{t('platform.label')} <StateBadge state={p.state} />{p.reason_code ? <code> {p.reason_code}</code> : null}{' · '}
     {t('platform.line', { at: full(p.last_heartbeat_utc), ms: p.cycle_ms ?? t('common.none'), tr: d.transitions_today, al: d.open_alerts, rc: p.restart_count ?? t('common.none') })}</p>;

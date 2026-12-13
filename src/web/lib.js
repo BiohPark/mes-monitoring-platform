@@ -23,7 +23,9 @@ export async function api(path, opts = {}) {
   try {
     if (opts.signal) { if (opts.signal.aborted) ctl.abort(); else opts.signal.addEventListener('abort', () => ctl.abort(), { once: true }); }   // AbortSignal.any is not everywhere yet
     const signal = ctl.signal;
-    const r = await fetch(path, { credentials: 'same-origin', headers: opts.body ? { 'content-type': 'application/json' } : {}, ...opts, signal });
+    // every request that changes something is JSON, body or not: the server takes nothing else (a page of another origin cannot send it)
+    const changing = opts.method && opts.method !== 'GET';
+    const r = await fetch(path, { credentials: 'same-origin', headers: changing ? { 'content-type': 'application/json' } : {}, ...(changing && opts.body == null ? { body: '{}' } : {}), ...opts, signal });
     const body = r.headers.get('content-type')?.includes('json') ? await r.json() : null;
     if (r.status === 401 && path !== '/api/v1/me' && path !== '/api/v1/login') window.dispatchEvent(new Event('ems-logout'));
     if (r.status === 403) window.dispatchEvent(new Event('ems-recheck'));

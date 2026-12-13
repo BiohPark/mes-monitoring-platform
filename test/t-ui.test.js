@@ -212,10 +212,63 @@ test('U1a: URL state, keyboard, contrast, reflow, roles, late answers, daily tab
     // the session ends (expired, restarted server): the login says so and returns to the same address
     const p2 = await loggedInPage(browser, app.base, 'admin', ADMIN_PW);
     await p2.goto(`${app.base}/#/signals?state=red`); await p2.locator('[data-testid=signals-count]').waitFor();
-    app.sessions.clear();
+    await pool.request().query('DELETE FROM app_session');
     await p2.locator('[role=alert]:has-text("로그인이 끝났습니다")').waitFor({ timeout: 15000 });
     await p2.fill('input[autocomplete=username]', 'admin'); await p2.fill('input[type=password]', ADMIN_PW); await p2.click('button[type=submit]');
     await p2.locator('[data-testid=signals-count]').waitFor();
     assert.strictEqual(await p2.evaluate(() => location.hash), '#/signals?state=red');
   } finally { await browser.close(); await app.close(); await pool.close(); await bad.close(); await good.close(); }
+});
+
+// B5a: the signed-in person's own password; a server that cannot answer keeps the screen waiting (not the login); the
+// logout shows the login only when the server has ended the session.
+test('B5a: own password page, waiting for a server that does not answer, logout', { skip: skipNoDb || skipNoBrowser, timeout: 120e3 }, async () => {
+  ensureBuilt();
+  const pool = await freshDb('ui_b5a');
+  const app = await startApp(pool);
+  const browser = await launch();
+  try {
+    const c = await client(app.base);
+    await c.post('/api/v1/admin/users', { login: 'acc1', role: 'viewer', password: 'first-password-123' });
+    const page = await loggedInPage(browser, app.base, 'acc1', 'first-password-123');
+    await page.goto(`${app.base}/#/summary`);
+    await page.click('nav a[title="내 계정"]');
+    await page.locator('h1:text-is("내 계정")').waitFor();
+    const [cur, nw, again] = ['current-password', 'new-password', 'new-password'].map((a, i) => page.locator(`form.account input[autocomplete=${a}]`).nth(i === 2 ? 1 : 0));
+    // checked in the form first: each field says what is wrong with it
+    await cur.fill('first-password-123'); await nw.fill('short'); await again.fill('other'); await page.click('form.account button[type=submit]');
+    await page.locator('#acc-nw-err:text-is("새 비밀번호는 12자 이상 1024자 이하여야 합니다.")').waitFor();
+    await page.locator('#acc-again-err:text-is("두 번 넣은 새 비밀번호가 다릅니다.")').waitFor();
+    assert.strictEqual(await nw.getAttribute('aria-describedby'), 'acc-nw-err');
+    // the server's answer about the current password lands on that field
+    await cur.fill('not-my-password-123'); await nw.fill('second-password-123'); await again.fill('second-password-123'); await page.click('form.account button[type=submit]');
+    await page.locator('#acc-cur-err:text-is("지금 비밀번호가 맞지 않습니다.")').waitFor();
+    await cur.fill('first-password-123'); await page.click('form.account button[type=submit]');
+    await page.locator('[role=status]:has-text("비밀번호를 바꿨습니다.")').waitFor();
+    assert.strictEqual(await cur.inputValue(), '', 'the fields are emptied');
+    // this browser stays signed in (it got the new session); the old password is over
+    await page.goto(`${app.base}/#/signals`); await page.locator('[data-testid=signals-count]').waitFor();
+    await assert.rejects(client(app.base, 'acc1', 'first-password-123'), e => e.status === 401);
+
+    // the server does not answer /me on a fresh load: the screen waits and asks again — it does not show the login
+    let block = true;
+    await page.route('**/api/v1/me', r => (block ? r.abort() : r.continue()));
+    await page.reload();
+    await page.locator('[role=status]:has-text("서버가 응답하지 않습니다")').waitFor({ timeout: 10000 });
+    assert.strictEqual(await page.locator('form.login').count(), 0);
+    block = false;
+    await page.locator('[data-testid=signals-count]').waitFor({ timeout: 15000 });
+    await page.unroute('**/api/v1/me');
+
+    // logout: refused by the server -> still signed in, and it says so; then it works
+    let fail = true;
+    await page.route('**/api/v1/logout', r => (fail ? r.fulfill({ status: 503, contentType: 'application/json', body: '{"error":"storage_unavailable"}' }) : r.continue()));
+    await page.click('nav button:text-is("로그아웃")');
+    await page.locator('nav [role=alert]:has-text("로그아웃하지 못했습니다")').waitFor();
+    assert.strictEqual(await page.locator('form.login').count(), 0);
+    fail = false;
+    await page.click('nav button:text-is("로그아웃")');
+    await page.locator('form.login').waitFor();
+    assert.strictEqual((await pool.request().query("SELECT COUNT(*) AS n FROM app_session s JOIN app_user u ON u.id = s.user_id WHERE u.login = 'acc1'")).recordset[0].n, 0, 'the session row is gone');
+  } finally { await browser.close(); await app.close(); await pool.close(); }
 });

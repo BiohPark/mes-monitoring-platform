@@ -54,6 +54,7 @@ test('storeDown: the driver errors of a cut connection, not a refused login or a
   assert.ok(storeDown(Object.assign(new Error('x'), { name: 'ConnectionError', code: 'ESOCKET' })));
   for (const e of [{ name: 'ConnectionError', code: 'ELOGIN', number: 18456 }, { code: 'EREQUEST', number: 547 }, { code: 'EREQUEST', number: 1205 }, { code: 'EWRITER_BUSY' }, { code: 'ESUPERSEDED' }, {}]) assert.ok(!storeDown(Object.assign(new Error('x'), e)), JSON.stringify(e));
   assert.ok(storeDown(Object.assign(new Error('operation timed out'), { name: 'TimeoutError' })), 'no connection came free in the pool: transient, not a refusal');
+  assert.ok(storeDown(new (require('tarn').TimeoutError)('operation timed out')), 'the pool\'s own error as it really is: no code, and the name "Error"');
   assert.ok(storeDown({ name: 'ConnectionError', code: 'ELOGIN', originalError: { info: { number: 4060 } } }), 'the server names the reason of a refused login in info');
   assert.ok(!storeDown(null) && !storeDown(undefined));
 });

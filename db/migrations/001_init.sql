@@ -281,6 +281,18 @@ CREATE TABLE app_user (
   updated_utc  datetime2(3)  NOT NULL DEFAULT SYSUTCDATETIME(),
   CONSTRAINT ck_app_user_wall_board CHECK (wall_board_uid IS NULL OR role = 'wall')
 );
+-- Signed-in sessions (B5a): they outlive a restart. The cookie holds a random value; only its SHA-256 is stored. A
+-- session is valid while expires_utc is ahead (the database clock) and the account's password is the one it signed in
+-- with (pw_mark = SHA-256 of pw_hash then); role and disabled are read from the account on every request.
+CREATE TABLE app_session (
+  sid_hash     binary(32)   NOT NULL PRIMARY KEY,
+  user_id      int          NOT NULL REFERENCES app_user(id),
+  pw_mark      binary(32)   NOT NULL,
+  created_utc  datetime2(3) NOT NULL DEFAULT SYSUTCDATETIME(),
+  expires_utc  datetime2(3) NOT NULL
+);
+CREATE INDEX ix_app_session_user ON app_session (user_id, expires_utc);
+CREATE INDEX ix_app_session_expires ON app_session (expires_utc);
 CREATE TABLE audit_log (
   id           bigint IDENTITY PRIMARY KEY,
   at_utc       datetime2(3)  NOT NULL DEFAULT SYSUTCDATETIME(),

@@ -3,7 +3,7 @@
 // With no restart and no code change, the next cycle collects it and it shows on the summary and the board.
 const test = require('node:test');
 const assert = require('node:assert');
-const { skipNoDb, freshDb, startApp, client, catIds, stateOf, sleep } = require('./helpers');
+const { sql, skipNoDb, freshDb, startApp, client, catIds, stateOf, sleep, ADMIN_PW } = require('./helpers');
 const { createFakeTarget } = require('../tools/fake-target');
 
 test('T-OPEN: admin API registration is picked up by the next cycle', { skip: skipNoDb }, async () => {
@@ -85,35 +85,109 @@ test('T-OPEN: role change, disable and password change reach existing sessions',
   } finally { await app.close(); await pool.close(); }
 });
 
-test('Login: a name longer than an account can be is refused without being remembered or audited; the throttle still works', { skip: skipNoDb }, async () => {
+test('Login: limited by account and source — one source cannot lock an account for the others; counted before the check; bounded memory and audit', { skip: skipNoDb, timeout: 120e3 }, async () => {
   const pool = await freshDb('open_login');
-  const app = await startApp(pool, { api: { failsSweep: 10, failsMax: 20 } });
+  let checks = 0;
+  const { verifyPassword } = require('../src/server/auth');
+  const app = await startApp(pool, { api: { sourceOf: req => req.headers['x-src'] || 'a', verify: (pw, h) => { checks++; return verifyPassword(pw, h); },
+    limiter: { max: 20, sweepAt: 10, limits: { source: [12, 60e3], spill: [6, 60e3], account: [8, 600e3] } }, auditPerMin: 12, kdfPerSource: 16 } });   // (the line's own limit per source has its test below)
   try {
-    const post = body => fetch(`${app.base}/api/v1/login`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) });
-    const audits = async () => (await pool.request().query("SELECT COUNT(*) AS n FROM audit_log WHERE action = 'login_failed'")).recordset[0].n;
+    const post = (body, src = 'a') => fetch(`${app.base}/api/v1/login`, { method: 'POST', headers: { 'content-type': 'application/json', 'x-src': src }, body: JSON.stringify(body) });
+    const audits = async (action = 'login_failed') => (await pool.request().input('a', sql.NVarChar(32), action).query('SELECT COUNT(*) AS n FROM audit_log WHERE action = @a')).recordset[0].n;
     for (const login of ['x'.repeat(65), 'y'.repeat(100000), '']) assert.strictEqual((await post({ login, password: 'p' })).status, 401);
     assert.strictEqual((await post({ login: 'admin', password: 'p'.repeat(2000) })).status, 401);
-    assert.strictEqual(await audits(), 0, 'nothing that cannot be an account reaches the audit trail');
-    assert.deepStrictEqual([app.fails.size, app.userFails.size], [0, 0], 'nor the memory of failures');
+    assert.deepStrictEqual([await audits(), app.limiter.sizes().pair, checks], [0, 0, 0], 'what cannot be an account is not audited, remembered or checked');
+
+    // a name that is no account: the same work as a real one (a dummy hash is checked), five failures, then wait
     for (let i = 0; i < 5; i++) assert.strictEqual((await post({ login: 'nobody', password: 'wrong' })).status, 401);
-    assert.strictEqual((await post({ login: 'nobody', password: 'wrong' })).status, 429, 'five failures in a minute: wait');
-    assert.strictEqual(await audits(), 5);
+    assert.strictEqual(checks, 5);
+    const sixth = await post({ login: 'nobody', password: 'wrong' });
+    assert.strictEqual(sixth.status, 429, 'five failures in a minute: wait');
+    assert.ok(Number(sixth.headers.get('retry-after')) >= 1 && Number(sixth.headers.get('retry-after')) <= 60);
+    assert.strictEqual(checks, 5, 'a refused attempt checks no password');
     // the same account whatever its case or trailing blanks (as the database compares names)
     for (const login of ['NOBODY', 'Nobody ', 'nobody  ']) assert.strictEqual((await post({ login, password: 'wrong' })).status, 429, login);
-    // many different names: the memory stays bounded, and the name being throttled is not pushed out to make room
-    for (let i = 0; i < 60; i++) assert.strictEqual((await post({ login: `n${i}`, password: 'w' })).status, 401);
-    assert.ok(app.fails.size <= 20, `remembered ${app.fails.size} names`);
-    assert.strictEqual((await post({ login: 'nobody', password: 'wrong' })).status, 429, 'still throttled after 60 other names');
-    // an account that exists is throttled even while the memory for unknown names is full
-    assert.strictEqual(app.fails.size, 20);
-    for (let i = 0; i < 5; i++) assert.strictEqual((await post({ login: 'admin', password: 'wrong-password' })).status, 401);
-    assert.strictEqual((await post({ login: 'Admin', password: 'wrong-password' })).status, 429, 'a real account is counted whatever else is remembered');
-    assert.strictEqual(app.fails.size, 20);
-    app.userFails.clear();
+    assert.deepStrictEqual([await audits(), await audits('login_throttled')], [1, 1], 'nine attempts: one failure row and one "refused from here on" row');
+    const row = (await pool.request().query("SELECT after_json FROM audit_log WHERE action = 'login_failed'")).recordset[0];
+    assert.deepStrictEqual(JSON.parse(row.after_json), { source: 'a' });
+
+    // another source is not refused, and the administrator signs in while someone else's guesses at that account are refused
+    assert.strictEqual((await post({ login: 'nobody', password: 'wrong' }, 'b')).status, 401);
+    for (let i = 0; i < 5; i++) assert.strictEqual((await post({ login: 'admin', password: 'guess-guess-guess' }, 'c')).status, 401);
+    assert.strictEqual((await post({ login: 'Admin', password: ADMIN_PW }, 'c')).status, 429, 'from the guessing source even the right password waits');
+    assert.strictEqual((await post({ login: 'admin', password: ADMIN_PW }, 'd')).status, 200, 'from anywhere else the account works');
+    // a right password takes its count back: any number of sign-ins from one source
+    for (let i = 0; i < 8; i++) assert.strictEqual((await post({ login: 'admin', password: ADMIN_PW }, 'd')).status, 200);
+
+    // sent together: counted when they begin, so at most five reach the password check
+    checks = 0;
+    const burst = await Promise.all(Array.from({ length: 12 }, () => post({ login: 'admin', password: 'guess-guess-guess' }, 'e').then(r => r.status)));
+    assert.deepStrictEqual([burst.filter(x => x === 401).length, burst.filter(x => x === 429).length, checks], [5, 7, 5]);
+
+    // one source, many names: the source is refused (12 failures here)
+    let st = [];
+    for (let i = 0; i < 14; i++) st.push((await post({ login: `name${i}`, password: 'w' }, 'f')).status);
+    assert.deepStrictEqual([st.slice(0, 12).every(x => x === 401), st[12], st[13]], [true, 429, 429]);
+    assert.strictEqual((await pool.request().query(`SELECT COUNT(*) AS n FROM audit_log WHERE action = 'login_failed' AND after_json LIKE '%"source":"f"%'`)).recordset[0].n, 3, 'twelve names from one source: three failure rows, not twelve');
+
+    // many sources guessing one account: said once (log and trail); the account still works from a source of its own
+    assert.ok(app.logLines.some(l => /login_many_failures/.test(l)) && (await audits('login_many_failures')) === 1, 'admin had 5 + 5 failures from two sources (8 is the number here)');
+    assert.strictEqual((await post({ login: 'admin', password: ADMIN_PW }, 'g')).status, 200);
+
+    // memory: bounded; when it is full, attempts that cannot be remembered share one small allowance
+    st = [];
+    for (let i = 0; i < 40; i++) st.push((await post({ login: `u${i}`, password: 'w' }, `s${i}`)).status);
+    const sizes = app.limiter.sizes();
+    assert.ok(sizes.pair <= 20 && sizes.source <= 20, JSON.stringify(sizes));
+    assert.ok(st.includes(429) && st.indexOf(429) <= 30 && st.slice(st.indexOf(429)).every(x => x === 429), `full: the allowance (6) ends: ${st.join(' ')}`);
+    assert.strictEqual((await post({ login: 'nobody', password: 'wrong' })).status, 429, 'a name being refused was not pushed out');
+    // the trail: at most 12 rows a minute for failed sign-ins on the whole platform, and the log says rows were left out
+    const total = (await pool.request().query("SELECT COUNT(*) AS n FROM audit_log WHERE action IN ('login_failed', 'login_throttled')")).recordset[0].n;
+    assert.ok(total <= 12, `${total} rows`);
+    assert.ok(app.logLines.some(l => /login_audit_suppressed/.test(l)));
+
     // a password login would refuse cannot be set
+    app.limiter.clear();
     const c = await client(app.base);
     await assert.rejects(c.post('/api/v1/admin/users', { login: 'longpw', role: 'viewer', password: 'p'.repeat(1025) }), e => e.status === 400);
     assert.strictEqual((await c.post('/api/v1/admin/users', { login: 'maxpw', role: 'viewer', password: 'p'.repeat(1024) })).login, 'maxpw');
     assert.strictEqual((await post({ login: 'maxpw', password: 'p'.repeat(1024) })).status, 200);
+    // a switched-off account: the same answer and the same work as a wrong password
+    const off = await c.post('/api/v1/admin/users', { login: 'offuser', role: 'viewer', password: 'off-password-123', disabled: true });
+    checks = 0;
+    assert.deepStrictEqual([(await post({ login: off.login, password: 'off-password-123' }, 'h')).status, checks], [401, 1]);
+  } finally { await app.close(); await pool.close(); }
+});
+
+test('Login: a line for the password checks — a few at a time, a short wait, the rest are told to come back', { skip: skipNoDb }, async () => {
+  const pool = await freshDb('open_kdf');
+  let release; const hold = new Promise(r => { release = r; }); let started = 0;
+  const app = await startApp(pool, { api: { sourceOf: req => req.headers['x-src'], kdfMax: 1, kdfQueue: 2, verify: async () => { started++; await hold; return false; } } });
+  try {
+    const post = i => fetch(`${app.base}/api/v1/login`, { method: 'POST', headers: { 'content-type': 'application/json', 'x-src': `s${i}` }, body: JSON.stringify({ login: `n${i}`, password: 'w' }) }).then(r => r.status);
+    const first = [post(0), post(1), post(2)];
+    await sleep(300);
+    assert.strictEqual(started, 1, 'one check runs, two wait');
+    assert.strictEqual(await post(3), 429, 'the line is full');
+    assert.strictEqual(app.limiter.sizes().pair, 3, 'and the one turned away is not counted as a failure');
+    release();
+    assert.deepStrictEqual(await Promise.all(first), [401, 401, 401]);
+  } finally { await app.close(); await pool.close(); }
+});
+
+test('Login: one source holds a few places in that line, not all of it', { skip: skipNoDb }, async () => {
+  const pool = await freshDb('open_kdf2');
+  let release; const hold = new Promise(r => { release = r; });
+  const app = await startApp(pool, { api: { sourceOf: req => req.headers['x-src'], kdfMax: 1, kdfQueue: 16, kdfPerSource: 3, verify: async () => { await hold; return false; } } });
+  try {
+    const post = (src, i) => fetch(`${app.base}/api/v1/login`, { method: 'POST', headers: { 'content-type': 'application/json', 'x-src': src }, body: JSON.stringify({ login: `n${i}`, password: 'w' }) }).then(r => r.status);
+    const mine = [post('one', 0), post('one', 1), post('one', 2)];
+    await sleep(300);
+    assert.strictEqual(await post('one', 3), 429, 'the fourth from the same machine');
+    const other = post('two', 4);
+    await sleep(100);
+    release();
+    assert.deepStrictEqual([await Promise.all(mine), await other], [[401, 401, 401], 401], 'another machine still gets its turn');
+    assert.strictEqual(await post('one', 5), 401, 'and the places come back');
   } finally { await app.close(); await pool.close(); }
 });

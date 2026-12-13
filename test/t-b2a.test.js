@@ -78,7 +78,7 @@ test('Administration: service groups, units, maintenance windows, operator and w
     const w = await c.post('/api/v1/admin/users', { login: 'w1', role: 'wall', password: 'wall-password-123', wall_board_uid: 'wall-rotate' });
     assert.strictEqual(w.wall_board_uid, 'wall-rotate');
     await assert.rejects(c.post('/api/v1/admin/users', { login: 'w2', role: 'wall', password: 'wall-password-123', wall_board_uid: 'nope' }), e => e.status === 400 && /wall_board_uid/.test(e.message));
-    const v = await c.put(`/api/v1/admin/users/${w.id}`, { role: 'viewer' });
+    const v = await c.put(`/api/v1/admin/users/${w.id}`, { role: 'viewer', password: 'viewer-password-9' });   // (leaving the wall role takes a new password, B5a)
     assert.strictEqual(v.wall_board_uid, null);
     const v2 = await c.post('/api/v1/admin/users', { login: 'v2', role: 'viewer', password: 'viewer-pass-1234', wall_board_uid: 'wall-rotate' });
     assert.strictEqual(v2.wall_board_uid, null, 'ignored for a non-wall role');

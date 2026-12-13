@@ -179,7 +179,7 @@ function limited(s, key) {
 async function purge(pool, s, now = new Date()) {
   const batch = limited(s, 'retention_batch');
   const rawCut = floorHour(new Date(now.getTime() - limited(s, 'raw_days') * DAY));
-  const out = { sample_raw: 0, bucket_state: 0, sample_hourly: 0, late_samples: 0, heartbeat: 0, notify_outbox: 0 };
+  const out = { sample_raw: 0, bucket_state: 0, sample_hourly: 0, late_samples: 0, heartbeat: 0, notify_outbox: 0, app_session: 0 };
   // raw: final buckets whose hour ended before the cutoff (hour < cutoff, both whole hours); re-checked under the lock
   for (let round = 0; round < 1000; round++) {
     const cands = (await pool.request().input('c', sql.DateTime2(0), rawCut).query(`SELECT TOP (50) signal_id, hour_utc, config_version
@@ -229,6 +229,12 @@ async function purge(pool, s, now = new Date()) {
       .query("DELETE TOP (@n) FROM notify_outbox WHERE state <> 'pending' AND done_utc < @c")).rowsAffected[0]);
     out.notify_outbox += n;
     if (n < batch) break;
+  }
+  // sessions that ended more than a day ago (by the database clock, as they are judged)
+  for (;;) {
+    const r = await pool.request().input('n', sql.Int, batch).query('DELETE TOP (@n) FROM app_session WHERE expires_utc < DATEADD(day, -1, SYSUTCDATETIME())');
+    out.app_session += r.rowsAffected[0];
+    if (r.rowsAffected[0] < batch) break;
   }
   return out;
 }

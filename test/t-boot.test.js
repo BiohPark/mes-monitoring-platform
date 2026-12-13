@@ -107,10 +107,10 @@ test('Start refusals and --migrate-only', { skip: skipNoDb, timeout: 180e3 }, as
     await pool.request().query("UPDATE app_user SET disabled = 0 WHERE login = 'admin'");
 
     // a grant taken away: refused with the table named; a role a DBA might add (db_ddladmin): refused as privileged
-    await pool.request().query('REVOKE INSERT ON dbo.heartbeat FROM ems_runtime');
+    await pool.request().query('REVOKE INSERT ON dbo.heartbeat FROM ems_runtime; REVOKE DELETE ON dbo.app_session FROM ems_runtime');
     const p4 = await refused(rt.env, 'runtime_grants_missing', 5);
-    assert.deepStrictEqual(p4.events.find(e => e.event === 'runtime_grants_missing').missing, ['heartbeat:INSERT']);
-    await pool.request().query('GRANT INSERT ON dbo.heartbeat TO ems_runtime');
+    assert.deepStrictEqual([...p4.events.find(e => e.event === 'runtime_grants_missing').missing].sort(), ['app_session:DELETE', 'heartbeat:INSERT']);
+    await pool.request().query('GRANT INSERT ON dbo.heartbeat TO ems_runtime; GRANT DELETE ON dbo.app_session TO ems_runtime');
     await pool.request().query(`ALTER ROLE db_ddladmin ADD MEMBER ${rt.login}`);
     const p5 = await refused(rt.env, 'runtime_privileged', 5);
     assert.ok(p5.events.find(e => e.event === 'runtime_privileged').checks.includes('db_ddladmin'));

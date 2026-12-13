@@ -273,6 +273,7 @@ async function holdRuntimeLock(cfg) {
 // "store is down" decision and what it keeps for later (B4, S-02). Codes as measured by cutting a connection under the
 // driver (test/t-buf.test.js): a dead socket under a transaction is EINVALIDSTATE, a cut running query ECONNRESET, no
 // listener ESOCKET, no answer ETIMEOUT. A refused login (ELOGIN) is a configuration fault, not an outage.
+let PoolTimeout = class {}; try { PoolTimeout = require('tarn').TimeoutError; } catch { /* the text below still tells */ }
 const DOWN_CODES = new Set(['ETIMEOUT', 'ESOCKET', 'ECONNRESET', 'ECONNCLOSED', 'ECLOSE', 'ENOTOPEN', 'ENOCONN', 'EINSTLOOKUP', 'ECONNREFUSED', 'EINVALIDSTATE', 'EPIPE']);
 const DOWN_NUMBERS = new Set([4060, 942, 6005, 233, 10053, 10054, 10060]);   // database not available / shutting down, transport errors the server names
 function storeDown(e) {
@@ -281,8 +282,9 @@ function storeDown(e) {
     const num = x.number ?? (x.info && x.info.number) ?? (x.originalError && x.originalError.info && x.originalError.info.number);   // a refused login carries the server's number in info
     if (DOWN_NUMBERS.has(num)) return true;
     if (x.code === 'ELOGIN') continue;
-    // TimeoutError: no connection came free in the pool in time (the driver passes the pool's own error through, without a code)
-    if (DOWN_CODES.has(x.code) || x.name === 'ConnectionError' || x.name === 'TimeoutError') return true;
+    // no connection came free in the pool in time: the driver passes the pool's own error through, without a code and
+    // (the pool's class sets none) with the name "Error" — known by its class and by the text the driver puts in front
+    if (DOWN_CODES.has(x.code) || x.name === 'ConnectionError' || x.name === 'TimeoutError' || x instanceof PoolTimeout || /^Failed to acquire a connection from the pool/.test(String(x.message))) return true;
   }
   return false;
 }
