@@ -8,7 +8,8 @@
 // An attempt holds a place from when it begins (`pending`: requests sent together cannot all pass); when it ends the
 // place becomes a failure (`count`) or is given back. A right password also clears the failures of its pair — the
 // attempts of that pair still being checked keep their places. The maps are bounded: swept of ended windows when
-// they grow, and when one is full a new key is not remembered (a key that is being refused is never pushed out).
+// they grow; when one is full the oldest entry that is neither refusing nor holding a place makes room, and when
+// there is none the new key is not remembered (its attempt goes to `spill`).
 const AUDIT_PER_SOURCE = 3;   // failure rows a source can cause in its window, whatever the number of names it tries
 const LIMITS = { pair: [5, 60e3], source: [30, 60e3], spill: [60, 60e3], account: [50, 600e3] };
 
@@ -26,8 +27,12 @@ function createLimiter({ now = Date.now, limits = {}, max = 5000, sweepAt = 500 
     let e = live(kind, key);
     if (!e) {
       sweep(kind);
-      if (room && maps[kind].size >= max) return null;
-      e = { count: 0, pending: 0, at: now(), refused: false, told: false }; maps[kind].set(key, e);
+      if (room && maps[kind].size >= max) {
+        let out; for (const [k, x] of maps[kind]) if (!x.refused && x.pending <= 0) { out = k; break; }
+        if (out === undefined) return null;
+        maps[kind].delete(out);
+      }
+      e = { count: 0, pending: 0, at: now(), refused: false, told: false, audited: 0 }; maps[kind].set(key, e);
     }
     return e;
   };
@@ -39,11 +44,15 @@ function createLimiter({ now = Date.now, limits = {}, max = 5000, sweepAt = 500 
   function begin(who) {
     const keys = [['pair', `${who.name}\n${who.source}`], ['source', who.source]];
     for (const [kind, key] of keys) { const e = live(kind, key); if (e && e.count + e.pending >= lim[kind][0]) return refusal(kind, e); }
-    const unkept = keys.some(([kind, key]) => !maps[kind].has(key) && (sweep(kind), maps[kind].size >= max));
-    if (unkept) { const e = live('spill', ''); if (e && e.count + e.pending >= lim.spill[0]) return refusal('spill', e); }
-    const held = [];
-    for (const [kind, key] of keys) { const e = entry(kind, key); if (e) { e.pending++; held.push([kind, key, e]); } }
-    if (unkept) { const e = entry('spill', '', false); e.pending++; held.push(['spill', '', e]); }
+    const got = keys.map(([kind, key]) => [kind, key, entry(kind, key)]);
+    const unkept = got.some(g => !g[2]);
+    if (unkept) {
+      const e = live('spill', '');
+      if (e && e.count + e.pending >= lim.spill[0]) { for (const [kind, key, x] of got) if (x) drop(kind, key, x); return refusal('spill', e); }
+      got.push(['spill', '', entry('spill', '', false)]);
+    }
+    const held = got.filter(g => g[2]);
+    for (const [, , e] of held) e.pending++;
     return { token: { who, held, done: false } };
   }
   // the password was wrong: each place becomes a failure. account: the account's id when the name is one.
@@ -58,7 +67,10 @@ function createLimiter({ now = Date.now, limits = {}, max = 5000, sweepAt = 500 
     const p = of('pair'); const s = of('source');
     let many = false;
     if (account != null) { const e = entry('account', account, false); e.count++; if (e.count >= lim.account[0] && !e.told) { e.told = true; many = true; } }
-    return { audit: (p ? p.count === 1 : !!s && s.count === 1) && (!s || s.count <= AUDIT_PER_SOURCE), many };
+    // by rows written, not by attempts: failures that end together still leave their one row
+    const audit = (p ? p.audited === 0 : !!s && s.audited === 0) && (!s || s.audited < AUDIT_PER_SOURCE);
+    if (audit) { if (p) p.audited++; if (s) s.audited++; }
+    return { audit, many };
   }
   // not an attempt after all (the storage was away, the line was full): the places are given back
   function release(token) {
@@ -70,7 +82,7 @@ function createLimiter({ now = Date.now, limits = {}, max = 5000, sweepAt = 500 
   function ok(token) {
     if (token.done) return;
     const p = token.held.find(h => h[0] === 'pair');
-    if (p && maps.pair.get(p[1]) === p[2]) { p[2].count = 0; p[2].refused = false; }
+    if (p && maps.pair.get(p[1]) === p[2]) { p[2].count = 0; p[2].refused = false; }   // (audited stays: one failure row per pair and window)
     release(token);
   }
   return { begin, fail, ok, release, sizes: () => ({ pair: maps.pair.size, source: maps.source.size, account: maps.account.size }), clear: () => { for (const m of Object.values(maps)) m.clear(); } };

@@ -123,6 +123,7 @@ test('Login: limited by account and source — one source cannot lock an account
     checks = 0;
     const burst = await Promise.all(Array.from({ length: 12 }, () => post({ login: 'admin', password: 'guess-guess-guess' }, 'e').then(r => r.status)));
     assert.deepStrictEqual([burst.filter(x => x === 401).length, burst.filter(x => x === 429).length, checks], [5, 7, 5]);
+    assert.strictEqual((await pool.request().query(`SELECT COUNT(*) AS n FROM audit_log WHERE action = 'login_failed' AND after_json LIKE '%"source":"e"%'`)).recordset[0].n, 1, 'failures that ended together still left their row');
 
     // one source, many names: the source is refused (12 failures here)
     let st = [];
@@ -134,12 +135,13 @@ test('Login: limited by account and source — one source cannot lock an account
     assert.ok(app.logLines.some(l => /login_many_failures/.test(l)) && (await audits('login_many_failures')) === 1, 'admin had 5 + 5 failures from two sources (8 is the number here)');
     assert.strictEqual((await post({ login: 'admin', password: ADMIN_PW }, 'g')).status, 200);
 
-    // memory: bounded; when it is full, attempts that cannot be remembered share one small allowance
+    // memory: bounded. Full: the oldest entry that is not refusing makes room — a machine that did nothing wrong is
+    // not turned away, and a name being refused is not pushed out
     st = [];
     for (let i = 0; i < 40; i++) st.push((await post({ login: `u${i}`, password: 'w' }, `s${i}`)).status);
     const sizes = app.limiter.sizes();
     assert.ok(sizes.pair <= 20 && sizes.source <= 20, JSON.stringify(sizes));
-    assert.ok(st.includes(429) && st.indexOf(429) <= 30 && st.slice(st.indexOf(429)).every(x => x === 429), `full: the allowance (6) ends: ${st.join(' ')}`);
+    assert.ok(st.every(x => x === 401), st.join(' '));
     assert.strictEqual((await post({ login: 'nobody', password: 'wrong' })).status, 429, 'a name being refused was not pushed out');
     // the trail: at most 12 rows a minute for failed sign-ins on the whole platform, and the log says rows were left out
     const total = (await pool.request().query("SELECT COUNT(*) AS n FROM audit_log WHERE action IN ('login_failed', 'login_throttled')")).recordset[0].n;
@@ -211,6 +213,20 @@ test('Login limit (unit): places held while checked; a right password clears its
   assert.ok(again.token, 'a new window');
   lim.release(again.token);
   assert.deepStrictEqual(lim.sizes(), { pair: 0, source: 0, account: 1 }, 'nothing is kept for an attempt that was given back');
+  // full of entries that cannot make room (each holds a place): what cannot be remembered shares the spill allowance
+  const small = createLimiter({ now: () => t, max: 2, sweepAt: 0, limits: { spill: [2, 60e3] } });
+  const h1 = small.begin({ name: 'a', source: '1' }).token;   // pair and source maps: one entry each
+  const h2 = small.begin({ name: 'b', source: '2' }).token;   // both full now, every entry holding a place
+  const s1 = small.begin({ name: 'c', source: '3' }); const s2 = small.begin({ name: 'd', source: '4' });
+  assert.ok(s1.token && s2.token, 'two unremembered attempts are let through');
+  assert.strictEqual(small.begin({ name: 'e', source: '5' }).refused, 'spill', 'the third is not');
+  small.fail(h1); small.release(h2);
+  assert.ok(small.begin({ name: 'e', source: '5' }).token, 'room again: the entry that only failed once made way');
+  // audit rows: one per pair and window, three per source, whatever ends together
+  const au = createLimiter({ now: () => t });
+  const toks = Array.from({ length: 5 }, () => au.begin({ name: 'x', source: 'z' }).token);
+  assert.deepStrictEqual(toks.map(k => au.fail(k).audit), [true, false, false, false, false]);
+  assert.deepStrictEqual(['y1', 'y2', 'y3', 'y4'].map(n => au.fail(au.begin({ name: n, source: 'z' }).token).audit), [true, true, false, false], 'the source\'s third row and no more');
   assert.deepStrictEqual(['::ffff:10.0.0.7', '10.0.0.7', 'fe80::1%eth0', '2001:db8:1:2:3:4:5:6', '2001:db8::1', '::1', undefined].map(sourceKey),
     ['10.0.0.7', '10.0.0.7', 'fe80:0:0:0::/64', '2001:db8:1:2::/64', '2001:db8:0:0::/64', '0:0:0:0::/64', 'unknown']);
 });

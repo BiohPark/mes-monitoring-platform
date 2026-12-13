@@ -21,6 +21,7 @@ async function raw(base, method, p, { cookie, body, headers = {} } = {}) {
   return { status: r.status, body: j, headers: r.headers, setCookie: sc, cookie: sc ? /ems_sid=([^;]*)/.exec(sc)[1] : null };
 }
 const signIn = async (base, login = 'admin', password = ADMIN_PW) => { const r = await raw(base, 'POST', '/api/v1/login', { body: JSON.stringify({ login, password }) }); assert.strictEqual(r.status, 200, `sign in ${login}`); return r.cookie; };
+const signInWhile = async (base, on, off) => { on(); try { return await signIn(base); } finally { off(); } };
 const rowOf = async (pool, sid) => (await pool.request().input('h', sql.VarBinary(32), sha(sid)).query('SELECT *, DATEDIFF(second, SYSUTCDATETIME(), expires_utc) AS left_s FROM app_session WHERE sid_hash = @h')).recordset[0];
 const move = (pool, sid, { expiresS, createdS }) => pool.request().input('h', sql.VarBinary(32), sha(sid)).input('e', sql.Int, expiresS ?? null).input('c', sql.Int, createdS ?? null)
   .query('UPDATE app_session SET expires_utc = CASE WHEN @e IS NULL THEN expires_utc ELSE DATEADD(second, @e, SYSUTCDATETIME()) END, created_utc = CASE WHEN @c IS NULL THEN created_utc ELSE DATEADD(second, @c, SYSUTCDATETIME()) END WHERE sid_hash = @h');
@@ -63,8 +64,11 @@ test('Session: kept in the database — outlives a restart, ends by the database
     await move(pool, sid, { createdS: -(7 * D) + H, expiresS: 1800 });
     assert.strictEqual((await raw(app.base, 'GET', '/api/v1/me', { cookie: sid })).status, 200);
     assert.ok(near((await rowOf(pool, sid)).left_s, H, 10), 'moved to login + 7 days, not to now + 12 h');
+    let sent = 0;
+    pool.request = () => { const r = orig(); const q = r.query.bind(r); r.query = (text, ...a) => { if (/UPDATE s SET expires_utc/.test(text)) sent++; return q(text, ...a); }; return r; };
     assert.strictEqual((await raw(app.base, 'GET', '/api/v1/me', { cookie: sid })).status, 200);
-    assert.ok(near((await rowOf(pool, sid)).left_s, H, 10), 'and not again');
+    pool.request = orig;
+    assert.ok(near((await rowOf(pool, sid)).left_s, H, 10) && sent === 0, 'and at that end nothing more is even sent');
     await move(pool, sid, { createdS: -(7 * D) - 60, expiresS: H });
     assert.strictEqual((await raw(app.base, 'GET', '/api/v1/me', { cookie: sid })).status, 401, 'past 7 days');
     assert.strictEqual(await rowOf(pool, sid), undefined, 'and its row is removed');
@@ -187,7 +191,12 @@ test('Origin: a changing request is JSON from this origin, sent to a name this s
 
     // the database is not known to be ours: reads go on, nothing is changed
     mine = false;
+    await move(pool, sid, { expiresS: 6 * H });
     assert.strictEqual((await raw(app.base, 'GET', '/api/v1/summary', { cookie: sid })).status, 200);
+    assert.ok(near((await rowOf(pool, sid)).left_s, 6 * H, 10), 'not even a session\'s end is moved');
+    const gone = await signInWhile(app.base, () => { mine = true; }, () => { mine = false; });
+    await move(pool, gone, { createdS: -8 * D });
+    assert.deepStrictEqual([(await raw(app.base, 'GET', '/api/v1/me', { cookie: gone })).status, !!(await rowOf(pool, gone))], [401, true], 'a session past its end is refused, its row left for the owner of the database');
     const refused = await raw(app.base, 'POST', '/api/v1/logout', { cookie: sid });
     assert.deepStrictEqual([refused.status, refused.body.error], [503, 'storage_unavailable']);
     assert.strictEqual((await raw(app.base, 'POST', '/api/v1/login', { body: JSON.stringify({ login: 'admin', password: ADMIN_PW }) })).status, 503);
@@ -279,14 +288,14 @@ test('Summary: one computation at a time shared by the screens asking, never old
     await c.post('/api/v1/admin/users', { login: 'w1', role: 'wall', password: 'wall-password-123', wall_board_uid: 'tiles-only' });
     const admin = await signIn(app.base); const wall = await signIn(app.base, 'w1', 'wall-password-123');
     await raw(app.base, 'GET', '/api/v1/summary', { cookie: wall });   // the wall's widget list is read once and kept
-    let runs = 0;
+    let runs = 0; let active = 0; let most = 0;
     const orig = pool.request.bind(pool);
-    pool.request = () => { const r = orig(); const q = r.query.bind(r); r.query = (text, ...a) => { if (/FROM heartbeat ORDER BY id DESC/.test(text)) runs++; return q(text, ...a); }; return r; };
+    pool.request = () => { const r = orig(); const q = r.query.bind(r); r.query = async (text, ...a) => { if (!/FROM heartbeat ORDER BY id DESC/.test(text)) return q(text, ...a); runs++; most = Math.max(most, ++active); try { return await q(text, ...a); } finally { active--; } }; return r; };
     for (const order of [[admin, wall], [wall, admin]]) {
-      runs = 0;
+      runs = 0; most = 0;
       const out = await Promise.all(Array.from({ length: 10 }, (_, i) => raw(app.base, 'GET', '/api/v1/summary', { cookie: order[i % 2] })));
       assert.ok(out.every(r => r.status === 200));
-      assert.ok(runs >= 1 && runs <= 2, `ten requests at once ran the queries ${runs} time(s)`);
+      assert.ok(runs >= 1 && runs < 10 && most === 1, `ten requests at once: ${runs} computation(s), ${most} at a time`);
       for (let i = 0; i < 10; i++) {
         const b = out[i].body; const isWall = order[i % 2] === wall;
         assert.deepStrictEqual([Array.isArray(b.tiles), 'red' in b, 'open_alerts' in b, 'restart_count' in b.platform, 'last_heartbeat_utc' in b.platform], isWall ? [true, false, false, false, true] : [true, true, true, true, true], `caller ${i}`);
@@ -294,12 +303,17 @@ test('Summary: one computation at a time shared by the screens asking, never old
     }
     pool.request = orig;
     // never older than the request: a change made before asking is in the answer, also while another one is running
+    // (the first computation has read its rows and is held before it answers; the change and the second request come then)
+    let letGo; const held = new Promise(r => { letGo = r; }); let first = true; let read; const didRead = new Promise(r => { read = r; });
+    pool.request = () => { const r = orig(); const q = r.query.bind(r); r.query = async (text, ...a) => { const out = await q(text, ...a); if (first && /FROM heartbeat ORDER BY id DESC/.test(text)) { first = false; read(); await held; } return out; }; return r; };
     const inFlight = raw(app.base, 'GET', '/api/v1/summary', { cookie: admin });
-    await c.post('/api/v1/admin/targets', { name: 'fresh-target' });
-    await pool.request().query("INSERT alert (dedup_key, signal_id, status, opened_utc) VALUES ('k1', 1, 'open', SYSUTCDATETIME())");
-    const after = await raw(app.base, 'GET', '/api/v1/summary', { cookie: admin });
-    await inFlight;
-    assert.strictEqual(after.body.open_alerts, 1);
+    await didRead;
+    await orig().query("INSERT alert (dedup_key, signal_id, status, opened_utc) VALUES ('k1', 1, 'open', SYSUTCDATETIME())");
+    const after = raw(app.base, 'GET', '/api/v1/summary', { cookie: admin });
+    await sleep(300);
+    letGo();
+    pool.request = orig;
+    assert.deepStrictEqual([(await inFlight).body.open_alerts, (await after).body.open_alerts], [0, 1], 'the one that was running did not see it; the request that came after the change did');
   } finally { await app.close(); await pool.close(); }
 });
 
@@ -319,5 +333,23 @@ test('Request time limit: a request that does not finish arriving is closed; one
     pool.request = () => { const r = orig(); const q = r.query.bind(r); r.query = async (text, ...a) => { if (/FROM signal_category ORDER BY sort/.test(text)) await sleep(2500); return q(text, ...a); }; return r; };
     assert.strictEqual((await raw(app.base, 'GET', '/api/v1/admin/categories', { cookie: sid })).status, 200);
     pool.request = orig;
+  } finally { await app.close(); await pool.close(); }
+});
+
+test('Login: a password reset that lands while the old password is being checked leaves no session', { skip: skipNoDb }, async () => {
+  const pool = await freshDb('session_race');
+  const { verifyPassword } = require('../src/server/auth');
+  let during = null;
+  const app = await startApp(pool, { api: { verify: async (pw, h) => { const ok = await verifyPassword(pw, h); if (during) { const f = during; during = null; await f(); } return ok; } } });
+  try {
+    const c = await client(app.base);
+    const u = await c.post('/api/v1/admin/users', { login: 'race1', role: 'viewer', password: 'old-password-123' });
+    during = () => c.put(`/api/v1/admin/users/${u.id}`, { password: 'new-password-123' });
+    const r = await raw(app.base, 'POST', '/api/v1/login', { body: JSON.stringify({ login: 'race1', password: 'old-password-123' }) });
+    assert.deepStrictEqual([r.status, r.cookie], [401, null], 'the old password was right when it was checked, and is not any more');
+    assert.strictEqual((await pool.request().input('u', sql.Int, u.id).query('SELECT COUNT(*) AS n FROM app_session WHERE user_id = @u')).recordset[0].n, 0);
+    during = () => c.put(`/api/v1/admin/users/${u.id}`, { disabled: true });
+    assert.strictEqual((await raw(app.base, 'POST', '/api/v1/login', { body: JSON.stringify({ login: 'race1', password: 'new-password-123' }) })).status, 401, 'switched off meanwhile');
+    assert.strictEqual((await pool.request().input('u', sql.Int, u.id).query('SELECT COUNT(*) AS n FROM app_session WHERE user_id = @u')).recordset[0].n, 0);
   } finally { await app.close(); await pool.close(); }
 });
