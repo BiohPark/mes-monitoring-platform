@@ -42,13 +42,13 @@ export function AuditPage({ query }) {
   const at = /^[1-9]\d{0,17}$/.test(query.at || '') ? query.at : null;
   const key = JSON.stringify([f, at]);
   const [st, setSt] = useState({ key: null, rows: [], next: null, more: false, error: null, busy: false });
-  const seq = useRef(0);
+  const seq = useRef(0); const keyRef = useRef(key); keyRef.current = key;
   const load = (before, prev) => {
     const n = ++seq.current;
-    setSt(s => ({ ...s, key, rows: prev, busy: true, error: null }));
+    setSt(s => ({ ...s, key, rows: prev, busy: true, error: null, ...(prev.length ? {} : { next: null, more: false }) }));   // (a first page owes nothing to the list before it)
     const qs = new URLSearchParams({ ...f, limit: String(PAGE), ...(before ? { before_id: before } : {}) });
-    api(`/api/v1/admin/audit?${qs}`, { raw: true }).then(async r => {
-      const rows = await r.json();
+    api(`/api/v1/admin/audit?${qs}`, { raw: 'json' }).then(r => {
+      const rows = r.data;
       if (n === seq.current) setSt({ key, rows: [...prev, ...rows], next: r.headers.get('x-next-before-id'), more: r.headers.get('x-has-more') === 'true', error: null, busy: false });
     }, e => { if (n === seq.current) setSt(s => ({ ...s, busy: false, error: e })); });
   };
@@ -60,13 +60,14 @@ export function AuditPage({ query }) {
   const [zone] = useState(() => displayTz());
   const start = () => ({ ...Object.fromEntries(FILTERS.map(k => [k, f[k] || ''])), from: wallOf(f.from, zone), to: wallOf(f.to, zone) });
   const [draft, setDraft] = useState(start); const [bad, setBad] = useState(null);
-  useEffect(() => { setDraft(start()); setBad(null); }, [key]);   // eslint-disable-line react-hooks/exhaustive-deps
+  useEffect(() => { setDraft(start()); setBad(null); setMsg(null); setExp(x => ({ ...x, msg: null, err: null })); }, [key]);   // eslint-disable-line react-hooks/exhaustive-deps
   const put = k => e => setDraft(d => ({ ...d, [k]: e.target.value }));
   const submit = e => {
     e.preventDefault();
     const out = {};
     for (const k of FILTERS) {
       const v = String(draft[k] || '').trim(); if (!v) continue;
+      if ((k === 'from' || k === 'to') && f[k] && v === wallOf(f[k], zone)) { out[k] = f[k]; continue; }   // not retyped: the instant of the address, to the second
       if (k === 'from' || k === 'to') { const d = zonedToUtc(v, zone); if (!d) { setBad(t('form.bad_time')); return; } out[k] = d.toISOString(); } else out[k] = v;
     }
     if (out.from && out.to && out.to <= out.from) { setBad(t('audit.bad_range')); return; }
@@ -77,18 +78,22 @@ export function AuditPage({ query }) {
   const hasBoards = rows.some(r => r.entity === 'board');
   const boards = useApi(hasBoards ? '/api/v1/admin/boards' : null, 0);
   const [msg, setMsg] = useState(null); const [busy, setBusy] = useState(false);
-  const alive = useRef(true); useEffect(() => () => { alive.current = false; }, []);
+  const alive = useRef(true); const expCtl = useRef(null); useEffect(() => () => { alive.current = false; if (expCtl.current) expCtl.current.abort(); }, []);
   const onRevert = async (r, after, board) => {
     if (busy || !window.confirm(t('audit.revert_confirm', { title: board.title, v: after.version ?? '?' }))) return;
+    const asked = key;   // the list this was clicked in: an answer that comes after another filter was chosen changes nothing there
     setBusy(true); setMsg(null);
     try {
       const row = await api(`/api/v1/admin/boards/${encodeURIComponent(board.uid)}/revert`, { method: 'POST', body: JSON.stringify({ expected_version: board.version, to: { audit_id: String(r.id) } }) });
-      if (!alive.current) return;
+      if (!alive.current || keyRef.current !== asked) return;
       setMsg({ ok: t('audit.reverted', { title: row.title, v: row.version }) });
     } catch (e) {
-      if (!alive.current) return;
+      if (!alive.current || keyRef.current !== asked) return;
       setMsg({ err: e.status === 409 ? t('audit.revert_conflict') : e.status === 404 ? t('audit.revert_gone') : e.body && e.body.error === 'nothing_to_revert' ? t('audit.revert_same') : e.message });
-    } finally { if (alive.current) { setBusy(false); boards.reload(); load(at ? String(BigInt(at) + 1n) : null, []); } }
+    } finally {
+      // read again from the newest (an address that started at a chosen row would hide what was just written)
+      if (alive.current) { setBusy(false); boards.reload(); if (keyRef.current === asked) { if (at) go(href(['admin', 'audit'], f), { replace: true }); else load(null, []); } }
+    }
   };
 
   // --- export: the filters of the address, as a file (not while the form holds filters that were not asked for yet)
@@ -97,8 +102,10 @@ export function AuditPage({ query }) {
   const exportCsv = async () => {
     setExp({ busy: true, msg: null, err: null });
     try {
-      const r = await api('/api/v1/admin/audit/export', { method: 'POST', raw: true, timeoutMs: 120000, body: JSON.stringify({ ...f, redact }) });
-      const blob = await r.blob(); const n = r.headers.get('x-rows'); const cut = r.headers.get('x-truncated') === 'true';
+      const ctl = (expCtl.current = new AbortController());
+      const r = await api('/api/v1/admin/audit/export', { method: 'POST', raw: 'blob', signal: ctl.signal, timeoutMs: 120000, body: JSON.stringify({ ...f, redact }) });
+      const blob = r.data; const n = r.headers.get('x-rows'); const cut = r.headers.get('x-truncated') === 'true';
+      if (!alive.current) return;   // left the screen (or signed out) while it was coming: no file appears afterwards
       const url = URL.createObjectURL(blob); const a = document.createElement('a');
       a.href = url; a.download = redact ? 'audit-redacted.csv' : 'audit.csv'; document.body.appendChild(a); a.click(); a.remove();
       setTimeout(() => URL.revokeObjectURL(url), 10000);

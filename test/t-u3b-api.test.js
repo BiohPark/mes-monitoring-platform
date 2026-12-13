@@ -53,7 +53,9 @@ test('T-PRESET: presets are in the trail from the start; revert to an earlier ve
     assert.deepStrictEqual([r1.version, r1.title, r1.definition_json, r1.origin, r1.enabled], [4, 'First edit', def1, 'user', false], 'a new version with the old content; shown or not stays as it is');
     t = await trail('t1-summary');
     assert.deepStrictEqual([t[3].actor, t[3].action, t[3].after.reverted_to, t[3].after.version, JSON.parse(t[3].before_json).title], ['admin', 'revert', t[1].id, 4, 'Second edit']);
-    // the same content again: nothing to do, nothing written
+    // the same content again (also with its keys in another order): nothing to do, nothing written
+    const reordered = await (async () => String((await pool.request().input('af', sql.NVarChar(sql.MAX), JSON.stringify({ kind: 'board', title: 'First edit', definition_json: { widgets: [{ w: 12, kind: 'red_list', id: 'red' }], columns: 12 } })).query("INSERT audit_log (actor, action, entity, entity_id, after_json) OUTPUT inserted.id VALUES ('script', 'update', 'board', 't1-summary', @af)")).recordset[0].id))();
+    assert.strictEqual((await bad(c.post('/api/v1/admin/boards/t1-summary/revert', { expected_version: 4, to: { audit_id: reordered } }), 400)).error, 'nothing_to_revert');
     before = await count();
     assert.strictEqual((await bad(c.post('/api/v1/admin/boards/t1-summary/revert', { expected_version: 4, to: { audit_id: t[1].id } }), 400)).error, 'nothing_to_revert');
     assert.deepStrictEqual(await count(), before);
@@ -67,6 +69,9 @@ test('T-PRESET: presets are in the trail from the start; revert to an earlier ve
     const r3 = await c.post('/api/v1/admin/boards/t1-summary/revert', { expected_version: 6, to: { audit_id: t[0].id } });
     assert.deepStrictEqual([r3.version, r3.title, r3.origin], [7, 'Summary', 'user']);
     assert.strictEqual((await c.post('/api/v1/admin/boards/t1-summary/revert', { expected_version: 7, to: { preset: true } })).origin, 'preset', 'same content, but the preset again');
+    // a widget title that merely looks like a list is text
+    await c.put('/api/v1/admin/boards/t1-summary', { definition_json: { widgets: [{ id: 'r', kind: 'red_list', title: '[1, 2] line' }] } });
+    await bad(c.put('/api/v1/admin/boards/t1-summary', { definition_json: { widgets: [{ id: 'r', kind: 'red_list', token: 'x' }] } }), 400);
     // a board of the site's own has no preset
     await c.post('/api/v1/admin/boards', { uid: 'own', title: 'Own', definition_json: def1 });
     assert.strictEqual((await bad(c.post('/api/v1/admin/boards/own/revert', { expected_version: 1, to: { preset: true } }), 404)).error, 'no_preset');
@@ -88,17 +93,23 @@ test('T-PRESET: presets are in the trail from the start; revert to an earlier ve
       await ins('board', 'own', JSON.stringify({ title: 'T', kind: 'table', definition_json: def1 })),
       await ins('board', 'own', JSON.stringify({ title: 'T', kind: 'board', definition_json: '{"widgets":[]}' })),
       await ins('board', 'own', JSON.stringify({ title: 'T', kind: 'board', definition_json: { widgets: [{ kind: 'red_list', api_key: 'MARK-SECRET' }] } })),   // something secret-looking: not brought back
+      await ins('board', 'own', JSON.stringify({ uid: 't1-summary', title: 'T', kind: 'board', definition_json: def1 })),   // filed here, but it says it is another board's
+      await ins('board', 'own', JSON.stringify({ title: '{"password":"MARK-SECRET"}', kind: 'board', definition_json: def1 })),
       '999999999',
     ];
     before = await count();
     for (const id of notVersions) assert.strictEqual((await bad(c.post('/api/v1/admin/boards/own/revert', { expected_version: ownV, to: { audit_id: id } }), 404)).error, 'no_such_version', id);
     // whole, but today's rules refuse it: 400 with the reasons (also a widget that is not an object), nothing written
-    for (const d of [{ widgets: [null] }, { widgets: [{ kind: 'nope' }] }, { widgets: [] }]) {
+    for (const d of [{ widgets: [null] }, { widgets: [{ kind: 'nope' }] }, { widgets: [] }, { widgets: [{ kind: 'red_list', title: { not: 'text' } }] }, { widgets: 'x' }]) {
       const b = await bad(c.post('/api/v1/admin/boards/own/revert', { expected_version: ownV, to: { audit_id: await ins('board', 'own', JSON.stringify({ title: 'T', kind: 'board', definition_json: d })) } }), 400);
       assert.ok(Array.isArray(b.errors) && b.errors.length, JSON.stringify(d));
     }
     const rot = await ins('board', 'own', JSON.stringify({ title: 'T', kind: 'rotation', definition_json: { boards: ['gone-board'], interval_s: 30 } }));
     assert.match((await bad(c.post('/api/v1/admin/boards/own/revert', { expected_version: ownV, to: { audit_id: rot } }), 400)).errors.join(' '), /gone-board is not a board/);
+    for (const boards of [{ a: 1 }, 'own', null]) assert.ok((await bad(c.post('/api/v1/admin/boards/own/revert', { expected_version: ownV, to: { audit_id: await ins('board', 'own', JSON.stringify({ title: 'T', kind: 'rotation', definition_json: { boards, interval_s: 30 } })) } }), 400)).errors.length);
+    // a row of another action under this board (a note somebody filed) is not a version
+    const noteId = String((await pool.request().input('af', sql.NVarChar(sql.MAX), good).query("INSERT audit_log (actor, action, entity, entity_id, after_json) OUTPUT inserted.id VALUES ('script', 'note', 'board', 'own', @af)")).recordset[0].id);
+    assert.strictEqual((await bad(c.post('/api/v1/admin/boards/own/revert', { expected_version: ownV, to: { audit_id: noteId } }), 404)).error, 'no_such_version');
     // a board a rotation shows cannot come back as a rotation
     const asRot = await ins('board', 't1-summary', JSON.stringify({ title: 'T', kind: 'rotation', definition_json: { boards: ['own'], interval_s: 30 } }));
     assert.match((await bad(c.post('/api/v1/admin/boards/t1-summary/revert', { expected_version: (await board('t1-summary')).version, to: { audit_id: asRot } }), 400)).errors.join(' '), /must stay a board/);
@@ -187,11 +198,16 @@ test('Signal changes: named fields of the signal and its rule, newest first; val
     // the range is [from, to)
     assert.strictEqual((await c.get(`/api/v1/signals/${a.id}/changes?from=2026-06-01T00:00:00.001Z&to=2026-06-01T00:00:03Z`)).changes.length, 0);
     assert.strictEqual((await c.get(`/api/v1/signals/${a.id}/changes?to=2026-06-01T00:00:00Z`)).changes.length, 0);
+    // a name that begins like a list is a name; a text that is a JSON object is not a value of these fields
+    await ins('script', 'signal', a.id, '{"name":"x","hold_reason":"a"}', '{"name":"[line 1] cpu","hold_reason":"{\\"token\\":\\"MARK-TOKEN\\"}"}', '2026-07-01T00:00:00.000Z');
+    const named = await c.get(`/api/v1/signals/${a.id}/changes?from=2026-07-01T00:00:00Z&to=2026-07-01T00:00:01Z`);
+    assert.deepStrictEqual(named.changes[0].changes, [{ field: 'name', before: 'x', after: '[line 1] cpu' }]);
     for (const q of ['from=x', 'to=2026-02-30T00:00:00Z', 'from=2026-06-02T00:00:00Z&to=2026-06-01T00:00:00Z', 'limit=5']) await bad(c.get(`/api/v1/signals/${a.id}/changes?${q}`), 400);
 
     // --- a policy stays with its signal: its history is that signal's
     const c2 = await c.post('/api/v1/admin/signals', { name: 'chg-c', category_id: cats.app, target_id: tg.id, metric: 'm3' });
     assert.match((await bad(c.put(`/api/v1/admin/policies/${pa.id}`, { signal_id: c2.id }), 400)).errors.join(' '), /stays with its signal/);
+    for (const v of [true, [a.id], { id: a.id }, null]) await bad(c.put(`/api/v1/admin/policies/${pa.id}`, { signal_id: v }), 400);
     await c.put(`/api/v1/admin/policies/${pa.id}`, { signal_id: a.id, red_on: 86 });   // the same signal sent again is no move
     assert.strictEqual((await c.get(`/api/v1/signals/${c2.id}/changes`)).changes.filter(x => x.entity === 'rag_policy').length, 0);
   } finally { await app.close(); await pool.close(); }

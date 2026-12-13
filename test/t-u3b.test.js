@@ -118,6 +118,7 @@ test('U3b: the audit screen — address filters, sentences, the fields that diff
     await open('#/admin/audit?entity=board&entity_id=t1-summary');
     await seen('[data-testid=audit-rows] > li >> nth=2');
     assert.match((await lines())[0], /보드 「Second edit」 고침 · 제목 First edit → Second edit/);
+    await seen('[data-testid=audit-rows] > li >> nth=1 >> button');   // (the buttons are there: the board list has arrived)
     assert.strictEqual(await page.locator('[data-testid=audit-rows] > li >> nth=0 >> button').count(), 0, 'the version the board has now is not offered');
     answer = false;
     await page.click('[data-testid=audit-rows] > li >> nth=1 >> button:text("이 판(2)으로 되돌리기")');

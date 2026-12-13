@@ -36,7 +36,7 @@ const SETTING_LIMITS = {
   accept_hours: [24, 72],   // samples for older hours are late (not summarized); raising it never reopens a closed hour
 };
 const SYSTEM_SETTINGS = ['finalized_before_utc', 'finalize_pending_utc', 'engine_generation', 'last_purge_local_date', 'stopped_utc'];
-const { SECRETISH, maskDeep, maskText, changedKeys, csvCell } = require('./redact');
+const { SECRETISH, hasSecret, maskText, changedKeys, csvCell } = require('./redact');
 const { BOARDS: PRESETS } = require('./presets');
 const PRESET_UIDS = new Set(PRESETS.map(b => b.uid.toLowerCase()));
 
@@ -630,7 +630,8 @@ function createApi({ pool, engine, log = () => {}, cookieSecure: cookieSecureOpt
     policies: { table: 'rag_policy', cols: { signal_id: 'int', direction: 'str', amber_on: 'float', red_on: 'float', inclusive: 'bit', enter_n: 'int', exit_n: 'int', target_fail_state: 'str', gray_escalate_s: 'int', version: 'int' },
       defaults: { direction: 'high', inclusive: true, enter_n: 3, exit_n: 2, target_fail_state: 'red', gray_escalate_s: 900, amber_on: null, red_on: null, version: 1 },
       async check(o, errs, before, actor, { req }) {
-        if (before && Number(o.signal_id) !== before.signal_id) errs.push('signal_id cannot change: a policy stays with its signal');
+        if (before && (!['number', 'string'].includes(typeof o.signal_id) || Number(o.signal_id) !== before.signal_id)) errs.push('signal_id cannot change: a policy stays with its signal');
+        else if (before) o.signal_id = before.signal_id;
         else if (!(await exists('signal', o.signal_id, req))) errs.push('signal_id does not exist');
         if (!['high', 'low'].includes(o.direction)) errs.push('direction must be high or low');
         if (!['red', 'amber'].includes(o.target_fail_state)) errs.push('target_fail_state must be red or amber');
@@ -664,18 +665,19 @@ function createApi({ pool, engine, log = () => {}, cookieSecure: cookieSecureOpt
         if (!o.title || typeof o.title !== 'string') errs.push('title is required'); else if (o.title.length > 128) errs.push('title must be at most 128 characters');
         const d = o.definition_json && typeof o.definition_json === 'object' && !Array.isArray(o.definition_json) ? o.definition_json : {};
         // every signed-in account reads a board: nothing secret-looking belongs in one
-        if (JSON.stringify(maskDeep(d)) !== JSON.stringify(d)) errs.push('definition: a board holds no passwords, tokens or keys');
+        if (hasSecret(d) || hasSecret(o.title)) errs.push('definition: a board holds no passwords, tokens or keys');
         if (o.kind === 'board') {
           if (!Array.isArray(d.widgets) || !d.widgets.length) errs.push('definition.widgets must be a non-empty list');
           for (const w of Array.isArray(d.widgets) ? d.widgets : []) {
             if (!w || typeof w !== 'object' || Array.isArray(w)) { errs.push('definition.widgets: every widget is an object'); continue; }
             if (!WIDGETS.includes(w.kind)) errs.push(`widget kind "${w.kind}" is not one of ${WIDGETS.join(', ')}`);
             if (w.w != null && !isInt(w.w, 1, 12)) errs.push('widget w must be 1..12');
+            for (const k of ['id', 'title']) if (w[k] != null && typeof w[k] !== 'string') errs.push(`widget ${k} must be text`);   // (the screen prints them)
           }
         } else if (o.kind === 'rotation') {
           if (!Array.isArray(d.boards) || !d.boards.length) errs.push('definition.boards must list board uids');
           const members = [];
-          for (const u of d.boards || []) {
+          for (const u of Array.isArray(d.boards) ? d.boards : []) {
             if (String(u).toLowerCase() === String(o.uid).toLowerCase()) { errs.push('definition.boards: a rotation cannot show itself'); continue; }
             const b = (await req().input('u', sql.NVarChar(64), String(u)).query("SELECT uid, kind FROM board WHERE uid = @u")).recordset[0];
             if (!b || b.kind !== 'board') errs.push(`definition.boards: ${u} is not a board`); else members.push(b.uid);   // stored as the board has it
@@ -683,7 +685,8 @@ function createApi({ pool, engine, log = () => {}, cookieSecure: cookieSecureOpt
           if (Array.isArray(d.boards)) o.definition_json = { ...d, boards: members };
           // this board, shown by another rotation, would make that rotation show a rotation (saves are one at a time)
           for (const r of (await req().input('u', sql.NVarChar(64), o.uid).query("SELECT uid, definition_json FROM board WHERE kind = 'rotation' AND uid <> @u")).recordset) {
-            let list = []; try { list = JSON.parse(r.definition_json).boards || []; } catch { /* none */ }
+            let list = []; try { list = JSON.parse(r.definition_json).boards; } catch { /* none */ }
+            if (!Array.isArray(list)) list = [];
             if (list.some(x => String(x).toLowerCase() === String(o.uid).toLowerCase())) errs.push(`rotation ${r.uid} shows this board: it must stay a board`);
           }
           if (!isInt(d.interval_s, 5, 3600)) errs.push('definition.interval_s must be 5..3600');
@@ -746,6 +749,8 @@ function createApi({ pool, engine, log = () => {}, cookieSecure: cookieSecureOpt
   };
 
   const TYPES = { str: sql.NVarChar(sql.MAX), json: sql.NVarChar(sql.MAX), int: sql.Int, float: sql.Float, bit: sql.Bit, date: sql.DateTime2(0) };
+  // one text for one content: object keys in order (the order of a list is part of its content)
+  const canon = v => JSON.stringify(v, (k, x) => (x && typeof x === 'object' && !Array.isArray(x) ? Object.fromEntries(Object.keys(x).sort().map(key => [key, x[key]])) : x));
   const fromRow = (spec, r) => {
     const o = { ...r };
     for (const [k, t] of Object.entries(spec.cols)) if (t === 'json' && o[k] != null) { try { o[k] = JSON.parse(o[k]); } catch { /* leave text */ } }
@@ -813,7 +818,7 @@ function createApi({ pool, engine, log = () => {}, cookieSecure: cookieSecureOpt
         if (back) {
           o.origin = back.origin;
           // what the board has already (as the checks leave it): nothing to write, no new version
-          if (['title', 'kind', 'origin'].every(c => o[c] === before[c]) && JSON.stringify(o.definition_json) === JSON.stringify(fromRow(spec, before).definition_json)) { await tx.rollback(); return reply.code(400).send({ error: 'nothing_to_revert', hint: 'the board already has this content' }); }
+          if (['title', 'kind', 'origin'].every(c => o[c] === before[c]) && canon(o.definition_json) === canon(fromRow(spec, before).definition_json)) { await tx.rollback(); return reply.code(400).send({ error: 'nothing_to_revert', hint: 'the board already has this content' }); }
         }
         const cols = Object.keys(spec.cols).filter(c => c in o && !(key === 'id' && c === 'id'));
         const r = txReq();
@@ -881,12 +886,13 @@ function createApi({ pool, engine, log = () => {}, cookieSecure: cookieSecureOpt
           return p ? { cols: { title: p.title, kind: p.kind, definition_json: JSON.parse(JSON.stringify(p.definition)) }, origin: 'preset', to: 'preset' } : { status: 404, body: { error: 'no_preset', hint: 'this board did not come with the product' } };
         }
         // the row of this board's own history (the stored uid; the database compares uids its way), whole and typed
-        const row = (await txReq().input('id', sql.BigInt, to.audit_id).input('u', sql.NVarChar(64), before.uid).query("SELECT after_json FROM audit_log WHERE id = @id AND entity = 'board' AND entity_id = @u")).recordset[0];
+        const row = (await txReq().input('id', sql.BigInt, to.audit_id).input('u', sql.NVarChar(64), before.uid).query("SELECT after_json FROM audit_log WHERE id = @id AND entity = 'board' AND entity_id = @u AND action IN ('create', 'update', 'revert')")).recordset[0];
         let v = null; try { v = row && row.after_json ? JSON.parse(row.after_json) : null; } catch { /* not a version */ }
         const d = v && v.definition_json;
-        const whole = v && typeof v === 'object' && typeof v.title === 'string' && ['board', 'rotation'].includes(v.kind) && d && typeof d === 'object' && !Array.isArray(d);
+        // (a row filed under this board that says it is another board's is not this board's version)
+        const whole = v && typeof v === 'object' && (v.uid == null || String(v.uid).toLowerCase() === String(before.uid).toLowerCase()) && typeof v.title === 'string' && ['board', 'rotation'].includes(v.kind) && d && typeof d === 'object' && !Array.isArray(d);
         // (a definition with something secret-looking in it never was one this product saved: not brought back to where every account reads it)
-        if (!whole || JSON.stringify(maskDeep(d)) !== JSON.stringify(d)) return { status: 404, body: { error: 'no_such_version', hint: 'not a version of this board' } };
+        if (!whole || hasSecret(d) || hasSecret(v.title)) return { status: 404, body: { error: 'no_such_version', hint: 'not a version of this board' } };
         return { cols: { title: v.title, kind: v.kind, definition_json: d }, origin: 'user', to: String(to.audit_id) };
       } }));
     });

@@ -27,12 +27,13 @@ export async function api(path, opts = {}) {
     const changing = opts.method && opts.method !== 'GET';
     const { raw, timeoutMs, ...init } = opts;   // eslint-disable-line no-unused-vars
     const r = await fetch(path, { credentials: 'same-origin', headers: changing ? { 'content-type': 'application/json' } : {}, ...(changing && opts.body == null ? { body: '{}' } : {}), ...init, signal });
-    // raw: the answer itself (its headers, a file) — for a request that went well; a refusal is read as always
-    const body = opts.raw && r.ok ? null : r.headers.get('content-type')?.includes('json') ? await r.json() : null;
+    // raw ('json' | 'blob'): the answer with its headers — { headers, data } — for a request that went well (a refusal is
+    // read as always). The body is read here, inside the time limit and the registry.
+    const body = opts.raw && r.ok ? { headers: r.headers, data: opts.raw === 'blob' ? await r.blob() : await r.json() } : r.headers.get('content-type')?.includes('json') ? await r.json() : null;
     if (r.status === 401 && path !== '/api/v1/me' && path !== '/api/v1/login') window.dispatchEvent(new Event('ems-logout'));
     if (r.status === 403) window.dispatchEvent(new Event('ems-recheck'));
     if (!r.ok) throw Object.assign(new Error((body && (body.errors || [body.error]).join('\n')) || `HTTP ${r.status}`), { status: r.status, body });
-    return opts.raw ? r : body;
+    return body;
   } finally { clearTimeout(tm); reg.fetches.delete(ctl); }
 }
 

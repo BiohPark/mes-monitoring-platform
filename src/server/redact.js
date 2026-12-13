@@ -17,6 +17,13 @@ function maskDeep(v, key = '') {
   }
   return v;
 }
+// whether something would be masked: a value under a secret-looking key, anywhere in it (also inside a text that is JSON)
+function hasSecret(v) {
+  if (Array.isArray(v)) return v.some(hasSecret);
+  if (v && typeof v === 'object') return Object.entries(v).some(([k, x]) => (secretKey(k) && x != null) || hasSecret(x));
+  if (typeof v === 'string' && /^\s*[{[]/.test(v)) { try { const inner = JSON.parse(v); return !!inner && typeof inner === 'object' && hasSecret(inner); } catch { return false; } }
+  return false;
+}
 // a stored JSON text -> the value with secrets masked; text that is not JSON is not passed on as it is
 function maskText(text) {
   if (text == null) return null;
@@ -40,4 +47,4 @@ function csvCell(v) {
   return /[",\r\n]/.test(s) ? `"${s.replace(/"/g, '""')}"` : s;
 }
 
-module.exports = { SECRETISH, secretKey, maskDeep, maskText, changedKeys, csvCell };
+module.exports = { SECRETISH, secretKey, hasSecret, maskDeep, maskText, changedKeys, csvCell };

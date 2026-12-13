@@ -190,19 +190,22 @@ async function alertEvents(pool, reply, id, q) {
 const CHANGE_FIELDS = { signal: ['name', 'metric', 'unit', 'target_id', 'source_id', 'stale_after_s', 'hold_reason', 'enabled'],
   rag_policy: ['direction', 'amber_on', 'red_on', 'inclusive', 'enter_n', 'exit_n', 'target_fail_state', 'gray_escalate_s'] };
 const CHANGE_ROWS = 500;
-// (a text that is itself JSON is not a value this product wrote into one of these fields)
-const plain = v => (v == null || typeof v === 'number' || typeof v === 'boolean' ? v ?? null : typeof v === 'string' && !/^\s*[{[]/.test(v) ? v.slice(0, 200) : undefined);
+// (a text that is itself a JSON object or list is not a value this product wrote into one of these fields; "[line 1] cpu" is a name)
+const jsonText = v => { if (!/^\s*[{[]/.test(v)) return false; try { const x = JSON.parse(v); return !!x && typeof x === 'object'; } catch { return false; } };
+const plain = v => (v == null || typeof v === 'number' || typeof v === 'boolean' ? v ?? null : typeof v === 'string' && !jsonText(v) ? v.slice(0, 200) : undefined);
 async function signalChanges(pool, id, q, full) {
   const extra = Object.keys(q || {}).filter(k => k !== 'from' && k !== 'to');
   if (extra.length) throw new Bad(400, { error: 'bad_parameter', hint: 'from, to' });
   const time = k => { const v = q[k]; if (v == null || v === '') return null; try { return utcParam(v, k); } catch { throw new Bad(400, { error: `bad_${k}` }); } };
   const from = time('from'); const to = time('to');
   if (from && to && to <= from) throw new Bad(400, { error: 'bad_to', hint: 'to is after from' });
-  if (!(await pool.request().input('s', sql.Int, id).query('SELECT 1 AS x FROM signal WHERE id = @s')).recordset.length) throw new Bad(404, { error: 'not found' });
-  const rows = (await pool.request().input('s', sql.NVarChar(64), String(id)).input('si', sql.Int, id).input('n', sql.Int, CHANGE_ROWS + 1).input('from', sql.DateTime2(3), from).input('to', sql.DateTime2(3), to)
-    .query(`SELECT TOP (@n) a.id, a.at_utc, a.actor, a.action, a.entity, a.before_json, a.after_json FROM audit_log a
-      WHERE ((a.entity = 'signal' AND a.entity_id = @s) OR (a.entity = 'rag_policy' AND a.entity_id IN (SELECT CAST(p.id AS nvarchar(64)) FROM rag_policy p WHERE p.signal_id = @si)))
-        AND a.action IN ('create', 'update') AND (@from IS NULL OR a.at_utc >= @from) AND (@to IS NULL OR a.at_utc < @to) ORDER BY a.id DESC OPTION (RECOMPILE)`)).recordset;
+  // the signal and its one rule (a rule stays with its signal), then one seek per thing on the trail's index, newest first
+  const head = (await pool.request().input('s', sql.Int, id).query('SELECT s.id, (SELECT TOP (1) p.id FROM rag_policy p WHERE p.signal_id = s.id ORDER BY p.id) AS policy_id FROM signal s WHERE s.id = @s')).recordset[0];
+  if (!head) throw new Bad(404, { error: 'not found' });
+  const one = (entity, key) => `SELECT TOP (@n) id, at_utc, actor, action, entity, before_json, after_json FROM audit_log WHERE entity = '${entity}' AND entity_id = ${key}
+      AND action IN ('create', 'update') AND (@from IS NULL OR at_utc >= @from) AND (@to IS NULL OR at_utc < @to) ORDER BY id DESC`;
+  const rows = (await pool.request().input('s', sql.NVarChar(64), String(id)).input('p', sql.NVarChar(64), head.policy_id == null ? null : String(head.policy_id)).input('n', sql.Int, CHANGE_ROWS + 1).input('from', sql.DateTime2(3), from).input('to', sql.DateTime2(3), to)
+    .query(`SELECT TOP (@n) * FROM (SELECT * FROM (${one('signal', '@s')}) a UNION ALL SELECT * FROM (${one('rag_policy', '@p')}) b) x ORDER BY id DESC OPTION (RECOMPILE)`)).recordset;
   const truncated = rows.length > CHANGE_ROWS; if (truncated) rows.pop();
   const obj = text => { try { const o = JSON.parse(text); return o && typeof o === 'object' && !Array.isArray(o) ? o : {}; } catch { return {}; } };
   const changes = [];
