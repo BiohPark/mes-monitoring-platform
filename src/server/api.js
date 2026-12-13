@@ -3,6 +3,7 @@
 const crypto = require('node:crypto');
 const net = require('node:net');
 const os = require('node:os');
+const { Readable } = require('node:stream');
 const Fastify = require('fastify');
 const { sql, storeDown } = require('./db');
 const { createLimiter, sourceKey, addrKey, isLoopback } = require('./loginlimit');
@@ -89,7 +90,7 @@ const idParam = (name, max = 2147483647) => ({ params: { type: 'object', require
 // TLS-terminating proxy in front (plain HTTP on the network): only it and this machine are answered, the browser's side
 // is HTTPS (Secure cookie), and the last X-Forwarded-For entry — the one the proxy adds — says where a sign-in comes from.
 function createApi({ pool, engine, log = () => {}, cookieSecure: cookieSecureOpt = false, diag = {}, hosts = [], owner = () => true, limiter: limiterOpts = {}, tls = null, hsts = false, proxy = null, sourceOf: sourceOfOpt = null, peerOf = req => req.socket.remoteAddress,
-  exportMax = 5000, kdfMax = 2, kdfQueue = 16, kdfPerSource = 4, auditPerMin = 60, verify = verifyPassword, requestTimeoutMs = 30000 }) {
+  exportMax = 5000, exportBytes = 16 * 1048576, exportSendMs = 120e3, kdfMax = 2, kdfQueue = 16, kdfPerSource = 4, auditPerMin = 60, verify = verifyPassword, requestTimeoutMs = 30000 }) {
   // a request must arrive (headers and body) within 30 s; Node looks for late ones every 5 s. No limit on the answer: a
   // source test may take as long as the source's own time limit.
   const limits = { requestTimeout: requestTimeoutMs, headersTimeout: requestTimeoutMs, connectionsCheckingInterval: Math.min(5000, requestTimeoutMs) };
@@ -475,16 +476,20 @@ function createApi({ pool, engine, log = () => {}, cookieSecure: cookieSecureOpt
     await tx.begin();
     try {
       const txReq = () => new sql.Request(tx);
-      // the row first, locked: 404 when it is not there; a refusal then says how the alert is (nothing changes it meanwhile)
+      // who is asking, as the account is now — read here and held to the end of the transaction: an account switched
+      // off or made a viewer while this request waited does nothing, and the role decides what follows (a takeover)
+      const role = await actorRole(txReq, req.user, true);
+      if (role !== 'admin' && role !== 'operator') { await tx.rollback(); return reply.code(403).send({ error: 'not allowed' }); }
+      // then the row, locked: 404 when it is not there; a refusal says how the alert is (nothing changes it meanwhile)
       const now = await engine.alerts.facts(req.params.id, txReq);
       if (!now) { await tx.rollback(); return reply.code(404).send({ error: 'not found' }); }
-      const out = await run({ id: req.params.id, user: req.user, body: b, txReq });
+      const out = await run({ id: req.params.id, user: { ...req.user, role }, body: b, txReq });
       if (out.invalid) { await tx.rollback(); throw new Invalid(Object.values(out.invalid).flat(), out.invalid); }
       if (!out.row) { await tx.rollback(); return reply.code(409).send({ error: out.refused, status: now.status, assignee: now.assignee }); }
       await audit(req.user.login, out.action || name, 'alert', req.params.id, out.before || null, out.after || null, txReq);
       await tx.commit();
       return { ok: true, ...(out.answer || {}) };
-    } catch (e) { await tx.rollback().catch(() => {}); throw e; }
+    } catch (e) { await tx.rollback().catch(() => {}); if (isBusy(e)) return reply.code(503).send({ error: 'busy', hint: 'the database is busy; try again' }); throw e; }
   });
   alertAction('ack', async ({ id, user, body, txReq }) => {
     const invalid = {};
@@ -553,8 +558,11 @@ function createApi({ pool, engine, log = () => {}, cookieSecure: cookieSecureOpt
   const NEXT_UPDATED = 'CASE WHEN CAST(SYSUTCDATETIME() AS datetime2(3)) > updated_utc THEN CAST(SYSUTCDATETIME() AS datetime2(3)) ELSE DATEADD(millisecond, 1, updated_utc) END';
   // the person saving, read again inside the save's transaction (after its turn came): a save that waited while its
   // sender was demoted, switched off or signed out is not made
-  const actorOk = async (txReq, user, roles = ['admin']) => (await txReq().input('u', sql.Int, user.userId).input('h', sql.VarBinary(32), user.sidHash)
-    .query('SELECT u.role FROM app_user u JOIN app_session s ON s.user_id = u.id WHERE u.id = @u AND u.disabled = 0 AND s.sid_hash = @h AND s.expires_utc > SYSUTCDATETIME()')).recordset.some(r => roles.includes(r.role));
+  // the role of the account behind this request as it is now, in the caller's transaction (null: switched off, or the
+  // session has ended). hold: the account's row stays as read until the transaction ends
+  const actorRole = async (txReq, user, hold = false) => ((await txReq().input('u', sql.Int, user.userId).input('h', sql.VarBinary(32), user.sidHash)
+    .query(`SELECT u.role FROM app_user u ${hold ? 'WITH (HOLDLOCK, ROWLOCK)' : ''} JOIN app_session s ON s.user_id = u.id WHERE u.id = @u AND u.disabled = 0 AND s.sid_hash = @h AND s.expires_utc > SYSUTCDATETIME()`)).recordset[0] || {}).role || null;
+  const actorOk = async (txReq, user, roles = ['admin']) => roles.includes(await actorRole(txReq, user));
   const adminLock = async txReq => (await txReq().query("DECLARE @rc int; EXEC @rc = sp_getapplock @Resource = 'ems_admin_save', @LockMode = 'Exclusive', @LockOwner = 'Transaction', @LockTimeout = 10000; SELECT @rc AS rc")).recordset[0].rc >= 0;
   const isBusy = e => e && (e.number === 1205 || e.number === 1222 || e.code === 'ETIMEOUT' || e.code === 'EWRITER_BUSY');
   // administration saves wait for their turn here, holding no database connection (a queue of saves must not take the
@@ -824,6 +832,9 @@ function createApi({ pool, engine, log = () => {}, cookieSecure: cookieSecureOpt
         // switched off, a new password, or no longer a wall account: that account's sessions end with this save
         // (session() also checks the first two on every request; the role is read live)
         if (spec.table === 'app_user' && before && (after.disabled || after.pw_hash !== before.pw_hash || (before.role === 'wall' && after.role !== 'wall'))) await txReq().input('u', sql.Int, before.id).query('DELETE FROM app_session WHERE user_id = @u');
+        // a renamed account keeps the alerts it has taken (they are held by login): the old name holds nothing, so
+        // an account given that name later is not their owner
+        if (spec.table === 'app_user' && before && after.login !== before.login) await txReq().input('o', sql.NVarChar(64), before.login).input('n', sql.NVarChar(64), after.login).query("UPDATE alert SET assignee = @n WHERE assignee = @o AND status <> 'resolved'");
         await audit(req.user.login, before ? 'update' : 'create', spec.table, id, before ? fromRow(spec, before) : null, fromRow(spec, after), txReq);
         await tx.commit();
       } catch (e) { await tx.rollback().catch(() => {}); if (isBusy(e)) return reply.code(503).send({ error: 'busy', hint: 'the database is busy; try again' }); throw e; }
@@ -1059,16 +1070,20 @@ function createApi({ pool, engine, log = () => {}, cookieSecure: cookieSecureOpt
   // --- the audit trail (B5c): read with filters and paging; stored JSON comes back with secret-looking values masked
   app.get('/api/v1/admin/audit', { preHandler: admin }, readsRoute(async (req, reply) => (await reads.auditList(pool, reply, req.query)).map(r => ({ ...r, before_json: r.before_json == null ? null : JSON.stringify(maskText(r.before_json)), after_json: r.after_json == null ? null : JSON.stringify(maskText(r.after_json)) }))));
   // Export as CSV: the same filters, in the request body (a request that is recorded is not a GET), at most `exportMax`
-  // rows, newest first. The row in the trail is committed before a byte is sent. redact: a copy that leaves the site —
+  // rows and `exportBytes` of CSV, newest first. The row in the trail is committed before a byte is sent. redact: a copy that leaves the site —
   // no values (which fields changed, by the names this product gives them), people as user-<n>, no identifiers that
   // are names. One at a time.
   const KNOWN_KEYS = new Set([...Object.values(ENTITIES).flatMap(e => Object.keys(e.cols)), 'status', 'assignee', 'expires_utc', 'note', 'text', 'value', 'source', 'method', 'ack_by', 'ack_utc', 'by', 'filters', 'rows', 'redact', 'password', 'id', 'created_utc', 'updated_utc']);
+  // identifiers the database gave (a number that says nothing); a board's is a name somebody chose, a user's is a person
+  const NUMBERED = new Set([...Object.values(ENTITIES).filter(e => !e.key && e.table !== 'app_user').map(e => e.table), 'alert']);
+  const EXPORT_BATCH = 25;   // rows read at a time: what is in memory is the CSV so far and one batch, not the trail twice
   let exporting = false;
   app.post('/api/v1/admin/audit/export', { preValidation: admin }, readsRoute(async (req, reply) => {
     const b = req.body;
     if (!b || typeof b !== 'object' || Array.isArray(b)) return reply.code(415).send({ error: 'json_body_required' });
     if (exporting) return reply.code(429).send({ error: 'busy', hint: 'one export at a time' });
     exporting = true;
+    let sending = false;
     try {
       const { redact, ...filters } = b;
       if (redact != null && typeof redact !== 'boolean') throw new reads.Bad(400, { error: 'bad_redact', hint: 'redact is true or false' });
@@ -1077,19 +1092,31 @@ function createApi({ pool, engine, log = () => {}, cookieSecure: cookieSecureOpt
       // recorded first; the export is of what was in the trail before that row (it is not its own first line)
       const mine = (await pool.request().input('a', sql.NVarChar(64), req.user.login).input('af', sql.NVarChar(sql.MAX), JSON.stringify({ filters: q.shown, redact: !!redact }))
         .query("INSERT audit_log (actor, action, entity, after_json) OUTPUT inserted.id VALUES (@a, 'export', 'audit_log', @af)")).recordset[0].id;
-      const rows = await reads.auditRows(pool, { ...q, before: String(mine) }, exportMax + 1);
-      const cut = rows.length > exportMax; if (cut) rows.pop();
       const people = new Map(); const person = a => (a === 'system' ? a : people.get(a) || (people.set(a, `user-${people.size + 1}`), people.get(a)));
-      const lines = [['id', 'at_utc', 'actor', 'action', 'entity', 'entity_id', ...(redact ? ['changed'] : ['before', 'after'])].join(',')];
-      for (const r of rows) {
-        const before = maskText(r.before_json); const after = maskText(r.after_json);
-        lines.push((redact
-          ? [r.id, r.at_utc, person(r.actor), r.action, r.entity, /^\d+$/.test(String(r.entity_id ?? '')) && r.entity !== 'app_user' ? r.entity_id : '', changedKeys(before, after, KNOWN_KEYS).join(' ')]
-          : [r.id, r.at_utc, r.actor, r.action, r.entity, r.entity_id, before, after]).map(csvCell).join(','));
+      const chunks = [`﻿${['id', 'at_utc', 'actor', 'action', 'entity', 'entity_id', ...(redact ? ['changed'] : ['before', 'after'])].join(',')}\r\n`];
+      let n = 0; let bytes = 0; let cut = false; let before = String(mine);
+      for (let more = true; more && !cut;) {
+        const rows = await reads.auditRows(pool, { ...q, before }, EXPORT_BATCH);
+        more = rows.length === EXPORT_BATCH;
+        for (const r of rows) {
+          if (n >= exportMax) { cut = true; break; }
+          const was = maskText(r.before_json); const is = maskText(r.after_json);
+          const line = `${(redact
+            ? [r.id, r.at_utc, person(r.actor), r.action, r.entity, NUMBERED.has(r.entity) && /^\d+$/.test(String(r.entity_id ?? '')) ? r.entity_id : '', changedKeys(was, is, KNOWN_KEYS).join(' ')]
+            : [r.id, r.at_utc, r.actor, r.action, r.entity, r.entity_id, was, is]).map(csvCell).join(',')}\r\n`;
+          const size = Buffer.byteLength(line);
+          if (n && bytes + size > exportBytes) { cut = true; break; }   // (a first row is sent whatever its size)
+          chunks.push(line); bytes += size; n++; before = String(r.id);
+        }
       }
-      reply.header('cache-control', 'no-store').header('x-truncated', String(cut)).header('x-rows', String(rows.length)).header('content-disposition', 'attachment; filename="audit.csv"');
-      return reply.type('text/csv; charset=utf-8').send(`\uFEFF${lines.join('\r\n')}\r\n`);
-    } finally { exporting = false; }
+      reply.header('cache-control', 'no-store').header('x-truncated', String(cut)).header('x-rows', String(n)).header('content-disposition', 'attachment; filename="audit.csv"');
+      // the next export waits until this one has left (or its reader has gone, or has not read for two minutes)
+      sending = true;
+      const raw = reply.raw;
+      const idle = setTimeout(() => raw.destroy(), exportSendMs); idle.unref();
+      raw.once('close', () => { clearTimeout(idle); exporting = false; });
+      return reply.type('text/csv; charset=utf-8').send(Readable.from(chunks, { objectMode: false }));
+    } finally { if (!sending) exporting = false; }
   }));
 
   // --- static web

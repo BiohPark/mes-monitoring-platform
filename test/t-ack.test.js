@@ -174,15 +174,84 @@ test('Ack: against a close in the same instant — it ends closed; a closed aler
     await app.engine.runCycle();
     assert.strictEqual((await pool.request().query("SELECT COUNT(*) AS n FROM audit_log WHERE action = 'ack_expired'")).recordset[0].n, 0);
 
-    // another engine has taken the database: this one's cycle expires nothing (its transaction is fenced)
+    // another engine takes the database in the middle of a cycle — after this one's last write before the expiry (its
+    // own signal's state): the expiry is not made (its transaction is fenced like every write of the engine)
     const live = (await pool.request().input('s', sql.Int, sig.id).input('k', sql.NVarChar(200), `${sig.id}:${tg.id}:m1`).query("INSERT alert (dedup_key, signal_id, status, opened_utc, ack_utc, ack_by, ack_expires_utc) OUTPUT inserted.id VALUES (@k, @s, 'ack', SYSUTCDATETIME(), SYSUTCDATETIME(), 'admin', DATEADD(second, -1, SYSUTCDATETIME()))")).recordset[0].id;
+    const status = async () => (await pool.request().input('id', sql.BigInt, live).query('SELECT status FROM alert WHERE id = @id')).recordset[0].status;
+    const count = async what => (await pool.request().query(`SELECT COUNT(*) AS n FROM ${what}`)).recordset[0].n;
     // (first: this engine, owning the database, does reopen such an alert)
     await app.engine.runCycle();
-    assert.strictEqual((await pool.request().input('id', sql.BigInt, live).query('SELECT status FROM alert WHERE id = @id')).recordset[0].status, 'open');
+    assert.deepStrictEqual([await status(), await count("audit_log WHERE action = 'ack_expired'")], ['open', 1]);
     await pool.request().input('id', sql.BigInt, live).query("UPDATE alert SET status = 'ack', ack_by = 'admin', ack_utc = SYSUTCDATETIME(), ack_expires_utc = DATEADD(second, -1, SYSUTCDATETIME()) WHERE id = @id");
-    await pool.request().query("UPDATE setting SET value = CAST(CAST(value AS int) + 1 AS nvarchar(20)) WHERE [key] = 'engine_generation'");
-    await app.engine.runCycle().catch(() => {});
+    await pool.request().batch(`CREATE TRIGGER tr_test_takeover ON signal_state AFTER INSERT, UPDATE AS BEGIN SET NOCOUNT ON;
+      IF EXISTS (SELECT 1 FROM inserted WHERE signal_id = ${Number(app.engine.selfSignalId)}) UPDATE setting SET value = CAST(CAST(value AS int) + 1 AS nvarchar(20)) WHERE [key] = 'engine_generation'; END`);
+    const beats = await count('heartbeat');
+    const err = await app.engine.runCycle().then(() => null, e => e);
     await sleep(100);
-    assert.strictEqual((await pool.request().input('id', sql.BigInt, live).query('SELECT status FROM alert WHERE id = @id')).recordset[0].status, 'ack', 'left for the engine that owns the database');
+    assert.deepStrictEqual([err && err.code, app.engine.superseded, await count('heartbeat') - beats], ['ESUPERSEDED', true, 1], 'the cycle got as far as the expiry (its heartbeat is written) and stopped there');
+    assert.deepStrictEqual([await status(), await count("audit_log WHERE action = 'ack_expired'")], ['ack', 1], 'left for the engine that owns the database');
+  } finally { await app.close(); await pool.close(); }
+});
+
+test('Ack: the role is read again and held while an action waits; a renamed account keeps what it took; no late "opened" for an alert that was acknowledged', { skip: skipNoDb, timeout: 120e3 }, async () => {
+  const pool = await freshDb('ack_who');
+  let app = await startApp(pool);
+  try {
+    const c = await client(app.base);
+    const cats = await catIds(c);
+    const tg = await c.post('/api/v1/admin/targets', { name: 'who-t' });
+    const PW = 'shift-password-123';
+    const users = {};
+    for (const [login, role] of [['adm2', 'admin'], ['op1', 'operator']]) users[login] = await c.post('/api/v1/admin/users', { login, role, password: PW });
+    const adm2 = await client(app.base, 'adm2', PW); const op1 = await client(app.base, 'op1', PW);
+    let n = 0;
+    const open = async () => {
+      const s = await c.post('/api/v1/admin/signals', { name: `who-s${++n}`, category_id: cats.app, target_id: tg.id, metric: `m${n}` });
+      return (await pool.request().input('s', sql.Int, s.id).input('k', sql.NVarChar(200), `${s.id}:${tg.id}:m${n}`).query("INSERT alert (dedup_key, signal_id, status, opened_utc) OUTPUT inserted.id VALUES (@k, @s, 'open', SYSUTCDATETIME())")).recordset[0].id;
+    };
+    const row = async id => (await pool.request().input('id', sql.BigInt, id).query('SELECT * FROM alert WHERE id = @id')).recordset[0];
+    const st = p => p.then(() => 200, e => e.status);
+
+    // --- an administrator's takeover waits for the alert's row; a demotion made meanwhile waits for it in turn (the
+    // action is decided on the role it read, and that reading holds to its end) — after it, the account can do nothing
+    const a = await open();
+    await op1.post(`/api/v1/alerts/${a}/take`, {});
+    const lock = new sql.Transaction(pool); await lock.begin();
+    await new sql.Request(lock).input('id', sql.BigInt, a).query('SELECT id FROM alert WITH (UPDLOCK, ROWLOCK) WHERE id = @id');
+    const taking = st(adm2.post(`/api/v1/alerts/${a}/take`, {}));
+    await sleep(400);
+    let demoted = false;
+    const demote = pool.request().query("UPDATE app_user SET role = 'viewer' WHERE login = 'adm2'").then(() => { demoted = true; });
+    await sleep(400);
+    const waited = !demoted;
+    await lock.commit();
+    assert.ok(waited, 'the demotion waits for the action that read the role');
+    assert.strictEqual(await taking, 200);
+    await demote;
+    assert.strictEqual((await row(a)).assignee, 'adm2');
+    assert.strictEqual(await st(adm2.post(`/api/v1/alerts/${a}/release`, {})), 403, 'a viewer now');
+
+    // --- a renamed account keeps its alert; an account given the old name later does not own it
+    const b = await open();
+    await op1.post(`/api/v1/alerts/${b}/take`, {});
+    await c.put(`/api/v1/admin/users/${users.op1.id}`, { login: 'op1-renamed' });
+    assert.strictEqual((await row(b)).assignee, 'op1-renamed');
+    await c.post('/api/v1/admin/users', { login: 'op1', role: 'operator', password: PW });
+    const other = await client(app.base, 'op1', PW);
+    assert.strictEqual(await st(other.post(`/api/v1/alerts/${b}/release`, {})), 409, 'not the new op1\'s');
+    await op1.post(`/api/v1/alerts/${b}/release`, {});   // the same person, same session, new name
+    assert.strictEqual((await row(b)).assignee, null);
+
+    // --- at a start, an open alert that was never notified gets its "opened" queued — not one that somebody
+    // acknowledged and whose acknowledgement has ended since
+    const seen = await open(); const bare = await open();
+    await other.post(`/api/v1/alerts/${seen}/ack`, { expires_in_h: 1 });
+    await pool.request().input('id', sql.BigInt, seen).query('UPDATE alert SET ack_expires_utc = DATEADD(second, -1, SYSUTCDATETIME()) WHERE id = @id');
+    await app.engine.runCycle();
+    assert.strictEqual((await row(seen)).status, 'open');
+    await app.close();
+    app = await startApp(pool);
+    const queued = (await pool.request().query("SELECT alert_id FROM notify_outbox WHERE kind = 'alert_open'")).recordset.map(r => String(r.alert_id));
+    assert.ok(queued.includes(String(bare)) && !queued.includes(String(seen)), `queued: ${queued.join(' ')}`);
   } finally { await app.close(); await pool.close(); }
 });

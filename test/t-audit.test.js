@@ -3,6 +3,7 @@
 const test = require('node:test');
 const assert = require('node:assert');
 const { sql, skipNoDb, freshDb, startApp, client } = require('./helpers');
+const { createApi } = require('../src/server/api');
 const { maskDeep, maskText, changedKeys, csvCell, secretKey } = require('../src/server/redact');
 
 test('Redaction and CSV cells (unit)', () => {
@@ -105,6 +106,22 @@ test('Audit: filters, half-open time range, paging without gaps, export (CSV, cu
     const cells = rl.slice(1).map(l => l.split(','));
     assert.deepStrictEqual(cells.map(x => x.slice(2)), [['system', 'create', 'app_user', '', ''], ['user-1', 'login_failed', 'app_user', '', 'source'], ['user-2', 'update', 'source', '78', ''], ['user-2', 'update', 'source', '77', 'config_json name']]);
     assert.ok(!/LEAK|10\.1\.2\.3|site-internal|script|calc|admin/.test(rl.slice(1).join('\n')), 'no value, no address, no login, no key a person typed');
+
+    // a board's identifier is a name somebody chose, also when it is all digits: not in the copy (a signal's number is)
+    await ins('adm2', 'update', 'board', '4471002', '{"title":"a"}', '{"title":"b"}', '2026-12-02T00:00:00.000Z');
+    await ins('adm2', 'update', 'signal', '12', '{"name":"a"}', '{"name":"b"}', '2026-12-02T00:00:01.000Z');
+    const ids = (await exp({ redact: true, from: '2026-12-02T00:00:00Z', to: '2026-12-02T00:00:02Z' })).text.trimEnd().split('\r\n').slice(1).map(l => l.split(',').slice(4, 6));
+    assert.deepStrictEqual(ids, [['signal', '12'], ['board', '']]);
+
+    // --- cut by size too (a trail of large rows is not held in memory whole): the rows that fit, and said so
+    const small = createApi({ pool, engine: app.engine, log() {}, exportBytes: 400 }).app;
+    await small.listen({ port: 0, host: '127.0.0.1' });
+    try {
+      const r2 = await fetch(`http://127.0.0.1:${small.server.address().port}/api/v1/admin/audit/export`, { method: 'POST', headers: { cookie: c.cookieHeader, 'content-type': 'application/json' }, body: JSON.stringify({ entity: 'target' }) });
+      const body = Buffer.from(await r2.arrayBuffer()).toString('utf8').trimEnd().split('\r\n');
+      assert.deepStrictEqual([r2.status, r2.headers.get('x-truncated'), Number(r2.headers.get('x-rows')) >= 1, body.length - 1], [200, 'true', true, Number(r2.headers.get('x-rows'))]);
+      assert.ok(Buffer.byteLength(body.slice(1).join('\r\n')) <= 400);
+    } finally { await small.close(); }
 
     // --- one at a time; administrators only
     const slow = pool.request.bind(pool); let hold; const gate = new Promise(res => { hold = res; });

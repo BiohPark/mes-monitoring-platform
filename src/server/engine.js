@@ -180,17 +180,20 @@ function createEngine({ pool, log = () => {}, now = () => new Date(), env = proc
   // An open alert that was never notified and has nothing queued: its open was being held back for a backlog when the
   // process died (the queue row is otherwise written with the alert). Once at start; last_channel_result NULL keeps out
   // every alert whose notification already ended one way or another (their rows may have been purged since).
+  // (nor an alert somebody acknowledged meanwhile and whose acknowledgement has ended: people have seen it, and its
+  // "opened" would arrive hours late — the trail says whether it was ever acknowledged)
+  const NEVER_ACKED = "NOT EXISTS (SELECT 1 FROM audit_log g WHERE g.entity = 'alert' AND g.entity_id = CAST(a.id AS nvarchar(64)) AND g.action = 'ack')";
   // open alerts of one signal that were never notified and have no notification queued, as notes
   async function bareOpens(req, s) {
     return (await req().input('s', sql.Int, s.id).query(`SELECT a.id, a.dedup_key, a.reason_code, a.opened_utc FROM alert a
-      WHERE a.signal_id = @s AND a.status = 'open' AND a.notify_count = 0 AND a.last_channel_result IS NULL AND NOT EXISTS (SELECT 1 FROM notify_outbox o WHERE o.alert_id = a.id AND o.kind = 'alert_open')`)).recordset
+      WHERE a.signal_id = @s AND a.status = 'open' AND a.notify_count = 0 AND a.last_channel_result IS NULL AND NOT EXISTS (SELECT 1 FROM notify_outbox o WHERE o.alert_id = a.id AND o.kind = 'alert_open') AND ${NEVER_ACKED}`)).recordset
       .map(a => ({ id: a.id, payload: { kind: 'alert_open', at_utc: a.opened_utc, alert_id: String(a.id), dedup_key: a.dedup_key, signal: s.name, target: s.target_name, metric: s.metric, state: 'red', reason_code: a.reason_code, late: true } }));
   }
   let requeuePending = true;   // until the sweep has succeeded once (a start whose sweep failed tries again every cycle)
   async function requeueBare() {
     const bare = (await pool.request().query(`SELECT a.id, a.dedup_key, a.reason_code, a.opened_utc, s.name AS signal, t.name AS target, s.metric FROM alert a
       JOIN signal s ON s.id = a.signal_id JOIN target t ON t.id = s.target_id
-      WHERE a.status = 'open' AND a.notify_count = 0 AND a.last_channel_result IS NULL AND NOT EXISTS (SELECT 1 FROM notify_outbox o WHERE o.alert_id = a.id AND o.kind = 'alert_open')`)).recordset;
+      WHERE a.status = 'open' AND a.notify_count = 0 AND a.last_channel_result IS NULL AND NOT EXISTS (SELECT 1 FROM notify_outbox o WHERE o.alert_id = a.id AND o.kind = 'alert_open') AND ${NEVER_ACKED}`)).recordset;
     if (!bare.length) return 0;
     await inTx(async (req, notes) => {
       for (const a of bare) notes.push({ id: a.id, payload: { kind: 'alert_open', at_utc: a.opened_utc, alert_id: String(a.id), dedup_key: a.dedup_key, signal: a.signal, target: a.target, metric: a.metric, state: 'red', reason_code: a.reason_code, late: true } });
