@@ -52,8 +52,13 @@ test('Session: kept in the database — outlives a restart, ends by the database
     assert.strictEqual(slid.setCookie, null);
     // requests arriving together write once (the statement moves the end only when it moves by more than 5 minutes)
     await move(pool, sid, { expiresS: 6 * H });
+    let wrote = 0;
+    const orig = pool.request.bind(pool);
+    pool.request = () => { const r = orig(); const q = r.query.bind(r); r.query = async (text, ...a) => { const out = await q(text, ...a); if (/UPDATE s SET expires_utc/.test(text) && out.rowsAffected[0] > 0) wrote++; return out; }; return r; };
     await Promise.all(Array.from({ length: 6 }, () => raw(app.base, 'GET', '/api/v1/me', { cookie: sid })));
+    pool.request = orig;
     assert.ok(near((await rowOf(pool, sid)).left_s, 12 * H, 10));
+    assert.strictEqual(wrote, 1, 'six requests, one of them moved the end');
     // the 7-day end: the end moves up to it and not past it; after it the session is over whatever the row says
     await move(pool, sid, { createdS: -(7 * D) + H, expiresS: 1800 });
     assert.strictEqual((await raw(app.base, 'GET', '/api/v1/me', { cookie: sid })).status, 200);
@@ -124,9 +129,25 @@ test('Session: a user save ends sessions in its transaction; a wall account that
     const ws = await signIn(app.base, 'w1', 'wall-password-123');
     const e = await c.put(`/api/v1/admin/users/${w.id}`, { role: 'admin' }).then(() => null, x => x);
     assert.ok(e && e.status === 400 && e.body.fields.password, 'the password on the wall does not become an administrator password');
-    assert.strictEqual((await raw(app.base, 'GET', '/api/v1/me', { cookie: ws })).body.role, 'wall');
+    const e2 = await c.put(`/api/v1/admin/users/${w.id}`, { role: 'admin', password: 'wall-password-123' }).then(() => null, x => x);
+    assert.ok(e2 && e2.status === 400 && /must not be the one/.test(e2.body.fields.password[0]), 'nor when it is typed in again as the "new" one');
+    assert.strictEqual((await c.put(`/api/v1/admin/users/${w.id}`, { password: 'wall-password-123' })).role, 'wall', 'a wall account may keep its password while it stays one');
+    const ws2 = await signIn(app.base, 'w1', 'wall-password-123');
+    assert.strictEqual((await raw(app.base, 'GET', '/api/v1/me', { cookie: ws2 })).status, 200);
     await c.put(`/api/v1/admin/users/${w.id}`, { role: 'viewer', password: 'no-longer-on-the-wall-1' });
-    assert.strictEqual((await raw(app.base, 'GET', '/api/v1/me', { cookie: ws })).status, 401, 'the wall screen\'s session is over');
+    assert.deepStrictEqual([(await raw(app.base, 'GET', '/api/v1/me', { cookie: ws })).status, (await raw(app.base, 'GET', '/api/v1/me', { cookie: ws2 })).status], [401, 401], 'the wall screens\' sessions are over');
+
+    // a save that waited for its turn while its sender was demoted is not made
+    await c.post('/api/v1/admin/users', { login: 'adm2', role: 'admin', password: 'second-admin-pw-1' });
+    const a2 = await client(app.base, 'adm2', 'second-admin-pw-1');
+    const holder = new sql.Transaction(pool); await holder.begin();
+    await new sql.Request(holder).query("EXEC sp_getapplock @Resource = 'ems_admin_save', @LockMode = 'Exclusive', @LockOwner = 'Transaction', @LockTimeout = 0");
+    const waiting = a2.post('/api/v1/admin/targets', { name: 'made-after-demotion' }).then(() => 200, x => x.status);
+    await sleep(300);
+    await pool.request().query("UPDATE app_user SET role = 'viewer' WHERE login = 'adm2'");
+    await holder.rollback();
+    assert.strictEqual(await waiting, 403);
+    assert.strictEqual((await pool.request().query("SELECT COUNT(*) AS n FROM target WHERE name = 'made-after-demotion'")).recordset[0].n, 0);
   } finally { await app.close(); await pool.close(); }
 });
 
@@ -139,6 +160,9 @@ test('Origin: a changing request is JSON from this origin, sent to a name this s
     const host = new URL(app.base).host;
     const post = (headers, body) => fetch(`${app.base}/api/v1/logout`, { method: 'POST', headers: { cookie: 'ems_sid=none', ...headers }, body });
     assert.strictEqual((await post({})).status, 415, 'no content type');
+    // the path as the router reads it, not as it is spelled: an encoded spelling of the same route is checked the same
+    assert.strictEqual((await fetch(`${app.base}/%61pi/v1/logout`, { method: 'POST', headers: { cookie: `ems_sid=${sid}` } })).status, 415);
+    assert.strictEqual((await fetch(`${app.base}/api/v1/%6cogout`, { method: 'POST', headers: { cookie: `ems_sid=${sid}`, 'content-type': 'application/json', origin: 'http://other.example' }, body: '{}' })).status, 403);
     assert.strictEqual((await post({ 'content-type': 'text/plain' }, '{}')).status, 415, 'what a form of another page can send');
     assert.strictEqual((await post({ 'content-type': 'application/x-www-form-urlencoded' }, 'a=1')).status, 415);
     assert.strictEqual((await post({ 'content-type': 'application/json; charset=utf-8' }, '{}')).status, 200, 'JSON with a parameter');

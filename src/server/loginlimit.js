@@ -5,9 +5,10 @@
 //   source   source, whatever names  a source trying many names
 //   spill    attempts whose pair or source could not be remembered because a map was full: one shared allowance
 //   account  an account, whatever the sources: never refuses — it tells once per window that many sources are guessing
-// An attempt is counted when it begins (requests sent together cannot all pass) and the count is taken back when the
-// password was right. The maps are bounded: swept of ended windows when they grow, and when one is full a new key is
-// not remembered (a key that is being refused is never pushed out).
+// An attempt holds a place from when it begins (`pending`: requests sent together cannot all pass); when it ends the
+// place becomes a failure (`count`) or is given back. A right password also clears the failures of its pair — the
+// attempts of that pair still being checked keep their places. The maps are bounded: swept of ended windows when
+// they grow, and when one is full a new key is not remembered (a key that is being refused is never pushed out).
 const AUDIT_PER_SOURCE = 3;   // failure rows a source can cause in its window, whatever the number of names it tries
 const LIMITS = { pair: [5, 60e3], source: [30, 60e3], spill: [60, 60e3], account: [50, 600e3] };
 
@@ -21,43 +22,57 @@ function createLimiter({ now = Date.now, limits = {}, max = 5000, sweepAt = 500 
   };
   const sweep = kind => { const m = maps[kind]; if (m.size > sweepAt) { const t = now(); for (const [k, e] of m) if (t - e.at >= lim[kind][1]) m.delete(k); } };
   const refusal = (kind, e) => { const first = !e.refused; e.refused = true; return { refused: kind, retryAfterS: Math.max(1, Math.ceil((e.at + lim[kind][1] - now()) / 1000)), first }; };
-  const take = (kind, key, held, room = true) => {
+  const entry = (kind, key, room = true) => {
     let e = live(kind, key);
     if (!e) {
       sweep(kind);
-      if (room && maps[kind].size >= max) return false;
-      e = { count: 0, at: now(), refused: false, told: false }; maps[kind].set(key, e);
+      if (room && maps[kind].size >= max) return null;
+      e = { count: 0, pending: 0, at: now(), refused: false, told: false }; maps[kind].set(key, e);
     }
-    e.count++; held.push([kind, key, e]);
-    return true;
+    return e;
   };
+  // an entry nothing is held in and nothing failed in is not kept (one that is refusing stays until its window ends)
+  const drop = (kind, key, e) => { if (maps[kind].get(key) === e && e.count <= 0 && e.pending <= 0 && !e.refused) maps[kind].delete(key); };
 
   // who: { name, source }. -> { refused: kind, retryAfterS, first } or { token }.
   // first: this key had not been refused yet in its window (the caller writes one audit row)
   function begin(who) {
     const keys = [['pair', `${who.name}\n${who.source}`], ['source', who.source]];
-    for (const [kind, key] of keys) { const e = live(kind, key); if (e && e.count >= lim[kind][0]) return refusal(kind, e); }
+    for (const [kind, key] of keys) { const e = live(kind, key); if (e && e.count + e.pending >= lim[kind][0]) return refusal(kind, e); }
     const unkept = keys.some(([kind, key]) => !maps[kind].has(key) && (sweep(kind), maps[kind].size >= max));
-    if (unkept) { const e = live('spill', ''); if (e && e.count >= lim.spill[0]) return refusal('spill', e); }
+    if (unkept) { const e = live('spill', ''); if (e && e.count + e.pending >= lim.spill[0]) return refusal('spill', e); }
     const held = [];
-    for (const [kind, key] of keys) take(kind, key, held);
-    if (unkept) take('spill', '', held, false);
-    return { token: { who, held } };
+    for (const [kind, key] of keys) { const e = entry(kind, key); if (e) { e.pending++; held.push([kind, key, e]); } }
+    if (unkept) { const e = entry('spill', '', false); e.pending++; held.push(['spill', '', e]); }
+    return { token: { who, held, done: false } };
   }
-  // the password was wrong: the counts stay. account: the account's id when the name is one.
+  // the password was wrong: each place becomes a failure. account: the account's id when the name is one.
   // -> { audit: this failure gets a row (the first of its pair in the window, or of its source when the pair could not
-  //      be remembered; at most three rows per source and window), many: the account has just passed its number of failures from all sources (told once a window) }
+  //      be remembered; at most three rows per source and window),
+  //      many: the account has just passed its number of failures from all sources (told once a window) }
   function fail(token, account = null) {
+    if (token.done) return { audit: false, many: false };
+    token.done = true;
+    for (const [, , e] of token.held) { e.pending--; e.count++; }
     const of = kind => (token.held.find(h => h[0] === kind) || [])[2];
     const p = of('pair'); const s = of('source');
     let many = false;
-    if (account != null) { const h = []; take('account', account, h, false); const e = h[0][2]; if (e.count >= lim.account[0] && !e.told) { e.told = true; many = true; } }
+    if (account != null) { const e = entry('account', account, false); e.count++; if (e.count >= lim.account[0] && !e.told) { e.told = true; many = true; } }
     return { audit: (p ? p.count === 1 : !!s && s.count === 1) && (!s || s.count <= AUDIT_PER_SOURCE), many };
   }
-  // not an attempt after all (the storage was away, the line was full): the counts are taken back
-  function release(token) { for (const [kind, key, e] of token.held) if (maps[kind].get(key) === e) { e.count--; if (e.count <= 0 && !e.refused) maps[kind].delete(key); } }
-  // the password was right: taken back, and the pair starts clean
-  function ok(token) { release(token); maps.pair.delete(`${token.who.name}\n${token.who.source}`); }
+  // not an attempt after all (the storage was away, the line was full): the places are given back
+  function release(token) {
+    if (token.done) return;
+    token.done = true;
+    for (const [kind, key, e] of token.held) { e.pending--; drop(kind, key, e); }
+  }
+  // the password was right: the places are given back and the pair's failures are forgotten
+  function ok(token) {
+    if (token.done) return;
+    const p = token.held.find(h => h[0] === 'pair');
+    if (p && maps.pair.get(p[1]) === p[2]) { p[2].count = 0; p[2].refused = false; }
+    release(token);
+  }
   return { begin, fail, ok, release, sizes: () => ({ pair: maps.pair.size, source: maps.source.size, account: maps.account.size }), clear: () => { for (const m of Object.values(maps)) m.clear(); } };
 }
 

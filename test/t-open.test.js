@@ -106,7 +106,7 @@ test('Login: limited by account and source — one source cannot lock an account
     assert.ok(Number(sixth.headers.get('retry-after')) >= 1 && Number(sixth.headers.get('retry-after')) <= 60);
     assert.strictEqual(checks, 5, 'a refused attempt checks no password');
     // the same account whatever its case or trailing blanks (as the database compares names)
-    for (const login of ['NOBODY', 'Nobody ', 'nobody  ']) assert.strictEqual((await post({ login, password: 'wrong' })).status, 429, login);
+    for (const login of ['NOBODY', 'Nobody ', 'nobody  ', '\uff4eobody']) assert.strictEqual((await post({ login, password: 'wrong' })).status, 429, login);   // (the last: a full-width n)
     assert.deepStrictEqual([await audits(), await audits('login_throttled')], [1, 1], 'nine attempts: one failure row and one "refused from here on" row');
     const row = (await pool.request().query("SELECT after_json FROM audit_log WHERE action = 'login_failed'")).recordset[0];
     assert.deepStrictEqual(JSON.parse(row.after_json), { source: 'a' });
@@ -190,4 +190,27 @@ test('Login: one source holds a few places in that line, not all of it', { skip:
     assert.deepStrictEqual([await Promise.all(mine), await other], [[401, 401, 401], 401], 'another machine still gets its turn');
     assert.strictEqual(await post('one', 5), 401, 'and the places come back');
   } finally { await app.close(); await pool.close(); }
+});
+
+test('Login limit (unit): places held while checked; a right password clears its pair but not the places of guesses still being checked', () => {
+  const { createLimiter, sourceKey } = require('../src/server/loginlimit');
+  let t = 0;
+  const lim = createLimiter({ now: () => t });
+  const who = { name: 'admin', source: 's' };
+  const a = lim.begin(who).token; const g = [lim.begin(who).token, lim.begin(who).token, lim.begin(who).token, lim.begin(who).token];
+  assert.strictEqual(lim.begin(who).refused, 'pair', 'five are being checked');
+  lim.ok(a);   // the right password ends first
+  assert.ok(lim.begin(who).token, 'its place is free again');
+  assert.strictEqual(lim.begin(who).refused, 'pair', 'the four guesses still hold theirs');
+  for (const x of g) lim.fail(x, 1);
+  assert.strictEqual(lim.begin(who).refused, 'pair');
+  lim.fail(a); lim.ok(g[0]); lim.release(g[1]);   // a token is settled once
+  assert.strictEqual(lim.begin(who).refused, 'pair');
+  t = 60e3;
+  const again = lim.begin(who);
+  assert.ok(again.token, 'a new window');
+  lim.release(again.token);
+  assert.deepStrictEqual(lim.sizes(), { pair: 0, source: 0, account: 1 }, 'nothing is kept for an attempt that was given back');
+  assert.deepStrictEqual(['::ffff:10.0.0.7', '10.0.0.7', 'fe80::1%eth0', '2001:db8:1:2:3:4:5:6', '2001:db8::1', '::1', undefined].map(sourceKey),
+    ['10.0.0.7', '10.0.0.7', 'fe80:0:0:0::/64', '2001:db8:1:2::/64', '2001:db8:0:0::/64', '0:0:0:0::/64', 'unknown']);
 });

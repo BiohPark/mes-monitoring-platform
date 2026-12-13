@@ -99,5 +99,8 @@ test('T-ROLE: every route answers each role as the table says; a wall account ge
     await c.put('/api/v1/admin/boards/wall-table', { enabled: false });
     assert.strictEqual((await wget('/api/v1/signals')).status, 403, 'the board with the table is switched off');
     assert.ok(!('red' in (await wget('/api/v1/summary')).body));
+    // the rotation itself switched off: neither it nor the boards it showed
+    await c.put('/api/v1/admin/boards/rot', { enabled: false });
+    assert.deepStrictEqual([(await wget('/api/v1/boards/rot')).status, (await wget('/api/v1/boards/wall-tiles')).status, Object.keys((await wget('/api/v1/summary')).body).sort()], [404, 403, ['generated_utc', 'platform']]);
   } finally { await app.close(); await pool.close(); }
 });

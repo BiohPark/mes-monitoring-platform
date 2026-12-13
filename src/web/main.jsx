@@ -90,18 +90,25 @@ function App() {
   // who is signed in: every change gets a number, and a /me answer that started before a later change is dropped
   const meSeq = useRef(0);
   const setMe = useCallback(v => { meSeq.current++; setMeRaw(v); }, []);
-  const recheck = useCallback(() => {
-    const n = ++meSeq.current;
+  // one question at a time: the timer does not start another while one is on its way (a slow answer is not thrown away
+  // for a newer question); an explicit recheck does
+  const asking = useRef(0);
+  const recheck = useCallback(soft => {
+    if (soft === true && asking.current > 0) return;
+    const n = ++meSeq.current; asking.current++;
     // only "not signed in" (401) shows the login. A server that cannot answer just now (network, storage away, restart)
     // keeps the session, and a screen that was opened meanwhile waits and asks again — a wall comes back by itself
-    api('/api/v1/me').then(v => { if (n === meSeq.current) { setWaiting(false); setMeRaw(v); } }, e => { if (n === meSeq.current) { if (e.status === 401) { setWaiting(false); setMeRaw(null); } else setWaiting(true); } });
+    api('/api/v1/me').then(v => { if (n === meSeq.current) { setWaiting(false); setMeRaw(v); } }, e => { if (n === meSeq.current) { if (e.status === 401) { setWaiting(false); setMeRaw(null); } else setWaiting(true); } }).finally(() => { asking.current--; });
   }, []);
-  useInterval(recheck, me ? 60000 : me === undefined ? 5000 : 0, [recheck]);   // a role changed under 관리 (viewer -> wall) applies within a minute
+  useInterval(() => recheck(true), me ? 60000 : me === undefined ? 5000 : 0, [recheck]);   // a role changed under 관리 (viewer -> wall) applies within a minute
   useEffect(() => {
     recheck();
-    const out = () => { setExpired(true); setMe(null); };
-    window.addEventListener('ems-logout', out); window.addEventListener('ems-recheck', recheck);
-    return () => { window.removeEventListener('ems-logout', out); window.removeEventListener('ems-recheck', recheck); };
+    // a 401 on some request: asked again with the cookie the browser has now (a request sent before a password change
+    // carries the old one) — the login shows only when that says so too
+    const out = () => { const n = ++meSeq.current; asking.current++; api('/api/v1/me').then(v => { if (n === meSeq.current) setMeRaw(v); }, e => { if (n === meSeq.current && e.status === 401) { setExpired(true); setMeRaw(null); } }).finally(() => { asking.current--; }); };
+    const again = () => recheck();
+    window.addEventListener('ems-logout', out); window.addEventListener('ems-recheck', again);
+    return () => { window.removeEventListener('ems-logout', out); window.removeEventListener('ems-recheck', again); };
   }, [recheck, setMe]);
   const r = me ? resolve(route, me) : null;
   useEffect(() => { if (r && r.redirect) go(r.redirect, { replace: true }); });
