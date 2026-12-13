@@ -242,9 +242,10 @@ test('U3a: maintenance times are typed in the display time zone whatever the bro
     const ctx = await browser.newContext({ timezoneId: 'America/New_York' });   // the browser is elsewhere; the display zone is Asia/Seoul
     assert.ok((await ctx.request.post(`${app.base}/api/v1/login`, { data: { login: 'admin', password: ADMIN_PW } })).ok());
     const page = await ctx.newPage();
+    const asked = []; page.on('dialog', d => { asked.push(d.message()); d.accept(); });   // (a window over everything asks before it is saved — U2b)
     await page.goto(`${app.base}/#/admin/maintenance`);
     await page.locator('[data-testid=admin-maintenance] table').waitFor({ timeout: 10000 });
-    await page.fill('#fld-name', 'night work');
+    await page.fill('#fld-name', 'night work'); await page.fill('#fld-reason', 'planned work');
     await page.fill('#fld-start_utc', 'tomorrow');
     await page.click('button:text-is("저장")');
     await page.locator('[data-field="start_utc"] .err').waitFor({ timeout: 5000 });
@@ -253,6 +254,7 @@ test('U3a: maintenance times are typed in the display time zone whatever the bro
     await page.click('button:text-is("저장")');
     await page.locator('.form .ok').waitFor({ timeout: 10000 });
     let w = (await c.get('/api/v1/admin/maintenance'))[0];
+    assert.match(asked.join('|'), /^신호 \d+개의 알림이 이 점검 동안 멈춥니다\. 저장할까요\?$/);
     assert.deepStrictEqual([w.kind, new Date(w.start_utc).toISOString(), new Date(w.end_utc).toISOString()], ['once', '2027-01-30T13:00:00.000Z', '2027-01-30T17:30:00.000Z']);
     assert.strictEqual(await page.inputValue('#fld-start_utc'), '2027-01-30 22:00');
     // an untouched time goes back exactly as stored (seconds included)
@@ -270,7 +272,7 @@ test('U3a: maintenance times are typed in the display time zone whatever the bro
     await page.waitForFunction(() => window.__ems.fetches.size === 0);
     await page.evaluate(() => { location.hash = '#/admin/maintenance'; });
     await page.locator('[data-testid=admin-maintenance] table').waitFor({ timeout: 10000 });
-    await page.fill('#fld-name', 'autumn'); await page.fill('#fld-start_utc', '2026-10-25 02:30'); await page.fill('#fld-end_utc', '2026-10-25 04:00');
+    await page.fill('#fld-name', 'autumn'); await page.fill('#fld-reason', 'planned work'); await page.fill('#fld-start_utc', '2026-10-25 02:30'); await page.fill('#fld-end_utc', '2026-10-25 04:00');
     assert.strictEqual(await page.getAttribute('[data-field="start_utc"] [data-zone]', 'data-zone'), 'Europe/Berlin');
     await page.click('button:text-is("저장")');
     await page.locator('.form .ok').waitFor({ timeout: 10000 });
@@ -278,12 +280,13 @@ test('U3a: maintenance times are typed in the display time zone whatever the bro
     assert.deepStrictEqual([new Date(au.start_utc).toISOString(), new Date(au.end_utc).toISOString()], ['2026-10-25T00:30:00.000Z', '2026-10-25T03:00:00.000Z']);
     // weekly: Monday and Wednesday are bits 1 and 4
     await page.click('button:text-is("새로")');
-    await page.fill('#fld-name', 'weekly'); await page.selectOption('#fld-kind', 'weekly');
+    await page.fill('#fld-name', 'weekly'); await page.fill('#fld-reason', 'planned work'); await page.selectOption('#fld-kind', 'weekly');
+    assert.strictEqual(await page.locator('#fld-tz').count(), 0, 'a new window is in the site\'s zone: not asked');
     await page.check('[data-field="weekdays"] label:has-text("월") input'); await page.check('[data-field="weekdays"] label:has-text("수") input');
     await page.fill('#fld-local_start', '01:30'); await page.fill('#fld-duration_min', '45');
     await page.click('button:text-is("저장")');
     await page.locator('.form .ok').waitFor({ timeout: 10000 });
     const wk = (await c.get('/api/v1/admin/maintenance')).find(x => x.name === 'weekly');
-    assert.deepStrictEqual([wk.weekdays, wk.local_start, wk.duration_min, wk.tz, wk.start_utc], [5, '01:30', 45, 'Asia/Seoul', null]);
+    assert.deepStrictEqual([wk.weekdays, wk.local_start, wk.duration_min, wk.tz, wk.start_utc], [5, '01:30', 45, 'Europe/Berlin', null]);   // the site's display zone, given by the server
   } finally { await browser.close(); await app.close(); await pool.close(); }
 });

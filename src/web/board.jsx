@@ -88,7 +88,7 @@ export function SignalTable({ rows }) {
   if (s.error && !data) throw s.error;
   if (!data) return null;
   return <div className="scroll"><table><thead><tr><th scope="col">{t('col.state')}</th><th scope="col">{t('col.signal')}</th><th scope="col">{t('col.category')}</th><th scope="col">{t('col.target')}</th><th scope="col">{t('col.value')}</th><th scope="col">{t('col.reason')}</th><th scope="col">{t('col.last_sample')}</th></tr></thead><tbody>
-    {data.map(r => <tr key={r.id}><td><StateBadge state={r.state} grayKind={r.gray_kind} /></td><td>{signalLink(r)}</td><td>{r.category}</td><td>{r.target}</td><td>{r.last_value ?? ''}</td><td><code>{r.last_reason_code || ''}</code></td><td>{hhmm(r.last_sample_utc)}</td></tr>)}
+    {data.map(r => <tr key={r.id}><td><StateBadge state={r.state} grayKind={r.gray_kind} />{r.hold_kind && r.raw_state ? <span className="raw-state" data-raw={r.raw_state}> · {t('mw.real')} <Shape state={r.raw_state} grayKind={null} /> {stateLabel(r.raw_state, null)}</span> : null}</td><td>{signalLink(r)}</td><td>{r.category}</td><td>{r.target}</td><td>{r.last_value ?? ''}</td><td><code>{r.last_reason_code || ''}</code></td><td>{hhmm(r.last_sample_utc)}</td></tr>)}
   </tbody></table></div>;
 }
 const WIDGETS = { category_tiles: CategoryTiles, red_list: RedList, unknown_gray_list: GrayList, platform_status: PlatformStatus, signal_table: () => <SignalTable /> };

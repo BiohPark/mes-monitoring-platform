@@ -152,3 +152,12 @@ tr.acked td, tr.acked th { color: var(--muted); }
 .note-text { display: block; white-space: pre-wrap; overflow-wrap: anywhere; padding-left: 1em; }
 .handover ul { margin: 0; padding-left: 1.2em; } .handover li { overflow-wrap: anywhere; }
 @media print { .no-print { display: none !important; } }
+
+/* maintenance (U2b): the quietest pill; a neutral band */
+.pill.s-hold { background: transparent; color: var(--muted); border: 1px solid var(--muted); font-weight: 600; }
+.raw-state { font-size: 12px; white-space: nowrap; } .raw-state .shape { vertical-align: -1px; }
+.mw-band { display: flex; flex-wrap: wrap; gap: 4px 18px; padding: 5px 14px; border-bottom: 1px solid var(--line); background: var(--panel); color: var(--text); text-decoration: none; font-size: 13px; }
+.mw-band .shape { fill: currentColor; vertical-align: -1px; }
+.mw-quick { display: flex; flex-wrap: wrap; gap: 8px 14px; align-items: end; } .mw-quick label { display: flex; gap: 6px; align-items: center; } .mw-quick .grow { flex: 1 1 260px; } .mw-quick .grow input { flex: 1; min-width: 0; }
+.mw-quick p, .mw-quick div { flex-basis: 100%; margin: 0; }
+.mw-list { margin: 0; padding-left: 1.2em; } .mw-list li { padding: 3px 0; overflow-wrap: anywhere; } .mw-actions button { margin-left: 6px; }

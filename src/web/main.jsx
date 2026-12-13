@@ -7,6 +7,7 @@ import { Page } from './ui';
 import { SummaryProvider, Board, Wall } from './board';
 import { Signals, Signal, Admin, ADMIN_TABS } from './pages';
 import { Alerts, clearDrafts } from './alerts';
+import { MaintProvider, MaintBanner, MaintPage } from './maint';
 
 function Login({ onDone, expired }) {
   const [login, setLogin] = useState(''); const [password, setPassword] = useState(''); const [err, setErr] = useState('');
@@ -74,8 +75,9 @@ function resolve({ parts, query }, me) {
   if (a === 'board' && b === 't1-summary' && !rest.length) return { redirect: href(['summary']) };
   if (a === 'board' && b && !rest.length) return { key: `board/${b}`, page: <BoardPage key={b} uid={b} /> };
   if (a === 'signals' && !b) return { key: 'signals', page: <Signals query={query} /> };
-  if (a === 'signals' && /^[1-9]\d{0,9}$/.test(b || '') && Number(b) <= 2147483647 && !rest.length) return { key: `signal/${b}`, page: <Signal key={`${b}:${me.role}`} id={b} query={query} /> };   // (another role: what was read as the role before is not kept on the screen)
+  if (a === 'signals' && /^[1-9]\d{0,9}$/.test(b || '') && Number(b) <= 2147483647 && !rest.length) return { key: `signal/${b}`, page: <Signal key={`${b}:${me.role}`} id={b} query={query} me={me} /> };   // (another role: what was read as the role before is not kept on the screen)
   if (a === 'alerts' && !b) return { key: 'alerts', page: <Alerts key={`${me.login}:${me.role}`} query={query} me={me} /> };
+  if (a === 'maintenance' && !b) return { key: 'maintenance', page: <MaintPage me={me} /> };
   if (a === 'account' && !b) return { key: 'account', page: <Account /> };
   if (a === 'admin') {
     if (me.role !== 'admin') return { key: 'forbidden', page: <NotFound text={t('common.forbidden')} /> };
@@ -135,10 +137,10 @@ function App() {
   return <SummaryProvider>
     <a className="skip" href="#main" onClick={e => { e.preventDefault(); document.getElementById('main').focus(); }}>{t('nav.skip')}</a>
     <nav aria-label={t('nav.main')}><b>{t('app.name')}</b>
-      {link('summary', t('nav.summary'))}{link('signals', t('nav.signals'))}{link('alerts', t('nav.alerts'))}
+      {link('summary', t('nav.summary'))}{link('signals', t('nav.signals'))}{link('alerts', t('nav.alerts'))}{link('maintenance', t('nav.maintenance'))}
       <a href={href(['wall', 'wall-rotate'])}>{t('nav.wall')}</a>{me.role === 'admin' && link('admin', t('nav.admin'))}
       <span className="grow" /><span role="alert">{outErr && <span className="err">{t('nav.logout_failed')}</span>}</span><a className="who" href={href(['account'])} aria-current={cur === 'account' ? 'page' : undefined} title={t('account.title')}>{t('nav.user', { login: me.login, role: t(`role.${me.role}`) })}</a><button type="button" onClick={logout}>{t('nav.logout')}</button></nav>
-    <main id="main" tabIndex={-1}>{r.page}</main>
+    <MaintProvider><MaintBanner /><main id="main" tabIndex={-1}>{r.page}</main></MaintProvider>
   </SummaryProvider>;
 }
 

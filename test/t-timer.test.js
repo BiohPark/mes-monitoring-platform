@@ -44,6 +44,7 @@ test('T-TIMER: no timer, fetch, DOM node, listener or memory left behind by any 
       await visit('#/alerts', '[data-testid=alerts], [data-testid=alerts-none]');
       await visit('#/alerts?tab=history', '[data-testid=alerts-history], [data-testid=history-none]');
       await visit('#/alerts?tab=handover', '[data-testid=handover]');
+      await visit('#/maintenance', '[data-testid=mw-active]');
       await visit('#/wall/t-rot', '[data-testid=wall] .tiles');
       // the forms (U3a): an edit in progress arms the leave guard, a chosen signal starts a preview — both are left behind
       // mid-way (the address is changed directly, so nothing asks) and must leave no listener, request or timer

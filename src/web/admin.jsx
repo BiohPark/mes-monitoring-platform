@@ -276,6 +276,11 @@ export function AdminTab({ tab }) {
     const d = current(); if (!d) return;
     const miss = missing(d);
     if (Object.keys(miss).length) { setMsg(null); show(miss, [], fieldsFor(d)); return; }
+    // a window that quiets many signals at once: said, with the number, before it is saved
+    if (tab === 'maintenance' && d.enabled !== false && (d.scope === 'all' || d.scope === 'service_group')) {
+      const n = (lists.signals || []).filter(s => activeSignal(s, lists) && !systemSignal(s, lists) && (d.scope === 'all' || s.service_group_id === d.scope_id)).length;
+      if (!window.confirm(t('mw.confirm_wide', { n }))) return;
+    }
     const body = { ...d };
     if (secret) body.password = secret;
     if (editing) { body.expected_updated_utc = base.updated_utc; if (base.version != null) body.expected_version = base.version; }

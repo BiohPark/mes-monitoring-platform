@@ -92,6 +92,32 @@ service group, target or signal; the platform's own signal is never held). A hol
 - switching a signal, target or source off wins over a hold (its alerts close).
 The engine looks at windows once per cycle: a window that starts and ends between two cycles is not seen.
 
+On the screens the word is **점검** (the badge, the lists, the chart); a held signal's row in the signal list says what
+is real beside it (「점검 · 실제 위험」).
+- **`점검`** (`#/maintenance`, everybody who signs in as a person): what is running (until when, how many signals it
+  covers, and how many of them will show Red and open an alert the moment it ends), what starts within 7 days,
+  the rest. A line under the menu on every screen says when something is in maintenance or starts within the hour.
+- **Quick maintenance** (operator, administrator; on that screen and on a signal's page): one signal, from now, for
+  30 minutes / 1 hour / 2 hours or a number of minutes, with a reason — `POST /api/v1/maintenance/quick
+  { scope: "signal", scope_id, minutes, reason }`. An operator: one signal, at most 8 hours counted from the start.
+  An administrator: also one target (`scope: "target"`), up to 7 days. It must last longer than one cycle (at least
+  5 minutes). Refused (409 `already_held`) while a running window already holds that signal. It is an ordinary
+  one-time window named `quick` (shown as 「빠른 점검」), with its row in the audit trail.
+- **지금 끝내기 / +30분 / +1시간** on a running one-time window: `POST /api/v1/maintenance/<id>/end` and
+  `…/extend { minutes: 30 | 60 }`, both with `updated_utc` as the list gave it (another value: 409 with the row as it
+  is). An administrator any window; an operator only a quick window they started that is still within an operator's
+  limits (an account that is renamed keeps its windows). A weekly window is not ended here — switch it off in the
+  form. A window without a reason (made before reasons were asked) can be ended, not extended.
+- The change is applied by the engine at its **next cycle** (the screen says so): until then a signal that has just
+  been put in maintenance can still open an alert, and one whose maintenance was just ended is still shown as held.
+- **A reason is required** for every window made or changed (form and API). A new window without a time zone takes
+  the site's display zone. Saving a window that covers everything or a whole service asks first, with the number of
+  signals.
+- `GET /api/v1/maintenance` is the snapshot those screens read: `as_of_utc` and the windows with `phase`
+  (`active`, `upcoming`, `idle`, `past`, `off`), `current`, `next` (three coming times), `signals`, `will_alert`,
+  `can_end`, `can_extend`. A viewer's answer has no reasons and no names of who made a window; a wall account gets
+  none of it.
+
 ## Diagnostics (remote support)
 - **관리 → 진단** (`#/admin/diagnostics`, administrators): build (version, commit, build time), database (version, edition, round trip, clock difference to this server, size against the Express data limit of its version, schema, the start checks again), engine health and queue, every source with its collection statistics since start, signal states and Gray reasons, unresolved alerts, the last 300 log events.
 - **공유용 복사** copies a text for a support conversation. It is built from safe fields only: targets, sources and signals become numbers (`source#12`), addresses become `host#1`, and database name, logins, folder paths, URLs and secret values are left out. The screen itself shows names and addresses — do not send screenshots out.

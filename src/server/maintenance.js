@@ -54,6 +54,26 @@ function startOf(w, atMs) {
 }
 const inWindow = (w, atMs) => startOf(w, atMs) != null;
 
+// The occurrences [start, end) of w that end after fromMs, the earliest first (so one that is running comes first), at
+// most n, looking `days` local days ahead. The same day arithmetic as startOf: an occurrence belongs to the local day
+// it starts on. A window that is switched off has none.
+function occurrences(w, fromMs, n = 3, days = 8) {
+  if (!w.enabled || n < 1) return [];
+  if (w.kind === 'once') { const a = new Date(w.start_utc).getTime(); const b = new Date(w.end_utc).getTime(); return b > fromMs ? [{ start: a, end: b }] : []; }
+  if (w.kind !== 'weekly') return [];
+  const [hh, mm] = String(w.local_start).split(':').map(Number);
+  const dur = w.duration_min * 60000;
+  const today = parts(fromMs, w.tz);
+  const out = [];
+  for (let d = -2; d <= days && out.length < n; d++) {
+    const day = new Date(Date.UTC(today.y, today.m - 1, today.d + d));
+    if (!(w.weekdays & WEEKDAY_BIT[day.getUTCDay()])) continue;
+    const start = localToUtc(day.getUTCFullYear(), day.getUTCMonth() + 1, day.getUTCDate(), hh, mm, w.tz);
+    if (start + dur > fromMs) out.push({ start, end: start + dur });
+  }
+  return out;
+}
+
 function applies(w, signal) {
   switch (w.scope) {
     case 'all': return true;
@@ -67,4 +87,4 @@ function applies(w, signal) {
 // the windows a signal is in at atMs (empty when none)
 const activeFor = (windows, signal, atMs) => windows.filter(w => applies(w, signal) && inWindow(w, atMs));
 
-module.exports = { inWindow, startOf, applies, activeFor, localToUtc };
+module.exports = { inWindow, startOf, occurrences, applies, activeFor, localToUtc };

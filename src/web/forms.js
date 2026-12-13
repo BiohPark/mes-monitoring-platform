@@ -6,6 +6,8 @@
 //          column, null otherwise)
 //   label / hint: keys of strings.js
 // Weekdays are a bit mask, Monday first: Mon 1, Tue 2, Wed 4, Thu 8, Fri 16, Sat 32, Sun 64 (maintenance.js).
+import { displayTz } from './lib';
+
 export const WEEKDAY_BITS = [1, 2, 4, 8, 16, 32, 64];
 export const HTTP_HEADERS = ['accept', 'accept-language', 'cache-control', 'user-agent', 'x-request-id'];
 export const OPS = ['==', '!=', '<', '<=', '>', '>=', 'contains'];
@@ -98,11 +100,11 @@ export const FORMS = {
     fields: [{ key: 'name', kind: 'text', label: 'f.name', required: true, max: 128, empty: '' }, { key: 'enabled', kind: 'bool', label: 'f.enabled' }],
   },
   maintenance: {
-    name: 'name', copy: true, blank: { name: '', reason: null, scope: 'all', scope_id: null, kind: 'once', start_utc: null, end_utc: null, weekdays: null, local_start: null, duration_min: null, tz: 'Asia/Seoul', enabled: true },
+    name: 'name', copy: true, blank: { name: '', reason: null, scope: 'all', scope_id: null, kind: 'once', start_utc: null, end_utc: null, weekdays: null, local_start: null, duration_min: null, tz: null, enabled: true },   // (tz: the server gives a new window the site's display zone)
     cols: [{ key: 'name', label: 'f.name' }, { key: 'scope', label: 'f.mw.scope', opt: true }, { key: 'kind', label: 'f.mw.kind', opt: true }, { key: 'enabled', label: 'f.enabled', fmt: 'bool' }],
     fields: [
       { key: 'name', kind: 'text', label: 'f.name', required: true, max: 128, empty: '' },
-      { key: 'reason', kind: 'text', label: 'f.mw.reason', max: 400 },
+      { key: 'reason', kind: 'text', label: 'f.mw.reason', hint: 'h.mw.reason', required: true, max: 400 },
       { key: 'scope', kind: 'select', label: 'f.mw.scope', options: [opt('all', 'o.all'), opt('service_group', 'o.service_group'), opt('target', 'o.target'), opt('signal', 'o.signal')], clears: ['scope_id'] },
       { key: 'scope_id', kind: 'ref', label: 'f.mw.scope_id', ref: d => ({ service_group: 'service_groups', target: 'targets', signal: 'signals' })[d.scope], required: true, showIf: d => d.scope !== 'all' },
       { key: 'kind', kind: 'select', label: 'f.mw.kind', options: [opt('once', 'o.once'), opt('weekly', 'o.weekly')] },
@@ -111,7 +113,8 @@ export const FORMS = {
       { key: 'weekdays', kind: 'weekdays', label: 'f.mw.weekdays', required: true, showIf: d => d.kind === 'weekly' },
       { key: 'local_start', kind: 'text', label: 'f.mw.local_start', hint: 'h.mw.local_start', required: true, showIf: d => d.kind === 'weekly' },
       { key: 'duration_min', kind: 'int', label: 'f.mw.duration', required: true, min: 1, max: 1440, showIf: d => d.kind === 'weekly' },
-      { key: 'tz', kind: 'text', label: 'f.mw.tz', hint: 'h.mw.tz', required: true, showIf: d => d.kind === 'weekly', empty: '' },
+      // shown only for a stored window whose zone is not the site's (it keeps it); otherwise the zone is the site's and is not asked
+      { key: 'tz', kind: 'text', label: 'f.mw.tz', hint: 'h.mw.tz', required: true, showIf: d => d.kind === 'weekly' && !!d.tz && d.tz !== displayTz(), empty: '' },
       { key: 'enabled', kind: 'bool', label: 'f.enabled' },
     ],
   },
@@ -147,7 +150,7 @@ export const FORMS = {
 
 // the lists a tab needs for its references, its "used by" column and the switch-off sentence
 export const NEEDS = { targets: ['signals', 'sources'], sources: ['signals', 'targets'], signals: ['categories', 'targets', 'sources', 'service_groups', 'policies'], policies: ['signals', 'targets', 'categories'],
-  maintenance: ['service_groups', 'targets', 'signals'], users: ['boards'], service_groups: [], channels: [], boards: [] };
+  maintenance: ['service_groups', 'targets', 'signals', 'sources'], users: ['boards'], service_groups: [], channels: [], boards: [] };
 export const REF = { boards: { value: 'uid', label: 'title' }, categories: { value: 'id', label: 'name' } };
 
 // --- paths

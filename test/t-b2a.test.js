@@ -53,7 +53,7 @@ test('Administration: service groups, units, maintenance windows, operator and w
 
     const once = await c.post('/api/v1/admin/maintenance', { name: 'patch', reason: 'OS patch', scope: 'target', scope_id: t.id, kind: 'once', start_utc: '2026-12-12T15:00:00Z', end_utc: '2026-12-12T17:00:00Z' });
     assert.deepStrictEqual([once.created_by, once.tz, new Date(once.start_utc).toISOString()], ['admin', 'Asia/Seoul', '2026-12-12T15:00:00.000Z']);
-    const wk = await c.post('/api/v1/admin/maintenance', { name: 'weekly backup', scope: 'service_group', scope_id: g.id, kind: 'weekly', weekdays: 64, local_start: '02:00', duration_min: 90, tz: 'Asia/Seoul' });
+    const wk = await c.post('/api/v1/admin/maintenance', { name: 'weekly backup', reason: 'planned work', scope: 'service_group', scope_id: g.id, kind: 'weekly', weekdays: 64, local_start: '02:00', duration_min: 90, tz: 'Asia/Seoul' });
     // switching kind clears the other kind's fields instead of failing the CHECK
     const sw = await c.put(`/api/v1/admin/maintenance/${wk.id}`, { kind: 'once', start_utc: '2026-12-13T00:00:00Z', end_utc: '2026-12-13T01:00:00Z' });
     assert.deepStrictEqual([sw.weekdays, sw.local_start, sw.duration_min], [null, null, null]);
@@ -67,7 +67,7 @@ test('Administration: service groups, units, maintenance windows, operator and w
       [{ kind: 'once', start_utc: '2026-12-10T01:00:00.100Z', end_utc: '2026-12-10T01:00:00.900Z' }, /after/],   // the same second once stored
       [{ kind: 'once', scope: 'target', scope_id: 9999999999, start_utc: '2026-12-01T00:00:00Z', end_utc: '2026-12-01T01:00:00Z' }, /no such target/],
       [{ kind: 'once', scope: 'target', scope_id: true, start_utc: '2026-12-01T00:00:00Z', end_utc: '2026-12-01T01:00:00Z' }, /no such target/],
-    ]) await assert.rejects(c.post('/api/v1/admin/maintenance', { name: 'bad', scope: 'all', ...body }), e => e.status === 400 && re.test(e.message), JSON.stringify(body));
+    ]) await assert.rejects(c.post('/api/v1/admin/maintenance', { name: 'bad', reason: 'planned work', scope: 'all', ...body }), e => e.status === 400 && re.test(e.message), JSON.stringify(body));
 
     // operator: reads like a viewer for now (acknowledging comes with U2a); administration is refused
     await c.post('/api/v1/admin/users', { login: 'op1', role: 'operator', password: 'operator-pass-123' });
@@ -197,7 +197,7 @@ test('Review fixes: wall boards, rotations, saves that move forward, settings, r
     const aud = (await pool.request().query("SELECT TOP (1) before_json FROM audit_log WHERE entity = 'setting' AND entity_id = 'cycle_s' ORDER BY id DESC")).recordset[0];
     assert.deepStrictEqual(JSON.parse(aud.before_json), { value: '10' });
     // a one-time window given without an offset is UTC, whatever the server's zone
-    const mw = await c.post('/api/v1/admin/maintenance', { name: 'utc', scope: 'all', kind: 'once', start_utc: '2026-12-20T01:00:00', end_utc: '2026-12-20T02:00:00' });
+    const mw = await c.post('/api/v1/admin/maintenance', { name: 'utc', reason: 'planned work', scope: 'all', kind: 'once', start_utc: '2026-12-20T01:00:00', end_utc: '2026-12-20T02:00:00' });
     assert.strictEqual(new Date(mw.start_utc).toISOString(), '2026-12-20T01:00:00.000Z');
   } finally { await app.close(); await pool.close(); }
 });

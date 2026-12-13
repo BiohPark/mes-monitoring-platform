@@ -38,7 +38,7 @@ test('U3a API: a refused save names the fields; duplicates name the real key; ha
     assert.deepStrictEqual(Object.keys((await bad(c.post('/api/v1/admin/policies', { signal_id: 999999, exit_n: 0 }), 400)).fields).sort(), ['exit_n', 'signal_id']);
     // a port saved as digits in text (rows from before the check) can still be saved
     assert.strictEqual((await c.post('/api/v1/admin/sources', { source_type: 'sql_scan', name: 'text-port', config_json: { server: 'db', database: 'd', user_env: 'EMS_SRC_U', password_env: 'EMS_SRC_P', port: '1433', query: 'SELECT 1 AS v' } })).config_json.port, '1433');
-    b = await bad(c.post('/api/v1/admin/maintenance', { name: 'w', kind: 'weekly', weekdays: 0, local_start: '25:00', duration_min: 0, tz: 'Nowhere/X', scope: 'target', scope_id: 12345 }), 400);
+    b = await bad(c.post('/api/v1/admin/maintenance', { name: 'w', reason: 'planned work', kind: 'weekly', weekdays: 0, local_start: '25:00', duration_min: 0, tz: 'Nowhere/X', scope: 'target', scope_id: 12345 }), 400);
     assert.deepStrictEqual(Object.keys(b.fields).sort(), ['duration_min', 'local_start', 'scope_id', 'tz', 'weekdays']);
     b = await bad(c.post('/api/v1/admin/users', { login: 'bad login', role: 'x', password: 'short' }), 400);
     assert.deepStrictEqual(Object.keys(b.fields).sort(), ['login', 'password', 'role']);

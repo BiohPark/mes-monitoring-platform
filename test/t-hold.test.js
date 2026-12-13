@@ -131,9 +131,9 @@ test('T-HOLD: hold and maintenance windows change only what is shown', { skip: s
     await cycle('ok'); await cycle('ok');
 
     // 7. a maintenance window applied by the engine; the platform signal is not held by an "all" window
-    const mw = await c.post('/api/v1/admin/maintenance', { name: 'nightly', scope: 'target', scope_id: tg.id, kind: 'once',
+    const mw = await c.post('/api/v1/admin/maintenance', { name: 'nightly', reason: 'planned work', scope: 'target', scope_id: tg.id, kind: 'once',
       start_utc: new Date(clock).toISOString(), end_utc: new Date(clock + 3600e3).toISOString() });
-    const all = await c.post('/api/v1/admin/maintenance', { name: 'everything', scope: 'all', kind: 'once',
+    const all = await c.post('/api/v1/admin/maintenance', { name: 'everything', reason: 'planned work', scope: 'all', kind: 'once',
       start_utc: new Date(clock - 600e3).toISOString(), end_utc: new Date(clock + 3600e3).toISOString() });
     await cycle('ok');
     s = await st();
@@ -169,7 +169,7 @@ test('T-HOLD: hold and maintenance windows change only what is shown', { skip: s
     await cycle('down500');
     const E = (await alerts()).find(a => a.status === 'open');
     sent.length = 0;
-    const w2 = await c.post('/api/v1/admin/maintenance', { name: 'w2', scope: 'signal', scope_id: sig.id, kind: 'once', start_utc: new Date(clock + 5000).toISOString(), end_utc: new Date(clock + 3600e3).toISOString() });
+    const w2 = await c.post('/api/v1/admin/maintenance', { name: 'w2', reason: 'planned work', scope: 'signal', scope_id: sig.id, kind: 'once', start_utc: new Date(clock + 5000).toISOString(), end_utc: new Date(clock + 3600e3).toISOString() });
     await c.put(`/api/v1/admin/targets/${tg.id}`, { enabled: false });
     await cycle('down500');
     assert.strictEqual((await alerts()).find(a => a.id === E.id).resolved_reason, 'target_disabled');
@@ -200,7 +200,7 @@ test('T-HOLD: a signal held before its first result is shown held', { skip: skip
     const src = await c.post('/api/v1/admin/sources', { source_type: 'http_check', name: 'slow', interval_s: 60, timeout_ms: 5000, config_json: { url: `http://127.0.0.1:${port}/health` } });
     const tg = await c.post('/api/v1/admin/targets', { name: 'first-t' });
     const sig = await c.post('/api/v1/admin/signals', { name: 'first-s', category_id: cats.app, target_id: tg.id, metric: 'up', source_id: src.id, stale_after_s: 0 });
-    await c.post('/api/v1/admin/maintenance', { name: 'now', scope: 'all', kind: 'once', start_utc: new Date(Date.now() - 60e3).toISOString(), end_utc: new Date(Date.now() + 3600e3).toISOString() });
+    await c.post('/api/v1/admin/maintenance', { name: 'now', reason: 'planned work', scope: 'all', kind: 'once', start_utc: new Date(Date.now() - 60e3).toISOString(), end_utc: new Date(Date.now() + 3600e3).toISOString() });
     await app.engine.runCycle({ force: true });   // the call is still running when the cycle ends: no result yet
     const st = (await q(pool, `SELECT state, gray_kind, hold_kind FROM signal_state WHERE signal_id = ${sig.id}`))[0];
     assert.deepStrictEqual(st, { state: 'gray', gray_kind: 'hold', hold_kind: 'maintenance' });

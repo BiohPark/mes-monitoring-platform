@@ -7,6 +7,7 @@ import { SignalTable } from './board';
 import { useWindow, useChanges, rangeOf, RangeTabs, SignalChart } from './signal';
 import { AuditPage } from './audit';
 import { fixedWindow, periodsOf } from './alerts.mjs';
+import { useMaint, QuickForm, WindowActions, windowName } from './maint';
 import { AdminTab, ProbeResult } from './admin';
 
 const STATES = ['red', 'amber', 'green', 'gray', 'hold'];
@@ -65,7 +66,9 @@ function dailyRows(rows, n = 31) {
 }
 const num = v => (v == null ? t('common.none') : String(Math.round(v * 1000) / 1000));
 
-export function Signal({ id, query = {} }) {
+export function Signal({ id, query = {}, me = { role: 'viewer' } }) {
+  const maint = useMaint(); const [quick, setQuick] = useState(false);
+  const can = me.role === 'admin' || me.role === 'operator';
   // a window fixed in the address (from an alert): shown as it is, not refreshed; otherwise a range that slides with now
   const fixed = useMemo(() => fixedWindow(query, Date.now()), [query.from, query.to]);   // eslint-disable-line react-hooks/exhaustive-deps
   const fx = fixed && !fixed.bad ? fixed : null;
@@ -83,8 +86,13 @@ export function Signal({ id, query = {} }) {
       : sig.data && !r && win.missing ? <p className="err" role="alert">{t('signal.notfound', { id })}</p> : sig.data && !r && win.seriesError ? <p className="err" role="alert">{t('common.failed')}</p> : !r ? <Loading /> : <section className="widget" data-testid="signal-head">
       <p><StateBadge state={r.state} grayKind={r.gray_kind} /> <b>{r.name}</b> · {t('signal.meta', { category: r.category, target: r.target })}</p>
       <p>{t('col.value')} {r.last_value ?? t('common.none')} · {t('col.reason')} <code>{r.last_reason_code || t('common.none')}</code> · {t('col.last_sample')} {full(r.last_sample_utc)}</p>
-      {r.hold_kind && <p data-testid="signal-hold">{r.hold_kind === 'maintenance' ? t('signal.held_maintenance', { name: r.maintenance_window ? r.maintenance_window.name : '' }) : t('signal.held')}
+      {r.hold_kind && <p data-testid="signal-hold">{r.hold_kind === 'maintenance' ? t('signal.held_maintenance', { name: r.maintenance_window ? windowName(r.maintenance_window) : '' }) : t('signal.held')}
         {' · '}{t('signal.raw_state')} <StateBadge state={r.raw_state || 'gray'} grayKind={r.raw_state === 'gray' || !r.raw_state ? 'unknown' : null} /></p>}
+      {(() => {   // the window that holds it, as the maintenance snapshot has it: its end, and ending it when that is this person's to do
+        const w = r.hold_kind === 'maintenance' && r.maintenance_window && maint.data ? maint.data.windows.find(x => x.id === r.maintenance_window.id && x.current) : null;
+        return w ? <p data-testid="signal-window">{w.current.endless ? t('mw.endless') : t('mw.until_short', { until: until(w.current.end_utc) })} <WindowActions w={w} /> <a href={href(['maintenance'])}>{t('nav.maintenance')}</a></p> : null;
+      })()}
+      {can && !r.hold_kind ? <div className="no-print">{quick ? <QuickForm me={me} fixed={{ id: r.id, name: r.name, state: r.state }} /> : <button type="button" onClick={() => setQuick(true)} data-testid="signal-quick">{t('mw.start_here')}</button>}</div> : null}
       {r.alert && <p data-testid="signal-alert"><a href={href(['alerts'], { open: r.alert.id })}>{t('signal.alert', { id: r.alert.id })}</a> · {r.alert.status === 'ack'
         ? t(r.alert.ack_expires_utc ? 'alerts.acked_until' : 'alerts.acked_never', { by: r.alert.ack_by || '', until: until(r.alert.ack_expires_utc) }) : t('alerts.unacked')}</p>}
     </section>}
