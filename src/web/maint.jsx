@@ -6,6 +6,7 @@ import { createContext, useContext, useMemo, useRef, useState, useEffect } from 
 import { t } from './strings';
 import { api, useApi, href, full, dur, until, displayTz } from './lib';
 import { Page, Loading } from './ui';
+import { useSummary } from './board';
 import { WEEKDAY_BITS } from './forms';
 
 const MaintCtx = createContext({ data: null, error: null, reload: () => {} });
@@ -28,6 +29,7 @@ const span = o => `${full(o.start_utc)} ~ ${until(o.end_utc)}`;
 
 // the frame's line: what is in maintenance now, and what starts within the hour (neutral — nothing is wrong)
 export function MaintBanner() {
+  useSummary();   // (drawn again when the display zone arrives)
   const { data } = useMaint();
   if (!data) return null;
   const now = Date.parse(data.as_of_utc);
@@ -102,7 +104,8 @@ export function QuickForm({ me, fixed = null, onDone }) {
 }
 
 // end now / later, for a running one-time window the caller may change (the list says which)
-export function WindowActions({ w }) {
+// onActed: where the word about what was done is shown (this row may be gone when the snapshot is read again)
+export function WindowActions({ w, onActed }) {
   const maint = useMaint();
   const [busy, setBusy] = useState(false); const [msg, setMsg] = useState(null);
   const alive = useRef(true); useEffect(() => () => { alive.current = false; }, []);
@@ -110,7 +113,7 @@ export function WindowActions({ w }) {
   const act = async (name, body, ok) => {
     if (busy) return;
     setBusy(true); setMsg(null);
-    try { await api(`/api/v1/maintenance/${w.id}/${name}`, { method: 'POST', body: JSON.stringify({ updated_utc: w.updated_utc, ...body }) }); if (alive.current) setMsg({ ok }); }
+    try { await api(`/api/v1/maintenance/${w.id}/${name}`, { method: 'POST', body: JSON.stringify({ updated_utc: w.updated_utc, ...body }) }); if (onActed) onActed(ok); else if (alive.current) setMsg({ ok }); }
     catch (e) { if (alive.current) setMsg({ err: refusal(e) }); } finally { maint.reload(); if (alive.current) setBusy(false); }
   };
   return <span className="mw-actions no-print">
@@ -122,6 +125,8 @@ export function WindowActions({ w }) {
 }
 
 export function MaintPage({ me }) {
+  useSummary();
+  const [acted, setActed] = useState(null);
   const { data, error } = useMaint();
   const can = me.role === 'admin' || me.role === 'operator';
   const now = data ? Date.parse(data.as_of_utc) : 0;   // the server's clock, as of the reading (not this machine's)
@@ -134,13 +139,14 @@ export function MaintPage({ me }) {
     {can ? <section className="widget"><h2>{t('mw.quick_title')}</h2><p className="muted hint">{t(me.role === 'admin' ? 'mw.quick_hint_admin' : 'mw.quick_hint')}</p><QuickForm me={me} /></section> : null}
     {error && !data ? <p className="err" role="alert">{t('common.failed')}</p> : !data ? <Loading /> : <>
       {error ? <p className="warn" role="status">{t('alerts.stale')}</p> : null}
+      <div role="status">{acted ? <p className="ok" data-testid="mw-acted">{acted} {t('mw.next_cycle')}</p> : null}</div>
       <section className="widget" data-testid="mw-active"><h2>{t('mw.active', { n: active.length })}</h2>
         {!active.length ? <p className="muted">{t('mw.none_active')}</p> : <ul className="mw-list">{active.map(w => <li key={w.id} data-id={w.id}>
           <b>{windowName(w)}</b> · {scopeWord(w)} · {w.current.endless ? t('mw.endless') : t('mw.until', { until: until(w.current.end_utc), left: dur(Math.max(0, (Date.parse(w.current.end_utc) - now) / 1000)) })} · {t('mw.signals', { n: w.signals })}
           {w.kind === 'weekly' ? ` · ${weekly(w)}` : ''}{who(w)}{why(w)}
           {w.pending ? <span className="warn" data-testid="mw-pending"> · {t('mw.pending')}</span> : null}{w.will_alert ? <span className="warn" data-testid="mw-will-alert"> · {t('mw.will_alert', { n: w.will_alert })}</span> : null}
           {w.kind === 'weekly' && me.role === 'admin' ? <span className="muted"> · {t('mw.weekly_end')}</span> : null}
-          {' '}<WindowActions w={w} /></li>)}</ul>}
+          {' '}<WindowActions key={w.id} w={w} onActed={setActed} /></li>)}</ul>}
       </section>
       <section className="widget" data-testid="mw-coming"><h2>{t('mw.coming', { n: coming.length })}</h2>
         {!coming.length ? <p className="muted">{t('mw.none_coming')}</p> : <ul className="mw-list">{coming.map(w => <li key={w.id} data-id={w.id}>

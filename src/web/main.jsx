@@ -77,7 +77,7 @@ function resolve({ parts, query }, me) {
   if (a === 'signals' && !b) return { key: 'signals', page: <Signals query={query} /> };
   if (a === 'signals' && /^[1-9]\d{0,9}$/.test(b || '') && Number(b) <= 2147483647 && !rest.length) return { key: `signal/${b}`, page: <Signal key={`${b}:${me.role}`} id={b} query={query} me={me} /> };   // (another role: what was read as the role before is not kept on the screen)
   if (a === 'alerts' && !b) return { key: 'alerts', page: <Alerts key={`${me.login}:${me.role}`} query={query} me={me} /> };
-  if (a === 'maintenance' && !b) return { key: 'maintenance', page: <MaintPage me={me} /> };
+  if (a === 'maintenance' && !b) return { key: 'maintenance', page: <MaintPage key={`${me.login}:${me.role}`} me={me} /> };
   if (a === 'account' && !b) return { key: 'account', page: <Account /> };
   if (a === 'admin') {
     if (me.role !== 'admin') return { key: 'forbidden', page: <NotFound text={t('common.forbidden')} /> };

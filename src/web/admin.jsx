@@ -283,7 +283,7 @@ export function AdminTab({ tab }) {
     if (tab === 'maintenance') {
       const eff = k => (k in d ? d[k] : editing ? base[k] : undefined); const scope = eff('scope') ?? 'all';
       if (eff('enabled') !== false && (scope === 'all' || scope === 'service_group')) {
-        const n = (lists.signals || []).filter(s => activeSignal(s, lists) && !systemSignal(s, lists) && (scope === 'all' || s.service_group_id === eff('scope_id'))).length;
+        const n = (lists.signals || []).filter(s => activeSignal(s, lists) && !systemSignal(s, lists) && (scope === 'all' || Number(s.service_group_id) === Number(eff('scope_id')))).length;
         if (!window.confirm(lists.ready ? t('mw.confirm_wide', { n }) : t('mw.confirm_wide_unknown'))) return;
       }
     }

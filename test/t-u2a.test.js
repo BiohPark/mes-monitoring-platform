@@ -118,6 +118,7 @@ test('U2a: the console — order, one alert (acknowledge, note, take back, take)
     await page.click(`tr[data-id="${C}"] [data-testid=alert-open]`); await seen(`${panel}[data-id="${C}"][data-status=open]`);
     assert.strictEqual(await hash(), `#/alerts?open=${C}`);
     // an operator's choices for the end: the site's 8 hours, sooner, a number — never "does not end"
+    await page.waitForFunction(() => /8시간/.test(document.querySelector('[data-testid=alert-expires]').textContent));   // (the site's rule comes with the summary)
     assert.deepStrictEqual(await page.locator('[data-testid=alert-expires] option').evaluateAll(os => os.map(o => [o.value, o.textContent])), [['', '사이트 기준 (8시간)'], ['1', '1시간'], ['4', '4시간'], ['custom', '직접 입력']]);
     await page.fill('[data-testid=alert-note]', '밸브 교체 중\n14시에 부품 도착');
     assert.match(await page.innerText(`tr[data-id="${C}"]`), /미확인/);

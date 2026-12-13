@@ -67,7 +67,7 @@ function dailyRows(rows, n = 31) {
 const num = v => (v == null ? t('common.none') : String(Math.round(v * 1000) / 1000));
 
 export function Signal({ id, query = {}, me = { role: 'viewer' } }) {
-  const maint = useMaint(); const [quick, setQuick] = useState(false);
+  const maint = useMaint(); const [quick, setQuick] = useState(false); const [acted, setActed] = useState(null);
   const can = me.role === 'admin' || me.role === 'operator';
   // a window fixed in the address (from an alert): shown as it is, not refreshed; otherwise a range that slides with now
   const fixed = useMemo(() => fixedWindow(query, Date.now()), [query.from, query.to]);   // eslint-disable-line react-hooks/exhaustive-deps
@@ -88,12 +88,14 @@ export function Signal({ id, query = {}, me = { role: 'viewer' } }) {
       <p>{t('col.value')} {r.last_value ?? t('common.none')} · {t('col.reason')} <code>{r.last_reason_code || t('common.none')}</code> · {t('col.last_sample')} {full(r.last_sample_utc)}</p>
       {r.hold_kind && <p data-testid="signal-hold">{r.hold_kind === 'maintenance' ? t('signal.held_maintenance', { name: r.maintenance_window ? windowName(r.maintenance_window) : '' }) : t('signal.held')}
         {' · '}{t('signal.raw_state')} <StateBadge state={r.raw_state || 'gray'} grayKind={r.raw_state === 'gray' || !r.raw_state ? 'unknown' : null} /></p>}
-      {(() => {   // the window that holds it, as the maintenance snapshot has it: its end, and ending it when that is this person's to do
-        const w = r.hold_kind === 'maintenance' && r.maintenance_window && maint.data ? maint.data.windows.find(x => x.id === r.maintenance_window.id && x.current) : null;
-        // (ending or extending here only when the window is this signal's alone: a wider one is changed on the maintenance screen, where its reach is shown)
-        return w ? <p data-testid="signal-window">{w.current.endless ? t('mw.endless') : t('mw.until_short', { until: until(w.current.end_utc) })}{w.scope !== 'signal' ? ` ${t('mw.wider', { n: w.signals })}` : ''} {w.scope === 'signal' ? <WindowActions w={w} /> : null} <a href={href(['maintenance'])}>{t('nav.maintenance')}</a></p> : null;
+      {(() => {   // every running window that covers it, as the maintenance snapshot has them: when the cover ends, and ending it when it is one window of this signal alone
+        const ws = r.hold_kind === 'maintenance' && maint.data ? maint.data.windows.filter(x => x.phase === 'active' && (x.scope === 'all' || (x.scope === 'signal' && x.scope_id === r.id) || (x.scope === 'target' && x.scope_id === r.target_id) || (x.scope === 'service_group' && x.scope_id === r.service_group_id))) : [];
+        if (!ws.length) return acted ? <p className="ok" data-testid="signal-acted" role="status">{acted} {t('mw.next_cycle')}</p> : null;
+        const endless = ws.some(x => x.current.endless); const last = ws.map(x => x.current.end_utc).sort().pop(); const own = ws.length === 1 && ws[0].scope === 'signal' ? ws[0] : null;
+        return <p data-testid="signal-window">{endless ? t('mw.endless') : t('mw.until_short', { until: until(last) })}{ws.length > 1 ? ` ${t('mw.several', { n: ws.length })}` : !own ? ` ${t('mw.wider', { n: ws[0].signals })}` : ''}
+          {' '}{own ? <WindowActions key={own.id} w={own} onActed={setActed} /> : null} <a href={href(['maintenance'])}>{t('nav.maintenance')}</a></p>;
       })()}
-      {can && !r.hold_kind ? <div className="no-print">{quick ? <QuickForm me={me} fixed={{ id: r.id, name: r.name, state: r.state }} /> : <button type="button" onClick={() => setQuick(true)} data-testid="signal-quick">{t('mw.start_here')}</button>}</div> : null}
+      {can && !r.hold_kind && !(r.category === 'platform' && r.target === 'platform' && r.metric === 'self') ? <div className="no-print">{quick ? <QuickForm me={me} fixed={{ id: r.id, name: r.name, state: r.state }} /> : <button type="button" onClick={() => setQuick(true)} data-testid="signal-quick">{t('mw.start_here')}</button>}</div> : null}
       {r.alert && <p data-testid="signal-alert"><a href={href(['alerts'], { open: r.alert.id })}>{t('signal.alert', { id: r.alert.id })}</a> · {r.alert.status === 'ack'
         ? t(r.alert.ack_expires_utc ? 'alerts.acked_until' : 'alerts.acked_never', { by: r.alert.ack_by || '', until: until(r.alert.ack_expires_utc) }) : t('alerts.unacked')}</p>}
     </section>}

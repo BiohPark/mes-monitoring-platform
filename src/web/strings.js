@@ -92,10 +92,10 @@ const ko = {
   'mw.pick': '무엇을 점검할지 고르세요.', 'mw.bad_minutes': '시간은 5분에서 {max}분 사이의 정수로 적으세요.', 'mw.need_reason': '사유를 적으세요.',
   'mw.started': '점검을 시작했습니다.', 'mw.next_cycle': '다음 수집 주기부터 적용됩니다.', 'mw.ended': '점검을 끝냈습니다.', 'mw.extended': '끝나는 때를 늦췄습니다.',
   'mw.already': '이미 점검 중입니다(「{name}」, {until}까지).', 'mw.no_reason': '사유가 없는 점검입니다. 관리 > 점검에서 사유를 적은 뒤 늘리세요.', 'mw.changed': '그사이 바뀌었습니다. 아래 내용을 다시 확인하세요.',
-  'mw.too_long': '더 늘릴 수 없습니다(교대자 8시간, 관리자 7일까지).', 'mw.refused': '받아들여지지 않았습니다: {why}', 'mw.not_allowed': '이 점검은 바꿀 수 없습니다(교대자는 자기가 시작한 빠른 점검만).', 'mw.failed': '하지 못했습니다. 다시 시도하세요.',
+  'mw.too_long': '더 늘릴 수 없습니다(교대자 8시간, 관리자 7일까지).', 'mw.refused': '받아들여지지 않았습니다: {why}', 'mw.not_allowed': '이 점검은 바꿀 수 없습니다(교대자는 자기가 시작한, 신호 하나에 8시간 이내인 점검만).', 'mw.failed': '하지 못했습니다. 다시 시도하세요.',
   'mw.end': '지금 끝내기', 'mw.plus': '+{d}', 'mw.ask_end': '「{name}」 점검을 지금 끝낼까요?', 'mw.ask_end_red': '「{name}」 점검을 지금 끝낼까요? 지금대로라면 다음 수집 주기에 신호 {n}개가 위험으로 돌아가고 새 알림이 열립니다.',
   'mw.active': '진행 중 {n}건', 'mw.none_active': '진행 중인 점검이 없습니다.', 'mw.coming': '예정(7일 안) {n}건', 'mw.none_coming': '7일 안에 시작하는 점검이 없습니다.', 'mw.rest': '그 밖(끝났거나 꺼진 것, 한동안 없는 것)',
-  'mw.until': '{until}까지 ({left} 남음)', 'mw.until_short': '점검은 {until}까지입니다.', 'mw.endless': '끊김 없이 이어지는 반복 점검', 'mw.band_endless': '점검 중 {n}건 · 끊김 없이 이어지는 것이 있음', 'mw.signals': '적용 {n}개', 'mw.will_alert': '지금대로라면 끝난 뒤 다음 수집 주기에 신호 {n}개가 위험으로 돌아가고 새 알림이 열립니다', 'mw.pending': '아직 적용 전(다음 수집 주기부터)', 'mw.wider': '(이 신호만이 아니라 신호 {n}개에 걸린 점검입니다)', 'mw.already_endless': '이미 점검 중입니다(「{name}」, 끊김 없이 이어지는 반복 점검).', 'mw.confirm_wide_unknown': '이 범위의 모든 신호의 알림이 이 점검 동안 멈춥니다(신호 수를 아직 읽지 못했습니다). 저장할까요?',
+  'mw.until': '{until}까지 ({left} 남음)', 'mw.until_short': '점검은 {until}까지입니다.', 'mw.endless': '끊김 없이 이어지는 반복 점검', 'mw.band_endless': '점검 중 {n}건 · 끊김 없이 이어지는 것이 있음', 'mw.signals': '적용 {n}개', 'mw.will_alert': '지금대로라면 끝난 뒤 다음 수집 주기에 신호 {n}개가 위험으로 돌아가고 새 알림이 열립니다', 'mw.pending': '아직 적용 전(다음 수집 주기부터)', 'mw.wider': '(이 신호만이 아니라 신호 {n}개에 걸린 점검입니다)', 'mw.several': '(점검 {n}건이 겹쳐 있습니다 — 가장 늦은 끝)', 'mw.already_endless': '이미 점검 중입니다(「{name}」, 끊김 없이 이어지는 반복 점검).', 'mw.confirm_wide_unknown': '이 범위의 모든 신호의 알림이 이 점검 동안 멈춥니다(신호 수를 아직 읽지 못했습니다). 저장할까요?',
   'mw.weekly_end': '반복 점검은 관리 > 점검에서 끕니다', 'mw.then': '그다음 {list}', 'mw.phase.idle': '한동안 없음', 'mw.phase.past': '끝남', 'mw.phase.off': '꺼짐',
   'mw.real': '실제', 'mw.confirm_wide': '신호 {n}개의 알림이 이 점검 동안 멈춥니다. 저장할까요?',
   // the alert console (U2a)

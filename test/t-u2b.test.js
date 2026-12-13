@@ -74,7 +74,7 @@ test('U2b: quick maintenance from the signal page, the banner, the screen (later
     assert.strictEqual(await page.locator('[data-testid=mw-pending]').count(), 0);
     assert.strictEqual(await hash(), '#/maintenance');
     let line = await page.innerText('[data-testid=mw-active] li');
-    assert.match(line, new RegExp(`^빠른 점검 · 신호 「up」 · ${re(hm(w.end_utc))}까지 \\(\\d+분 남음\\) · 적용 1개 · op1 · 베어링 교체 · 지금대로라면 끝난 뒤 다음 수집 주기에 신호 1개가 위험으로 돌아가고 새 알림이 열립니다`));
+    assert.match(line, new RegExp(`^빠른 점검 · 신호 「up」 · ${re(hm(w.end_utc))}까지 \\((?:1시간 0분|\\d+분) 남음\\) · 적용 1개 · op1 · 베어링 교체 · 지금대로라면 끝난 뒤 다음 수집 주기에 신호 1개가 위험으로 돌아가고 새 알림이 열립니다`));
     await page.click('[data-testid=mw-plus-30]');
     await page.waitForFunction(end => !document.querySelector('[data-testid=mw-active] li').textContent.includes(`${end}까지`), hm(w.end_utc));
     let w2 = await rowOf();

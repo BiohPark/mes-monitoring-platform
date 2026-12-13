@@ -114,7 +114,7 @@ export const FORMS = {
       { key: 'local_start', kind: 'text', label: 'f.mw.local_start', hint: 'h.mw.local_start', required: true, showIf: d => d.kind === 'weekly' },
       { key: 'duration_min', kind: 'int', label: 'f.mw.duration', required: true, min: 1, max: 1440, showIf: d => d.kind === 'weekly' },
       // shown only for a stored window whose zone is not the site's (it keeps it); otherwise the zone is the site's and is not asked
-      { key: 'tz', kind: 'text', label: 'f.mw.tz', hint: 'h.mw.tz', required: true, showIf: d => d.kind === 'weekly' && !!d.tz && d.tz !== displayTz(), empty: '' },
+      { key: 'tz', kind: 'text', label: 'f.mw.tz', hint: 'h.mw.tz', required: true, showIf: d => d.kind === 'weekly' && d.tz != null && d.tz !== displayTz(), empty: '' },   // (emptied while it is being retyped: still shown, and required)
       { key: 'enabled', kind: 'bool', label: 'f.enabled' },
     ],
   },

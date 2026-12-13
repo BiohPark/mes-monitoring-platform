@@ -7,6 +7,7 @@ import { t } from './strings';
 import { api, useApi, go, href, full, dur, until, displayTz } from './lib';
 import { Page, StateBadge, stateLabel, Loading } from './ui';
 import { useSummary } from './board';
+import { windowName } from './maint';
 import { sortActive, mineOf, alertId, expiryChoices, alertWindow, timeline } from './alerts.mjs';
 
 const TABS = ['open', 'history', 'handover'];
@@ -284,7 +285,7 @@ function Handover({ query, can }) {
     { key: 'closed', title: t('handover.closed', { h: hr, n: st.closed.length }), none: t('handover.closed_none'), more: st.more,
       lines: st.closed.map(a => `#${a.id} ${a.signal_name} (${a.target_name}) · ${full(a.opened_utc)} ~ ${full(a.resolved_utc)} (${spanOf(a)}) · ${endWord(a)}${a.note_count ? ` · ${t('handover.notes', { n: a.note_count })}` : ''}${noteOf(a)}`) },
     { key: 'held', title: t('handover.held', { n: st.held.length }), none: t('handover.held_none'),
-      lines: st.held.map(s => `${s.name} (${s.target}) · ${s.hold_kind === 'maintenance' ? t('signal.held_maintenance', { name: s.maintenance_window ? s.maintenance_window.name : '' }) : t('signal.held')}`) },
+      lines: st.held.map(s => `${s.name} (${s.target}) · ${s.hold_kind === 'maintenance' ? t('signal.held_maintenance', { name: s.maintenance_window ? windowName(s.maintenance_window) : '' }) : t('signal.held')}`) },
     { key: 'platform', title: t('handover.platform'), none: t('handover.platform_none'),
       lines: p ? [t('handover.platform_line', { state: stateLabel(p.state, null), at: p.last_heartbeat_utc ? full(p.last_heartbeat_utc) : t('common.none') })] : [] },
   ];
