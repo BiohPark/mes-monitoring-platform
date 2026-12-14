@@ -37,6 +37,7 @@ param(
   [string[]]$HostNames,
   [string]$SecretsFile,
   [switch]$DbTrustCert,
+  [switch]$GrantBatchLogon,
   [string]$LogDir = 'C:\ProgramData\EMS\logs',
   [string]$RunDir = 'C:\ProgramData\EMS\run',
   [switch]$PrintSql,
@@ -142,7 +143,7 @@ function Invoke-Steps {
 
   # 6. the task (checks the account, registers, starts)
   $since = (Get-Date).ToUniversalTime()
-  $t = @{ ExePath = $exe; RunAs = $RunAs; DbServer = $DbServer; DbPort = $DbPort; DbName = $DbName; DbUser = $DbUser; Port = $Port; LogDir = $LogDir; RunDir = $RunDir; DbTrustCert = $DbTrustCert }
+  $t = @{ ExePath = $exe; RunAs = $RunAs; DbServer = $DbServer; DbPort = $DbPort; DbName = $DbName; DbUser = $DbUser; Port = $Port; LogDir = $LogDir; RunDir = $RunDir; DbTrustCert = $DbTrustCert; GrantBatchLogon = $GrantBatchLogon }
   if ($PfxPath) { $t.PfxPath = $PfxPath } elseif ($PlainHttpProxy) { $t.PlainHttpProxy = $PlainHttpProxy } else { $t.Loopback = $true }
   if ($HostNames) { $t.HostNames = $HostNames }
   if ($SecretsFile) { $t.SecretsFile = $SecretsFile }
@@ -151,13 +152,19 @@ function Invoke-Steps {
   if ($PfxPassword -and -not $SecretsFile) { $t.PfxPassword = $PfxPassword }
   & (Join-Path $InstallDir 'ops\install-task.ps1') @t
   $tx = $LASTEXITCODE
-  if ($tx -ne 0) { $c = $script:EmsTaskCodes[[int]$tx]; if (-not $c) { $c = "exit_$tx" }; Add-EmsStep $share 'task' 'fail' $c; return }
+  if ($tx -ne 0) {
+    $c = $script:EmsTaskCodes[[int]$tx]; if (-not $c) { $c = "exit_$tx" }
+    if ($tx -eq 15) { $tc = Get-EmsTaskCode 'EMS'; if ($tc) { $c = $tc } }
+    Add-EmsStep $share 'task' 'fail' $c; return
+  }
   Add-EmsStep $share 'task' 'ok'
 
   # 7. EMS says ready, or why not
   $r = Wait-EmsReady $LogDir $since 150
   if (-not $r.ok) {
     Add-EmsStep $share 'ready' 'fail' $r.code
+    # nothing in the log: what Task Scheduler knows of the start (the program's exit code, or that it never ran)
+    if ($r.code -eq 'ready_timeout') { $tc = Get-EmsTaskCode 'EMS'; if ($tc) { Add-EmsStep $share 'task' 'warn' $tc } }
     if ($r.code -eq 'runtime_grants_missing') { Write-Host 'the runtime user is not in ems_runtime yet: run block 2 of .\ops\install.ps1 -PrintSql, then wait a minute (the task starts EMS again)' }
     return
   }

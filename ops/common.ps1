@@ -26,7 +26,7 @@ $script:EmsCodes = @(
   'backup_locked', 'backup_unusable', 'restore_not_permitted', 'restore_check_foreign', 'restore_space_short', 'fatal',
   # the scripts' own
   'ready_timeout', 'not_running', 'hard_kill', 'no_record', 'restore_needed', 'no_backup', 'has_migrations', 'old_build_started', 'purged',
-  'upgrade_incomplete', 'resumed', 'backup_file_reused', 'restore_check_copy_left', 'wrong_database', 'prev_changed', 'wrong_recovery_point', 'unlisted_file')
+  'task_not_run', 'batch_right_failed', 'upgrade_incomplete', 'resumed', 'backup_file_reused', 'restore_check_copy_left', 'wrong_database', 'prev_changed', 'wrong_recovery_point', 'unlisted_file')
 
 function New-EmsShare([string]$Script) {
   return @{ script = $Script; version = 'unknown'; lines = New-Object Collections.Generic.List[string]; exit = $null }
@@ -206,4 +206,38 @@ function Invoke-EmsBackup([string]$ExePath, [hashtable]$DbEnv, [string]$MigrateU
   $env2.EMS_MIGRATE_PASSWORD = $null
   $r.out | Where-Object { $_ -notmatch '^\{' } | ForEach-Object { Write-Host $_ }
   return @{ exit = $r.exit; kv = (ConvertFrom-EmsKv $r.out) }
+}
+
+# what Task Scheduler says of the task's last start, as a share code: batch_logon_denied, bad_password, task_not_run
+# (it never started the program: usually the account may not log on as a batch job), exit_<n> (the program's own exit
+# code), task_start_failed (another Task Scheduler error); $null while it runs or after a clean exit
+function Get-EmsTaskCode([string]$TaskName) {
+  try { $info = Get-ScheduledTaskInfo -TaskName $TaskName -ErrorAction Stop; $state = (Get-ScheduledTask -TaskName $TaskName).State } catch { return 'task_start_failed' }
+  if ($state -eq 'Running') { return $null }
+  $r = [uint32]$info.LastTaskResult
+  if ($r -eq [uint32]2147943785) { return 'batch_logon_denied' }
+  if ($r -eq [uint32]2147943726) { return 'bad_password' }
+  if ($r -eq [uint32]267011) { return 'task_not_run' }
+  if ($r -eq [uint32]267009 -or $r -eq 0) { return $null }
+  if ($r -ge [uint32]2147483648) { return 'task_start_failed' }
+  return "exit_$r"
+}
+
+# "Log on as a batch job" for one account (local security policy; a domain policy can still take it away again).
+# Only the one right is written: its current holders plus this account. Returns $true when the policy was applied.
+function Grant-EmsBatchLogon([string]$Sid) {
+  $tmp = Join-Path $env:TEMP ('secpol-' + [Guid]::NewGuid().ToString('N'))
+  try {
+    & secedit.exe /export /cfg "$tmp.cur" /areas USER_RIGHTS | Out-Null
+    $cur = ''
+    foreach ($l in (Get-Content -LiteralPath "$tmp.cur" -ErrorAction SilentlyContinue)) { if ($l -match '^SeBatchLogonRight\s*=\s*(.*)$') { $cur = $Matches[1].Trim() } }
+    $holders = @($cur -split ',' | ForEach-Object { $_.Trim() } | Where-Object { $_ })
+    if ($holders -contains "*$Sid") { return $true }
+    $holders += "*$Sid"
+    $inf = @('[Unicode]', 'Unicode=yes', '[Version]', 'signature="$CHICAGO$"', 'Revision=1', '[Privilege Rights]', ('SeBatchLogonRight = ' + ($holders -join ',')))
+    Set-Content -LiteralPath "$tmp.inf" -Value $inf -Encoding Unicode
+    & secedit.exe /configure /db "$tmp.sdb" /cfg "$tmp.inf" /areas USER_RIGHTS | Out-Null
+    return ($LASTEXITCODE -eq 0)
+  } catch { return $false }
+  finally { foreach ($e in 'cur', 'inf', 'sdb', 'jfm') { Remove-Item -LiteralPath "$tmp.$e" -ErrorAction SilentlyContinue } }
 }

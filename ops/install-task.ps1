@@ -18,8 +18,8 @@
   - The run folder (EMS_RUN_DIR) holds run.json and stop requests (stop.ps1): only the task account, Administrators
     and SYSTEM may write there.
   Exit 0 registered and started - 10 not elevated - 11 account not found - 12 account is an administrator -
-  13 Task Scheduler refused the password - 14 the account may not log on as a batch job (a policy) - 15 the task did not
-  start for another reason. The last line printed is "code: <name>".
+  13 Task Scheduler refused the password - 14 the account may not log on as a batch job (a policy; -GrantBatchLogon
+  gives the right locally) - 15 the task did not start for another reason, or was never started. The last line printed is "code: <name>".
 
 .EXAMPLE
   .\install-task.ps1 -ExePath 'C:\Program Files\EMS\ems.exe' -RunAs 'SVR\ems-svc' -DbServer 'db.example.local' -PfxPath 'C:\Program Files\EMS\ems.pfx' -HostNames ems.example.local -SecretsFile C:\ProgramData\EMS\secrets\secrets.bin
@@ -47,6 +47,9 @@ param(
   [string]$SecretsFile,
   # the storage server's certificate is not checked (EMS_DB_TRUST_CERT=1): a stock SQL Server on this same machine
   [switch]$DbTrustCert,
+  # give the task account the right "Log on as a batch job" (local security policy). Without it Task Scheduler cannot
+  # start the program for an ordinary account; a site whose policy is managed centrally grants it there instead
+  [switch]$GrantBatchLogon,
   # non-interactive use (CI, install.ps1): the task account's credential and the runtime login's password; prompted when omitted
   [Management.Automation.PSCredential]$Credential,
   [Security.SecureString]$DbPassword,
@@ -105,6 +108,11 @@ if (-not $sid) { Write-Host "account not found: $RunAs"; Done 11 'account_missin
 # a direct member of the local Administrators group (nested domain groups are not evaluated: the site check says more)
 $admins = @(); try { $admins = @(Get-LocalGroupMember -SID 'S-1-5-32-544' -ErrorAction Stop | ForEach-Object { $_.SID.Value }) } catch { $admins = @() }
 if ($admins -contains $sid.Value) { Write-Host "$RunAs is an administrator: give EMS an ordinary account of its own"; Done 12 'account_is_admin' }
+
+if ($GrantBatchLogon) {
+  if (-not (Grant-EmsBatchLogon $sid.Value)) { Write-Host 'could not write the local security policy (Log on as a batch job)'; Done 14 'batch_right_failed' }
+  Write-Host "granted 'Log on as a batch job' to $RunAs"
+}
 
 # 2. register (Task Scheduler checks the password here) - disabled until the machine settings below are written
 if (-not $Credential) { $Credential = Get-Credential -UserName $RunAs -Message "Password for $RunAs (stored by Task Scheduler)" }
@@ -177,6 +185,8 @@ if ($state -ne 'Running' -and $result -ge [uint32]2147483648) {
   if ($result -eq $BAD_PASSWORD) { Write-Host 'the stored password does not work for the account'; Done 13 'bad_password' }
   Write-Host ('the task did not start: 0x{0:X8}' -f $result); Done 15 'task_start_failed'
 }
+# never started at all: Task Scheduler could not log the account on (most often the batch-logon right is missing)
+if ($state -ne 'Running' -and $result -eq $NOT_YET_RUN) { Write-Host "Task Scheduler did not start the program for $RunAs - does the account hold 'Log on as a batch job'? (-GrantBatchLogon)"; Done 15 'task_not_run' }
 Write-Host "registered and started $TaskName -> $(if ($PfxPath) { 'https' } else { 'http' })://localhost:$Port/"
 Write-Host "check: Get-ScheduledTaskInfo -TaskName $TaskName ; kill test: Stop-Process -Name ems -Force, then wait up to 2 minutes"
 Done 0 'ok'

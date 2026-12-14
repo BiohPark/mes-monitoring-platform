@@ -340,6 +340,7 @@ jobs:
         run: |
           $ErrorActionPreference = 'Stop'
           foreach ($k in 'SCHEMA', 'RUNTIME', 'READER', 'ADMIN', 'TASK') { $v = "Pw9-$k-" + [Guid]::NewGuid().ToString('N'); Write-Host "::add-mask::$v"; "EMS_E2E_$($k)_PASSWORD=$v" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8; Set-Item "env:EMS_E2E_$($k)_PASSWORD" $v }
+          wevtutil.exe sl Microsoft-Windows-TaskScheduler/Operational /e:true   # for the diagnostics step below
           node .github\scripts\win-e2e.js provision; if ($LASTEXITCODE) { throw 'provision' }
           New-LocalUser -Name 'emsci-svc' -Password (ConvertTo-SecureString $env:EMS_E2E_TASK_PASSWORD -AsPlainText -Force) -PasswordNeverExpires | Out-Null
           # (New-LocalUser, unlike "net user /add", puts the account in no group: an ordinary account is one of Users)
@@ -348,7 +349,7 @@ jobs:
         run: |
           $ErrorActionPreference = 'Stop'
           $sec = { param($v) ConvertTo-SecureString $v -AsPlainText -Force }
-          $p = @{ Folder = (Join-Path $env:RUNNER_TEMP 'relA'); DbServer = '127.0.0.1'; DbTrustCert = $true; RunAs = 'emsci-svc'; Loopback = $true
+          $p = @{ Folder = (Join-Path $env:RUNNER_TEMP 'relA'); DbServer = '127.0.0.1'; DbTrustCert = $true; RunAs = 'emsci-svc'; Loopback = $true; GrantBatchLogon = $true
                   SecretsFile = 'C:\ProgramData\EMS\secrets\secrets.bin'; MigratePassword = (& $sec $env:EMS_E2E_SCHEMA_PASSWORD); AdminPassword = (& $sec $env:EMS_E2E_ADMIN_PASSWORD)
                   DbPassword = (& $sec $env:EMS_E2E_RUNTIME_PASSWORD); Credential = (New-Object Management.Automation.PSCredential('emsci-svc', (& $sec $env:EMS_E2E_TASK_PASSWORD))) }
           $out = & (Join-Path $p.Folder 'ops\install.ps1') @p *>&1 | ForEach-Object { "$_" }
@@ -446,6 +447,16 @@ jobs:
           if (Test-Path 'C:\ProgramData\EMS\secrets\secrets.bin') { throw 'secrets file left' }
           $left = @([Environment]::GetEnvironmentVariables('Machine').Keys | Where-Object { $_ -like 'EMS_*' })
           if ($left.Count) { throw "machine variables left: $($left -join ' ')" }
+      - name: What Windows says when a step failed (task state, its last result, Task Scheduler's own events, folder permissions)
+        if: failure()
+        run: |
+          $t = Get-ScheduledTask -TaskName EMS -ErrorAction SilentlyContinue
+          if ($t) { "task state: $($t.State)"; $i = Get-ScheduledTaskInfo -TaskName EMS; 'last result: 0x{0:X8}  last run: {1}' -f [uint32]$i.LastTaskResult, $i.LastRunTime }
+          Get-Process -Name ems -ErrorAction SilentlyContinue | Format-Table Id, StartTime -AutoSize | Out-String
+          Get-WinEvent -LogName 'Microsoft-Windows-TaskScheduler/Operational' -MaxEvents 40 -ErrorAction SilentlyContinue | Where-Object { $_.Message -match 'EMS' } | Select-Object -First 15 TimeCreated, Id, Message | Format-List | Out-String -Width 300
+          Get-WinEvent -FilterHashtable @{ LogName = 'Application'; Level = 2; StartTime = (Get-Date).AddMinutes(-30) } -MaxEvents 10 -ErrorAction SilentlyContinue | Select-Object TimeCreated, ProviderName, Id, Message | Format-List | Out-String -Width 300
+          foreach ($d in 'C:\ProgramData\EMS\logs', 'C:\ProgramData\EMS\run', "$env:ProgramFiles\EMS") { if (Test-Path $d) { icacls $d; Get-ChildItem $d | Format-Table Name, Length, LastWriteTime -AutoSize | Out-String } }
+          [Environment]::GetEnvironmentVariables('Machine').Keys | Where-Object { $_ -like 'EMS_*' } | Sort-Object
       - name: Logs of the run (synthetic data only)
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
