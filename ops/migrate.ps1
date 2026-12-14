@@ -4,7 +4,7 @@
 
 .DESCRIPTION
   The schema owner's password (and, on the first install, the first administrator's password) are typed here and
-  passed to this one process only — never stored in the machine environment. The database comes from -DbServer/-DbPort/
+  passed to this one process only - never stored in the machine environment. The database comes from -DbServer/-DbPort/
   -DbName, or from the machine variables install-task.ps1 sets. EMS refuses to migrate while a platform is running (it
   holds the schema lock): stop it first with .\stop.ps1 -Disable.
   Everything (migrations, grants.sql, first administrator) is one transaction: it lands whole or not at all.
@@ -42,7 +42,7 @@ if ($FirstInstall) {
 }
 try {
   & $ExePath --migrate-only
-  if ($LASTEXITCODE -ne 0) { $code = $LASTEXITCODE; Write-Host "migrate failed (exit code $code) — see the log lines above; nothing was changed"; exit $code }
+  if ($LASTEXITCODE -ne 0) { $code = $LASTEXITCODE; Write-Host "migrate failed (exit code $code) - see the log lines above; nothing was changed"; exit $code }
 } finally {
   Remove-Item Env:EMS_MIGRATE_PASSWORD, Env:EMS_ADMIN_PASSWORD, Env:EMS_MIGRATE_USER -ErrorAction SilentlyContinue
 }

@@ -10,7 +10,7 @@
   and maintenance; Enable-ScheduledTask + Start-ScheduledTask afterwards). Without -Disable EMS comes back within a minute.
   If the process has not exited after -TimeoutSec, the task is stopped hard (Stop-ScheduledTask) and a warning is shown.
   Exit 0: stopped cleanly (EMS exited with 0 and recorded its stop), or it was not running. Exit 2: it had to be stopped hard
-  (or exited with another code) — its stop is not recorded, so a migrate run right after it is refused until two cycles
+  (or exited with another code) - its stop is not recorded, so a migrate run right after it is refused until two cycles
   + 10 s have passed since its last heartbeat (upgrade.ps1 waits for that).
 
 .EXAMPLE
@@ -43,7 +43,7 @@ $found = Get-EmsRun
 # the task may have just started EMS, before it wrote its run file: give it a few seconds, then stop the task hard
 if (-not $found -and (Get-ScheduledTask -TaskName $TaskName -ErrorAction SilentlyContinue).State -eq 'Running') {
   for ($i = 0; $i -lt 10 -and -not $found; $i++) { Start-Sleep -Seconds 1; $found = Get-EmsRun }
-  if (-not $found) { Write-Warning "task $TaskName is running but EMS wrote no run file — stopping the task hard"; Stop-ScheduledTask -TaskName $TaskName; exit 2 }
+  if (-not $found) { Write-Warning "task $TaskName is running but EMS wrote no run file - stopping the task hard"; Stop-ScheduledTask -TaskName $TaskName; exit 2 }
 }
 if (-not $found) { Write-Host 'EMS is not running'; exit 0 }
 $run = $found.run; $proc = $found.proc
@@ -57,6 +57,6 @@ if ($proc.WaitForExit($TimeoutSec * 1000)) {
   Write-Host "EMS stopped (exit code $(if ($null -ne $code) { $code } else { 'unknown' }))"
   if ($clean) { exit 0 } else { exit 2 }
 }
-Write-Warning "EMS did not stop within $TimeoutSec s — stopping the task hard"
+Write-Warning "EMS did not stop within $TimeoutSec s - stopping the task hard"
 Stop-ScheduledTask -TaskName $TaskName
 exit 2

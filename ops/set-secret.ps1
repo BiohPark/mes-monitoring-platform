@@ -52,7 +52,7 @@ end {
   $mutex = New-Object Threading.Mutex($false, 'Global\ems-set-secret')
   [void]$mutex.WaitOne()
   try {
-    # The folder's permissions are exactly: Administrators and SYSTEM full control, the task account read — not
+    # The folder's permissions are exactly: Administrators and SYSTEM full control, the task account read - not
     # inherited, owned by Administrators. With -Account they are written so (a folder that exists is put right, and an
     # account named before is replaced by this one). Without -Account an existing folder is only checked.
     $admins = New-Object Security.Principal.SecurityIdentifier 'S-1-5-32-544'

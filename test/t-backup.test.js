@@ -95,6 +95,20 @@ test('B6 backup and restore check', { skip: skipNoDb, timeout: 240000 }, async (
     const st = (await master.request().input('d', sql.NVarChar(128), db).query("SELECT state_desc, user_access_desc FROM sys.databases WHERE name = @d")).recordset[0];
     assert.deepStrictEqual([st.state_desc, st.user_access_desc], ['ONLINE', 'MULTI_USER']);
 
+    // 3b. a copy name that is already taken (forced here) is refused and that database is left alone, never dropped
+    {
+      const fixed = Buffer.from('abcdef', 'hex');
+      const rb = crypto.randomBytes; crypto.randomBytes = n => (n === 3 ? fixed : rb(n));
+      const RealDate = Date; const at = new RealDate('2030-01-02T03:04:05.000Z');
+      global.Date = class extends RealDate { constructor(...a) { if (a.length) super(...a); else super(at.getTime()); } static now() { return at.getTime(); } };
+      const name = 'ems_t_bk_rc_20300102T030405Z_abcdef';
+      await master.request().batch(`IF DB_ID('${name}') IS NULL CREATE DATABASE [${name}]`);
+      try {
+        await assert.rejects(restoreCheck(dbConfig({ ...dbEnv(), EMS_DB_NAME: db }), { file: b1.file, files: migrationFiles() }), e => e.code === 'restore_name_taken');
+      } finally { crypto.randomBytes = rb; global.Date = RealDate; }
+      assert.strictEqual((await master.request().query(`SELECT DB_ID('${name}') AS id`)).recordset[0].id != null, true, 'the database that was there is still there');
+      await master.request().batch(`DROP DATABASE [${name}]`);
+    }
     // 4. a file that is not a backup: refused before any copy is made
     await assert.rejects(restoreCheck(dbConfig({ ...dbEnv(), EMS_DB_NAME: db }), { file: b1.file.replace(/\.bak$/, '.none'), files: migrationFiles() }), e => e.code === 'backup_unusable');
     assert.deepStrictEqual(await copies(master), []);
@@ -140,11 +154,12 @@ test('B6 --diagnose --out: a text file without the site\'s values', { skip: skip
     { t: new Date().toISOString(), event: 'db_connect_failed', attempt: 1, code: 'ESOCKET' },
     { t: new Date().toISOString(), event: 'ready', version: '0.1.0', port: 8480, host: site, user: `${site}\\ems-svc` },
     { t: new Date().toISOString(), event: site, code: site },
+    { t: new Date().toISOString(), event: 'PLANTDB', code: 'PLANTDB' },   // the first label of a server name, in other case
     ...Array.from({ length: 300 }, (_, i) => ({ t: new Date().toISOString(), event: 'cycle_slow', ms: i })),
   ];
   fs.writeFileSync(path.join(logs, 'ems.log'), lines.map(l => JSON.stringify(l)).join('\n') + '\n');
   const out = path.join(dir, 'diag.txt');
-  const env = { ...dbEnv(), EMS_DB_NAME: 'ems_t_bk', EMS_LOG_DIR: logs, EMS_HOSTS: `${site}.corp.example`, COMPUTERNAME: site, EMS_SRC_X_TOKEN: 'tok-' + 'z'.repeat(20) };
+  const env = { ...dbEnv(), EMS_DB_NAME: 'ems_t_bk', EMS_LOG_DIR: logs, EMS_HOSTS: `${site}.corp.example,plantdb.corp.example`, COMPUTERNAME: site, EMS_SRC_X_TOKEN: 'tok-' + 'z'.repeat(20) };
   const run = async args => { const e = spawnEms(env, args); let o = ''; e.child.stdout.on('data', d => { o += d; }); let er = ''; e.child.stderr.on('data', d => { er += d; }); const code = await e.exited; return { code, o, er }; };
   const r = await run(['--diagnose', '--out', out]);
   assert.strictEqual(r.code, 0, r.o + r.er);
@@ -152,7 +167,7 @@ test('B6 --diagnose --out: a text file without the site\'s values', { skip: skip
   assert.match(text, /^EMS diagnostics /);
   assert.match(text, /^release\.sha256sums: missing$/m, 'no SHA256SUMS next to node here');
   assert.ok((text.match(/^event: /gm) || []).length > 100, 'more than the share text\'s 100 events');
-  for (const bad of [site, dbEnv().EMS_DB_PASSWORD, 'tok-zzzz', logs]) assert.ok(!text.includes(bad), `not in the file: ${bad.slice(0, 6)}…`);
+  for (const bad of [site, 'plantdb', dbEnv().EMS_DB_PASSWORD, 'tok-zzzz', logs]) assert.ok(!text.toLowerCase().includes(bad.toLowerCase()), `not in the file: ${bad.slice(0, 6)}…`);
   assert.match(text, /^masked: [1-9]\d*$/m, 'the site name the filter let through (an event named like a code) was masked');
   // never written over
   assert.notStrictEqual((await run(['--diagnose', '--out', out])).code, 0);
@@ -166,6 +181,11 @@ test('B6 --diagnose --out: a text file without the site\'s values', { skip: skip
   assert.match(er2, /bundle_refused: .*EMS_SRC_Y_TOKEN/);
   assert.ok(!er2.includes(tok), 'the value is never said');
   assert.ok(!fs.existsSync(out2));
+  // a secret whose name says nothing of a password (an API key)
+  const e3 = spawnEms({ ...env, EMS_SRC_APIKEY: tok }, ['--diagnose', '--out', path.join(dir, 'diag3.txt')]);
+  let er3 = ''; e3.child.stderr.on('data', d => { er3 += d; });
+  assert.strictEqual(await e3.exited, 2);
+  assert.match(er3, /EMS_SRC_APIKEY/);
 });
 
 test('B6 a runtime user not yet in ems_runtime is told so (not schema_behind)', { skip: skipNoDb, timeout: 120000 }, async () => {

@@ -320,6 +320,8 @@ jobs:
           $x = Join-Path $env:RUNNER_TEMP 'sqlsetup'
           $p = Start-Process -FilePath $pkg -ArgumentList '/q', "/x:$x" -Wait -PassThru
           if ($p.ExitCode) { throw "extract: $($p.ExitCode)" }
+          # (CI only: random passwords for this run on a runner that is thrown away after the job; masked in the log. SQL
+          # Setup takes the SA password as an argument and later steps read them from GITHUB_ENV - nothing of a site's)
           $sa = 'Sa9-' + [Guid]::NewGuid().ToString('N')
           Write-Host "::add-mask::$sa"
           "EMS_E2E_SA_PASSWORD=$sa" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
@@ -404,8 +406,11 @@ jobs:
           $pw = ConvertTo-SecureString $env:EMS_E2E_SCHEMA_PASSWORD -AsPlainText -Force
           node .github\scripts\win-e2e.js seed before; if ($LASTEXITCODE) { throw 'seed' }
           # -NoBackup is refused when the new release brings a migration
-          & (Join-Path $env:RUNNER_TEMP 'relB\ops\upgrade.ps1') -NoBackup -TrustServerCert -MigratePassword $pw
-          if ($LASTEXITCODE -ne 1) { throw '-NoBackup with a migration was accepted' }
+          $out = & (Join-Path $env:RUNNER_TEMP 'relB\ops\upgrade.ps1') -NoBackup -TrustServerCert -MigratePassword $pw *>&1 | ForEach-Object { "$_" }
+          $out | Write-Host
+          if ($LASTEXITCODE -ne 1 -or -not ($out -contains 'step backup fail has_migrations')) { throw '-NoBackup with a migration was not refused as has_migrations' }
+          # the refused attempt left only its pending record: the record of the A -> A2 -> A history is untouched
+          if ((Get-Content "$env:ProgramFiles\EMS\upgrade.json" -Raw | ConvertFrom-Json).phase -ne 'rolled_back') { throw 'a refused attempt replaced the upgrade record' }
           & (Join-Path $env:RUNNER_TEMP 'relB\ops\upgrade.ps1') -TrustServerCert -MigratePassword $pw
           if ($LASTEXITCODE) { throw 'upgrade A -> B' }
           node .github\scripts\win-e2e.js schema 2; if ($LASTEXITCODE) { throw 'migration 2 not applied' }
@@ -413,6 +418,13 @@ jobs:
           # the old build cannot run on the new schema: rollback asks for the restore first
           & "$env:ProgramFiles\EMS\ops\rollback.ps1" -TrustServerCert -MigratePassword $pw
           if ($LASTEXITCODE -ne 6) { throw "rollback without restore: exit $LASTEXITCODE (want 6)" }
+          # and the old executable itself refuses to start on the newer schema (its normal start, not only the script's check)
+          $env:EMS_DB_SERVER = '127.0.0.1'; $env:EMS_DB_USER = 'ems_app'; $env:EMS_DB_PASSWORD = $env:EMS_E2E_RUNTIME_PASSWORD; $env:EMS_DB_TRUST_CERT = '1'
+          $env:EMS_LOG_DIR = Join-Path $env:RUNNER_TEMP 'a-on-b-logs'; $env:EMS_RUN_DIR = Join-Path $env:RUNNER_TEMP 'a-on-b-run'
+          node .github\scripts\expect.js --exit 3 --event schema_refused '--' (Join-Path $env:RUNNER_TEMP 'relA\ems.exe')
+          if ($LASTEXITCODE) { throw 'build A started on schema 2' }
+          if (-not (Select-String -Path (Join-Path $env:EMS_LOG_DIR 'ems.log') -Pattern '"schema_newer"' -Quiet)) { throw 'the refusal does not name schema_newer' }
+          foreach ($k in 'EMS_DB_SERVER', 'EMS_DB_USER', 'EMS_DB_PASSWORD', 'EMS_DB_TRUST_CERT', 'EMS_LOG_DIR', 'EMS_RUN_DIR') { Remove-Item "env:$k" }
           node .github\scripts\win-e2e.js dba-restore "$env:ProgramFiles\EMS\upgrade.json"; if ($LASTEXITCODE) { throw 'dba restore' }
           & "$env:ProgramFiles\EMS\ops\rollback.ps1" -TrustServerCert -MigratePassword $pw -AfterRestore
           if ($LASTEXITCODE) { throw 'rollback after restore' }

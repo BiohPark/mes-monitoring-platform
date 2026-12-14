@@ -15,15 +15,16 @@ const sql = require(path.join(__dirname, '../../node_modules/mssql'));
 
 const DB = process.env.EMS_E2E_DB || 'ems';
 const cfg = (database = 'master', user = 'sa', password = process.env.EMS_E2E_SA_PASSWORD) => ({
-  server: '127.0.0.1', port: 1433, database, user, password,
+  server: '127.0.0.1', port: Number(process.env.EMS_E2E_PORT || 1433), database, user, password,
   options: { encrypt: true, trustServerCertificate: true }, connectionTimeout: 15000, requestTimeout: 120000,
 });
 const fail = m => { console.error(`win-e2e: ${m}`); process.exit(1); };
 async function withPool(c, fn) { const p = await new sql.ConnectionPool(c).connect(); try { return await fn(p); } finally { await p.close(); } }
 // CREATE/ALTER LOGIN takes no parameters for the password: build the statement on the server with QUOTENAME
-const login = (name, pwVar) => `DECLARE @s nvarchar(max) = CASE WHEN SUSER_ID('${name}') IS NULL
+// (one variable per login: the three statements go in one batch)
+const login = (name, pwVar) => `DECLARE @s_${name} nvarchar(max) = CASE WHEN SUSER_ID('${name}') IS NULL
   THEN N'CREATE LOGIN ${name} WITH PASSWORD = ' + QUOTENAME(${pwVar}, '''') + N', CHECK_POLICY = OFF'
-  ELSE N'ALTER LOGIN ${name} WITH PASSWORD = ' + QUOTENAME(${pwVar}, '''') + N', CHECK_POLICY = OFF' END; EXEC (@s);`;
+  ELSE N'ALTER LOGIN ${name} WITH PASSWORD = ' + QUOTENAME(${pwVar}, '''') + N', CHECK_POLICY = OFF' END; EXEC (@s_${name});`;
 
 const cmds = {
   async provision() {

@@ -24,7 +24,7 @@ test('Secrets: the environment by default; a DPAPI file wins over it, name by na
   let seen = null;
   const r = await loadSecrets({ env: fileEnv, ...base, run: async o => { seen = o; return { code: 'ok', exit: 0, ms: 5, stdout: out({ EMS_DB_PASSWORD: SECRET, EMS_TLS_PFX_PASSWORD: 'pfx', EMS_SRC_READER_PASSWORD: 'rd', EMS_DB_USER: 'not-a-secret-name', PATH: 'x', EMS_SRC_bad: 'x', EMS_SRC_EMPTY: '', EMS_SRC_NUM: 5, EMS_SRC_LONG: 'x'.repeat(4097) }) }; } });
   assert.deepStrictEqual([r.env.EMS_DB_PASSWORD, r.env.EMS_TLS_PFX_PASSWORD, r.env.EMS_SRC_READER_PASSWORD, r.env.EMS_DB_USER, r.env.EMS_SRC_KEEP, r.env.PATH], [SECRET, 'pfx', 'rd', 'ems_app', 'env-only', undefined]);
-  assert.deepStrictEqual(r.info, { source: 'dpapi', count: 3, ignored: 6, shadowed: ['EMS_DB_PASSWORD'] }, 'only secret names are taken; what is also a machine variable is named');
+  assert.deepStrictEqual(r.info, { source: 'dpapi', count: 3, ignored: 6, shadowed: ['EMS_DB_PASSWORD'], names: ['EMS_DB_PASSWORD', 'EMS_TLS_PFX_PASSWORD', 'EMS_SRC_READER_PASSWORD'] }, 'only secret names are taken; what is also a machine variable is named');
   assert.strictEqual(fileEnv.EMS_DB_PASSWORD, 'from-env', 'the environment given is not written');
   assert.ok(!('EMS_TLS_PFX_PASSWORD' in process.env) && !('EMS_SRC_READER_PASSWORD' in process.env), 'nor is process.env');
   // the run: our fixed script, the path through the child's environment, nothing of it on the command line

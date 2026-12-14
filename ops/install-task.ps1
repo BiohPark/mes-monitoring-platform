@@ -9,16 +9,16 @@
     restarts it within a minute or two if the process died (after a kill EMS waits until two cycles + 10 s have passed
     since the dead one's last heartbeat; Task Scheduler's own "restart on failure" only covers a failed *start*).
   - Runs as a dedicated local/domain account (not SYSTEM, not an administrator) with "run whether user is logged on or
-    not". A bare name (-RunAs ems-svc) means the local account of that name when one exists — also on a domain-joined PC.
+    not". A bare name (-RunAs ems-svc) means the local account of that name when one exists - also on a domain-joined PC.
   - Order: the account is checked and the task registered (Task Scheduler checks the password) BEFORE any machine
     variable or folder permission is written, so a wrong password or a refused account changes nothing else.
   - Credentials are machine environment variables (EMS_DB_PASSWORD of the runtime login) entered here as secure input,
-    or — with -SecretsFile — the DPAPI secrets file (ops/set-secret.ps1); then no password is left in the machine
+    or - with -SecretsFile - the DPAPI secrets file (ops/set-secret.ps1); then no password is left in the machine
     environment (one set there before is removed).
   - The run folder (EMS_RUN_DIR) holds run.json and stop requests (stop.ps1): only the task account, Administrators
     and SYSTEM may write there.
-  Exit 0 registered and started · 10 not elevated · 11 account not found · 12 account is an administrator ·
-  13 Task Scheduler refused the password · 14 the account may not log on as a batch job (a policy) · 15 the task did not
+  Exit 0 registered and started - 10 not elevated - 11 account not found - 12 account is an administrator -
+  13 Task Scheduler refused the password - 14 the account may not log on as a batch job (a policy) - 15 the task did not
   start for another reason. The last line printed is "code: <name>".
 
 .EXAMPLE
@@ -80,7 +80,7 @@ if ($Uninstall) {
 
 foreach ($p in 'ExePath', 'RunAs', 'DbServer') { if (-not $PSBoundParameters.ContainsKey($p)) { throw "-$p is required" } }
 if (-not $DryRun -and -not (Test-Path $ExePath)) { throw "not found: $ExePath" }
-# the web port — exactly one of: -PfxPath (HTTPS with that certificate file), -PlainHttpProxy <address> (plain HTTP for
+# the web port - exactly one of: -PfxPath (HTTPS with that certificate file), -PlainHttpProxy <address> (plain HTTP for
 # the approved HTTPS proxy at that address only), -Loopback (this machine only: a proxy or tunnel on this server, or a trial)
 if (@($PfxPath, $PlainHttpProxy, $Loopback.IsPresent | Where-Object { $_ }).Count -ne 1) { throw 'say how the web port is opened: -PfxPath <file>, -PlainHttpProxy <address> or -Loopback' }
 
@@ -94,7 +94,7 @@ $settings = New-ScheduledTaskSettingsSet `
   -StartWhenAvailable -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -DontStopOnIdleEnd
 $task = New-ScheduledTask -Action $action -Trigger $boot, $watchdog -Settings $settings -Description 'EMS monitoring platform (single executable)'
 
-if ($DryRun) { $task | Export-ScheduledTask -ErrorAction SilentlyContinue; Write-Host '(dry run — nothing registered)'; return }
+if ($DryRun) { $task | Export-ScheduledTask -ErrorAction SilentlyContinue; Write-Host '(dry run - nothing registered)'; return }
 if (-not (Test-EmsElevated)) { Write-Host 'run this in an elevated PowerShell (as an administrator)'; Done 10 'not_elevated' }
 
 # 1. the account: a bare name is the local account when there is one (on a domain PC it would otherwise mean the domain's)
@@ -106,7 +106,7 @@ if (-not $sid) { Write-Host "account not found: $RunAs"; Done 11 'account_missin
 $admins = @(); try { $admins = @(Get-LocalGroupMember -SID 'S-1-5-32-544' -ErrorAction Stop | ForEach-Object { $_.SID.Value }) } catch { $admins = @() }
 if ($admins -contains $sid.Value) { Write-Host "$RunAs is an administrator: give EMS an ordinary account of its own"; Done 12 'account_is_admin' }
 
-# 2. register (Task Scheduler checks the password here) — disabled until the machine settings below are written
+# 2. register (Task Scheduler checks the password here) - disabled until the machine settings below are written
 if (-not $Credential) { $Credential = Get-Credential -UserName $RunAs -Message "Password for $RunAs (stored by Task Scheduler)" }
 try {
   Register-ScheduledTask -TaskName $TaskName -InputObject $task -User $RunAs -Password $Credential.GetNetworkCredential().Password -Force -ErrorAction Stop | Out-Null
@@ -140,7 +140,7 @@ if (-not $SecretsFile) {
     [Environment]::SetEnvironmentVariable($k, (ConvertFrom-EmsSecure $s), 'Machine')
   }
 }
-# log and run folders: the ACL is replaced, not merged — no inherited or earlier entries; full control for SYSTEM and
+# log and run folders: the ACL is replaced, not merged - no inherited or earlier entries; full control for SYSTEM and
 # Administrators, modify for the task account. Anyone else can neither read the logs nor ask EMS to stop.
 foreach ($dir in $LogDir, $RunDir) {
   New-Item -ItemType Directory -Force -Path $dir | Out-Null

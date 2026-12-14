@@ -5,7 +5,7 @@
 
 .DESCRIPTION
   The share block is what may leave the machine for support: step names, results and codes from the fixed lists below,
-  exit codes and counts. Anything else — a host or account name that looks like a code, a path, an address — is written
+  exit codes and counts. Anything else - a host or account name that looks like a code, a path, an address - is written
   "other". The scripts' own console output (paths, names) stays on the machine.
 #>
 
@@ -25,7 +25,8 @@ $script:EmsCodes = @(
   'db_cert_config_conflict', 'db_ca_file_unreadable', 'db_connect_failed', 'migrate_locked', 'heartbeat_recent',
   'backup_locked', 'backup_unusable', 'restore_not_permitted', 'restore_check_foreign', 'restore_space_short', 'fatal',
   # the scripts' own
-  'ready_timeout', 'not_running', 'hard_kill', 'no_record', 'restore_needed', 'no_backup', 'has_migrations', 'old_build_started', 'purged')
+  'ready_timeout', 'not_running', 'hard_kill', 'no_record', 'restore_needed', 'no_backup', 'has_migrations', 'old_build_started', 'purged',
+  'upgrade_incomplete', 'resumed', 'backup_file_reused', 'restore_check_copy_left', 'wrong_database', 'prev_changed', 'wrong_recovery_point', 'unlisted_file')
 
 function New-EmsShare([string]$Script) {
   return @{ script = $Script; version = 'unknown'; lines = New-Object Collections.Generic.List[string]; exit = $null }
@@ -124,13 +125,18 @@ function Invoke-EmsExe([string]$ExePath, [string[]]$Arguments, [hashtable]$Env, 
   $old = @{}
   foreach ($k in $Env.Keys) { $old[$k] = [Environment]::GetEnvironmentVariable($k, 'Process'); [Environment]::SetEnvironmentVariable($k, $Env[$k], 'Process') }
   try {
-    if ($Capture) { $out = & $ExePath @Arguments 2>&1 | ForEach-Object { "$_" }; return @{ exit = $LASTEXITCODE; out = @($out) } }
+    if ($Capture) {
+      # ems.exe writes UTF-8; Windows PowerShell would decode it with the console's code page (a path in Korean, garbled)
+      $enc = [Console]::OutputEncoding
+      try { [Console]::OutputEncoding = New-Object Text.UTF8Encoding($false); $out = & $ExePath @Arguments 2>&1 | ForEach-Object { "$_" } } finally { [Console]::OutputEncoding = $enc }
+      return @{ exit = $LASTEXITCODE; out = @($out) }
+    }
     & $ExePath @Arguments | Out-Host
     return @{ exit = $LASTEXITCODE; out = @() }
   } finally { foreach ($k in $Env.Keys) { [Environment]::SetEnvironmentVariable($k, $old[$k], 'Process') } }
 }
 
-# the machine's sleep timeout on mains power, in seconds (0 = never), read by setting GUID and value position — the labels
+# the machine's sleep timeout on mains power, in seconds (0 = never), read by setting GUID and value position - the labels
 # of powercfg's output are in the language of Windows. $null when it cannot be read.
 function Get-EmsSleepOnAc {
   try {

@@ -7,13 +7,13 @@
   Run in an elevated Windows PowerShell from the extracted release folder (.\ops\install.ps1 ...). Every step checks
   before it acts, so after a failure fix the cause and run the same command again.
   The database and its logins are the DBA's (or yours, with a server administrator's login in SSMS): -PrintSql prints
-  the two blocks of T-SQL — before the first run (database, the schema owner, the runtime login and user) and after the
+  the two blocks of T-SQL - before the first run (database, the schema owner, the runtime login and user) and after the
   schema exists (the runtime user into ems_runtime). EMS itself never creates logins.
-  Steps (the share block names them): verify (SHA256SUMS, mark of the web) · copy · sleep (a PC that sleeps on mains
-  power: warn) · migrate (schema, grants, first administrator) · secrets (with -SecretsFile) · task · ready (ems.log) ·
+  Steps (the share block names them): verify (SHA256SUMS, mark of the web) - copy - sleep (a PC that sleeps on mains
+  power: warn) - migrate (schema, grants, first administrator) - secrets (with -SecretsFile) - task - ready (ems.log) -
   health (loopback / plain HTTP only).
   Passwords are typed when asked; for unattended use they can be given as SecureString / PSCredential parameters.
-  Exit 0 installed · 1 a step failed (the share block says which and why).
+  Exit 0 installed - 1 a step failed (the share block says which and why).
 
 .EXAMPLE
   .\ops\install.ps1 -PrintSql -DbName ems

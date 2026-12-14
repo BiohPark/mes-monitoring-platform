@@ -58,3 +58,12 @@ test('B6 release folder: checksums, SBOM, no dev tools', { timeout: 120000 }, as
   assert.strictEqual(bi.exe_sha256, exeSha); assert.strictEqual(bi.packages, lib.length);
   fs.rmSync(tmp, { recursive: true, force: true });
 });
+
+// Windows PowerShell 5.1 reads a script without a byte-order mark in the machine's code page: a non-ASCII character
+// (an em dash) can end a string early and the whole script fails to parse. The shipped scripts stay ASCII.
+test('B6 ops scripts are ASCII only', () => {
+  for (const f of fs.readdirSync(path.join(root, 'ops')).filter(f => /\.ps1$/.test(f))) {
+    const bad = [...fs.readFileSync(path.join(root, 'ops', f), 'utf8')].findIndex(c => c.charCodeAt(0) > 127);
+    assert.strictEqual(bad, -1, `${f}: a non-ASCII character at ${bad}`);
+  }
+});

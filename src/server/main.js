@@ -140,13 +140,17 @@ async function runRestoreCheck() {
   if (!restoreCheckOnly) throw new Refused(EXIT.fatal, 'restore_check_needs_file', { hint: 'ems --restore-check <backup file on the SQL Server machine>' });
   const cfg = storageConfig({ ...env, EMS_DB_USER: env.EMS_DBA_USER, EMS_DB_PASSWORD: env.EMS_DBA_PASSWORD });
   let r;
+  // a copy that could not be dropped is site data left online: its name is printed and the run fails
+  const left = (copy, dropped) => { if (copy && dropped !== 'yes') { process.stdout.write(`copy_left: ${copy}\n`); return true; } return false; };
   try { r = await require('./backup').restoreCheck(cfg, { file: restoreCheckOnly, files: migrationFiles(), log }); } catch (e) {
+    if (e.copy) left(e.copy, 'no');
     if (e.code === 'backup_unusable') throw new Refused(2, 'backup_unusable', { number: e.number, hint: 'RESTORE VERIFYONLY failed: the file is damaged, incomplete or not a backup' });
     if (e.code === 'restore_not_permitted') throw new Refused(EXIT.access, e.code, { number: e.number, hint: 'EMS_DBA_USER must be a login with dbcreator (or sysadmin): reading a backup needs CREATE DATABASE' });
     if (/^restore_/.test(e.code || '')) throw new Refused(EXIT.fatal, e.code, { need_bytes: e.need_bytes, free_bytes: e.free_bytes });
     throw e;
   }
   printKv(r);
+  if (left(r.copy, r.dropped)) throw new Refused(EXIT.fatal, 'restore_check_copy_left', { hint: 'drop the database named on the copy_left line' });
   if (r.schema === 'foreign') throw new Refused(EXIT.schema, 'restore_check_foreign', { hint: 'the backup holds a schema history this executable does not know' });
 }
 
@@ -174,10 +178,12 @@ async function diagnose() {
     // the site's values: a secret found in the text means the filter failed — nothing is written; a name of the site
     // (host, account, folder) is replaced by "?" wherever it still stands. Only the kind is said, never the value
     let masked = 0; let body = text;
-    for (const [k, v, secret] of siteValues(env)) {
-      if (!body.includes(v)) continue;
+    const escape = v => v.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    for (const [k, v, secret] of siteValues(env, (d.config && d.config.secrets && d.config.secrets.names) || secretNamesSeen)) {
+      const re = new RegExp(escape(v), 'gi');   // case does not hide a name (PLANTDB, plantdb)
+      if (!re.test(body)) continue;
       if (secret) { process.stderr.write(`bundle_refused: the text would contain the value of ${k}; nothing written\n`); process.exit(2); }
-      masked += body.split(v).length - 1; body = body.split(v).join('?');
+      body = body.replace(new RegExp(escape(v), 'gi'), () => { masked++; return '?'; });
     }
     body += `masked: ${masked}\n`;
     try { fs.writeFileSync(outFile, body, { flag: 'wx' }); } catch (e) { process.stderr.write(`cannot write ${e.code || 'error'}\n`); process.exit(1); }
@@ -201,23 +207,28 @@ function releaseCheck() {
   } catch { return 'unreadable'; }
 }
 // what of this site must never be in a diagnostics file: secret values and the names that identify the site
-function siteValues(e) {
+function siteValues(e, secretNames = []) {
   const out = [];
+  const fromFile = new Set(secretNames);
   for (const [k, v] of Object.entries(e)) {
     if (!v || typeof v !== 'string') continue;
-    if (/^EMS_/.test(k) && /(PASSWORD|TOKEN|SECRET|_PW$)/.test(k) && v.length >= 6) out.push([k, v, true]);
-    if (['EMS_DB_SERVER', 'EMS_DB_USER', 'EMS_LOG_DIR', 'EMS_RUN_DIR', 'EMS_MIGRATE_USER', 'EMS_DBA_USER', 'COMPUTERNAME', 'USERDOMAIN', 'USERNAME'].includes(k)) out.push([k, v]);
-    if (k === 'EMS_HOSTS') for (const x of v.split(',')) out.push([k, x.trim()]);
+    // every value the secrets file gave, and anything named like a secret (EMS_SRC_APIKEY, EMS_SRC_X_CREDENTIAL, ...)
+    if (fromFile.has(k) || (/^EMS_/.test(k) && !/_ENV$/.test(k) && /(PASS|PWD|_PW$|TOKEN|SECRET|KEY|CRED|AUTH)/.test(k))) { if (v.length >= 4) out.push([k, v, true]); continue; }
+    if (['EMS_DB_USER', 'EMS_LOG_DIR', 'EMS_RUN_DIR', 'EMS_MIGRATE_USER', 'EMS_DBA_USER', 'EMS_DB_NAME', 'COMPUTERNAME', 'USERDOMAIN', 'USERNAME', 'USERDNSDOMAIN', 'LOGONSERVER'].includes(k)) out.push([k, v.replace(/^\\\\/, '')]);
+    // a server setting is host\instance,port: each part on its own, and the first label of a dotted name
+    if (k === 'EMS_DB_SERVER' || k === 'EMS_HOSTS') for (const x of v.split(/[\\,]/)) { const h = x.trim(); out.push([k, h]); if (/[A-Za-z]/.test(h)) out.push([k, h.split('.')[0]]); }
   }
-  out.push(['log folder', logDir], ['run folder', runDir], ['host name', require('node:os').hostname()]);
+  const host = require('node:os').hostname();
+  out.push(['log folder', logDir], ['run folder', runDir], ['host name', host], ['host name', host.split('.')[0]]);
   // longest first: a folder before the host name inside it
-  return out.filter(([, v, secret]) => v && (secret || (v.length >= 4 && !/^(localhost|127\.0\.0\.1|::1)$/i.test(v)))).sort((a, b) => b[1].length - a[1].length);
+  return out.filter(([, v, secret]) => v && (secret || (v.length >= 4 && !/^(localhost|127\.0\.0\.1|::1|ems|sa|admin)$/i.test(v)))).sort((a, b) => b[1].length - a[1].length);
 }
+let secretNamesSeen = [];
 async function diagnoseRun(progress) {
   let pool = null; let d = null; let host = null;
   // the secrets file first (the database password may be in it); when it cannot be opened that is said and the run
   // goes on with the environment alone
-  let secrets; try { const s = await loadSecrets({ env }); env = s.env; secrets = s.info; } catch (x) { secrets = { error: x.reason || 'error' }; }
+  let secrets; try { const s = await loadSecrets({ env }); env = s.env; secrets = s.info; secretNamesSeen = s.info.names || []; } catch (x) { secrets = { error: x.reason || 'error' }; }
   let tls = null; try { const w = webPort(); tls = { mode: w.mode, cert: w.tls ? w.tls.facts : null }; } catch (x) { tls = { mode: x.event || 'error', reason: (x.detail && x.detail.reason) || null, cert: null }; }
   const collectDiagnostics = o => collectAll({ ...o, tls, secrets });
   try {

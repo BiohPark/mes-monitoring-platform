@@ -9,9 +9,9 @@
   A running EMS does not have to stop; a migrate run in progress makes the backup wait (then refuse: backup_locked).
   The printed lines (file, backup_set_id, LSNs, schema_version, sha256 when the file is on this machine) are what an
   upgrade record keeps. Checking that the file restores needs a login that may create databases: ops\restore-check.ps1.
-  Scheduled backups are the DBA's (SQL Agent, or a task with its own backup-operator login) — the EMS task account and
+  Scheduled backups are the DBA's (SQL Agent, or a task with its own backup-operator login) - the EMS task account and
   its secrets file never hold the schema owner's password.
-  Exit 0 written · 3 a migration holds the schema · other: see the printed event.
+  Exit 0 written - 3 a migration holds the schema - other: see the printed event.
 
 .EXAMPLE
   .\ops\backup.ps1 -MigrateUser ems_schema

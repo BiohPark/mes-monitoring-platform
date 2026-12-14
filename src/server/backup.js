@@ -66,6 +66,9 @@ async function backup(cfg, { folder = null, lockMs = 10000, log = () => {} } = {
         CONVERT(varchar(33), b.backup_finish_date, 126) AS finish_local
       FROM msdb.dbo.backupset b JOIN msdb.dbo.backupmediafamily m ON m.media_set_id = b.media_set_id
       WHERE m.physical_device_name = @f ORDER BY b.backup_set_id DESC`).then(r => r.recordset[0] || null, () => null);
+    // a file of that name existed (it should not: time + random) and the set was added to it: a restore with FILE = 1 would
+    // read another set — refuse to report it as this backup
+    if (set && Number(set.position) !== 1) throw fail('backup_file_reused', { position: set.position });
     const done = messages.map(m => /processed (\d+) pages in ([\d.]+) seconds/i.exec(m)).find(Boolean);
     const out = {
       file, database: facts.db, schema_version: facts.schema_version, compressed,
@@ -97,7 +100,7 @@ const q = name => `[${String(name).replace(/]/g, ']]')}]`;
 // restoreCheck(cfg (any database; master is used), { file, files }) -> { verify: 'ok', database_in_backup, copy, files, schema, schema_version, admins, rows, dropped }
 async function restoreCheck(cfg, { file, files, log = () => {} }) {
   const pool = await onePool({ ...cfg, database: 'master' });
-  let copy = null;
+  let copy = null; let ours = false; let failed = null;   // ours: this run checked the name was free and started the restore under it
   const out = { verify: null, copy: null, dropped: null };
   try {
     try { await pool.request().input('f', sql.NVarChar(4000), file).query('RESTORE VERIFYONLY FROM DISK = @f WITH FILE = 1, CHECKSUM'); out.verify = 'ok'; } catch (e) {
@@ -124,7 +127,8 @@ async function restoreCheck(cfg, { file, files, log = () => {} }) {
     out.space = free == null ? 'unknown' : free > need * 1.1 ? 'ok' : 'short';
     if (out.space === 'short') throw fail('restore_space_short', { need_bytes: need, free_bytes: free });
     const taken = (await pool.request().input('c', sql.NVarChar(128), copy).query('SELECT DB_ID(@c) AS id')).recordset[0].id;
-    if (taken != null) throw fail('restore_name_taken');
+    if (taken != null) { const name = copy; copy = null; throw fail('restore_name_taken', { copy: name }); }   // not ours: never dropped
+    ours = true;
     const req = pool.request().input('c', sql.NVarChar(128), copy).input('f', sql.NVarChar(4000), file);
     moves.forEach((m, i) => req.input(`l${i}`, sql.NVarChar(128), m.logical).input(`p${i}`, sql.NVarChar(4000), m.physical));
     out.copy = copy;
@@ -138,16 +142,20 @@ async function restoreCheck(cfg, { file, files, log = () => {} }) {
     for (const t of ['signal', 'state_transition', 'alert', 'audit_log', 'sample_hourly']) out.rows[t] = (await pool.request().query(`SELECT COUNT_BIG(*) AS n FROM ${q(copy)}.dbo.${q(t)}`)).recordset[0].n;
     log({ event: 'restore_check_done', schema: out.schema, schema_version: out.schema_version, admins: out.admins });
     return out;
+  } catch (e) {
+    failed = e;
+    throw e;
   } finally {
     // the copy goes, whatever happened after its name was chosen (a restore that failed half-way leaves it RESTORING).
     // The name has this run's time and random part: no other database can have it.
-    if (copy) {
+    if (copy && ours) {
       out.dropped = await pool.request().input('c', sql.NVarChar(128), copy).query(`IF DB_ID(@c) IS NOT NULL BEGIN
           IF DATABASEPROPERTYEX(@c, 'Status') = 'ONLINE' EXEC (N'ALTER DATABASE ' + N'${q(copy).replace(/'/g, "''")}' + N' SET SINGLE_USER WITH ROLLBACK IMMEDIATE');
           EXEC (N'DROP DATABASE ' + N'${q(copy).replace(/'/g, "''")}');
         END
         SELECT CASE WHEN DB_ID(@c) IS NULL THEN 1 ELSE 0 END AS gone`).then(r => (r.recordset[0].gone ? 'yes' : 'no'), () => 'no');
       if (out.dropped !== 'yes') log({ event: 'restore_check_copy_left', hint: 'drop the database whose name ends in the printed _rc_ name' });
+      if (failed && out.dropped !== 'yes') failed.copy = copy;   // the caller prints the name of a copy left behind
     }
     await pool.close().catch(() => {});
   }

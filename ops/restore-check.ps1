@@ -4,12 +4,12 @@
   (ems.exe --restore-check). The live database is never touched.
 
 .DESCRIPTION
-  Needs a login that may create databases (dbcreator or sysadmin) — typed here, used for this one run. The copy gets a
+  Needs a login that may create databases (dbcreator or sysadmin) - typed here, used for this one run. The copy gets a
   fresh name (<db>_rc_<UTC time>_<random>) and fresh file names in the instance's default data and log folders; it is
   dropped at the end, also after a failure. Free space is checked when the login may see it.
-  What is printed: verify ok, the schema history compared with this ems.exe (match · prefix = an older release ·
+  What is printed: verify ok, the schema history compared with this ems.exe (match - prefix = an older release -
   foreign), administrators, row counts, dropped yes. Record it as the restore drill (docs/operations.md, Backup).
-  Exit 0 restorable · 2 the file is not a usable backup · 3 foreign schema history · 5 the login may not restore.
+  Exit 0 restorable - 2 the file is not a usable backup - 3 foreign schema history - 5 the login may not restore.
 
 .EXAMPLE
   .\ops\restore-check.ps1 -File 'E:\SQLBackup\EMS\ems_20261214T083000Z_a1b2c3.bak' -DbaUser sa

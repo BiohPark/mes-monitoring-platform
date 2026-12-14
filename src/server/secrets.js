@@ -76,7 +76,8 @@ async function loadSecrets({ env = process.env, platform = process.platform, run
     if (env[k] != null && env[k] !== '') shadowed.push(k);
     taken[k] = v; count++;
   }
-  return { env: overlay(env, taken), info: { source: 'dpapi', count, ignored, shadowed } };
+  // names: what came from the file (every value of it is a secret: --diagnose --out refuses to write any of them)
+  return { env: overlay(env, taken), info: { source: 'dpapi', count, ignored, shadowed, names: Object.keys(taken) } };
 }
 
 module.exports = { loadSecrets, SCRIPT, ALLOWED };

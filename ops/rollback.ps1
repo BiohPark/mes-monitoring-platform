@@ -5,14 +5,16 @@
 
 .DESCRIPTION
   Run in an elevated Windows PowerShell from the installation folder (.\ops\rollback.ps1).
-  1. Stops EMS and disables its task.
-  2. Asks the old executable what it finds in the database. When the upgrade applied a migration the old build does not
-     know (schema_newer), the database must first be restored from the backup the upgrade made — a DBA step, never done
-     by a script: this prints the T-SQL with the recorded file and stops (exit 6). Everything written after that backup
-     is lost by the restore. When the DBA has restored it, run this again with -AfterRestore.
+  1. Checks the record against what is there: ems.prev.exe must be the file the upgrade kept (SHA-256), the machine
+     settings must name the database the upgrade worked on. Then stops EMS and disables its task.
+  2. Reads the database's schema version (with the installed executable) and compares it with the version before the
+     upgrade. Higher: the upgrade applied a migration the old build does not know, and the database must first be
+     restored from the backup the upgrade made - a DBA step, never done by a script: this prints the T-SQL with the
+     recorded file and stops (exit 6). Everything written after that backup is lost by the restore. When the DBA has
+     restored it, run this again with -AfterRestore. Lower: restored from another backup - refused.
   3. Puts ems.prev.exe and ops.prev\ back, re-applies the old build's grants (its migrate run: no schema change), enables
      and starts the task if it was enabled before the upgrade, and waits until EMS says ready.
-  Exit 0 rolled back · 6 a restore is needed first · 1 a step failed (the share block says which and why).
+  Exit 0 rolled back - 6 a restore is needed first - 1 a step failed (the share block says which and why).
 
 .EXAMPLE
   .\ops\rollback.ps1 -MigrateUser ems_schema
@@ -38,22 +40,28 @@ function Invoke-Steps {
   $recordFile = Join-Path $InstallDir 'upgrade.json'
   if (-not (Test-Path -LiteralPath $recordFile)) { Write-Host "no upgrade record in $InstallDir"; Add-EmsStep $share 'record' 'fail' 'no_record'; return }
   $rec = Get-Content -LiteralPath $recordFile -Raw | ConvertFrom-Json
+  if ([string]$rec.phase -eq 'rolled_back') { Write-Host 'this upgrade was already rolled back'; Add-EmsStep $share 'record' 'skip' 'no_record'; $script:exit = 0; return }
   Set-EmsShareVersion $share ([string]$rec.old_build)
   $exe = Join-Path $InstallDir 'ems.exe'; $prev = Join-Path $InstallDir 'ems.prev.exe'; $prevOps = Join-Path $InstallDir 'ops.prev'
   if (-not (Test-Path -LiteralPath $prev) -or -not (Test-Path -LiteralPath $prevOps)) { Write-Host 'ems.prev.exe or ops.prev is missing'; Add-EmsStep $share 'record' 'fail' 'file_missing'; return }
+  # the kept executable must be the one this record kept (a later attempt that stopped early never replaced it)
+  if (-not $rec.prev_sha256 -or (Get-FileHash -LiteralPath $prev -Algorithm SHA256).Hash -ne [string]$rec.prev_sha256) { Write-Host 'ems.prev.exe is not the one the upgrade record kept'; Add-EmsStep $share 'record' 'fail' 'prev_changed'; return }
+  # and the database must be the one the upgrade worked on
+  $db = Get-EmsDbEnv $null 0 $null -TrustServerCert:$TrustServerCert
+  if ($db.EMS_DB_SERVER -ne [string]$rec.db_server -or $db.EMS_DB_NAME -ne [string]$rec.db_name -or ($rec.db_port -and $db.EMS_DB_PORT -ne [string]$rec.db_port)) { Write-Host "the machine settings name another database than the upgrade record ($($rec.db_name))"; Add-EmsStep $share 'record' 'fail' 'wrong_database'; return }
   Add-EmsStep $share 'record' 'ok'
 
   & (Join-Path $InstallDir 'ops\stop.ps1') -TaskName $TaskName -Disable
   $sx = $LASTEXITCODE
   Add-EmsStep $share 'stop' $(if ($sx -eq 0) { 'ok' } else { 'warn' }) $(if ($sx -eq 0) { $null } else { 'hard_kill' })
 
-  # what the old build finds in the database now
+  # what is in the database now, read by the installed (new) executable: the old one may not know --schema-status
   if (-not $MigratePassword) { $MigratePassword = Read-Host "password for $MigrateUser (schema owner)" -AsSecureString }
-  $db = Get-EmsDbEnv $null 0 $null -TrustServerCert:$TrustServerCert
-  $st = Invoke-EmsExe $prev @('--schema-status') ($db + @{ EMS_MIGRATE_USER = $MigrateUser; EMS_MIGRATE_PASSWORD = (ConvertFrom-EmsSecure $MigratePassword); EMS_LOG_DIR = $LogDir }) -Capture
+  $st = Invoke-EmsExe $exe @('--schema-status') ($db + @{ EMS_MIGRATE_USER = $MigrateUser; EMS_MIGRATE_PASSWORD = (ConvertFrom-EmsSecure $MigratePassword); EMS_LOG_DIR = $LogDir }) -Capture
   $status = ConvertFrom-EmsKv $st.out
-  if ($st.exit -ne 0) { Add-EmsStep $share 'record' 'fail' "exit_$($st.exit)"; return }
-  if ($status.problems -match 'schema_newer') {
+  if ($st.exit -ne 0 -or -not $status.applied_max) { Add-EmsStep $share 'record' 'fail' "exit_$($st.exit)"; return }
+  $now = [int]$status.applied_max; $before = [int]$rec.schema_version_before
+  if ($now -gt $before) {
     Add-EmsStep $share 'rollback' 'fail' 'restore_needed'
     $b = $rec.backup
     $qn = '[' + ([string]$rec.db_name -replace '\]', ']]') + ']'
@@ -61,9 +69,10 @@ function Invoke-Steps {
     $file = ([string]$b.file) -replace "'", "''"
     Write-Host @"
 
-The old build cannot run on the upgraded schema. A DBA restores the database from the backup the upgrade made
-(backup set $($b.backup_set_id), schema version $($b.schema_version), SHA-256 $($b.sha256)). EMS is stopped and its task
-disabled. Everything EMS recorded after that backup is lost. On the SQL Server, as a server administrator:
+The old build cannot run on the upgraded schema (version $now, before the upgrade $before). A DBA restores the database
+from the backup the upgrade made (backup set $($b.backup_set_id), schema version $($b.schema_version), SHA-256 $($b.sha256)).
+EMS is stopped and its task disabled. Everything EMS recorded after that backup is lost. On the SQL Server, as a server
+administrator:
 
   USE master;
   RESTORE HEADERONLY FROM DISK = N'$file';            -- check: DatabaseName $($rec.db_name), one backup set, IsCopyOnly 1
@@ -75,7 +84,8 @@ Then: .\ops\rollback.ps1 -AfterRestore
 "@
     $script:exit = 6; return
   }
-  if ($status.problems -ne '-') { Write-Host "the old build refuses this database: $($status.problems)"; Add-EmsStep $share 'rollback' 'fail' 'schema_refused'; return }
+  # a restore from another point in time (an older backup) would let the old build migrate it forward again: refuse
+  if ($now -lt $before) { Write-Host "the database is at schema version $now, the upgrade started at ${before} - it was restored from another backup"; Add-EmsStep $share 'rollback' 'fail' 'wrong_recovery_point'; return }
 
   # put the old files back
   Copy-Item -LiteralPath $prev -Destination $exe -Force
