@@ -478,7 +478,9 @@ function Invoke-Remove {
     if ($acct -and $acct.SID.Value -ne $sid) { & $say "local account $($Names.Account)"; $acct = $null }
     if ($sid) {
       if (-not (Revoke-MmpBatchLogon $sid)) { Write-Host 'the local security policy could not be read or written: the account''s batch-logon entry is still there'; $left += 'policy' }
-      # (Windows unloads the profile a little after the account's last process has ended)
+      # (Windows unloads the profile a little after the account's last process has ended - and only when nothing holds
+      #  a handle to one of its processes any more: this PowerShell lets go of any it may have)
+      [GC]::Collect(); [GC]::WaitForPendingFinalizers()
       $prof = Get-CimInstance -ClassName Win32_UserProfile -Filter "SID = '$sid'" -ErrorAction SilentlyContinue
       for ($i = 0; $i -lt 45 -and $prof -and $prof.Loaded; $i++) { Start-Sleep -Seconds 2; $prof = Get-CimInstance -ClassName Win32_UserProfile -Filter "SID = '$sid'" -ErrorAction SilentlyContinue }
       if ($prof) { try { $prof | Remove-CimInstance -ErrorAction Stop } catch { Write-Host 'the account''s profile is in use: restart the PC, then -Remove again'; $left += 'profile' } }

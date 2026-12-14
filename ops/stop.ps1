@@ -42,7 +42,9 @@ function Get-MmpRun {
   if (-not $found) { return $null }
   return ($found | Sort-Object { $_.at } | Select-Object -First 1)
 }
-function Test-Alive([int]$ProcessId) { return [bool](Get-Process -Id $ProcessId -ErrorAction SilentlyContinue) }
+# (asked of Windows' process list, not by opening the process: an open handle to a process that has ended keeps its
+#  logon session - and with it the account's profile - loaded for as long as this PowerShell lives)
+function Test-Alive([int]$ProcessId) { return [bool](Get-CimInstance -ClassName Win32_Process -Filter "ProcessId = $ProcessId" -ErrorAction SilentlyContinue) }
 # Stop-ScheduledTask returns before the process is gone (and its executable file free): wait for that
 function Stop-Hard([int]$ProcessId) {
   Stop-ScheduledTask -TaskName $TaskName
