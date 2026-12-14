@@ -416,6 +416,14 @@ function Invoke-Remove {
       for ($i = 0; $i -lt 20 -and (Get-TrialPid); $i++) { Start-Sleep -Seconds 1 }
     } elseif ($ours -eq $false -or ($null -eq $asid -and (Get-ScheduledTask -TaskName $Names.Task -ErrorAction SilentlyContinue))) { & $say "scheduled task $($Names.Task)" }
   }
+  # a task of that name that was not removed may be running from these folders against these databases: while it is
+  # there, nothing under it is taken away
+  if (Get-ScheduledTask -TaskName $Names.Task -ErrorAction SilentlyContinue) {
+    if (-not $script:foreign) { & $say "scheduled task $($Names.Task) (the kit has no record of having registered it)" }
+    Write-Host "nothing else was removed. The journal is kept ($JournalDir): deal with that task, then run -Remove again."
+    Add-MmpStep $share 'left' 'warn' 'left_not_ours'; Add-MmpStep $share 'remove' 'fail' 'left_not_ours'
+    return
+  }
 
   # 2. machine variables: each one only while it still has the value the installation wrote
   $ve = Get-Entry $J 'variables' 'MMP_*'
@@ -470,7 +478,9 @@ function Invoke-Remove {
     if ($acct -and $acct.SID.Value -ne $sid) { & $say "local account $($Names.Account)"; $acct = $null }
     if ($sid) {
       if (-not (Revoke-MmpBatchLogon $sid)) { Write-Host 'the local security policy could not be read or written: the account''s batch-logon entry is still there'; $left += 'policy' }
+      # (Windows unloads the profile a little after the account's last process has ended)
       $prof = Get-CimInstance -ClassName Win32_UserProfile -Filter "SID = '$sid'" -ErrorAction SilentlyContinue
+      for ($i = 0; $i -lt 45 -and $prof -and $prof.Loaded; $i++) { Start-Sleep -Seconds 2; $prof = Get-CimInstance -ClassName Win32_UserProfile -Filter "SID = '$sid'" -ErrorAction SilentlyContinue }
       if ($prof) { try { $prof | Remove-CimInstance -ErrorAction Stop } catch { Write-Host 'the account''s profile is in use: restart the PC, then -Remove again'; $left += 'profile' } }
       # the account goes last and only when its entry and its profile are gone (the next run still finds them by SID)
       if ($acct -and -not ($left -contains 'policy') -and -not ($left -contains 'profile')) { Remove-LocalUser -SID $sid }
@@ -484,8 +494,12 @@ function Invoke-Remove {
     $id = $null; try { $id = (Get-Content -LiteralPath $mk -Raw -ErrorAction Stop).Trim() } catch { $id = $null }
     if ($id -ne $J.id) { & $say "folder $($e.name) (no marker of this kit in it)"; continue }
     try {
-      if ($KeepLogs -and $e.name -ieq $Names.DataDir) { foreach ($c in Get-ChildItem -LiteralPath $e.name -Force) { if ($c.FullName -ine $Names.LogDir) { Remove-Item -LiteralPath $c.FullName -Recurse -Force -ErrorAction Stop } } }
-      else { Remove-Item -LiteralPath $e.name -Recurse -Force -ErrorAction Stop }
+      # the marker goes last: a removal cut short by a file in use leaves a folder the next run still knows as the kit's
+      foreach ($c in Get-ChildItem -LiteralPath $e.name -Force) {
+        if ($c.Name -eq '.mmp-trial-kit' -or ($KeepLogs -and $c.FullName -ieq $Names.LogDir)) { continue }
+        Remove-Item -LiteralPath $c.FullName -Recurse -Force -ErrorAction Stop
+      }
+      if (-not ($KeepLogs -and $e.name -ieq $Names.DataDir)) { Remove-Item -LiteralPath $e.name -Recurse -Force -ErrorAction Stop }
     } catch { Write-Host "could not remove all of $($e.name): a file is in use"; $left += 'folder' }
   }
 
