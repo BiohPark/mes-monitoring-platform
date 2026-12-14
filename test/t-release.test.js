@@ -14,7 +14,6 @@ const { ensureBuilt } = require('./browser');
 
 test('B6 release folder: checksums, SBOM, no dev tools', { timeout: 120000 }, async () => {
   ensureBuilt();
-  if (!fs.existsSync(path.join(dist, 'build-stamp.json'))) require('node:child_process').execFileSync(process.execPath, [path.join(root, 'build/build.mjs'), 'main'], { cwd: root, stdio: 'ignore' });
   const { release, purl } = await import('../build/release.mjs');
   assert.strictEqual(purl('@azure/core-auth', '1.2.3'), 'pkg:npm/%40azure/core-auth@1.2.3');
   // a stand-in project: the real bundle's metafiles and packages, a stand-in executable

@@ -23,10 +23,25 @@ function newest(dir) {
   }
   return t;
 }
+// Test files run as separate processes at the same time, and the build empties dist/ before it writes: two builds at
+// once destroy each other's output. One builds (a lock folder: mkdir is atomic), the others wait and look again.
 function ensureBuilt() {
-  const out = [path.join(ROOT, 'dist/server.cjs'), path.join(ROOT, 'dist/web/app.js')];
-  const built = out.every(f => fs.existsSync(f)) ? Math.min(...out.map(f => fs.statSync(f).mtimeMs)) : 0;
-  if (built < newest(path.join(ROOT, 'src'))) execFileSync(process.execPath, [path.join(ROOT, 'build/build.mjs'), 'main'], { cwd: ROOT, stdio: 'ignore' });
+  const out = [path.join(ROOT, 'dist/server.cjs'), path.join(ROOT, 'dist/web/app.js'), path.join(ROOT, 'dist/build-stamp.json')];
+  const fresh = () => { try { return Math.min(...out.map(f => fs.statSync(f).mtimeMs)) >= newest(path.join(ROOT, 'src')); } catch { return false; } };
+  if (fresh()) return;
+  const lock = path.join(ROOT, '.cache', 'build.lock');
+  fs.mkdirSync(path.dirname(lock), { recursive: true });
+  const until = Date.now() + 180000;
+  for (;;) {
+    try { fs.mkdirSync(lock); break; } catch (e) {
+      if (e.code !== 'EEXIST') throw e;
+      // a lock left by a run that died: older than any build takes
+      try { if (Date.now() - fs.statSync(lock).mtimeMs > 120000) { fs.rmdirSync(lock); continue; } } catch { continue; }
+      if (Date.now() > until) throw new Error('waited 3 minutes for another build to finish');
+      Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 250);
+    }
+  }
+  try { if (!fresh()) execFileSync(process.execPath, [path.join(ROOT, 'build/build.mjs'), 'main'], { cwd: ROOT, stdio: 'ignore' }); } finally { try { fs.rmdirSync(lock); } catch { /* gone */ } }
 }
 
 // A launch failure (sandbox, permissions, missing libraries) is reported as such, not as a failed UI assertion.
