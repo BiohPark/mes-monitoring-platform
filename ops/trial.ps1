@@ -52,7 +52,7 @@ $ErrorActionPreference = 'Stop'
 . (Join-Path $PSScriptRoot 'common.ps1')
 
 $verb = if ($Install) { 'install' } elseif ($Remove) { 'remove' } elseif ($Check) { 'check' } elseif ($Provoke) { 'provoke' } else { 'plan' }
-if (@($Install, $Remove, $Check, [bool]$Provoke | Where-Object { $_ }).Count -gt 1) { Write-Host 'one verb at a time: -Plan, -Install, -Provoke, -Check or -Remove'; exit 2 }
+if (@($Plan, $Install, $Remove, $Check, [bool]$Provoke | Where-Object { $_ }).Count -gt 1) { Write-Host 'one verb at a time: -Plan, -Install, -Provoke, -Check or -Remove'; exit 2 }
 $share = New-MmpShare "trial-$verb"
 Set-MmpShareVersion $share (Get-MmpBuild $Folder)
 $script:exit = 1
@@ -67,13 +67,13 @@ $N = @{
 $N.Secrets = Join-Path $N.DataDir 'secrets\secrets.bin'
 $N.LogDir = Join-Path $N.DataDir 'logs'; $N.RunDir = Join-Path $N.DataDir 'run'
 $VarNames = @('MMP_DB_SERVER', 'MMP_DB_PORT', 'MMP_DB_NAME', 'MMP_DB_USER', 'MMP_PORT', 'MMP_HOST', 'MMP_LOG_DIR', 'MMP_RUN_DIR', 'MMP_SECRETS_FILE', 'MMP_DB_TRUST_CERT',
-  'MMP_TLS_PFX', 'MMP_PLAIN_HTTP', 'MMP_PROXY', 'MMP_HOSTS', 'MMP_DB_PASSWORD', 'MMP_TLS_PFX_PASSWORD')
+  'MMP_TLS_PFX', 'MMP_PLAIN_HTTP', 'MMP_PROXY', 'MMP_HOSTS', 'MMP_DB_PASSWORD', 'MMP_TLS_PFX_PASSWORD', 'MMP_DB_CA_FILE')
 $journalFile = Join-Path $JournalDir 'journal.json'
 $Levels = @{ red = @(95, 20, 30); amber = @(60, 20, 30); clear = @(20, 20, 30) }   # line_a, line_b, queue
 
 # --- SQL Server, with your Windows sign-in (.NET's own client: nothing to install)
 function Open-Sql([string]$DataSource, [string]$Database = 'master') {
-  $c = New-Object System.Data.SqlClient.SqlConnection("Data Source=$DataSource;Initial Catalog=$Database;Integrated Security=SSPI;Connect Timeout=8;Application Name=mmp-trial-kit")
+  $c = New-Object System.Data.SqlClient.SqlConnection("Data Source=$DataSource;Initial Catalog=$Database;Integrated Security=SSPI;Connect Timeout=8;Pooling=false;Application Name=mmp-trial-kit")
   $c.Open(); return $c
 }
 function Invoke-Sql($Conn, [string]$Text, [hashtable]$P = @{}) {
@@ -96,8 +96,9 @@ function Test-SqlPrereq {
   $same = $false
   if ($tcp) { try { $same = ((Get-SqlScalar $tcp "SELECT CAST(SERVERPROPERTY('ProcessID') AS int)") -eq $f.pid) } finally { $tcp.Close() } }
   if (-not $same) { $conn.Close(); return @{ ok = $false; code = 'sql_tcp_off'; hint = "this SQL Server does not answer on TCP 127.0.0.1:$SqlPort (TCP/IP is off, or the port is another: -SqlPort). See the checklist" } }
-  $dyn = Invoke-Sql $conn "SELECT value_name, CAST(value_data AS nvarchar(100)) AS v FROM sys.dm_server_registry WHERE registry_key LIKE N'%SuperSocketNetLib\Tcp\IPAll' AND value_name IN (N'TcpPort', N'TcpDynamicPorts')"
-  $fixed = @($dyn | Where-Object { $_.value_name -eq 'TcpPort' -and "$($_.v)".Trim() }).Count -gt 0
+  # fixed: some TCP entry of the instance (IPAll, or the loopback address's own) names this port as its TcpPort
+  $reg = Invoke-Sql $conn "SELECT CAST(value_data AS nvarchar(100)) AS v FROM sys.dm_server_registry WHERE registry_key LIKE N'%SuperSocketNetLib\Tcp\IP%' AND value_name = N'TcpPort'"
+  $fixed = @($reg | Where-Object { @("$($_.v)" -split ',' | ForEach-Object { $_.Trim() }) -contains "$SqlPort" }).Count -gt 0
   if (-not $fixed) { $conn.Close(); return @{ ok = $false; code = 'sql_dynamic_port'; hint = 'this SQL Server takes a new TCP port at every start (dynamic port): give it a fixed one. See the checklist' } }
   return @{ ok = $true; conn = $conn }
 }
@@ -106,7 +107,7 @@ function Test-SqlPrereq {
 function Read-Journal { if (Test-Path -LiteralPath $journalFile) { return (Get-Content -LiteralPath $journalFile -Raw | ConvertFrom-Json) } return $null }
 function Save-Journal($J) { $tmp = "$journalFile.new"; $J | ConvertTo-Json -Depth 6 | Set-Content -LiteralPath $tmp -Encoding UTF8; Move-Item -LiteralPath $tmp -Destination $journalFile -Force }
 function New-Journal {
-  New-Item -ItemType Directory -Force -Path $JournalDir | Out-Null
+  New-Item -ItemType Directory -Path $JournalDir -ErrorAction Stop | Out-Null   # (fails when it exists: never taken over)
   $acl = New-Object System.Security.AccessControl.DirectorySecurity
   $acl.SetAccessRuleProtection($true, $false)
   $acl.SetOwner((New-Object System.Security.Principal.SecurityIdentifier 'S-1-5-32-544'))
@@ -144,7 +145,7 @@ function Get-Presence($Conn) {
     foreach ($d in $N.Db, $N.ProbeDb) { $p["database $d"] = $null -ne (Get-SqlScalar $Conn 'SELECT DB_ID(@n)' @{ n = $d }) }
     foreach ($l in $N.Schema, $N.App, $N.Reader) { $p["SQL login $l"] = $null -ne (Get-SqlScalar $Conn 'SELECT SUSER_ID(@n)' @{ n = $l }) }
   }
-  $p["the kit's journal $JournalDir"] = Test-Path -LiteralPath $journalFile
+  $p["the kit's journal $JournalDir"] = Test-Path -LiteralPath $JournalDir
   return $p
 }
 
@@ -178,7 +179,7 @@ function Invoke-Install {
     if ($legacy.failed -or $legacy.found.Count) { Write-Host 'an installation under the earlier name is on this PC (or Task Scheduler could not be read): see ops\install.ps1'; Add-MmpStep $share 'legacy' 'fail' 'legacy_install_found'; return }
     $p = Get-Presence $sql
     $taken = @($p.Keys | Where-Object { $p[$_] })
-    if ($taken.Count) { Write-Host 'in the way (nothing was changed):'; $taken | ForEach-Object { Write-Host "  $_" }; Write-Host 'a trial that is already here is removed with -Remove; anything else is not the kit''s to touch'; Add-MmpStep $share 'collision' 'fail' $(if ($p["the kit's journal $JournalDir"]) { 'journal_exists' } else { 'exists_already' }); return }
+    if ($taken.Count) { Write-Host 'in the way (nothing was changed):'; $taken | ForEach-Object { Write-Host "  $_" }; Write-Host 'a trial that is already here is removed with -Remove; anything else is not the kit''s to touch'; Add-MmpStep $share 'collision' 'fail' $(if (Test-Path -LiteralPath $journalFile) { 'journal_exists' } else { 'exists_already' }); return }
     Add-MmpStep $share 'collision' 'ok'
     if (-not $AdminPassword) { $AdminPassword = Read-Host 'choose the password of the web sign-in "admin" (12 characters or more; you will type it in the browser)' -AsSecureString }
     if ($AdminPassword.Length -lt 12) { Add-MmpStep $share 'migrate' 'fail' 'admin_password_short'; return }
@@ -190,10 +191,10 @@ function Invoke-Install {
     $acctPw = New-RandomPassword
     $e = Start-Entry $J 'account' $N.Account
     try {
-      New-LocalUser -Name $N.Account -Password $acctPw -PasswordNeverExpires -UserMayNotChangePassword -Description "MMP trial kit $($J.id)" -ErrorAction Stop | Out-Null
-      $sid = (Get-LocalUser -Name $N.Account).SID.Value
+      $user = New-LocalUser -Name $N.Account -Password $acctPw -PasswordNeverExpires -UserMayNotChangePassword -Description "MMP trial kit $($J.id)" -ErrorAction Stop
+      $sid = $user.SID.Value
       Complete-Entry $J $e $sid
-      Add-LocalGroupMember -SID 'S-1-5-32-545' -Member $N.Account -ErrorAction Stop
+      Add-LocalGroupMember -SID 'S-1-5-32-545' -Member $user -ErrorAction Stop   # (the object: a domain account of the same name is never meant)
     } catch { Write-Host "the local account could not be made: $($_.Exception.Message)"; Add-MmpStep $share 'account' 'fail' 'account_failed'; return }
     Add-MmpStep $share 'account' 'ok'
     if ($StopAfter -eq 'account') { Add-MmpStep $share 'sql' 'skip' 'stopped_by_hook'; return }
@@ -207,10 +208,13 @@ function Invoke-Install {
       Complete-Entry $J $e $J.id
     }
     foreach ($k in 'Schema', 'App', 'Reader') {
-      $e = Start-Entry $J 'login' $N[$k]
+      # the login's SID is chosen here and written down BEFORE the login is made: a login of this name with another SID
+      # is never the kit's, whatever happened in between
+      $sb = New-Object byte[] 16; [Security.Cryptography.RandomNumberGenerator]::Create().GetBytes($sb)
+      $lsid = '0x' + (($sb | ForEach-Object { $_.ToString('X2') }) -join '')
+      $e = Start-Entry $J 'login' $N[$k]; $e.id = $lsid; Save-Journal $J
       # CREATE LOGIN takes no parameter for the password: the statement is put together on the server (QUOTENAME)
-      [void](Invoke-Sql $sql "DECLARE @s nvarchar(max) = N'CREATE LOGIN [$($N[$k])] WITH PASSWORD = ' + QUOTENAME(@p, '''') + N', CHECK_POLICY = OFF, DEFAULT_DATABASE = [master]'; EXEC (@s)" @{ p = (ConvertFrom-MmpSecure $pw[$k]) })
-      $lsid = Get-SqlScalar $sql "SELECT CONVERT(varchar(200), SUSER_SID(@n), 1)" @{ n = $N[$k] }
+      [void](Invoke-Sql $sql "DECLARE @s nvarchar(max) = N'CREATE LOGIN [$($N[$k])] WITH PASSWORD = ' + QUOTENAME(@p, '''') + N', SID = $lsid, CHECK_POLICY = OFF, DEFAULT_DATABASE = [master]'; EXEC (@s)" @{ p = (ConvertFrom-MmpSecure $pw[$k]) })
       Complete-Entry $J $e $lsid
     }
     [void](Invoke-Sql $sql "USE [$($N.Db)]; CREATE USER [$($N.Schema)] FOR LOGIN [$($N.Schema)]; ALTER ROLE db_owner ADD MEMBER [$($N.Schema)]; CREATE USER [$($N.App)] FOR LOGIN [$($N.App)]; USE master")
@@ -219,12 +223,16 @@ function Invoke-Install {
     if ($StopAfter -eq 'sql') { Add-MmpStep $share 'migrate' 'skip' 'stopped_by_hook'; return }
 
     # 3. the collector's credentials into the secrets file, before MMP ever starts (names only reach MMP's configuration)
-    $e = Start-Entry $J 'folder' $N.DataDir; Complete-Entry $J $e $N.DataDir
-    $e = Start-Entry $J 'folder' $N.InstallDir; Complete-Entry $J $e $N.InstallDir
-    $e = Start-Entry $J 'variables' 'MMP_*'; Complete-Entry $J $e ($VarNames -join ',')
+    # the two folders are made here (never taken over) and marked with the journal's id: only a marked folder is removed
+    foreach ($d in $N.DataDir, $N.InstallDir) {
+      $e = Start-Entry $J 'folder' $d
+      New-Item -ItemType Directory -Path $d -ErrorAction Stop | Out-Null
+      Set-Content -LiteralPath (Join-Path $d '.mmp-trial-kit') -Value $J.id -Encoding ASCII
+      Complete-Entry $J $e $J.id
+    }
     $setSecret = Join-Path $PSScriptRoot 'set-secret.ps1'
-    $N.Reader | & $setSecret -Name MMP_SRC_TRIAL_READER_USER -File $N.Secrets -Account $N.Account | Out-Host
-    ConvertFrom-MmpSecure $pw.Reader | & $setSecret -Name MMP_SRC_TRIAL_READER_PASSWORD -File $N.Secrets -Account $N.Account | Out-Host
+    $N.Reader | & $setSecret -Name MMP_SRC_TRIAL_READER_USER -File $N.Secrets -Account "$env:COMPUTERNAME\$($N.Account)" | Out-Host
+    ConvertFrom-MmpSecure $pw.Reader | & $setSecret -Name MMP_SRC_TRIAL_READER_PASSWORD -File $N.Secrets -Account "$env:COMPUTERNAME\$($N.Account)" | Out-Host
     Add-MmpStep $share 'secrets' 'ok'
 
     # 4. the schema (with the release folder's executable), then the runtime user into its role
@@ -245,7 +253,12 @@ function Invoke-Install {
       Credential = (New-Object Management.Automation.PSCredential("$env:COMPUTERNAME\$($N.Account)", $acctPw)) }
     & (Join-Path $PSScriptRoot 'install.ps1') @ip | Out-Host
     $ix = $LASTEXITCODE
-    if (Get-ScheduledTask -TaskName $N.Task -ErrorAction SilentlyContinue) { Complete-Entry $J $e (Join-Path $N.InstallDir 'mmp.exe') }
+    if ((Test-TrialTask $sid) -eq $true) { Complete-Entry $J $e (Join-Path $N.InstallDir 'mmp.exe') }
+    # the machine variables as they are now (names and values; no password is among them with a secrets file):
+    # -Remove clears a variable only while it still has the value written here
+    $ve = Start-Entry $J 'variables' 'MMP_*'
+    $set = @{}; foreach ($v in $VarNames) { $val = [Environment]::GetEnvironmentVariable($v, 'Machine'); if ($val -and $v -notmatch 'PASSWORD') { $set[$v] = $val } }
+    Complete-Entry $J $ve $set
     if ($ix -ne 0) { Add-MmpStep $share 'task' 'fail' "exit_$ix"; return }
     Add-MmpStep $share 'task' 'ok'
     if ((Wait-MmpHealth $Port 90) -ne 200) { Add-MmpStep $share 'health' 'fail' 'ready_timeout'; return }
@@ -274,6 +287,7 @@ function Invoke-Install {
 }
 
 function Invoke-Provoke {
+  if (-not (Test-MmpElevated)) { Add-MmpStep $share 'provoke' 'fail' 'not_elevated'; return }
   $J = Read-Journal
   if (-not $J) { Write-Host 'no trial is installed here (no journal)'; Add-MmpStep $share 'provoke' 'fail' 'no_journal'; return }
   $sql = Open-Sql $J.sql_instance $N.ProbeDb
@@ -288,26 +302,43 @@ function Invoke-Provoke {
   $script:exit = 0
 }
 
-# the running MMP of this installation: its pid from the run file (never "any process of that name")
+# is the scheduled task MMP the one this kit registered: it runs this installation's mmp.exe as the kit's account?
+# $null: no such task
+function Test-TrialTask([string]$AccountSid) {
+  $t = Get-ScheduledTask -TaskName $N.Task -ErrorAction SilentlyContinue
+  if (-not $t) { return $null }
+  if ($t.TaskPath -ne '\') { return $false }
+  $exe = Join-Path $N.InstallDir 'mmp.exe'
+  if (-not @($t.Actions | Where-Object { "$($_.Execute)".Trim('"') -ieq $exe }).Count) { return $false }
+  $psid = $null; try { $psid = (New-Object Security.Principal.NTAccount "$($t.Principal.UserId)").Translate([Security.Principal.SecurityIdentifier]).Value } catch { $psid = $null }
+  return ($psid -eq $AccountSid)
+}
+# the running MMP of this installation: the pid of a run file whose process is mmp.exe and began when the file says
+# (a pid alone can have been given to another process since)
 function Get-TrialPid {
   foreach ($f in Get-ChildItem -Path $N.RunDir -Filter 'run.*.json' -ErrorAction SilentlyContinue) {
     try { $r = Get-Content $f.FullName -Raw | ConvertFrom-Json } catch { continue }
     $p = Get-CimInstance -ClassName Win32_Process -Filter "ProcessId = $([int]$r.pid)" -ErrorAction SilentlyContinue
-    if ($p -and "$($p.ExecutablePath)" -ieq (Join-Path $N.InstallDir 'mmp.exe')) { return [int]$r.pid }
-    if ($p -and -not $p.ExecutablePath -and $p.Name -ieq 'mmp.exe') { return [int]$r.pid }   # (another account's process: its path is not readable without the debug privilege)
+    if (-not $p -or $p.Name -ine 'mmp.exe') { continue }
+    if ($p.ExecutablePath -and "$($p.ExecutablePath)" -ine (Join-Path $N.InstallDir 'mmp.exe')) { continue }
+    if ([math]::Abs(($p.CreationDate.ToUniversalTime() - ([datetime]$r.started_utc).ToUniversalTime()).TotalMinutes) -le 1) { return [int]$r.pid }
   }
   return $null
 }
 
 function Invoke-Check {
+  if (-not (Test-MmpElevated)) { Add-MmpStep $share 'journal' 'fail' 'not_elevated'; return }
   $J = Read-Journal
   if (-not $J) { Write-Host 'no trial is installed here (no journal)'; Add-MmpStep $share 'journal' 'fail' 'no_journal'; return }
   $bad = 0
   $h = Wait-MmpHealth $J.port 20
   if ($h -eq 200) { Add-MmpStep $share 'health' 'ok' } else { Add-MmpStep $share 'health' 'fail' "http_$([int]$h)"; $bad++ }
-  $ours = Test-MmpTaskIsOurs $N.Task (Join-Path $N.InstallDir 'mmp.exe')
-  $tc = if ($ours) { Get-MmpTaskCode $N.Task } else { 'task_name_taken' }
-  if ($ours -and -not $tc) { Add-MmpStep $share 'task' 'ok' } else { Add-MmpStep $share 'task' 'fail' $(if ($tc) { $tc } else { 'not_installed' }); $bad++ }
+  $acctEntry = Get-Entry $J 'account' $N.Account
+  $ours = Test-TrialTask $(if ($acctEntry) { [string]$acctEntry.id } else { '' })
+  # ours, and running now (Get-MmpTaskCode says nothing for a task that ran and ended cleanly)
+  $tc = if ($null -eq $ours) { 'not_installed' } elseif (-not $ours) { 'task_name_taken' } else { Get-MmpTaskCode $N.Task }
+  if (-not $tc -and (Get-ScheduledTask -TaskName $N.Task).State -ne 'Running') { $tc = 'not_running' }
+  if (-not $tc) { Add-MmpStep $share 'task' 'ok' } else { Add-MmpStep $share 'task' 'fail' $tc; $bad++ }
   # started by itself since the PC started? (whether that was before you signed in is yours to say: the checklist)
   $boot = (Get-CimInstance Win32_OperatingSystem).LastBootUpTime.ToUniversalTime()
   $ready = @(Get-MmpEvents $N.LogDir $boot | Where-Object { $_.event -eq 'ready' })
@@ -331,9 +362,16 @@ function Invoke-Check {
   } catch { Add-MmpStep $share 'collect' 'fail' 'sql_unreachable'; $bad++ }
   $dir = Split-Path $N.Secrets -Parent
   try {
+    # the folder: not inherited, and naming exactly Administrators, SYSTEM and the kit's account (which may only read);
+    # the file: nothing of its own
     $acl = [IO.Directory]::GetAccessControl($dir, 'Access')
+    $rules = @($acl.GetAccessRules($true, $true, [Security.Principal.SecurityIdentifier]))
     $own = @([IO.File]::GetAccessControl($N.Secrets, 'Access').GetAccessRules($true, $false, [Security.Principal.SecurityIdentifier]))
-    if ($acl.AreAccessRulesProtected -and -not $own.Count) { Add-MmpStep $share 'secrets' 'ok' } else { Add-MmpStep $share 'secrets' 'fail' 'acl_open'; $bad++ }
+    $asid = if ($acctEntry) { [string]$acctEntry.id } else { '' }
+    $who = @($rules | ForEach-Object { $_.IdentityReference.Value } | Sort-Object -Unique)
+    $want = @('S-1-5-18', 'S-1-5-32-544', $asid) | Sort-Object
+    $writes = @($rules | Where-Object { $_.IdentityReference.Value -eq $asid -and ([int64]$_.FileSystemRights -band 0xD0156) })
+    if ($acl.AreAccessRulesProtected -and -not $own.Count -and (($who -join ' ') -eq ($want -join ' ')) -and -not $writes.Count) { Add-MmpStep $share 'secrets' 'ok' } else { Add-MmpStep $share 'secrets' 'fail' 'acl_open'; $bad++ }
   } catch { Add-MmpStep $share 'secrets' 'fail' 'file_missing'; $bad++ }
   if ($Kill) {
     $procId = Get-TrialPid
@@ -354,84 +392,100 @@ function Invoke-Check {
 function Invoke-Remove {
   if (-not (Test-MmpElevated)) { Add-MmpStep $share 'remove' 'fail' 'not_elevated'; return }
   $J = Read-Journal
-  if (-not $J) { Write-Host "no journal in ${JournalDir}: the kit made nothing here that it knows of, and removes nothing"; Add-MmpStep $share 'journal' 'fail' 'no_journal'; return }
-  $left = @()
-  $say = { param($what) Write-Host "  left alone (not the kit's, or changed since): $what"; $script:leftNotOurs = $true }
-  $script:leftNotOurs = $false
-  $exePath = Join-Path $N.InstallDir 'mmp.exe'
+  if (-not $J) {
+    if (Test-Path -LiteralPath $JournalDir) { Write-Host "$JournalDir exists but holds no journal: the kit does not know what it made here, and removes nothing"; Add-MmpStep $share 'journal' 'fail' 'no_journal'; return }
+    Write-Host 'no trial of this kit is on this PC: nothing to remove'
+    Add-MmpStep $share 'journal' 'skip' 'no_journal'; $script:exit = 0; return
+  }
+  $left = @()          # what could not be removed this time (in use, unreadable): the journal is kept, run again
+  $script:foreign = $false
+  $say = { param($what) Write-Host "  left alone (not the kit's, or changed since it was made): $what"; $script:foreign = $true }
+  $ae = Get-Entry $J 'account' $N.Account
+  $asid = if ($ae -and $ae.state -eq 'created') { [string]$ae.id } else { $null }
 
-  # 1. MMP: stopped through its own run file, the task only if it is ours
-  $ours = Test-MmpTaskIsOurs $N.Task $exePath
-  if ($ours) {
-    if (Test-Path -LiteralPath (Join-Path $N.InstallDir 'ops\stop.ps1')) { & (Join-Path $N.InstallDir 'ops\stop.ps1') -TaskName $N.Task -RunDir $N.RunDir -Disable | Out-Host }
-    Stop-ScheduledTask -TaskName $N.Task -ErrorAction SilentlyContinue
-    Unregister-ScheduledTask -TaskName $N.Task -Confirm:$false
-  } elseif ($ours -eq $false) { & $say "scheduled task $($N.Task) (it runs something else)" }
-  for ($i = 0; $i -lt 20 -and (Get-TrialPid); $i++) { Start-Sleep -Seconds 1 }
-
-  # 2. machine variables: the names the kit wrote, when they still point at this installation
-  if ((Get-Entry $J 'variables' 'MMP_*')) {
-    $logVar = [Environment]::GetEnvironmentVariable('MMP_LOG_DIR', 'Machine')
-    if (-not $logVar -or $logVar -ieq $N.LogDir) { foreach ($v in $VarNames) { [Environment]::SetEnvironmentVariable($v, $null, 'Machine') } }
-    else { & $say 'the MMP_* machine variables (they point somewhere else now)' }
+  # 1. MMP: only a task this kit registered (journaled; it runs this installation as the kit's account)
+  $te = Get-Entry $J 'task' $N.Task
+  if ($te) {
+    $ours = if ($asid) { Test-TrialTask $asid } else { $null }
+    if ($ours -eq $true) {
+      $stop = Join-Path $N.InstallDir 'ops\stop.ps1'
+      if (Test-Path -LiteralPath $stop) { & $stop -TaskName $N.Task -RunDir $N.RunDir -Disable | Out-Host }
+      Stop-ScheduledTask -TaskName $N.Task -ErrorAction SilentlyContinue
+      Unregister-ScheduledTask -TaskName $N.Task -Confirm:$false
+      for ($i = 0; $i -lt 20 -and (Get-TrialPid); $i++) { Start-Sleep -Seconds 1 }
+    } elseif ($ours -eq $false -or ($null -eq $asid -and (Get-ScheduledTask -TaskName $N.Task -ErrorAction SilentlyContinue))) { & $say "scheduled task $($N.Task)" }
   }
 
-  # 3. SQL: logins off and their sessions ended, databases with the kit's mark dropped, logins dropped by their SID
+  # 2. machine variables: each one only while it still has the value the installation wrote
+  $ve = Get-Entry $J 'variables' 'MMP_*'
+  if ($ve -and $ve.state -eq 'created' -and $ve.id) {
+    foreach ($pr in $ve.id.PSObject.Properties) {
+      $cur = [Environment]::GetEnvironmentVariable($pr.Name, 'Machine')
+      if ($null -eq $cur) { continue }
+      if ($cur -eq [string]$pr.Value) { [Environment]::SetEnvironmentVariable($pr.Name, $null, 'Machine') } else { & $say "machine variable $($pr.Name) (its value was changed)" }
+    }
+  } elseif ($ve -or $te) {
+    # cut off while the installer was writing them: nothing says which values were the kit's
+    if (@($VarNames | Where-Object { [Environment]::GetEnvironmentVariable($_, 'Machine') }).Count) { & $say 'MMP_* machine variables (the kit has no record of their values: remove them by hand if they are the trial''s)' }
+  }
+
+  # 3. SQL: a login only by the SID the kit chose for it, a database only with the kit's mark
   $sql = $null
   try { $sql = Open-Sql $J.sql_instance } catch { Write-Host "SQL Server at '$($J.sql_instance)' does not answer: its objects are left until it does"; $left += 'sql' }
   if ($sql) {
     try {
-      $started = ([datetime]$J.started_utc).ToUniversalTime()
       $logins = @()
       foreach ($e in @($J.entries | Where-Object { $_.kind -eq 'login' })) {
-        $row = Invoke-Sql $sql "SELECT CONVERT(varchar(200), sid, 1) AS sid, create_date FROM sys.server_principals WHERE name = @n" @{ n = $e.name }
+        $row = Invoke-Sql $sql 'SELECT CONVERT(varchar(200), sid, 1) AS sid FROM sys.server_principals WHERE name = @n' @{ n = $e.name }
         if (-not $row.Count) { continue }
-        # ours: the SID recorded - or, for an entry cut off before it was recorded, made after the kit began
-        $mine = if ($e.state -eq 'created') { $row[0].sid -eq $e.id } else { $row[0].create_date.ToUniversalTime() -ge $started.AddMinutes(-1) }
-        if ($mine) { $logins += $e.name } else { & $say "SQL login $($e.name)" }
+        if ($e.id -and "$($row[0].sid)" -ieq [string]$e.id) { $logins += $e.name } else { & $say "SQL login $($e.name)" }
       }
       foreach ($l in $logins) {
         [void](Invoke-Sql $sql "ALTER LOGIN [$l] DISABLE")
         foreach ($s in (Invoke-Sql $sql 'SELECT session_id FROM sys.dm_exec_sessions WHERE login_name = @n AND session_id <> @@SPID' @{ n = $l })) { try { [void](Invoke-Sql $sql "KILL $([int]$s.session_id)") } catch { } }
       }
+      # (a killed session ends a moment later)
+      for ($i = 0; $i -lt 10 -and $logins.Count -and (Get-SqlScalar $sql "SELECT COUNT(*) FROM sys.dm_exec_sessions WHERE login_name IN ('$($logins -join "','")')"); $i++) { Start-Sleep -Seconds 1 }
       foreach ($e in @($J.entries | Where-Object { $_.kind -eq 'database' })) {
-        $row = Invoke-Sql $sql 'SELECT create_date, state_desc FROM sys.databases WHERE name = @n' @{ n = $e.name }
+        $row = Invoke-Sql $sql 'SELECT state_desc FROM sys.databases WHERE name = @n' @{ n = $e.name }
         if (-not $row.Count) { continue }
         $mark = $null
-        if ($row[0].state_desc -eq 'ONLINE') { try { $mark = Get-SqlScalar $sql "SELECT CAST(value AS nvarchar(64)) FROM [$($e.name)].sys.extended_properties WHERE class = 0 AND name = N'mmp_trial_kit'" } catch { $mark = $null } }
-        $mine = ($mark -eq $J.id) -or ($e.state -ne 'created' -and -not $mark -and $row[0].create_date.ToUniversalTime() -ge $started.AddMinutes(-1))
-        if (-not $mine) { & $say "database $($e.name)"; continue }
-        [void](Invoke-Sql $sql "IF DATABASEPROPERTYEX(N'$($e.name)', 'Status') = 'ONLINE' ALTER DATABASE [$($e.name)] SET SINGLE_USER WITH ROLLBACK IMMEDIATE; DROP DATABASE [$($e.name)]")
+        $unread = $false
+        if ($row[0].state_desc -eq 'ONLINE') { try { $mark = Get-SqlScalar $sql "SELECT CAST(value AS nvarchar(64)) FROM [$($e.name)].sys.extended_properties WHERE class = 0 AND name = N'mmp_trial_kit'" } catch { $unread = $true } } else { $unread = $true }
+        if ($unread) { Write-Host "database $($e.name) could not be read (not online?): left until it can be"; $left += 'sql'; continue }
+        if ($mark -ne $J.id) { & $say "database $($e.name) (it does not carry this kit's mark)"; continue }
+        try { [void](Invoke-Sql $sql "ALTER DATABASE [$($e.name)] SET SINGLE_USER WITH ROLLBACK IMMEDIATE; DROP DATABASE [$($e.name)]") } catch { Write-Host "database $($e.name) could not be dropped now"; $left += 'sql' }
       }
-      foreach ($l in $logins) { [void](Invoke-Sql $sql "DROP LOGIN [$l]") }
+      foreach ($l in $logins) { try { [void](Invoke-Sql $sql "DROP LOGIN [$l]") } catch { Write-Host "SQL login $l could not be dropped now (a session of it is still ending?)"; $left += 'sql' } }
     } finally { $sql.Close() }
   }
 
-  # 4. the account: by its SID (or, cut off before that was recorded, by the description the kit gave it)
-  $ae = Get-Entry $J 'account' $N.Account
+  # 4. the account, by the SID recorded when it was made (cut off before that: by the description the kit gave it in
+  #    the same call). Its policy entry and its profile go by SID too - also when the account itself is already gone.
   if ($ae) {
     $acct = $null; try { $acct = Get-LocalUser -Name $N.Account -ErrorAction Stop } catch { $acct = $null }
-    if ($acct) {
-      $mine = if ($ae.state -eq 'created') { $acct.SID.Value -eq $ae.id } else { "$($acct.Description)" -eq "MMP trial kit $($J.id)" }
-      if (-not $mine) { & $say "local account $($N.Account)" }
-      else {
-        $sid = $acct.SID.Value
-        if (-not (Revoke-MmpBatchLogon $sid)) { Write-Host 'the local security policy could not be read: the batch-logon entry of the account is left'; $left += 'policy' }
-        $prof = Get-CimInstance -ClassName Win32_UserProfile -Filter "SID = '$sid'" -ErrorAction SilentlyContinue
-        if ($prof) { try { $prof | Remove-CimInstance -ErrorAction Stop } catch { Write-Host 'the account''s profile is in use: sign out its sessions or restart, then -Remove again'; $left += 'profile' } }
-        if (-not ($left -contains 'profile')) { Remove-LocalUser -SID $sid }
-      }
+    $sid = $asid
+    if (-not $sid -and $acct -and "$($acct.Description)" -eq "MMP trial kit $($J.id)") { $sid = $acct.SID.Value }
+    if ($acct -and $acct.SID.Value -ne $sid) { & $say "local account $($N.Account)"; $acct = $null }
+    if ($sid) {
+      if (-not (Revoke-MmpBatchLogon $sid)) { Write-Host 'the local security policy could not be read or written: the account''s batch-logon entry is still there'; $left += 'policy' }
+      $prof = Get-CimInstance -ClassName Win32_UserProfile -Filter "SID = '$sid'" -ErrorAction SilentlyContinue
+      if ($prof) { try { $prof | Remove-CimInstance -ErrorAction Stop } catch { Write-Host 'the account''s profile is in use: restart the PC, then -Remove again'; $left += 'profile' } }
+      # the account goes last and only when its entry and its profile are gone (the next run still finds them by SID)
+      if ($acct -and -not ($left -contains 'policy') -and -not ($left -contains 'profile')) { Remove-LocalUser -SID $sid }
     }
   }
 
-  # 5. the folders the kit made
+  # 5. the folders: only one that carries the kit's marker file with this journal's id
   foreach ($e in @($J.entries | Where-Object { $_.kind -eq 'folder' })) {
     if (-not (Test-Path -LiteralPath $e.name)) { continue }
-    if ($KeepLogs -and $e.name -ieq $N.DataDir) {
-      foreach ($c in Get-ChildItem -LiteralPath $e.name -Force) { if ($c.FullName -ine $N.LogDir) { Remove-Item -LiteralPath $c.FullName -Recurse -Force } }
-      continue
-    }
-    try { Remove-Item -LiteralPath $e.name -Recurse -Force -ErrorAction Stop } catch { Write-Host "could not remove $($e.name): a file is in use"; $left += 'folder' }
+    $mk = Join-Path $e.name '.mmp-trial-kit'
+    $id = $null; try { $id = (Get-Content -LiteralPath $mk -Raw -ErrorAction Stop).Trim() } catch { $id = $null }
+    if ($id -ne $J.id) { & $say "folder $($e.name) (no marker of this kit in it)"; continue }
+    try {
+      if ($KeepLogs -and $e.name -ieq $N.DataDir) { foreach ($c in Get-ChildItem -LiteralPath $e.name -Force) { if ($c.FullName -ine $N.LogDir) { Remove-Item -LiteralPath $c.FullName -Recurse -Force -ErrorAction Stop } } }
+      else { Remove-Item -LiteralPath $e.name -Recurse -Force -ErrorAction Stop }
+    } catch { Write-Host "could not remove all of $($e.name): a file is in use"; $left += 'folder' }
   }
 
   # 6. what is still there?
@@ -439,17 +493,17 @@ function Invoke-Remove {
   $p = Get-Presence $sql2
   if ($sql2) { $sql2.Close() }
   $still = @($p.Keys | Where-Object { $p[$_] -and $_ -notlike "the kit's journal*" -and -not ($KeepLogs -and $_ -eq "folder $($N.DataDir)") })
-  if ($script:leftNotOurs) { Add-MmpStep $share 'left' 'warn' 'left_not_ours' }
-  if ($KeepLogs) { Write-Host "kept: $($N.LogDir)"; Add-MmpStep $share 'remove' 'ok' 'kept_logs' }
-  if ($still.Count -or $left.Count) {
-    Write-Host 'still there:'; $still | ForEach-Object { Write-Host "  $_" }
-    Write-Host "the journal is kept ($JournalDir): run -Remove again when the cause is gone"
-    Add-MmpStep $share 'remove' 'fail' $(if ($script:leftNotOurs) { 'left_not_ours' } else { 'other' })
+  if ($script:foreign) { Add-MmpStep $share 'left' 'warn' 'left_not_ours' }
+  if ($KeepLogs) { Write-Host "kept: $($N.LogDir)" }
+  if ($left.Count -or $script:foreign) {
+    if ($still.Count) { Write-Host 'still there:'; $still | ForEach-Object { Write-Host "  $_" } }
+    Write-Host "the journal is kept ($JournalDir). When the cause is gone - or what was left alone has been dealt with by hand - run -Remove again."
+    Add-MmpStep $share 'remove' 'fail' $(if ($script:foreign) { 'left_not_ours' } else { 'other' })
     return
   }
   Remove-Item -LiteralPath $JournalDir -Recurse -Force
   Write-Host 'the trial is removed. What Windows and SQL Server record by themselves (event logs, backup history) stays.'
-  Add-MmpStep $share 'remove' 'ok' 'nothing_left'
+  Add-MmpStep $share 'remove' 'ok' $(if ($KeepLogs) { 'kept_logs' } else { 'nothing_left' })
   $script:exit = 0
 }
 

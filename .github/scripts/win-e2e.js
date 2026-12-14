@@ -8,7 +8,8 @@
 //   node win-e2e.js schema <n>        schema_version max must be n
 //   node win-e2e.js dba-restore <upgrade.json>   the DBA restore rollback.ps1 prints, with the recorded backup file
 //   node win-e2e.js reader-cannot-write          S-10: the collectors' reader login is refused a write
-//   node win-e2e.js open-alerts <port> <n>   wait (2 minutes) until exactly n alerts are open (trial kit)
+//   node win-e2e.js alert-open <port> <signal name>   wait for an active alert of that signal; prints its id (trial kit)
+//   node win-e2e.js alert-resolved <port> <id>        wait until that alert is resolved as recovered
 //   node win-e2e.js capacity <port>  (admin password from MMP_E2E_ADMIN_PASSWORD)   the platform's capacity signal: measured on Express (not Gray) and green
 const fs = require('node:fs');
 const path = require('node:path');
@@ -20,6 +21,13 @@ const cfg = (database = 'master', user = 'sa', password = process.env.MMP_E2E_SA
   options: { encrypt: true, trustServerCertificate: true }, connectionTimeout: 15000, requestTimeout: 120000,
 });
 const fail = m => { console.error(`win-e2e: ${m}`); process.exit(1); };
+// a signed-in administrator's API client for a local MMP (password from the environment)
+async function signedIn(port) {
+  const base = `http://127.0.0.1:${port}`; let cookie = '';
+  const call = async (method, p, body) => { const r = await fetch(base + p, { method, headers: { 'content-type': 'application/json', cookie }, body: body ? JSON.stringify(body) : undefined }); const sc = r.headers.get('set-cookie'); if (sc) cookie = sc.split(';')[0]; if (!r.ok) fail(`${method} ${p} -> ${r.status}`); return r.json(); };
+  await call('POST', '/api/v1/login', { login: 'admin', password: process.env.MMP_E2E_ADMIN_PASSWORD });
+  return { call };
+}
 async function withPool(c, fn) { const p = await new sql.ConnectionPool(c).connect(); try { return await fn(p); } finally { await p.close(); } }
 // CREATE/ALTER LOGIN takes no parameters for the password: build the statement on the server with QUOTENAME
 // (one variable per login: the three statements go in one batch)
@@ -97,18 +105,28 @@ const cmds = {
     }
     fail('capacity never measured');
   },
-  async 'open-alerts'(port, n) {
-    const base = `http://127.0.0.1:${port}`; let cookie = '';
-    const call = async (method, p, body) => { const r = await fetch(base + p, { method, headers: { 'content-type': 'application/json', cookie }, body: body ? JSON.stringify(body) : undefined }); const sc = r.headers.get('set-cookie'); if (sc) cookie = sc.split(';')[0]; if (!r.ok) fail(`${method} ${p} -> ${r.status}`); return r.json(); };
-    await call('POST', '/api/v1/login', { login: 'admin', password: process.env.MMP_E2E_ADMIN_PASSWORD });
-    let got = -1;
-    for (let i = 0; i < 60; i++) {
-      const s = await call('GET', '/api/v1/summary');
-      got = (s.red || []).length;
-      if (got === Number(n) && (Number(n) === 0 ? (s.amber || []).length === 0 : true)) { console.log(`red signals: ${got}`); await call('POST', '/api/v1/logout', {}); return; }
+  // the trial kit's alert: an active alert of that signal appears (its id is the last line printed) ...
+  async 'alert-open'(port, signalName) {
+    const c = await signedIn(port);
+    for (let i = 0; i < 75; i++) {
+      const rows = await c.call('GET', '/api/v1/alerts?status=active');
+      const a = (Array.isArray(rows) ? rows : []).find(x => x.signal_name === signalName);
+      if (a) { await c.call('POST', '/api/v1/logout', {}); console.log(String(a.id)); return; }
       await new Promise(r => setTimeout(r, 2000));
     }
-    fail(`red signals: ${got}, want ${n}`);
+    fail(`no active alert of "${signalName}"`);
+  },
+  // ... and that same alert is resolved because the signal recovered
+  async 'alert-resolved'(port, id) {
+    if (!/^\d+$/.test(String(id))) fail(`not an alert id: ${id}`);
+    const c = await signedIn(port);
+    let last = null;
+    for (let i = 0; i < 75; i++) {
+      last = await c.call('GET', `/api/v1/alerts/${id}`);
+      if (last.status === 'resolved') { if (last.resolved_reason !== 'recovered') fail(`alert ${id} resolved as ${last.resolved_reason}`); await c.call('POST', '/api/v1/logout', {}); console.log(`alert ${id} resolved: recovered`); return; }
+      await new Promise(r => setTimeout(r, 2000));
+    }
+    fail(`alert ${id} is still ${last && last.status}`);
   },
 };
 const [cmd, ...args] = process.argv.slice(2);

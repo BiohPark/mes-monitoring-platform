@@ -248,12 +248,17 @@ function Set-MmpRightHolders([string]$Right, [string[]]$Holders, [string]$Tmp) {
 # "Log on as a batch job" for one account (local security policy; a domain policy can still take it away again).
 # Only the one right is written: its current holders plus (Grant) or minus (Revoke) this account's SID.
 # Returns $true when the policy is as wanted afterwards.
+# a holder as the policy file writes it - "*S-1-5-..." or an account name - as a SID string ($null: not resolvable)
+function ConvertTo-MmpHolderSid([string]$Holder) {
+  if ($Holder -match '^\*(S-[0-9-]+)$') { return $Matches[1] }
+  try { return (New-Object Security.Principal.NTAccount $Holder).Translate([Security.Principal.SecurityIdentifier]).Value } catch { return $null }
+}
 function Grant-MmpBatchLogon([string]$Sid) {
   $tmp = Join-Path $env:TEMP ('secpol-' + [Guid]::NewGuid().ToString('N'))
   try {
     $holders = Get-MmpRightHolders 'SeBatchLogonRight' $tmp
     if ($null -eq $holders) { return $false }
-    if ($holders -contains "*$Sid") { return $true }
+    if (@($holders | Where-Object { (ConvertTo-MmpHolderSid $_) -eq $Sid }).Count) { return $true }
     return (Set-MmpRightHolders 'SeBatchLogonRight' (@($holders) + "*$Sid") $tmp)
   } catch { return $false }
   finally { foreach ($e in 'cur', 'inf', 'sdb', 'jfm') { Remove-Item -LiteralPath "$tmp.$e" -ErrorAction SilentlyContinue } }
@@ -263,8 +268,10 @@ function Revoke-MmpBatchLogon([string]$Sid) {
   try {
     $holders = Get-MmpRightHolders 'SeBatchLogonRight' $tmp
     if ($null -eq $holders) { return $false }
-    if (-not ($holders -contains "*$Sid")) { return $true }
-    return (Set-MmpRightHolders 'SeBatchLogonRight' @($holders | Where-Object { $_ -ne "*$Sid" }) $tmp)
+    # (the policy file may name the account instead of its SID: both are the same holder; the others stay as written)
+    $rest = @($holders | Where-Object { (ConvertTo-MmpHolderSid $_) -ne $Sid })
+    if ($rest.Count -eq @($holders).Count) { return $true }
+    return (Set-MmpRightHolders 'SeBatchLogonRight' $rest $tmp)
   } catch { return $false }
   finally { foreach ($e in 'cur', 'inf', 'sdb', 'jfm') { Remove-Item -LiteralPath "$tmp.$e" -ErrorAction SilentlyContinue } }
 }

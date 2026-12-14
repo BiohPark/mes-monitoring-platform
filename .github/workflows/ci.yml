@@ -453,6 +453,8 @@ jobs:
         run: |
           $ErrorActionPreference = 'Stop'
           Copy-Item -Recurse 'C:\ProgramData\MMP\logs' (Join-Path $env:RUNNER_TEMP 'logs-install') -ErrorAction SilentlyContinue
+          # (the uninstall step stopped the task a moment ago: the process may still be ending and holding its files)
+          for ($i = 0; $i -lt 30 -and (Get-Process -Name mmp -ErrorAction SilentlyContinue); $i++) { Start-Sleep -Seconds 1 }
           Remove-Item "$env:ProgramFiles\MMP", 'C:\ProgramData\MMP' -Recurse -Force
           $kit = Join-Path $env:RUNNER_TEMP 'relA\ops\trial.ps1'
           $admin = ConvertTo-SecureString $env:MMP_E2E_ADMIN_PASSWORD -AsPlainText -Force
@@ -480,8 +482,10 @@ jobs:
           Kit -Check
           if ($script:code -ne 0) { throw 'check' }; foreach ($s in 'health', 'task', 'boot', 'collect', 'probe', 'secrets') { Need "step $s ok" }
           # 4. an alert on purpose, and gone again
-          Kit -Provoke red;   node .github\scripts\win-e2e.js open-alerts 8480 1; if ($LASTEXITCODE) { throw 'no red' }
-          Kit -Provoke clear; node .github\scripts\win-e2e.js open-alerts 8480 0; if ($LASTEXITCODE) { throw 'not cleared' }
+          Kit -Provoke red; if ($script:code -ne 0) { throw 'provoke red' }
+          $alert = node .github\scripts\win-e2e.js alert-open 8480 'Line A load (synthetic)'; if ($LASTEXITCODE) { throw 'no alert opened' }
+          Kit -Provoke clear; if ($script:code -ne 0) { throw 'provoke clear' }
+          node .github\scripts\win-e2e.js alert-resolved 8480 ($alert | Select-Object -Last 1); if ($LASTEXITCODE) { throw 'the alert did not resolve as recovered' }
           Kit -Check -Kill
           if ($script:code -ne 0) { throw 'check -Kill' }; Need 'step kill ok'
           Copy-Item -Recurse 'C:\ProgramData\MMP\logs' (Join-Path $env:RUNNER_TEMP 'logs-trial') -ErrorAction SilentlyContinue
@@ -503,7 +507,8 @@ jobs:
           secedit.exe /export /cfg "$env:RUNNER_TEMP\pol.inf" /areas USER_RIGHTS | Out-Null
           if (Select-String -Path "$env:RUNNER_TEMP\pol.inf" -Pattern ([regex]::Escape($sid)) -Quiet) { throw 'the batch-logon entry is left' }
           Kit -Remove
-          if ($script:code -ne 1) { throw 'a second remove' }; Need 'step journal fail no_journal'
+          if ($script:code -ne 0) { throw 'a second remove is a harmless no-op' }; Need 'step journal skip no_journal'
+          exit 0
       - name: What Windows says when a step failed (task state, its last result, Task Scheduler's own events, folder permissions)
         if: failure()
         run: |

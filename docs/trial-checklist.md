@@ -18,18 +18,19 @@ execution policy or any security product. It reports what it finds.
 
 The kit needs a SQL Server on this PC with three things: you are `sysadmin` through your Windows sign-in; SQL logins
 are allowed ("mixed mode"); it listens on TCP at a fixed port. A stock SQL Server Express has the first and **not**
-the other two. The simplest way is to install an Express for the trial with them set from the start — the setup
-program (`SQLEXPR_x64_ENU.exe`, extracted, then `setup.exe`) takes them on its command line:
+the other two. Set them once, in the SQL Server's own tools (this is a change to that SQL Server: yours to decide —
+the kit will not do it):
 
-```
-setup.exe /Q /IACCEPTSQLSERVERLICENSETERMS /ACTION=Install /FEATURES=SQLEngine /INSTANCENAME=MSSQLSERVER ^
-  /SECURITYMODE=SQL /SAPWD=<a password you choose> /SQLSYSADMINACCOUNTS=BUILTIN\Administrators /TCPENABLED=1 /UPDATEENABLED=0
-```
-(a default instance on TCP 1433; the `sa` password is not used by the trial). On an Express that is already there,
-the same two things are set in *SQL Server Configuration Manager* (Protocols → TCP/IP → Enabled; IPAll → TCP Port
-1433, TCP Dynamic Ports empty) and in the server's properties (Security → SQL Server and Windows Authentication
-mode), followed by a restart of the SQL Server service — that is a change to that SQL Server: yours to decide, the kit
-will not do it. When the trial is over, uninstall the Express you installed for it the usual way (Apps → Installed apps).
+- **When you install an Express for the trial**: in its setup choose *Custom*, and on the *Database Engine
+  Configuration* page select **Mixed Mode** and type an `sa` password there (the trial never uses `sa`).
+- **SQL logins on an existing instance**: SQL Server Management Studio → the server's Properties → Security →
+  *SQL Server and Windows Authentication mode*.
+- **TCP on a fixed port**: *SQL Server Configuration Manager* → SQL Server Network Configuration → Protocols →
+  **TCP/IP: Enabled**; in its properties, tab *IP Addresses*, section **IPAll**: *TCP Port* `1433`, *TCP Dynamic Ports*
+  empty.
+- Restart the SQL Server service (Configuration Manager → SQL Server Services).
+
+When the trial is over, uninstall the Express you installed for it the usual way (Apps → Installed apps).
 
 ## 2. Look, then install
 
@@ -53,7 +54,8 @@ one run, when that is allowed here.
       it and type it in the browser). Every other password is made at random and never shown. Takes a few minutes.
       Expect the last share block to end with `step import ok` and `exit 0`.
 - [ ] Open `http://localhost:8480/` **on this PC** (the trial answers nowhere else), sign in as `admin`.
-      요약 shows the service "Trial" with four signals, Green after about half a minute.
+      요약 says 「전체 정상 · 신호 4개」 after about half a minute (until the first readings arrive the four signals
+      are 모름).
 
 ## 3. An alert, on purpose
 
@@ -74,8 +76,9 @@ Answer `alert`: `ok` · `no_alert` (never appeared) · `no_close` (did not close
 - [ ] `.\ops\trial.ps1 -Check -Kill` — kills MMP's process and waits for Task Scheduler to bring it back (up to about
       two minutes). Expect `step kill ok`.
 - [ ] With 요약 open in the browser: in the installation folder (`cd 'C:\Program Files\MMP'`) run
-      `.\ops\stop.ps1 -Disable`, wait a minute — a band across the page says collection has stopped — then
-      `Enable-ScheduledTask MMP; Start-ScheduledTask MMP`: the band goes.
+      `.\ops\stop.ps1 -Disable`. That stops MMP altogether, the web page's server included: within about
+      15 seconds a band across the page says 「서버에 연결할 수 없습니다」 and the time of the last answer. Then
+      `Enable-ScheduledTask MMP; Start-ScheduledTask MMP`: the band goes within a minute.
       Answer `band`: `ok` · `no_band` · `stays`.
 - [ ] Let the PC **sleep** for ten minutes (or close the lid), wake it. In a trial signal's chart (신호 → a signal)
       the ten minutes are a gap; collection goes on; a signal that was Green is Green. The platform's own entry may
@@ -89,7 +92,7 @@ Answer `alert`: `ok` · `no_alert` (never appeared) · `no_close` (did not close
       (no boxes), the table fits the page width, the sign-off box (결재란) is there and goes away when unticked.
       Four signals fit on one page, so page breaks and the repeated table head are **not tested** by the trial.
       Answer `print`: `ok` · `glyphs` (broken characters) · `cut` (table cut at the side) · `no_signoff`.
-- [ ] Leave 요약 open full-screen on a second screen for 30 minutes (or `#/wall/t1-summary`). The clock in the corner
+- [ ] Open 전시 (the wall view, `#/wall/t1-summary`) full-screen on a second screen and leave it for 30 minutes. The clock in the corner
       runs, nothing scrolls, the time of the last data moves.
       Answer `wall`: `ok` · `scroll` · `frozen`.
 - [ ] Did a security product show anything, ask anything or stop anything during install or run?
@@ -101,6 +104,9 @@ Answer `alert`: `ok` · `no_alert` (never appeared) · `no_close` (did not close
       is checked against what the kit recorded when it made it; anything that is no longer the kit's is left alone and
       named. Expect `step remove ok nothing_left`. `-KeepLogs` keeps `C:\ProgramData\MMP\logs`.
 - [ ] `.\ops\trial.ps1` again: no line says `EXISTS`.
+- [ ] If `-Remove` says it **left something alone** (`step left warn left_not_ours`): that object has the kit's name but
+      is not the one the kit made (or was changed since). It names it; look at it yourself, and run `-Remove` again
+      when it is dealt with.
 - [ ] If `-Remove` says something is still there (a file in use, the account's profile loaded): restart the PC, run
       `-Remove` again. Its journal (`C:\ProgramData\MMP-trial`) stays until a run finds nothing left.
 - [ ] Uninstall the SQL Server Express you installed for the trial, if you did.

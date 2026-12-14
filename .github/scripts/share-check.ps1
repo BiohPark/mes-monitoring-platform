@@ -14,3 +14,7 @@ $want = @('step verify ok', 'step task fail batch_logon_denied', 'step other fai
 if (($s.lines -join '|') -ne ($want -join '|')) { throw "share lines: $($s.lines -join ' | ')" }
 $v = New-MmpShare 'x'; Set-MmpShareVersion $v 'plantpc01'; if ($v.version -ne 'other') { throw 'version filter' }
 'share filter ok'
+# a holder of a user right is the same holder whether the policy file writes its SID or its name
+if ((ConvertTo-MmpHolderSid '*S-1-5-32-544') -ne 'S-1-5-32-544') { throw 'holder SID' }
+if ($null -ne (ConvertTo-MmpHolderSid 'no-such-account-xyz')) { throw 'an unknown name resolved' }
+'holder ok'
