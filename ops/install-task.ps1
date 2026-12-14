@@ -1,6 +1,6 @@
 <#
 .SYNOPSIS
-  Register MMP as a Windows scheduled task (Windows Server 2016 or later, Windows 10/11): start at boot, come back after a
+  Register MMP as a Windows scheduled task (Windows Server or Windows 10/11 with the ScheduledTasks module): start at boot, come back after a
   crash. No extra service wrapper.
 
 .DESCRIPTION

@@ -47,7 +47,7 @@ export function release({ root, target = 'win-x64' }) {
   put(path.join(dist, 'THIRD_PARTY_LICENSES'), 'THIRD_PARTY_LICENSES');
   put(path.join(dist, 'NODE_LICENSE'), 'NODE_LICENSE');
   for (const f of fs.readdirSync(path.join(root, 'ops')).filter(f => /\.ps1$/.test(f)).sort()) put(path.join(root, 'ops', f), `ops/${f}`);
-  put(path.join(root, 'docs', 'operations.md'), 'docs/operations.md');
+  for (const d of ['operations.md', 'site-guide.md']) put(path.join(root, 'docs', d), `docs/${d}`);   // (they link only to each other)
   put(path.join(root, 'CHANGELOG.md'), 'CHANGELOG.md');
   const metas = METAS.map(f => JSON.parse(fs.readFileSync(path.join(dist, f), 'utf8')));
   const rows = collect(packagesFrom(metas, root));

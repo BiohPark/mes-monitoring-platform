@@ -1,0 +1,176 @@
+# Site guide — from a release folder to a monitored site
+
+For whoever stands at the site's Windows machine: an administrator, or a coding agent working for one. Each step gives
+the command, what you should see, and what to do when you see something else. The reference for every option and code
+is [operations.md](operations.md); this guide is the path through it.
+
+**Two rules for the whole guide**
+- *What is on the site stays on the site.* Host names, addresses, accounts, screenshots, logs, exported configuration:
+  none of it goes to the developer, a chat, a ticket outside the company, or a repository. The only things made to be
+  sent out are the **share block** at the end of every script and the **diagnostics share text** — both are built from
+  fixed lists of codes and contain no name of the site.
+- *An agent asks before it changes the machine.* Steps marked **[changes the machine]** install files, write machine
+  settings, register a task or change the local security policy. Read-only steps are marked **[reads]**.
+
+## 0. What you need
+
+| | |
+|---|---|
+| A release folder | `mmp.exe`, `ops\`, `docs\`, `SHA256SUMS`, `sbom.cdx.json`, `build-info.json`, license files. It is built from the source with `npm run build && npm run sea:win && npm run release:win` (→ `dist/release/`) on a connected machine; the project's CI does not publish executables. |
+| The Windows machine | Windows Server or Windows 10/11, an elevated Windows PowerShell 5.1. A machine that sleeps stops monitoring while it sleeps. |
+| A SQL Server | 2022 is what is tested (Express is enough to start); reachable on TCP from the machine. A DBA, or you with a server administrator login in SSMS. |
+| An account for MMP to run as | an ordinary local or domain account — not an administrator — with the right "Log on as a batch job". |
+| A way to open the web port | a PFX certificate for HTTPS (AES256-SHA256 export), **or** an approved reverse proxy, **or** loopback only (trial). |
+| Approval | installing software and creating a database on a company machine is the company's decision. Get it first. |
+
+## 1. Bring the release in and check it  **[reads]**
+
+1. On the connected machine: note the SHA-256 of the zip you made from the release folder.
+2. Carry it in by the site's approved way. On the site machine compare the zip's SHA-256
+   (`Get-FileHash <zip> -Algorithm SHA256`) with your note.
+3. **Unblock the zip before extracting** (file Properties → Unblock, or `Unblock-File <zip>`): Windows marks downloaded
+   files, and PowerShell refuses to run marked scripts.
+4. Extract, open an elevated Windows PowerShell in the folder, and run:
+   ```powershell
+   .\ops\verify-release.ps1
+   ```
+   Expect `checked N files: 0 differ, 0 missing, 0 not in the list` and a share block with `step verify ok`,
+   `step motw ok`, `exit 0`.
+
+| You see | Meaning | Do |
+|---|---|---|
+| `…cannot be loaded because running scripts is disabled` | execution policy | `powershell -ExecutionPolicy Bypass -File .\ops\verify-release.ps1` for this one process, if the site allows it; otherwise ask whoever owns the policy |
+| `step verify fail sha_mismatch` / `file_missing` | the folder is not what was built | stop; bring it in again |
+| `step motw fail motw_blocked` | files still carry the download mark | unblock the **zip** and extract again |
+
+## 2. The database part (DBA)  **[changes the SQL Server]**
+
+```powershell
+.\ops\install.ps1 -PrintSql -DbName mmp
+```
+prints two blocks of T-SQL. Passwords are typed into the script in SSMS in place of the `<…>` — they are not stored anywhere by MMP's scripts.
+
+- **Block 1, now**: the empty database, the schema owner `mmp_schema` (`db_owner` of that database only), the runtime
+  login `mmp_app` and its database user.
+- **Block 2, after step 3 has created the schema**: `ALTER ROLE mmp_runtime ADD MEMBER mmp_app`.
+
+Why three kinds of login: the schema owner is used only to migrate; the runtime login may do exactly what MMP needs
+and MMP **refuses to start with more** (`runtime_privileged`); collectors get separate read-only logins (step 5).
+
+## 3. Install  **[changes the machine]**
+
+What it changes: copies the release to `C:\Program Files\MMP`; creates `C:\ProgramData\MMP\{logs,run,secrets}` with
+permissions for Administrators, SYSTEM and the task account only; writes `MMP_*` machine environment variables;
+stores the runtime password in the DPAPI secrets file; registers the scheduled task `MMP` (start at boot, restart
+within about two minutes after a crash). With `-GrantBatchLogon` it also adds the task account to "Log on as a batch
+job" in the local security policy (only that right).
+
+```powershell
+.\ops\install.ps1 -DbServer <sql host> -RunAs <account> -SecretsFile C:\ProgramData\MMP\secrets\secrets.bin `
+    -PfxPath C:\ProgramData\MMP\mmp.pfx -HostNames <the name users type>
+#   instead of -PfxPath:  -PlainHttpProxy <proxy address>   or   -Loopback   (this machine only: a trial)
+#   add -DbTrustCert when the SQL Server is a stock installation on this same machine (self-made certificate)
+#   add -GrantBatchLogon when the account is new and no policy grants it the batch-logon right
+```
+It asks for: the schema owner's password, the first administrator's password (12+ characters — this is the web login
+`admin`), the runtime login's password, the PFX password (with `-PfxPath`), the task account's password.
+
+**The first run is expected to stop** like this, because block 2 has not been run yet:
+```
+step verify ok
+step copy ok
+step sleep ok
+step migrate ok
+step secrets ok
+step task ok
+step ready fail runtime_grants_missing
+exit 1
+```
+Now have the DBA run **block 2**, then run the *same* command again. Expect `step copy skip same_build`, then
+`step ready ok` (and `step health ok` without HTTPS) and `exit 0`.
+
+| Share block line | Meaning | Do |
+|---|---|---|
+| `step legacy fail legacy_install_found` | an installation under the product's earlier name is on this machine | remove it with its own `ops\install-task.ps1 -Uninstall -PurgeSecrets`, drop its trial database, run again |
+| `step sleep warn sleep_on_ac` | the machine sleeps on mains power | change the power plan, or accept gaps (a trial) |
+| `step migrate fail db_connect_failed` | cannot reach or log in to the SQL Server | name, port 1433, firewall, TCP enabled, the schema owner's password; `-DbTrustCert` for a self-made certificate |
+| `step migrate fail schema_refused` | the database was made by another build | a trial database: drop it, create it empty (block 1), run again |
+| `step task fail account_missing` / `account_is_admin` | no such account / it is an administrator | create an ordinary account; a new local account must be in *Users* |
+| `step task fail bad_password` | Task Scheduler refused the account's password | run again and type it correctly |
+| `step task fail batch_logon_denied` / `task_not_run` | the account may not log on as a batch job | run again with `-GrantBatchLogon`, or have the right granted by policy |
+| `step ready fail runtime_grants_missing` | the runtime user is not in `mmp_runtime` | block 2, then run again |
+| `step ready fail runtime_privileged` | the runtime login has too many rights | make it a member of `mmp_runtime` only |
+| `step ready fail secrets_unreadable` | the task account cannot open the secrets file | `.\ops\set-secret.ps1 -List -Account <account>`; if PowerShell is restricted for that account, install without `-SecretsFile` |
+| `step ready fail tls_pfx_unreadable` | the PFX or its password | export it again with AES256-SHA256 and its private key |
+| `step ready fail ready_timeout` + `step task warn exit_N` | MMP ended with exit code N before logging | `& 'C:\Program Files\MMP\mmp.exe' --diagnose` (step 6) |
+
+After `exit 0`: **restart the machine once** and, without logging on at its console, open the web page from another
+machine (or check `C:\ProgramData\MMP\logs\mmp.log` for a `ready` line after the boot time). A start at boot with
+nobody logged on is the case that matters.
+
+## 4. First login  **[changes MMP's configuration]**
+
+Open `https://<name>:8480/` (`http://localhost:8480/` on the machine itself with `-Loopback`). Sign in as `admin` with
+the password from step 3. Change it on the account page (`#/account`) if it was shared; under 관리 → 사용자 create personal accounts
+(`operator` for the shift, `viewer` for readers, `wall` for a display) — the last active administrator cannot be
+removed.
+
+A name other than the ones given with `-HostNames` is answered with 421: add it (`MMP_HOSTS`, operations.md "Accounts").
+
+## 5. Configure what to watch  **[changes MMP's configuration; reads the targets]**
+
+Work in this order under 관리; every save is checked and audited, nothing is deleted (things are switched off).
+
+1. **Credentials for collectors** — by name only. For each monitored SQL Server have its DBA create a *read-only*
+   login (`VIEW SERVER STATE` for the OS numbers). Store user and password on the MMP machine:
+   ```powershell
+   .\ops\set-secret.ps1 -Name MMP_SRC_DB1_USER
+   .\ops\set-secret.ps1 -Name MMP_SRC_DB1_PASSWORD
+   .\ops\stop.ps1; Start-ScheduledTask MMP          # a running MMP does not see new secrets
+   ```
+   Names must start with `MMP_SRC_`. The value never appears in MMP's screens, database or logs.
+2. **Where HTTP collection may go** — the setting `http_allow` (관리 → settings) (loopback, private ranges, or listed addresses). Nothing
+   outside it is contacted.
+3. **대상** (targets) — one per server or system: a name your team uses.
+4. **수집 원천** (sources) — how to ask: `sql_scan` (server, database, the two variable *names*, one `SELECT`, which columns
+   are which numbers) or `http_check` (URL, expected status, values from the JSON body). Use **지금 한 번 수집** before
+   saving: it asks once and stores nothing.
+5. **신호** (signals) — one number of one source for one target, with a category and optionally a service group.
+6. **임계 정책** (policies) — direction, Amber / Red thresholds, how many in a row; the preview shows how the last 24 hours
+   would have been judged.
+7. **보드** (boards) and the wall — the preset summary board works as it is; a wall account gets the boards it should rotate.
+8. **점검** (maintenance) — planned work is entered beforehand so it does not alert; collection and recording continue.
+
+Check the result on 요약: a signal that stays Gray says why (a reason code); `secret_env_missing` means step 1 was
+not done for that name or MMP was not restarted.
+
+## 6. When something is wrong  **[reads]**
+
+```powershell
+& 'C:\Program Files\MMP\mmp.exe' --diagnose                      # prints the share text; writes nothing
+& 'C:\Program Files\MMP\mmp.exe' --diagnose --probe-host         # also checks PowerShell, DPAPI, permissions
+& 'C:\Program Files\MMP\mmp.exe' --diagnose --out C:\Temp\mmp-diag.txt   # with the last 2 000 log events; read it before it leaves
+```
+The first lines (`verdict.fail: …`, `verdict.warn: …`) are codes explained on 관리 → 진단 and in operations.md
+("Diagnostics", "Start refusals"). The share text names no host, account, path or address; **the screen and the raw log
+do** — send the text, never a screenshot or the log file.
+
+## 7. Keeping it
+
+| | |
+|---|---|
+| Stop / start | `.\ops\stop.ps1` (clean stop; `-Disable` to keep it stopped) · `Enable-ScheduledTask MMP; Start-ScheduledTask MMP` |
+| Back up | `.\ops\backup.ps1` (copy-only, a new file each time) · prove it restores: `.\ops\restore-check.ps1 -File <file> -DbaUser <login>` · scheduled backups are the DBA's |
+| Upgrade | from the **new** release folder: `.\ops\upgrade.ps1` (backs up while the old one runs, keeps the old release in `prev\`) |
+| Roll back | `.\ops\rollback.ps1`; after a schema change it prints the restore the DBA must do first |
+| Remove | `.\ops\install-task.ps1 -Uninstall -PurgeSecrets` (task, secrets file, `MMP_*` machine variables); folders, database and logins are the site's to remove |
+
+## For agents working at a site
+
+- Run **[reads]** steps freely; before a **[changes …]** step, show the exact command and what it changes, and wait
+  for the administrator's yes. Never type or echo a password yourself: the scripts prompt the person for it.
+- Decide from the share block and exit codes, which are stable, not from the wording of console text.
+- Do not copy anything from the machine into a place that leaves the site (a public issue, a web search, a model
+  prompt outside the company's approval) — not a host name, not a log line, not a query.
+- When a step fails with a code that is not in the tables above, look it up in operations.md before trying anything
+  else; do not edit the database, the task or the machine variables by hand to get past it.

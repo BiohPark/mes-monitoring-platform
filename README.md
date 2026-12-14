@@ -1,17 +1,111 @@
-# MMP v2
+# MMP — MES Monitoring Platform
 
-Agentless monitoring platform: HTTP and SQL collectors → Green/Amber/Red/Gray evaluation → boards, wall display, log-channel alerts.
-Ships as **one executable** (Node.js single executable application with the web UI embedded) plus SQL migration scripts, backed by Microsoft SQL Server.
+Agentless monitoring for the servers behind a plant's systems, built for an isolated network: **one executable**
+(`mmp.exe`, the web UI inside it) and **one SQL Server database**. Nothing is installed on the monitored servers. MMP
+asks them — an HTTP health URL, a read-only SQL query — every few seconds, turns the answers into
+Green / Amber / Red / Gray, and shows who needs to look at what: a summary, an alert queue for the shift, charts,
+maintenance windows, a monthly report on paper, and a wall screen.
 
-- Build: `npm ci && npm run build && npm run sea:win` → `dist/mmp.exe`, `dist/THIRD_PARTY_LICENSES`
-- Dev database (synthetic data only): `MMP_SA_PASSWORD=… docker compose up -d`
-- Tests (1a: T-OPEN, T-BOUND, T-FAIL-T, T-FAIL-C, T-ISO, T-TIMER, T-DEDUP, T-SELF, T-RET, T-LIC, T-BUF, T-ADAPTER, plus the review reproduction tests): `MMP_SA_PASSWORD=… caffeinate -i npm test` (Node 24; `caffeinate -i` keeps a Mac awake) — DB tests skip without `MMP_SA_PASSWORD` and create their own databases (`mmp_t_*`) and read-only logins (`mmp_t_rd_<file>`, random password each run); T-SELF/T-TIMER use the `playwright-core` dev dependency and the Chromium it installs (`npx playwright-core install chromium`; `MMP_PLAYWRIGHT_CORE` / `MMP_CHROMIUM` override)
-- Synthetic demo: `node tools/fake-target.js 18080` + `node tools/demo-setup.js`
-- Operations (install, upgrade, rollback, credentials): [docs/operations.md](docs/operations.md)
-- Windows Server service: `ops/install-task.ps1` (Task Scheduler — start at boot, restart if the process dies)
-- Credentials are environment variables only. Nothing secret is stored in this repository or in the database.
-- Dependencies: MIT, Apache-2.0, BSD-2/3-Clause, ISC only — the build fails otherwise.
-- Node: 24, pinned in `.nvmrc` (CI and the executable use the same release; `npm test` stops on another major).
-- CI (`.github/workflows/ci.yml`): tests on SQL Server with headless Chromium, license gate, migrations on a new install and on every earlier release point, Windows executable build and start check.
-- Design decisions: [docs/adr/](docs/adr/) · before review: [docs/checklist.md](docs/checklist.md) · changes: [CHANGELOG.md](CHANGELOG.md)
-- License: [MIT](LICENSE). Bundled third-party packages keep their own licenses (`dist/THIRD_PARTY_LICENSES`).
+> **Status: before the pilot.** Installations so far are trial installations; the schema may still change without an
+> upgrade path until the pilot candidate ([CHANGELOG](CHANGELOG.md)). The UI is Korean; code, logs and documents are
+> English. The repository holds synthetic data only.
+
+## What it does
+
+| | |
+|---|---|
+| **Collect** | `http_check` (status, response time, values from a JSON body) and `sql_scan` (one read-only query → numbers). Each source runs on its own interval, isolated from the others, with time, row and byte limits. Where a collector may connect is an allow-list. |
+| **Judge** | A policy per signal: direction, Amber and Red thresholds, how many samples in a row. No data, stale data and collection failures are **Gray (unknown)**, never Green and never Red. |
+| **Alert** | Red opens an alert; acknowledge, take, note, hand over at shift change; an acknowledgement expires. Notifications go to a rotated alert file through an outbox (at least once). |
+| **Keep** | Raw samples 30 days, hourly summaries 2 years (settings), state transitions, alerts and an append-only audit log for good. Collection continues through a database outage and is written afterwards with its real times. |
+| **Show** | Summary with a one-line verdict, signal list and detail charts (1 h – 30 d, fixed windows), alert console, maintenance (planned and quick), monthly availability report (prints on A4), wall rotation that says when it is stale. |
+| **Operate** | Roles `admin` / `operator` / `viewer` / `wall`; HTTPS from a PFX; secrets in a DPAPI file or machine variables — never in the database; diagnostics that can be shared without site names; install, upgrade, rollback, backup and restore-check scripts. |
+
+Deliberately absent: agents on targets, auto-discovery, e-mail / messenger channels (the alert file is the interface),
+dashboards beyond the built-in widgets, multi-site federation, any cloud dependency.
+
+## How it fits together
+
+```
+ targets (not touched)            mmp.exe (Windows scheduled task, ordinary account)            people
+ ┌──────────────┐  HTTP / SQL   ┌────────────────────────────────────────────────────┐   HTTPS  ┌──────────────┐
+ │ web / WAS    │◄──────────────│ collectors ─► engine (judge, alerts, maintenance)  │◄─────────│ browser      │
+ │ SQL Server   │  read-only    │      │                 │ one writer                │          │ wall screen  │
+ │ app health   │               │      ▼                 ▼                           │          └──────────────┘
+ └──────────────┘               │ outbox ─► alerts.log   SQL Server (storage) ◄── API + embedded React UI      │
+                                └────────────────────────────────────────────────────┘
+```
+
+The model, in the order you configure it:
+
+| Thing | Is |
+|---|---|
+| **target** | what is watched (a server, a system) — a name, no address |
+| **source** | one way of asking: type, address, interval, timeout; credentials only as *names* of variables (`MMP_SRC_…`) |
+| **signal** | one number from a source, for a target, in a category (`web_was`, `os`, `db`, `app`), optionally in a service group |
+| **policy** | when that number is Amber or Red |
+| **state / alert** | what the engine derives; never edited by hand |
+| **board / wall** | which widgets a page shows; a wall account rotates its boards |
+| **maintenance window** | when a signal is shown as "under maintenance" instead of alerting (collection and recording continue) |
+
+## Try it (development, synthetic data)
+
+Needs Node 24 (`.nvmrc`), Docker for the development SQL Server, and for the browser tests a Chromium
+(`npx playwright-core install chromium`).
+
+```sh
+npm ci
+export MMP_SA_PASSWORD='<a strong password of your own>'       # never stored in the repository
+docker compose up -d                                           # SQL Server 2022 on 127.0.0.1:14330
+npm run build                                                  # dist/server.cjs + dist/web
+npm test                                                       # node --test; database tests need MMP_SA_PASSWORD
+```
+
+A running instance with a fake target: create an empty database and its logins as in
+[docs/operations.md](docs/operations.md#install), run `node dist/server.cjs --migrate-only` and `node dist/server.cjs`
+with the `MMP_DB_*` variables set, then `node tools/fake-target.js 18080` and `node tools/demo-setup.js` register four
+synthetic signals through the admin API. Open `http://127.0.0.1:8480/`.
+
+Single executable and release folder: `npm run sea:win` (or `sea:mac`) and `npm run release:win` →
+`dist/release/` with `mmp.exe`, the `ops\` scripts, `SHA256SUMS`, an SBOM and the documents.
+
+## Install at a site
+
+Tested by CI on Windows Server 2025 with SQL Server 2022 Express (install, kill and restart, backup, upgrade,
+rollback); Windows 10/11 and older server versions are expected to work and are not tested here. Express is enough
+for about 1 000 signals at 30 s ([docs/storage-gate.md](docs/storage-gate.md)). From the extracted release folder, in an elevated Windows PowerShell:
+
+```powershell
+.\ops\verify-release.ps1                    # every file against SHA256SUMS
+.\ops\install.ps1 -PrintSql                 # the two blocks of T-SQL the DBA runs
+.\ops\install.ps1 -DbServer <host> -RunAs <account> -PfxPath <file> -SecretsFile C:\ProgramData\MMP\secrets\secrets.bin
+```
+
+Step by step, with what each step prints and what a failure code means: **[docs/site-guide.md](docs/site-guide.md)**.
+Every script ends with a *share block* — the only output meant to leave the site.
+
+## Security posture, in short
+
+- Three database logins: a schema owner used only to migrate, a runtime login that is a member of one role and is
+  **refused if it has more**, read-only logins for collectors. History tables cannot be updated or deleted by the runtime.
+- Collectors run one `SELECT`, cannot name the platform's own secrets, and connect only where the allow-list permits.
+- HTTPS inside the executable; plain HTTP only on loopback or for one named reverse proxy.
+- Sessions in the database, login throttling, same-origin checks on every change, every admin change audited.
+- The build fails on a dependency outside MIT / Apache-2.0 / BSD / ISC; the release carries an SBOM and checksums.
+  The executable is not code-signed.
+
+## Documents
+
+| | |
+|---|---|
+| [docs/site-guide.md](docs/site-guide.md) | bring a release into a site, install, first configuration — for a person or an agent, step by step |
+| [docs/operations.md](docs/operations.md) | the reference: every setting, exit code, script and procedure |
+| [AGENTS.md](AGENTS.md) | for coding agents and contributors: map of the code, commands, rules, recipes |
+| [docs/adr/](docs/adr/) | why it is built this way (single executable, Task Scheduler, pure-JS driver, Gray, retention, …) |
+| [docs/storage-gate.md](docs/storage-gate.md) | the measurement that sized the storage design, and the lock rules it left |
+| [docs/checklist.md](docs/checklist.md) | the self-review list: kinds of defect reviews have found before |
+| [CHANGELOG.md](CHANGELOG.md) | what changed, bundle by bundle |
+
+## License
+
+[MIT](LICENSE). Bundled third-party packages keep their own licenses (`THIRD_PARTY_LICENSES` in every build).

@@ -1,0 +1,133 @@
+# AGENTS.md — working on MMP
+
+For coding agents and human contributors alike. Read this before changing anything. What the product is: [README.md](README.md).
+How a site runs it: [docs/operations.md](docs/operations.md), [docs/site-guide.md](docs/site-guide.md).
+
+## Rules that are not negotiable
+
+1. **The repository is public; sites are private.** Never put a real host name, address, account, database name,
+   company or person's name, screenshot or secret into a file, a test, a commit message or an example. Examples use
+   `*.example`, `plant.example`, `db1`, `SVR\mmp-svc`. Data in tests and fixtures is synthetic.
+2. **No secrets anywhere.** Not in code, fixtures, logs, error messages, the database or the audit log. Configuration
+   refers to secrets by the *name* of a variable (`*_env`, prefix `MMP_SRC_` for collectors). Do not read, print or
+   copy a developer's local secrets file; tests get `MMP_SA_PASSWORD` from the environment.
+3. **Logs and share texts carry codes, not messages.** `log({ event, code, … })` with our own event names and reason
+   codes; never `e.message`, a path, a URL or a name. Anything that can leave a site (diagnostics share text, the
+   scripts' share block) is built from allow-lists — add to the list, do not loosen the filter.
+4. **Unknown is Gray.** No data, stale data and collection failures never become Green or Red. A change that turns a
+   failure into a value is a bug.
+5. **History is append-only.** `state_transition` and `audit_log` cannot be updated or deleted by the runtime login
+   (`db/grants.sql` denies it). Admin changes disable, they do not delete, and each one writes an audit row in the same
+   transaction.
+6. **Dependencies**: only MIT, Apache-2.0, BSD-2/3-Clause, ISC — the build fails otherwise. Do not add one without need;
+   never one with a native module (it must run inside a single executable).
+7. **Ask the owner first**: tags, releases, force pushes, history rewrites, repository settings, publishing a binary,
+   anything that sends site data anywhere.
+
+## Map
+
+```
+src/server/
+  main.js            entry; CLI modes (--migrate-only, --diagnose[--out], --backup, --restore-check, --schema-status, --version);
+                     start refusals and exit codes; shutdown
+  db.js              connection, migrations runner, schema check, app locks, runtime privilege checks
+  engine.js          the collection cycle: load config, run due sources, judge, write (one transaction per signal),
+                     outage buffer, heartbeat, platform's own signals
+  rag.js             pure: sample + policy + previous state -> next state
+  alerts.js outbox.js alertlog.js    alert life cycle, notification queue, the rotated alert file
+  maintenance.js maint-view.js       maintenance windows: evaluation (pure) and the read model
+  retention.js       hourly rollup, finalize, purge (the other storage writer)
+  api.js             Fastify routes: sessions, summary, boards, signals, alerts, admin CRUD (ENTITIES), audit
+  reads.js           read contract: series, states, alert lists, monthly report
+  collectors/        index.js (registry), http.js, sql.js, dest.js (where HTTP may go), creds.js (MMP_SRC_ only)
+  classify.js reasons.js             failure classes; the list of reason codes that may be repeated outward
+  diagnostics.js diag-rules.js hostcheck.js perf.js    remote-support diagnostics and the site check
+  secrets.js tlsconf.js auth.js loginlimit.js redact.js    DPAPI secrets file, PFX, scrypt, throttling, masking
+  backup.js          copy-only backup, restore check into a throwaway copy
+  presets.js         boards and SQL presets created on first start
+  control.js logger.js gate.js assets.js build-info.js
+src/web/             React (esbuild, hash router). strings.js = every Korean text. *.mjs = pure logic with node tests
+db/migrations/       NNN_name.sql, applied in order inside one transaction; db/grants.sql re-applied on every migrate
+ops/                 Windows PowerShell 5.1 scripts (install, upgrade, rollback, backup, stop, secrets); common.ps1
+build/               build.mjs (bundle), sea.mjs (single executable), release.mjs (release folder), licenses.mjs (gate)
+test/                node --test; helpers.js (fresh database per file), browser.js (Playwright Chromium)
+.github/             ci.yml: tests, license gate, migration paths, Windows executable, Windows install/upgrade end to end
+tools/               fake-target.js, demo-setup.js (synthetic demo)
+docs/                operations.md (reference), site-guide.md, adr/, storage-gate.md, checklist.md
+```
+
+## Commands
+
+```sh
+npm ci
+npm run build                               # dist/server.cjs, dist/web, license gate
+export MMP_SA_PASSWORD=…; docker compose up -d   # development SQL Server on 127.0.0.1:14330 (MMP_TEST_DB_HOST/_PORT override)
+node --test test/t-chart.test.js            # one file (any test/*.test.js)
+npm test                                    # everything; must end with fail 0 AND skipped 0
+npm run sea:win && npm run release:win      # mmp.exe and dist/release/ (sea:mac / release:mac on macOS)
+```
+
+- Node 24 only (`.nvmrc`). Each database test file creates and migrates its own database `mmp_t_<name>`.
+- Tests that start the real server use `dist/server.cjs`: they rebuild it when `src/` is newer (`ensureBuilt()`).
+- Without `MMP_SA_PASSWORD` the database tests **skip** — that is a failed run, not a pass. CI refuses skips.
+- Running the whole suite many times in a row can exhaust the development container's memory; restart it.
+- No `--test-force-exit`: a leaked timer, socket or pool must hang the run and be fixed.
+
+## How things must be done
+
+**Writes and locks.** Two application locks order all writing:
+- `mmp_storage_writer` — taken first by every writer of samples, buckets, states, transitions and alerts: the engine's
+  per-signal transaction (`inTx` in `engine.js`) and the retention jobs. Inside it, the lock rules of
+  [docs/storage-gate.md](docs/storage-gate.md) apply (bucket row before samples, seek-only joins, no `HOLDLOCK`).
+- `mmp_admin_save` — taken by admin saves (`adminLock` in `api.js`); a save that changes a source or a signal takes the
+  storage-writer lock after it, in that order, and bumps `config_version` so results of the old meaning are not stored
+  under the new one.
+- `mmp_migrate` (shared by a running platform, exclusive for a migration) and `mmp_instance` (one platform per
+  database) are held for the process's life; see `db.js`.
+Never write storage rows from the API outside these paths; never take the two locks in the other order.
+
+**Schema changes.** A change is a new file `db/migrations/NNN_what.sql` (batches split on `GO`), plus the grants for
+any new table in `db/grants.sql` (the runtime starts only with exactly the grants it needs — `runtimeObjectAccess` in
+`db.js` lists them), plus the migration-path CI. Files listed in `db/migrations/FROZEN.json` can never change again;
+**until the pilot candidate the list is empty and `001_init.sql` may still be edited** — when you do, say in the
+CHANGELOG that trial databases must be recreated. The site never edits the schema by hand and adds no tables or
+triggers of its own to the MMP database.
+
+**Recipes** (each lists everything that has to move together):
+- *A collector type*: `src/server/collectors/<type>.js` (validate, `readOnly`, collect) → register in `index.js` →
+  failure reasons in `failure_class_map` (migration) and `reasons.js` → form fields in `src/web/forms.js` +
+  `strings.js` → contract test (`t-contract`, `t-adapter`) → operations.md.
+- *An admin entity or field*: `ENTITIES` in `api.js` (cols, check) → migration + `grants.sql` → the route in
+  `test/t-role.test.js`'s table (every route is listed with who may call it) → form + strings → audit shows it.
+- *An API route*: add it to `t-role`'s table; a `GET` never writes (the role test checks the audit log is untouched);
+  every change request is JSON + same-origin; wall accounts get only what their boards show (`forWall`).
+- *A board widget*: `WIDGETS` and the board check in `api.js` → wall projection → `src/web/board.jsx` → strings.
+- *A log event or reason code*: our own snake_case word; if it must appear in diagnostics or a share block, add it to
+  `reasons.js` (`REASONS` / `EVENT_WORDS`) or `ops/common.ps1` (`$script:MmpCodes`).
+- *A setting*: `SETTING_LIMITS` in `api.js`, seed in the migration, `SAFE_SETTINGS` if it may be shared, operations.md.
+- *An environment variable*: take it from the `env` object the caller passes (`process.env` only as a parameter's
+  default) — `main.js` passes the environment with the secrets file laid over it, and a direct `process.env` read
+  would miss that. Name it `MMP_…`, document it in operations.md ("Credential injection").
+
+**Web.** Every user-visible text lives in `src/web/strings.js` (Korean); components take `t('key')`. State is in the
+URL hash where a reload should keep it. Color is never the only signal (text + pattern). Timers and fetches are
+released on unmount — `t-timer` counts them.
+
+**Ops scripts.** Windows PowerShell 5.1, **ASCII only** (a test enforces it: a non-ASCII character can break parsing
+on a machine with another code page). No modules beyond what ships with Windows. Passwords are typed or passed as
+`SecureString` / `PSCredential`, never on a command line. A script changes nothing it does not say; every step checks
+before it acts so a re-run is safe; it ends with a share block built from the fixed lists in `common.ps1`.
+
+**Tests.** A fix comes with a test that fails without it — revert the fix once and watch it fail. Prefer the real
+database and the real server process over mocks. Go through [docs/checklist.md](docs/checklist.md) before asking for
+review: each row is a kind of defect that review has already found here.
+
+**Style.** Comments say *why* (the constraint, the incident), not what the line does. English in code, comments, logs,
+documents; Korean only in `strings.js`. One line in `CHANGELOG.md` per bundle, including what an installed site must
+do differently. Commit subject: `<bundle>: <what changed>`.
+
+## What "done" means here
+
+`npm run build` and `npm test` green with 0 skipped; the docs say what the code does (operations.md is the
+reference — a new flag, variable, exit code or script is documented there); CHANGELOG updated; nothing private added.
+The Windows end-to-end job runs only on `main`; a change to `ops/` or `main.js`'s CLI is not proven until it is green.
