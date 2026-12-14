@@ -259,7 +259,8 @@ function Get-MmpDbEnv([string]$DbServer, [int]$DbPort, [string]$DbName, [switch]
     MMP_DB_TRUST_CERT = $(if ($TrustServerCert) { '1' } else { & $m 'MMP_DB_TRUST_CERT' })
     # (asking not to check the certificate and naming a CA to check it against is a refusal: the explicit choice wins)
     MMP_DB_CA_FILE = $(if ($TrustServerCert) { $null } else { & $m 'MMP_DB_CA_FILE' })
-    MMP_LOG_DIR = (& $m 'MMP_LOG_DIR'); MMP_MIGRATE_LOCK_MS = (& $m 'MMP_MIGRATE_LOCK_MS')
+    # (not the log folder: each caller adds its own, with '+', and a key given twice stops that)
+    MMP_MIGRATE_LOCK_MS = (& $m 'MMP_MIGRATE_LOCK_MS')
     # a tool run does not open the secrets file (it is the task account's)
     MMP_SECRETS_FILE = $null
   }

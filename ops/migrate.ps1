@@ -36,7 +36,7 @@ if ($FirstInstall -and -not $AdminPassword) { $AdminPassword = Read-Host 'first 
 # the run's settings are given to that one process and taken out of this one again (Invoke-MmpExe restores what was
 # there); the first administrator's password only on a first install. A log folder the caller set for this run stays.
 $child = @{} + $db
-if ($env:MMP_LOG_DIR) { $child.MMP_LOG_DIR = $env:MMP_LOG_DIR }
+$child.MMP_LOG_DIR = $(if ($env:MMP_LOG_DIR) { $env:MMP_LOG_DIR } else { Get-MmpSetting 'MMP_LOG_DIR' })
 $child.MMP_MIGRATE_USER = $MigrateUser
 $child.MMP_MIGRATE_PASSWORD = (ConvertFrom-MmpSecure $MigratePassword)
 $child.MMP_ADMIN_PASSWORD = $(if ($FirstInstall) { ConvertFrom-MmpSecure $AdminPassword } else { $null })
