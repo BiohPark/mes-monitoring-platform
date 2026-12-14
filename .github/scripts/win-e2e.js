@@ -8,6 +8,7 @@
 //   node win-e2e.js schema <n>        schema_version max must be n
 //   node win-e2e.js dba-restore <upgrade.json>   the DBA restore rollback.ps1 prints, with the recorded backup file
 //   node win-e2e.js reader-cannot-write          S-10: the collectors' reader login is refused a write
+//   node win-e2e.js open-alerts <port> <n>   wait (2 minutes) until exactly n alerts are open (trial kit)
 //   node win-e2e.js capacity <port>  (admin password from MMP_E2E_ADMIN_PASSWORD)   the platform's capacity signal: measured on Express (not Gray) and green
 const fs = require('node:fs');
 const path = require('node:path');
@@ -95,6 +96,19 @@ const cmds = {
       await new Promise(r => setTimeout(r, 2000));
     }
     fail('capacity never measured');
+  },
+  async 'open-alerts'(port, n) {
+    const base = `http://127.0.0.1:${port}`; let cookie = '';
+    const call = async (method, p, body) => { const r = await fetch(base + p, { method, headers: { 'content-type': 'application/json', cookie }, body: body ? JSON.stringify(body) : undefined }); const sc = r.headers.get('set-cookie'); if (sc) cookie = sc.split(';')[0]; if (!r.ok) fail(`${method} ${p} -> ${r.status}`); return r.json(); };
+    await call('POST', '/api/v1/login', { login: 'admin', password: process.env.MMP_E2E_ADMIN_PASSWORD });
+    let got = -1;
+    for (let i = 0; i < 60; i++) {
+      const s = await call('GET', '/api/v1/summary');
+      got = (s.red || []).length;
+      if (got === Number(n) && (Number(n) === 0 ? (s.amber || []).length === 0 : true)) { console.log(`red signals: ${got}`); await call('POST', '/api/v1/logout', {}); return; }
+      await new Promise(r => setTimeout(r, 2000));
+    }
+    fail(`red signals: ${got}, want ${n}`);
   },
 };
 const [cmd, ...args] = process.argv.slice(2);

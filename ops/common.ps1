@@ -9,7 +9,7 @@
   "other". The scripts' own console output (paths, names) stays on the machine.
 #>
 
-$script:MmpSteps = @('legacy', 'verify', 'motw', 'copy', 'account', 'sleep', 'secrets', 'migrate', 'task', 'start', 'ready', 'health',
+$script:MmpSteps = @('prereq', 'collision', 'journal', 'sql', 'probe', 'import', 'collect', 'boot', 'kill', 'clock', 'remove', 'left', 'provoke', 'legacy', 'verify', 'motw', 'copy', 'account', 'sleep', 'secrets', 'migrate', 'task', 'start', 'ready', 'health',
   'backup', 'stop', 'swap', 'scripts', 'grants', 'record', 'restore_check', 'rollback', 'uninstall')
 $script:MmpResults = @('ok', 'skip', 'warn', 'fail')
 $script:MmpCodes = @(
@@ -26,7 +26,10 @@ $script:MmpCodes = @(
   'backup_locked', 'backup_unusable', 'restore_not_permitted', 'restore_check_foreign', 'restore_space_short', 'fatal',
   # the scripts' own
   'ready_timeout', 'not_running', 'hard_kill', 'no_record', 'restore_needed', 'no_backup', 'has_migrations', 'old_build_started', 'purged',
-  'task_not_run', 'batch_right_failed', 'legacy_install_found', 'legacy_check_failed', 'task_name_taken', 'upgrade_incomplete', 'resumed', 'backup_file_reused', 'restore_check_copy_left', 'wrong_database', 'prev_changed', 'wrong_recovery_point', 'unlisted_file')
+  'task_not_run', 'batch_right_failed', 'legacy_install_found', 'legacy_check_failed', 'task_name_taken',
+  # the trial kit (ops/trial.ps1)
+  'sql_unreachable', 'sql_not_sysadmin', 'sql_windows_auth_only', 'sql_tcp_off', 'sql_dynamic_port', 'exists_already', 'no_journal', 'journal_exists', 'left_not_ours', 'nothing_left', 'kept_logs',
+  'not_collected', 'no_ready_since_boot', 'probe_mismatch', 'acl_open', 'not_installed', 'stopped_by_hook', 'import_refused', 'account_failed', 'policy_unreadable', 'upgrade_incomplete', 'resumed', 'backup_file_reused', 'restore_check_copy_left', 'wrong_database', 'prev_changed', 'wrong_recovery_point', 'unlisted_file')
 
 function New-MmpShare([string]$Script) {
   return @{ script = $Script; version = 'unknown'; lines = New-Object Collections.Generic.List[string]; exit = $null }
@@ -225,19 +228,43 @@ function Get-MmpTaskCode([string]$TaskName) {
 
 # "Log on as a batch job" for one account (local security policy; a domain policy can still take it away again).
 # Only the one right is written: its current holders plus this account. Returns $true when the policy was applied.
+# the accounts that hold a user right in the local security policy, as written there ("*S-1-5-..." or a name);
+# $null when the policy could not be read (never an empty list by mistake: the caller must not write from that)
+function Get-MmpRightHolders([string]$Right, [string]$Tmp) {
+  & secedit.exe /export /cfg "$Tmp.cur" /areas USER_RIGHTS | Out-Null
+  if ($LASTEXITCODE -ne 0 -or -not (Test-Path -LiteralPath "$Tmp.cur")) { return $null }
+  $lines = @(Get-Content -LiteralPath "$Tmp.cur")
+  if (-not ($lines -match '^\[Privilege Rights\]')) { return $null }
+  $cur = ''
+  foreach ($l in $lines) { if ($l -match ('^' + $Right + '\s*=\s*(.*)$')) { $cur = $Matches[1].Trim() } }
+  return ,@($cur -split ',' | ForEach-Object { $_.Trim() } | Where-Object { $_ })
+}
+function Set-MmpRightHolders([string]$Right, [string[]]$Holders, [string]$Tmp) {
+  $inf = @('[Unicode]', 'Unicode=yes', '[Version]', 'signature="$CHICAGO$"', 'Revision=1', '[Privilege Rights]', ("$Right = " + ($Holders -join ',')))
+  Set-Content -LiteralPath "$Tmp.inf" -Value $inf -Encoding Unicode
+  & secedit.exe /configure /db "$Tmp.sdb" /cfg "$Tmp.inf" /areas USER_RIGHTS | Out-Null
+  return ($LASTEXITCODE -eq 0)
+}
+# "Log on as a batch job" for one account (local security policy; a domain policy can still take it away again).
+# Only the one right is written: its current holders plus (Grant) or minus (Revoke) this account's SID.
+# Returns $true when the policy is as wanted afterwards.
 function Grant-MmpBatchLogon([string]$Sid) {
   $tmp = Join-Path $env:TEMP ('secpol-' + [Guid]::NewGuid().ToString('N'))
   try {
-    & secedit.exe /export /cfg "$tmp.cur" /areas USER_RIGHTS | Out-Null
-    $cur = ''
-    foreach ($l in (Get-Content -LiteralPath "$tmp.cur" -ErrorAction SilentlyContinue)) { if ($l -match '^SeBatchLogonRight\s*=\s*(.*)$') { $cur = $Matches[1].Trim() } }
-    $holders = @($cur -split ',' | ForEach-Object { $_.Trim() } | Where-Object { $_ })
+    $holders = Get-MmpRightHolders 'SeBatchLogonRight' $tmp
+    if ($null -eq $holders) { return $false }
     if ($holders -contains "*$Sid") { return $true }
-    $holders += "*$Sid"
-    $inf = @('[Unicode]', 'Unicode=yes', '[Version]', 'signature="$CHICAGO$"', 'Revision=1', '[Privilege Rights]', ('SeBatchLogonRight = ' + ($holders -join ',')))
-    Set-Content -LiteralPath "$tmp.inf" -Value $inf -Encoding Unicode
-    & secedit.exe /configure /db "$tmp.sdb" /cfg "$tmp.inf" /areas USER_RIGHTS | Out-Null
-    return ($LASTEXITCODE -eq 0)
+    return (Set-MmpRightHolders 'SeBatchLogonRight' (@($holders) + "*$Sid") $tmp)
+  } catch { return $false }
+  finally { foreach ($e in 'cur', 'inf', 'sdb', 'jfm') { Remove-Item -LiteralPath "$tmp.$e" -ErrorAction SilentlyContinue } }
+}
+function Revoke-MmpBatchLogon([string]$Sid) {
+  $tmp = Join-Path $env:TEMP ('secpol-' + [Guid]::NewGuid().ToString('N'))
+  try {
+    $holders = Get-MmpRightHolders 'SeBatchLogonRight' $tmp
+    if ($null -eq $holders) { return $false }
+    if (-not ($holders -contains "*$Sid")) { return $true }
+    return (Set-MmpRightHolders 'SeBatchLogonRight' @($holders | Where-Object { $_ -ne "*$Sid" }) $tmp)
   } catch { return $false }
   finally { foreach ($e in 'cur', 'inf', 'sdb', 'jfm') { Remove-Item -LiteralPath "$tmp.$e" -ErrorAction SilentlyContinue } }
 }

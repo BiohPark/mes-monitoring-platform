@@ -43,6 +43,9 @@ test('I1 prepare: shape, placeholders, values (no database)', () => {
   for (const k of ['DB_HOST_2', 'KEYSTONE_URL', 'PASSAGE', 'TOKENIZER_HOST']) assert.deepStrictEqual(bad(() => {}, { ...demoValues(), [k]: 'x' }), [`(values).${k}:value_not_used`], k);
   assert.deepStrictEqual(bad(b => { b.sources[1].config_json.preset = 'nope'; }), ['sources[1].config_json.preset:unknown_preset']);
   assert.deepStrictEqual(bad(b => { b.sources[1].config_json.query = 'SELECT 1'; }), ['sources[1].config_json.preset:preset_with_query']);
+  // the trial kit's bundle (examples/trial.mmp.json) with values as the kit generates them
+  const trial = prepare(JSON.parse(fs.readFileSync(path.join(__dirname, '../examples/trial.mmp.json'), 'utf8')), { SQL_HOST: '127.0.0.1', SQL_PORT: 1433, HEALTH_URL: 'http://127.0.0.1:8480/api/v1/health' }, { schemaVersion: 1 });
+  assert.deepStrictEqual(trial.errors, []);
   // no error carries a value of the values file
   const all = JSON.stringify(prepare({ ...demo(), targets: [{ name: 'x${DB_HOST}' }] }, { ...demoValues(), DB_HOST: 'plant-db-canary-01' }).errors);
   assert.ok(!all.includes('plant-db-canary-01'));
@@ -240,6 +243,15 @@ test('I1 preview, apply, update, export', { skip: skipNoDb, timeout: 240000 }, a
       const lit = await post('/api/v1/admin/config/preview', { bundle: { mmp_bundle: 1, sources: [{ name: 'lit', source_type: 'http_check', config_json: { url: 'http://127.0.0.1:1/h', method: 'POST', body: '{"q":"${literal}"}' } }] }, values: {} });
       assert.deepStrictEqual(lit.body.plan.map(x => x.action), ['create']);
       assert.deepStrictEqual(codes(prepare({ mmp_bundle: 1, targets: [{ name: 't' }] }, { DB_PASSWORD_ENV: 'x' })), ['(values).DB_PASSWORD_ENV:value_looks_like_secret']);
+    }
+
+    // 8c. the trial kit's bundle imports as it is, and again is all the same
+    {
+      const tb = { bundle: JSON.parse(fs.readFileSync(path.join(__dirname, '../examples/trial.mmp.json'), 'utf8')), values: { SQL_HOST: '127.0.0.1', SQL_PORT: 14330, HEALTH_URL: `${base}/api/v1/health` } };
+      const tp = await post('/api/v1/admin/config/preview', tb);
+      assert.deepStrictEqual(tp.body.counts, { create: 12, update: 0, same: 0, skip_differs: 0, error: 0 }, JSON.stringify(tp.body.plan.filter(x => x.action === 'error')));   // 1 + 1 + 2 + 4 + 4
+      assert.strictEqual((await post('/api/v1/admin/config/apply', { ...tb, plan: tp.body.fingerprint })).status, 200);
+      assert.strictEqual((await post('/api/v1/admin/config/preview', tb)).body.counts.same, 12);
     }
 
     // 9. only an administrator

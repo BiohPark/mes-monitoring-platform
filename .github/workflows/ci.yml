@@ -267,7 +267,7 @@ jobs:
     name: Windows install, upgrade and rollback (SQL Server Express)
     if: github.event_name != 'pull_request'
     runs-on: windows-2025
-    timeout-minutes: 45
+    timeout-minutes: 60
     defaults:
       run:
         shell: powershell
@@ -447,6 +447,63 @@ jobs:
           if (Test-Path 'C:\ProgramData\MMP\secrets\secrets.bin') { throw 'secrets file left' }
           $left = @([Environment]::GetEnvironmentVariables('Machine').Keys | Where-Object { $_ -like 'MMP_*' })
           if ($left.Count) { throw "machine variables left: $($left -join ' ')" }
+      # B6b: the trial kit on the same runner, after the installation above is cleared away. The kit's own passwords are
+      # made inside the script and never leave it; only the web administrator's is passed (a SecureString).
+      - name: Trial kit - refused without its prerequisite, a half install removed, install, alert, check, kill, remove
+        run: |
+          $ErrorActionPreference = 'Stop'
+          Copy-Item -Recurse 'C:\ProgramData\MMP\logs' (Join-Path $env:RUNNER_TEMP 'logs-install') -ErrorAction SilentlyContinue
+          Remove-Item "$env:ProgramFiles\MMP", 'C:\ProgramData\MMP' -Recurse -Force
+          $kit = Join-Path $env:RUNNER_TEMP 'relA\ops\trial.ps1'
+          $admin = ConvertTo-SecureString $env:MMP_E2E_ADMIN_PASSWORD -AsPlainText -Force
+          function Kit { $script:out = @(& $kit @args *>&1 | ForEach-Object { "$_" }); $script:code = $LASTEXITCODE; $script:out | Write-Host }
+          function Need([string]$line) { if (-not ($script:out -contains $line)) { throw "missing: $line" } }
+          function Clean { Kit; if ($script:code -ne 0 -or @($script:out | Where-Object { $_ -match '^\s+EXISTS ' }).Count) { throw 'something of the kit is on the machine' }; Need 'step collision ok nothing_left' }
+          # 1. a clean machine; a port nothing listens on is refused before anything is made
+          Clean
+          Kit -Install -SqlPort 1 -AdminPassword $admin
+          if ($script:code -ne 1) { throw 'install without the prerequisite' }; Need 'step prereq fail sql_tcp_off'
+          Clean
+          # 2. an install cut off after the SQL objects is taken away whole
+          Kit -Install -StopAfter sql -AdminPassword $admin
+          if ($script:code -ne 1) { throw 'the hook did not stop it' }; Need 'step sql ok'
+          Kit -Remove
+          if ($script:code -ne 0) { throw 'remove after a half install' }; Need 'step remove ok nothing_left'
+          Clean
+          # 3. the real thing
+          Kit -Install -AdminPassword $admin
+          if ($script:code -ne 0) { throw 'trial install' }; Need 'step import ok'
+          if ("$($script:out)" -match [regex]::Escape($env:MMP_E2E_ADMIN_PASSWORD)) { throw 'a password in the output' }
+          Kit -Install -AdminPassword $admin
+          if ($script:code -ne 1) { throw 'a second install was not refused' }; Need 'step collision fail journal_exists'
+          Start-Sleep -Seconds 45
+          Kit -Check
+          if ($script:code -ne 0) { throw 'check' }; foreach ($s in 'health', 'task', 'boot', 'collect', 'probe', 'secrets') { Need "step $s ok" }
+          # 4. an alert on purpose, and gone again
+          Kit -Provoke red;   node .github\scripts\win-e2e.js open-alerts 8480 1; if ($LASTEXITCODE) { throw 'no red' }
+          Kit -Provoke clear; node .github\scripts\win-e2e.js open-alerts 8480 0; if ($LASTEXITCODE) { throw 'not cleared' }
+          Kit -Check -Kill
+          if ($script:code -ne 0) { throw 'check -Kill' }; Need 'step kill ok'
+          Copy-Item -Recurse 'C:\ProgramData\MMP\logs' (Join-Path $env:RUNNER_TEMP 'logs-trial') -ErrorAction SilentlyContinue
+          # 5. an account that is no longer the one the kit made is left alone (the journal's SID altered), and said
+          $jf = 'C:\ProgramData\MMP-trial\journal.json'; $keep = Get-Content $jf -Raw
+          $j = $keep | ConvertFrom-Json; ($j.entries | Where-Object { $_.kind -eq 'account' }).id = 'S-1-5-21-1-2-3-9999'
+          $j | ConvertTo-Json -Depth 6 | Set-Content $jf -Encoding UTF8
+          Kit -Remove
+          if ($script:code -ne 1) { throw 'remove with a foreign account should not report success' }; Need 'step left warn left_not_ours'
+          if (-not (Get-LocalUser -Name 'mmp-trial' -ErrorAction SilentlyContinue)) { throw 'an account that was not the kit''s was removed' }
+          Set-Content $jf -Value $keep -Encoding UTF8
+          # 6. removed, and nothing of it left: task, account, profile, folders, variables, databases, logins, the right
+          $sid = (Get-LocalUser -Name 'mmp-trial').SID.Value
+          Kit -Remove
+          if ($script:code -ne 0) { throw 'remove' }; Need 'step remove ok nothing_left'
+          Clean
+          if (Test-Path 'C:\ProgramData\MMP-trial') { throw 'the journal folder is left' }
+          if (Get-CimInstance Win32_UserProfile -Filter "SID = '$sid'" -ErrorAction SilentlyContinue) { throw 'the profile is left' }
+          secedit.exe /export /cfg "$env:RUNNER_TEMP\pol.inf" /areas USER_RIGHTS | Out-Null
+          if (Select-String -Path "$env:RUNNER_TEMP\pol.inf" -Pattern ([regex]::Escape($sid)) -Quiet) { throw 'the batch-logon entry is left' }
+          Kit -Remove
+          if ($script:code -ne 1) { throw 'a second remove' }; Need 'step journal fail no_journal'
       - name: What Windows says when a step failed (task state, its last result, Task Scheduler's own events, folder permissions)
         if: failure()
         run: |
@@ -462,6 +519,9 @@ jobs:
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: windows-e2e-logs
-          path: C:\ProgramData\MMP\logs
+          path: |
+            C:\ProgramData\MMP\logs
+            ${{ runner.temp }}\logs-install
+            ${{ runner.temp }}\logs-trial
           retention-days: 14
           if-no-files-found: ignore

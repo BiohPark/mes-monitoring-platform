@@ -32,9 +32,9 @@ test('D1 relative links in the documents resolve (files and headings)', () => {
 });
 
 test('D1 the release folder\'s documents link only to what the release carries', () => {
-  const shipped = new Set(['docs/operations.md', 'docs/site-guide.md', 'CHANGELOG.md']);
+  const shipped = new Set(['docs/operations.md', 'docs/site-guide.md', 'docs/trial-checklist.md', 'CHANGELOG.md']);
   const bad = [];
-  for (const doc of ['docs/operations.md', 'docs/site-guide.md']) {
+  for (const doc of ['docs/operations.md', 'docs/site-guide.md', 'docs/trial-checklist.md']) {
     for (const m of prose(read(doc)).matchAll(/\]\(([^)\s#]+)(#[^)]*)?\)/g)) {
       if (/^(https?:|mailto:)/.test(m[1])) continue;
       const target = path.join(path.dirname(doc), m[1]).split(path.sep).join('/');
@@ -48,7 +48,7 @@ test('D1 flags and scripts named in the documents exist; variables the server re
   const main = read('src/server/main.js');
   const scripts = new Set(fs.readdirSync(path.join(root, 'ops')));
   const bad = [];
-  for (const doc of ['README.md', 'AGENTS.md', 'docs/site-guide.md', 'docs/operations.md']) {
+  for (const doc of ['README.md', 'AGENTS.md', 'docs/site-guide.md', 'docs/operations.md', 'docs/trial-checklist.md']) {
     const text = read(doc);
     // (the executable and the development entry take the same flags)
     // every '--flag' literal in the entry's and the config client's code (comment lines left out)
@@ -74,4 +74,17 @@ test('D1 flags and scripts named in the documents exist; variables the server re
   assert.ok(vars.size > 20, `variables found: ${vars.size}`);
   for (const v of vars) if (!INTERNAL.has(v) && !new RegExp(`\\b${v}\\b`).test(ops)) bad.push(`docs/operations.md does not mention ${v}`);
   assert.deepStrictEqual(bad, []);
+});
+
+test('B6b the checklist names only share codes and steps the scripts know', () => {
+  const common = read('ops/common.ps1');
+  const text = read('docs/trial-checklist.md');
+  const bad = [];
+  for (const m of text.matchAll(/`step ([a-z_]+) (ok|skip|warn|fail)(?: ([a-z_0-9]+|…))?`/g)) {
+    if (!common.includes(`'${m[1]}'`)) bad.push(`step ${m[1]}`);
+    if (m[3] && m[3] !== '…' && !common.includes(`'${m[3]}'`)) bad.push(`code ${m[3]}`);
+  }
+  for (const m of text.matchAll(/^\| `(sql_[a-z_]+)` \|/gm)) if (!common.includes(`'${m[1]}'`)) bad.push(`code ${m[1]}`);
+  assert.deepStrictEqual(bad, []);
+  assert.ok(text.match(/`step [a-z_]+ /g).length >= 5);
 });

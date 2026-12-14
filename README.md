@@ -117,6 +117,7 @@ to leave the site.
 | | |
 |---|---|
 | [docs/site-guide.md](docs/site-guide.md) | bring a release into a site, install, first configuration — for a person or an agent, step by step |
+| [docs/trial-checklist.md](docs/trial-checklist.md) | a first look on one PC with synthetic data only: `ops\trial.ps1` installs, makes an alert on purpose, checks, and removes everything again |
 | [docs/operations.md](docs/operations.md) | the reference: every setting, exit code, script and procedure |
 | [AGENTS.md](AGENTS.md) | for coding agents and contributors: map of the code, commands, rules, recipes |
 | [docs/adr/](docs/adr/) | why it is built this way (single executable, Task Scheduler, pure-JS driver, Gray, retention, …) |

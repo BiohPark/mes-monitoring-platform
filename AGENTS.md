@@ -52,12 +52,13 @@ src/server/
   control.js logger.js gate.js assets.js build-info.js
 src/web/             React (esbuild, hash router). strings.js = every Korean text. *.mjs = pure logic with node tests
 db/migrations/       NNN_name.sql, applied in order inside one transaction; db/grants.sql re-applied on every migrate
-ops/                 Windows PowerShell 5.1 scripts (install, upgrade, rollback, backup, stop, secrets); common.ps1
+ops/                 Windows PowerShell 5.1 scripts (install, upgrade, rollback, backup, stop, secrets, trial kit); common.ps1
 build/               build.mjs (bundle), sea.mjs (single executable), release.mjs (release folder), licenses.mjs (gate)
 test/                node --test; helpers.js (fresh database per file), browser.js (Playwright Chromium)
 .github/             workflows/ci.yml: tests, license gate, migration paths, Windows executable, Windows install/upgrade end to end
 tools/               fake-target.js, demo-setup.js (synthetic demo)
-examples/            demo.mmp.json + demo.values.json: a synthetic configuration bundle (the only values file that may be tracked)
+examples/            demo.mmp.json + demo.values.json: a synthetic configuration bundle (the only values file that may be tracked);
+                     trial.mmp.json: what the trial kit imports
 docs/                operations.md (reference), site-guide.md, adr/, storage-gate.md, checklist.md
 ```
 

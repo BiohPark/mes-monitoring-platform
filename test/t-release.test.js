@@ -26,7 +26,7 @@ test('B6 release folder: checksums, SBOM, no dev tools', { timeout: 120000 }, as
   const exeSha = crypto.createHash('sha256').update('not really an executable').digest('hex');
   fs.writeFileSync(path.join(tmp, 'dist', 'build-info-win-x64.json'), JSON.stringify({ node: 'v24.0.0', sha256: exeSha, runtime_sha256: 'r'.repeat(64) }));
   fs.cpSync(path.join(root, 'ops'), path.join(tmp, 'ops'), { recursive: true });
-  fs.mkdirSync(path.join(tmp, 'docs')); for (const d of ['operations.md', 'site-guide.md']) fs.copyFileSync(path.join(root, 'docs', d), path.join(tmp, 'docs', d));
+  fs.mkdirSync(path.join(tmp, 'docs')); for (const d of ['operations.md', 'site-guide.md', 'trial-checklist.md']) fs.copyFileSync(path.join(root, 'docs', d), path.join(tmp, 'docs', d));
   fs.copyFileSync(path.join(root, 'CHANGELOG.md'), path.join(tmp, 'CHANGELOG.md'));
   fs.cpSync(path.join(root, 'examples'), path.join(tmp, 'examples'), { recursive: true });
   fs.symlinkSync(path.join(root, 'node_modules'), path.join(tmp, 'node_modules'), 'junction');
@@ -41,7 +41,7 @@ test('B6 release folder: checksums, SBOM, no dev tools', { timeout: 120000 }, as
   const walk = d => fs.readdirSync(d, { withFileTypes: true }).flatMap(e => (e.isDirectory() ? walk(path.join(d, e.name)).map(x => `${e.name}/${x}`) : [e.name]));
   assert.deepStrictEqual(walk(out).filter(f => f !== 'SHA256SUMS').sort(), names);
   for (const m of listed) assert.strictEqual(crypto.createHash('sha256').update(fs.readFileSync(path.join(out, ...m[2].split('/')))).digest('hex'), m[1], m[2]);
-  for (const want of ['mmp.exe', 'THIRD_PARTY_LICENSES', 'NODE_LICENSE', 'ops/install-task.ps1', 'ops/migrate.ps1', 'ops/stop.ps1', 'ops/set-secret.ps1', 'docs/operations.md', 'docs/site-guide.md', 'examples/demo.mmp.json', 'examples/demo.values.json', 'sbom.cdx.json', 'build-info.json']) assert.ok(names.includes(want), want);
+  for (const want of ['mmp.exe', 'THIRD_PARTY_LICENSES', 'NODE_LICENSE', 'ops/install-task.ps1', 'ops/migrate.ps1', 'ops/stop.ps1', 'ops/set-secret.ps1', 'docs/operations.md', 'docs/site-guide.md', 'docs/trial-checklist.md', 'examples/trial.mmp.json', 'ops/trial.ps1', 'examples/demo.mmp.json', 'examples/demo.values.json', 'sbom.cdx.json', 'build-info.json']) assert.ok(names.includes(want), want);
   assert.strictEqual(r.files, names.length + 1);
 
   // the SBOM: exactly the packages THIRD_PARTY_LICENSES lists (same name, version, license), plus node; no dev tool
