@@ -107,8 +107,10 @@ Answer `alert`: `ok` · `no_alert` (never appeared) · `no_close` (did not close
 - [ ] If `-Remove` says it **left something alone** (`step left warn left_not_ours`): that object has the kit's name but
       is not the one the kit made (or was changed since). It names it; look at it yourself, and run `-Remove` again
       when it is dealt with.
-- [ ] If `-Remove` says something is still there (a file in use, the account's profile loaded): restart the PC, run
-      `-Remove` again. Its journal (`C:\ProgramData\MMP-trial`) stays until a run finds nothing left.
+- [ ] If `-Remove` ends with `step remove fail profile_in_use`: Windows still holds the trial account's profile
+      (it can, until the next start, even with nothing running as the account). Everything else is gone and the
+      account is switched off. **Restart the PC and run `-Remove` again** — then expect `nothing_left`.
+      Any other "still there" (a file in use): the same, restart and run it again. Its journal (`C:\ProgramData\MMP-trial`) stays until a run finds nothing left.
 - [ ] Uninstall the SQL Server Express you installed for the trial, if you did.
 
 What stays, because Windows and SQL Server write it themselves: event log entries, and SQL Server's own history.
@@ -126,5 +128,5 @@ sleep:  ok | false_red | no_resume
 print:  ok | glyphs | cut | no_signoff        printer: pdf | pdf+paper
 wall:   ok | scroll | frozen
 edr:    none | asked | blocked
-remove: ok | left
+remove: ok | ok_after_restart | left
 ```
