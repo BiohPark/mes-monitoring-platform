@@ -229,8 +229,11 @@ test('Route ids, last administrator, health', { skip: skipNoDb, timeout: 90e3 },
     for (let i = 0; i < 40 && !(d0 && d0.body.status === 'degraded'); i++) { await sleep(250); d0 = await health(); }
     assert.deepStrictEqual(d0, { code: 503, body: { status: 'degraded' }, cache: 'no-store' });
     await sa.request().query('REVOKE SELECT ON dbo.setting FROM mmp_runtime');
-    for (let i = 0; i < 50 && (await health()).code !== 200; i++) await sleep(200);
-    assert.deepStrictEqual(await health(), { code: 200, body: { status: 'ok' }, cache: 'no-store' });
+    // (the answer that ends the wait is the one judged: with the whole suite running, a cycle can take seconds, and a
+    //  second question a moment later could meet the next cycle half done)
+    let h1 = null;
+    for (let i = 0; i < 150 && !(h1 && h1.code === 200); i++) { await sleep(200); h1 = await health(); }
+    assert.deepStrictEqual(h1, { code: 200, body: { status: 'ok' }, cache: 'no-store' });
 
     // one signal cannot be saved while the heartbeat still can: not ok, and the platform's own signal says why
     const f = createFakeTarget(); const port = await f.listen();

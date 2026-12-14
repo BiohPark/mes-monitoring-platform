@@ -169,6 +169,20 @@ not in the release folder you installed from.
 7. **보드** (boards) and the wall — the preset summary board works as it is; a wall account gets the boards it should rotate.
 8. **점검** (maintenance) — planned work is entered beforehand so it does not alert; collection and recording continue.
 
+**The same by a file** — when the configuration was prepared beforehand (or for a second machine): a *bundle* with
+placeholders and a *values file* with this site's names and addresses (operations.md "Configuration bundles";
+`examples\demo.mmp.json` shows the form). The values file is written here, at the site, and stays here.
+```powershell
+& .\mmp.exe --config-preview <bundle.mmp.json> --values <site.values.json>                    # [reads] what would be done
+& .\mmp.exe --config-apply   <bundle.mmp.json> --values <site.values.json> --plan <fingerprint>   # [changes MMP's configuration]
+```
+The preview lists every entity (`create`, `same`, `skip_differs`, `error`) and ends with a fingerprint; apply takes
+that fingerprint and does exactly that plan, or refuses if anything changed in between. It asks for the `admin`
+password. Rows that exist and differ are left alone unless you add `--update` — and then the preview says first how
+many signals would start again as unknown and how many open alerts would close. `error` lines give the path into the
+bundle and a reason; fix the bundle or the values file and preview again. Steps 1 and 2 above (secrets, `http_allow`)
+are still done by hand: a bundle carries no secret and no setting.
+
 Check the result on 요약: a signal that stays Gray says why (a reason code); `secret_env_missing` means step 1 was
 not done for that name or MMP was not restarted.
 
@@ -198,6 +212,7 @@ do** — send the text, never a screenshot or the log file.
 | Back up | `.\ops\backup.ps1` (copy-only, a new file each time) · prove it restores: `.\ops\restore-check.ps1 -File <file> -DbaUser <login>` · scheduled backups are the DBA's |
 | Upgrade | from the **new** release folder (the only command here that is not run in the installation folder): `.\ops\upgrade.ps1` (backs up while the old one runs, keeps the old release in `prev\`) |
 | Roll back | from the installation folder: `.\ops\rollback.ps1`; after a schema change it prints the restore the DBA must do first |
+| Keep a copy of the configuration | `& .\mmp.exe --config-export <new file>` — the file names the site: it stays at the site |
 | Remove | `.\ops\install-task.ps1 -Uninstall -PurgeSecrets` (task, secrets file, `MMP_*` machine variables); folders, database and logins are the site's to remove |
 
 ## For agents working at a site

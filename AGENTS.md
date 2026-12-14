@@ -30,7 +30,8 @@ How a site runs it: [docs/operations.md](docs/operations.md), [docs/site-guide.m
 
 ```
 src/server/
-  main.js            entry; CLI modes (--migrate-only, --diagnose[--out], --backup, --restore-check, --schema-status, --version);
+  main.js            entry; CLI modes (--migrate-only, --diagnose[--out], --backup, --restore-check, --schema-status, --version,
+                     --config-preview / --config-apply / --config-export);
                      start refusals and exit codes; shutdown
   db.js              connection, migrations runner, schema check, app locks, runtime privilege checks
   engine.js          the collection cycle: load config, run due sources, judge, write (one transaction per signal),
@@ -45,6 +46,7 @@ src/server/
   classify.js reasons.js             failure classes; the list of reason codes that may be repeated outward
   diagnostics.js diag-rules.js hostcheck.js perf.js    remote-support diagnostics and the site check
   secrets.js tlsconf.js auth.js loginlimit.js redact.js    DPAPI secrets file, PFX, scrypt, throttling, masking
+  bundle.js configcli.js    configuration bundles: shape, placeholders, the import through the forms' row write; its CLI client
   backup.js          copy-only backup, restore check into a throwaway copy
   presets.js         boards and SQL presets created on first start
   control.js logger.js gate.js assets.js build-info.js
@@ -55,6 +57,7 @@ build/               build.mjs (bundle), sea.mjs (single executable), release.mj
 test/                node --test; helpers.js (fresh database per file), browser.js (Playwright Chromium)
 .github/             workflows/ci.yml: tests, license gate, migration paths, Windows executable, Windows install/upgrade end to end
 tools/               fake-target.js, demo-setup.js (synthetic demo)
+examples/            demo.mmp.json + demo.values.json: a synthetic configuration bundle (the only values file that may be tracked)
 docs/                operations.md (reference), site-guide.md, adr/, storage-gate.md, checklist.md
 ```
 
@@ -110,6 +113,8 @@ triggers of its own to the MMP database.
 - *An API route*: add it to `t-role`'s table; a `GET` changes no application data and writes no audit row (session
   bookkeeping — renewal, expiry — is the one exception);
   every change request is JSON + same-origin; wall accounts get only what their boards show (`forWall`).
+- *An admin entity that should travel in a configuration bundle*: its fields and natural key in `bundle.js` (`FIELDS`,
+  `PLACE`, `run`, `exportAll`) — the import calls the entity's own `writeRow`, so the checks stay in one place.
 - *A board widget*: `WIDGETS` and the board check in `api.js` → wall projection → `src/web/board.jsx` → strings.
 - *A log event or reason code*: our own snake_case word; if it must appear in diagnostics or a share block, add it to
   `reasons.js` (`REASONS` / `EVENT_WORDS`) or `ops/common.ps1` (`$script:MmpCodes`); a new *start refusal* also to

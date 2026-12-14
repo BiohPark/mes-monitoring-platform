@@ -17,6 +17,7 @@ const rag = require('./rag');
 const { readAsset, typeOf, inSea } = require('./assets');
 const { probeHost } = require('./hostcheck');
 const { daily, writerLock, SYSTEM_SIGNAL } = require('./retention');
+const bundle = require('./bundle');
 const reads = require('./reads');
 const maintView = require('./maint-view');
 const { inWindow, applies: mwApplies } = require('./maintenance');
@@ -42,6 +43,7 @@ const { SECRETISH, hasSecret, maskText, changedKeys, csvCell } = require('./reda
 const { BOARDS: PRESETS } = require('./presets');
 const PRESET_UIDS = new Set(PRESETS.map(b => b.uid.toLowerCase()));
 
+class Answer extends Error { constructor(status, body) { super('answer'); this.status = status; this.body = body; } }
 class Invalid extends Error { constructor(errors, fields = {}) { super('invalid'); this.errors = errors; this.fields = fields; } }
 
 // Which form field an error text is about (U3a): { <path>: [text, ...] }. The checks write "<field> ..." or
@@ -902,6 +904,73 @@ function createApi({ pool, engine, log = () => {}, cookieSecure: cookieSecureOpt
       .query(`SELECT * FROM ${spec.table}${lock ? ' WITH (UPDLOCK, HOLDLOCK)' : ''} WHERE ${key === 'uid' ? 'uid' : 'id'} = @k`)).recordset[0];
     app.get(`/api/v1/admin/${name}`, { preHandler: admin }, async () => (await pool.request().query(`SELECT * FROM ${spec.table}`)).recordset.map(r => (spec.table === 'board' ? { ...fromRow(spec, r), has_preset: PRESET_UIDS.has(String(r.uid).toLowerCase()) } : fromRow(spec, r))));
 
+    // The write itself, inside the caller's transaction (the admin lock is held, the actor checked, the storage lock
+    // taken when the table needs it): merge the body into the row as it is, check, write, apply the rules that follow
+    // from the change (signal versions, sessions, the last administrator), audit. Used by the forms' save below and by
+    // the configuration import (bundle.js), so both go through the same checks. Throws Invalid, or Answer for a reply
+    // the caller should send as it is.
+    async function writeRow(txReq, { before = null, body, actor, back = null, pwHash = null, samePw = false }) {
+      let id;
+      const o = before ? { ...fromRow({ ...spec, hidden: [] }, before) } : { ...(spec.defaults || {}) };
+      // (a hidden column — the password hash — is never taken from a request: only `password` sets it; nor are the
+      // version counters, which the checks keep)
+      for (const [c, v] of Object.entries(body)) if ((c in spec.cols && c !== 'config_version' && c !== 'version' && !(spec.hidden || []).includes(c)) || c === 'password') o[c] = v;
+      // the signal's meaning: a new version when what it measures changes (thresholds do not count)
+      if (spec.table === 'signal' && before && ['target_id', 'metric', 'source_id', 'unit'].some(c => String(o[c] ?? '') !== String(before[c] ?? ''))) o.config_version = before.config_version + 1;   // "7" and 7 are the same target
+      if (before && key === 'uid') o.uid = before.uid;
+      const errs = [];
+      await spec.check(o, errs, before, actor, { req: txReq, pwHash, samePw });
+      if (errs.length) throw new Invalid(errs, fieldsOf(spec.cols, errs, 'config_json' in spec.cols ? 'config_json' : null));
+      if (back) {
+        o.origin = back.origin;
+        // what the board has already (as the checks leave it): nothing to write, no new version
+        if (['title', 'kind', 'origin'].every(c => o[c] === before[c]) && canon(o.definition_json) === canon(fromRow(spec, before).definition_json)) throw new Answer(400, { error: 'nothing_to_revert', hint: 'the board already has this content' });
+      }
+      const cols = Object.keys(spec.cols).filter(c => c in o && !(key === 'id' && c === 'id'));
+      const r = txReq();
+      for (const c of cols) {
+        let v = o[c];
+        if (spec.cols[c] === 'json') v = v == null ? null : JSON.stringify(v);
+        if (spec.cols[c] === 'bit') v = v == null ? null : !!v;
+        if (spec.cols[c] === 'date') v = v == null ? null : new Date(v);
+        r.input(c, TYPES[spec.cols[c]], v);
+      }
+      if (before) {
+        r.input('k', keyType, before[key]);
+        await r.query(`UPDATE ${spec.table} SET ${cols.filter(c => c !== key).map(c => `[${c}] = @${c}`).join(', ')}, updated_utc = ${NEXT_UPDATED} WHERE ${key} = @k`).catch(e => {
+          if (e.number === 2627 || e.number === 2601) throw duplicate(spec.table);
+          throw e;
+        });
+        id = before[key];
+      } else {
+        const ins = await r.query(`INSERT ${spec.table} (${cols.map(c => `[${c}]`).join(', ')}) OUTPUT inserted.${key} AS k VALUES (${cols.map(c => `@${c}`).join(', ')})`).catch(e => {
+          if (e.number === 2627 || e.number === 2601) throw duplicate(spec.table);
+          throw e;
+        });
+        id = ins.recordset[0].k;
+      }
+      // the last active administrator cannot be disabled or demoted: the platform refuses to start without one (S-26).
+      // Checked after every user change, inside the transaction, with locks held to the end.
+      if (spec.table === 'app_user' && before) {
+        const n = (await txReq().query("SELECT COUNT(*) AS n FROM app_user WITH (UPDLOCK, HOLDLOCK) WHERE role = 'admin' AND disabled = 0")).recordset[0].n;
+        if (!n) throw new Invalid(['this is the last active administrator']);
+      }
+      // a source collecting differently (type or configuration): every signal it feeds means something new
+      if (spec.table === 'source' && before && (o.source_type !== before.source_type || JSON.stringify(o.config_json ?? null) !== JSON.stringify(before.config_json == null ? null : typeof before.config_json === 'string' ? JSON.parse(before.config_json) : before.config_json))) {
+        await txReq().input('id', sql.Int, id).query('UPDATE signal SET config_version = config_version + 1 WHERE source_id = @id');
+      }
+      const after = await getOne(id, txReq);
+      // switched off, a new password, or no longer a wall account: that account's sessions end with this save
+      // (session() also checks the first two on every request; the role is read live)
+      if (spec.table === 'app_user' && before && (after.disabled || after.pw_hash !== before.pw_hash || (before.role === 'wall' && after.role !== 'wall'))) await txReq().input('u', sql.Int, before.id).query('DELETE FROM app_session WHERE user_id = @u');
+      // a renamed account keeps the alerts it has taken (they are held by login): the old name holds nothing, so
+      // an account given that name later is not their owner
+      if (spec.table === 'app_user' && before && after.login !== before.login) await txReq().input('o', sql.NVarChar(64), before.login).input('n', sql.NVarChar(64), after.login).query("UPDATE alert SET assignee = @n WHERE assignee = @o AND status <> 'resolved'; UPDATE maintenance_window SET created_by = @n, updated_utc = " + NEXT_UPDATED + " WHERE created_by = @o");   // (and the maintenance windows they made: theirs to end)
+      await audit(actor, back ? 'revert' : before ? 'update' : 'create', spec.table, id, before ? fromRow(spec, before) : null, back ? { ...fromRow(spec, after), reverted_to: back.to } : fromRow(spec, after), txReq);
+      return { id, after };
+    }
+    spec.writeRow = writeRow; spec.getOne = getOne; spec.keyName = key;
+
     // One transaction: the row is read again under an update lock (S-32: never merged into a copy read before), the
     // editor's copy is compared with it when the editor sends what it read (expected_updated_utc, or expected_version for
     // boards and policies) — a save over someone else's change is refused with 409 and the current row — then checked
@@ -941,65 +1010,10 @@ function createApi({ pool, engine, log = () => {}, cookieSecure: cookieSecureOpt
           if (back.status) { await tx.rollback(); return reply.code(back.status).send(back.body); }
           body = back.cols;
         }
-        const o = before ? { ...fromRow({ ...spec, hidden: [] }, before) } : { ...(spec.defaults || {}) };
-        // (a hidden column — the password hash — is never taken from a request: only `password` sets it; nor are the
-        // version counters, which the checks keep)
-        for (const [c, v] of Object.entries(body)) if ((c in spec.cols && c !== 'config_version' && c !== 'version' && !(spec.hidden || []).includes(c)) || c === 'password') o[c] = v;
-        // the signal's meaning: a new version when what it measures changes (thresholds do not count)
-        if (spec.table === 'signal' && before && ['target_id', 'metric', 'source_id', 'unit'].some(c => String(o[c] ?? '') !== String(before[c] ?? ''))) o.config_version = before.config_version + 1;   // "7" and 7 are the same target
-        if (before && key === 'uid') o.uid = before.uid;
-        const errs = [];
         if (had != null && before && before.pw_hash !== had) { await tx.rollback(); return reply.code(409).send({ error: 'conflict', current: fromRow(spec, before) }); }
-        await spec.check(o, errs, before, req.user.login, { req: txReq, pwHash, samePw });
-        if (errs.length) throw new Invalid(errs, fieldsOf(spec.cols, errs, 'config_json' in spec.cols ? 'config_json' : null));
-        if (back) {
-          o.origin = back.origin;
-          // what the board has already (as the checks leave it): nothing to write, no new version
-          if (['title', 'kind', 'origin'].every(c => o[c] === before[c]) && canon(o.definition_json) === canon(fromRow(spec, before).definition_json)) { await tx.rollback(); return reply.code(400).send({ error: 'nothing_to_revert', hint: 'the board already has this content' }); }
-        }
-        const cols = Object.keys(spec.cols).filter(c => c in o && !(key === 'id' && c === 'id'));
-        const r = txReq();
-        for (const c of cols) {
-          let v = o[c];
-          if (spec.cols[c] === 'json') v = v == null ? null : JSON.stringify(v);
-          if (spec.cols[c] === 'bit') v = v == null ? null : !!v;
-          if (spec.cols[c] === 'date') v = v == null ? null : new Date(v);
-          r.input(c, TYPES[spec.cols[c]], v);
-        }
-        if (before) {
-          r.input('k', keyType, before[key]);
-          await r.query(`UPDATE ${spec.table} SET ${cols.filter(c => c !== key).map(c => `[${c}] = @${c}`).join(', ')}, updated_utc = ${NEXT_UPDATED} WHERE ${key} = @k`).catch(e => {
-            if (e.number === 2627 || e.number === 2601) throw duplicate(spec.table);
-            throw e;
-          });
-          id = before[key];
-        } else {
-          const ins = await r.query(`INSERT ${spec.table} (${cols.map(c => `[${c}]`).join(', ')}) OUTPUT inserted.${key} AS k VALUES (${cols.map(c => `@${c}`).join(', ')})`).catch(e => {
-            if (e.number === 2627 || e.number === 2601) throw duplicate(spec.table);
-            throw e;
-          });
-          id = ins.recordset[0].k;
-        }
-        // the last active administrator cannot be disabled or demoted: the platform refuses to start without one (S-26).
-        // Checked after every user change, inside the transaction, with locks held to the end.
-        if (spec.table === 'app_user' && before) {
-          const n = (await txReq().query("SELECT COUNT(*) AS n FROM app_user WITH (UPDLOCK, HOLDLOCK) WHERE role = 'admin' AND disabled = 0")).recordset[0].n;
-          if (!n) throw new Invalid(['this is the last active administrator']);
-        }
-        // a source collecting differently (type or configuration): every signal it feeds means something new
-        if (spec.table === 'source' && before && (o.source_type !== before.source_type || JSON.stringify(o.config_json ?? null) !== JSON.stringify(before.config_json == null ? null : typeof before.config_json === 'string' ? JSON.parse(before.config_json) : before.config_json))) {
-          await txReq().input('id', sql.Int, id).query('UPDATE signal SET config_version = config_version + 1 WHERE source_id = @id');
-        }
-        after = await getOne(id, txReq);
-        // switched off, a new password, or no longer a wall account: that account's sessions end with this save
-        // (session() also checks the first two on every request; the role is read live)
-        if (spec.table === 'app_user' && before && (after.disabled || after.pw_hash !== before.pw_hash || (before.role === 'wall' && after.role !== 'wall'))) await txReq().input('u', sql.Int, before.id).query('DELETE FROM app_session WHERE user_id = @u');
-        // a renamed account keeps the alerts it has taken (they are held by login): the old name holds nothing, so
-        // an account given that name later is not their owner
-        if (spec.table === 'app_user' && before && after.login !== before.login) await txReq().input('o', sql.NVarChar(64), before.login).input('n', sql.NVarChar(64), after.login).query("UPDATE alert SET assignee = @n WHERE assignee = @o AND status <> 'resolved'; UPDATE maintenance_window SET created_by = @n, updated_utc = " + NEXT_UPDATED + " WHERE created_by = @o");   // (and the maintenance windows they made: theirs to end)
-        await audit(req.user.login, back ? 'revert' : before ? 'update' : 'create', spec.table, id, before ? fromRow(spec, before) : null, back ? { ...fromRow(spec, after), reverted_to: back.to } : fromRow(spec, after), txReq);
+        ({ id, after } = await writeRow(txReq, { before, body, actor: req.user.login, back, pwHash, samePw }));
         await tx.commit();
-      } catch (e) { await tx.rollback().catch(() => {}); if (isBusy(e)) return reply.code(503).send({ error: 'busy', hint: 'the database is busy; try again' }); throw e; }
+      } catch (e) { await tx.rollback().catch(() => {}); if (e instanceof Answer) return reply.code(e.status).send(e.body); if (isBusy(e)) return reply.code(503).send({ error: 'busy', hint: 'the database is busy; try again' }); throw e; }
       // a collection waiting in line is not started on what was read before this save (engine.js)
       if (['source', 'signal', 'target'].includes(spec.table) && engine.configChanged) engine.configChanged();
       if (spec.table === 'board') { capsGen++; capsKept.clear(); }
@@ -1223,6 +1237,50 @@ function createApi({ pool, engine, log = () => {}, cookieSecure: cookieSecureOpt
 
   app.get('/api/v1/admin/categories', { preHandler: admin }, async () => (await pool.request().query('SELECT * FROM signal_category ORDER BY sort')).recordset);
   app.get('/api/v1/admin/failure-classes', { preHandler: admin }, async () => (await pool.request().query('SELECT * FROM failure_class_map ORDER BY source_type, reason_code')).recordset);
+  // --- I1: configuration bundles (bundle.js). preview and apply run the same import in one transaction through the
+  // forms' own row write; preview always rolls it back, apply commits only when the plan it computes has the
+  // fingerprint the caller saw in a preview (the bundle, the mode, this database, the rows read and what would be done).
+  // The rolled-back preview takes the save locks for its moment, like a save; identity numbers it used are skipped.
+  async function configRun(req, reply, commit) {
+    const body = req.body && typeof req.body === 'object' ? req.body : {};
+    const mode = body.mode == null ? 'create_only' : body.mode;
+    if (!['create_only', 'update'].includes(mode)) return reply.code(400).send({ error: 'invalid', errors: ['mode must be create_only or update'] });
+    if (commit && (typeof body.plan !== 'string' || !/^[0-9a-f]{64}$/.test(body.plan))) return reply.code(400).send({ error: 'invalid', errors: ['plan: the fingerprint of a preview is required'] });
+    const schemaVersion = (await pool.request().query('SELECT MAX(version) AS v FROM schema_version')).recordset[0].v;
+    const pre = bundle.prepare(body.bundle, body.values, { schemaVersion });
+    if (!pre.ok) return reply.code(422).send({ error: 'bundle_refused', errors: pre.errors.slice(0, 200), errors_total: pre.errors.length });
+    const tx = new sql.Transaction(pool);
+    await tx.begin();
+    const txReq = () => new sql.Request(tx);
+    let out, print;
+    try {
+      if (!(await adminLock(txReq))) { await tx.rollback(); return reply.code(503).send({ error: 'busy', hint: 'another change is being saved; try again' }); }
+      if (!(await actorOk(txReq, req.user))) { await tx.rollback(); return reply.code(403).send({ error: 'not allowed' }); }
+      if (pre.resolved.sources.length || pre.resolved.signals.length) await writerLock(txReq, 5000);
+      const idRow = (await txReq().query('SELECT DB_NAME() AS d, @@SERVERNAME AS s, (SELECT CONVERT(varchar(33), create_date, 126) FROM sys.databases WHERE database_id = DB_ID()) AS c')).recordset[0];
+      out = await bundle.run({ ENTITIES, txReq, fromRow, actor: req.user.login, Invalid, values: body.values || {} }, pre.resolved, { mode });
+      print = bundle.fingerprint(pre.digest, mode, `${idRow.s}/${idRow.d}/${idRow.c}`, out.plan);
+      const answer = { name: pre.resolved.name, mode, fingerprint: print, counts: out.counts, impact: out.impact, plan: out.plan.map(({ before_updated, ...p }) => p) };
+      if (!commit) { await tx.rollback(); return reply.send({ ...answer, applied: false, ok: out.errors === 0 }); }
+      if (out.errors) { await tx.rollback(); return reply.code(422).send({ error: 'bundle_refused', ...answer, applied: false }); }
+      if (print !== body.plan) { await tx.rollback(); return reply.code(409).send({ error: 'plan_changed', hint: 'the configuration or the bundle changed since the preview: preview again', ...answer, applied: false }); }
+      // one row for the import itself: which bundle (its name and digest), how it went — never the values
+      await audit(req.user.login, 'import', 'config', pre.resolved.name || '-', null, { bundle_sha256: pre.digest, mode, counts: out.counts, impact: out.impact }, txReq);
+      await tx.commit();
+      if (engine.configChanged) engine.configChanged();
+      capsGen++; capsKept.clear();
+      return reply.send({ ...answer, applied: true, ok: true });
+    } catch (e) { await tx.rollback().catch(() => {}); if (isBusy(e)) return reply.code(503).send({ error: 'busy', hint: 'the database is busy; try again' }); throw e; }
+  }
+  app.post('/api/v1/admin/config/preview', { preHandler: admin }, (req, reply) => adminGate(reply, () => configRun(req, reply, false)));
+  app.post('/api/v1/admin/config/apply', { preHandler: admin }, (req, reply) => adminGate(reply, () => configRun(req, reply, true)));
+  // what is configured, as a bundle: it names the site — a site-local file (said in it). Audited, so it is a POST.
+  app.post('/api/v1/admin/config/export', { preHandler: admin }, async (req, reply) => {
+    const out = await bundle.exportAll({ txReq: poolReq, fromRow, ENTITIES, presetUids: PRESET_UIDS });
+    await audit(req.user.login, 'export', 'config', '-', null, { counts: Object.fromEntries(bundle.KINDS.map(k => [k, out[k].length])) });
+    return reply.send(out);
+  });
+
   app.get('/api/v1/admin/settings', { preHandler: admin }, async () => (await pool.request().query('SELECT * FROM setting')).recordset);
   app.put('/api/v1/admin/settings/:key', { preHandler: admin }, (req, reply) => adminGate(reply, () => putSetting(req, reply)));
   async function putSetting(req, reply) {

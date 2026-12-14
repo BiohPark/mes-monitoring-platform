@@ -49,6 +49,8 @@ export function release({ root, target = 'win-x64' }) {
   for (const f of fs.readdirSync(path.join(root, 'ops')).filter(f => /\.ps1$/.test(f)).sort()) put(path.join(root, 'ops', f), `ops/${f}`);
   for (const d of ['operations.md', 'site-guide.md']) put(path.join(root, 'docs', d), `docs/${d}`);   // (they link only to each other)
   put(path.join(root, 'CHANGELOG.md'), 'CHANGELOG.md');
+  fs.mkdirSync(path.join(out, 'examples'), { recursive: true });
+  for (const f of fs.readdirSync(path.join(root, 'examples')).sort()) put(path.join(root, 'examples', f), `examples/${f}`);
   const metas = METAS.map(f => JSON.parse(fs.readFileSync(path.join(dist, f), 'utf8')));
   const rows = collect(packagesFrom(metas, root));
   fs.writeFileSync(path.join(out, 'sbom.cdx.json'), JSON.stringify(sbom({ rows, node: info.node, ...stamp, exeSha256: info.sha256 }), null, 2) + '\n');

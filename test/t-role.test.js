@@ -18,6 +18,7 @@ const TABLE = {
   ...Object.fromEntries(ENTITIES.flatMap(e => [[`GET /api/v1/admin/${e}`, ADMIN], [`POST /api/v1/admin/${e}`, ADMIN], [`PUT /api/v1/admin/${e}/:k`, ADMIN]])),
   'GET /api/v1/admin/diagnostics': ADMIN, 'GET /api/v1/admin/diagnostics/share': ADMIN, 'POST /api/v1/admin/diagnostics/host-check': ADMIN, 'POST /api/v1/admin/diagnostics/sources/:id/probe': ADMIN,
   'POST /api/v1/admin/sources/test': ADMIN, 'POST /api/v1/admin/policies/preview': ADMIN, 'GET /api/v1/admin/categories': ADMIN, 'GET /api/v1/admin/failure-classes': ADMIN,
+  'POST /api/v1/admin/config/preview': ADMIN, 'POST /api/v1/admin/config/apply': ADMIN, 'POST /api/v1/admin/config/export': ADMIN,
   'GET /api/v1/admin/settings': ADMIN, 'PUT /api/v1/admin/settings/:key': ADMIN, 'GET /api/v1/admin/audit': ADMIN,
 };
 // not walked in the loop below (they end or need the session they are asked with); each has its own test

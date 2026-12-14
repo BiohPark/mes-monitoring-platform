@@ -50,8 +50,10 @@ test('D1 flags and scripts named in the documents exist; variables the server re
   const bad = [];
   for (const doc of ['README.md', 'AGENTS.md', 'docs/site-guide.md', 'docs/operations.md']) {
     const text = read(doc);
-    // (the executable and the development entry take the same flags; a flag counts as supported when main.js tests for it)
-    const supported = new Set([...main.matchAll(/(?:includes|argAfter)\('(--[a-z-]+)'\)/g)].map(m => m[1]));
+    // (the executable and the development entry take the same flags)
+    // every '--flag' literal in the entry's and the config client's code (comment lines left out)
+    const code = [main, read('src/server/configcli.js')].join('\n').split('\n').filter(l => !/^\s*\/\//.test(l)).join('\n');
+    const supported = new Set([...code.matchAll(/'(--[a-z-]+)'/g)].map(m => m[1]));
     for (const m of text.matchAll(/(?:mmp\.exe'?|server\.cjs)\s+((?:--[a-z-]+[ \t]*)+)/g)) for (const flag of m[1].trim().split(/\s+/)) if (!supported.has(flag)) bad.push(`${doc}: ${flag}`);
     // a -Parameter written on the same line as an ops script must be one of that script's parameters
     for (const line of text.split('\n')) {

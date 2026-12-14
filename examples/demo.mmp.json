@@ -1,0 +1,35 @@
+{
+  "mmp_bundle": 1,
+  "name": "demo",
+  "service_groups": [{ "name": "Demo service" }],
+  "targets": [{ "name": "demo-app", "kind": "system" }],
+  "sources": [
+    { "name": "demo-web-health", "source_type": "http_check", "interval_s": 10, "timeout_ms": 2000,
+      "config_json": { "url": "${FAKE_HEALTH_URL}",
+        "conditions": [{ "field": "status", "op": "==", "value": 200 }, { "field": "body.status", "op": "==", "value": "UP" }],
+        "values": { "queue": "body.queue" } } },
+    { "name": "demo-db-os-memory", "source_type": "sql_scan", "interval_s": 30, "timeout_ms": 5000,
+      "config_json": { "server": "${DB_HOST}", "port": "${DB_PORT}", "database": "master", "trust_cert": true,
+        "user_env": "MMP_SRC_READER_USER", "password_env": "MMP_SRC_READER_PASSWORD", "preset": "os_memory" } },
+    { "name": "demo-db-health", "source_type": "sql_scan", "interval_s": 10, "timeout_ms": 5000,
+      "config_json": { "server": "${DB_HOST}", "port": "${DB_PORT}", "database": "master", "trust_cert": true,
+        "user_env": "MMP_SRC_READER_USER", "password_env": "MMP_SRC_READER_PASSWORD", "preset": "db_health" } }
+  ],
+  "signals": [
+    { "name": "Web health", "category": "web_was", "target": "demo-app", "source": "demo-web-health", "metric": "up",
+      "service_group": "Demo service", "stale_after_s": 120, "policy": { "direction": "low", "red_on": 0, "enter_n": 3, "exit_n": 2 } },
+    { "name": "Response time", "category": "web_was", "target": "demo-app", "source": "demo-web-health", "metric": "response_ms",
+      "service_group": "Demo service", "stale_after_s": 120, "unit": "ms", "policy": { "direction": "high", "amber_on": 300, "red_on": 1000 } },
+    { "name": "DB server memory used %", "category": "os", "target": "demo-app", "source": "demo-db-os-memory", "metric": "mem_used_pct",
+      "stale_after_s": 120, "unit": "%", "policy": { "direction": "high", "amber_on": 85, "red_on": 95 } },
+    { "name": "DB server CPU (no source yet)", "category": "os", "target": "demo-app", "source": null, "metric": "cpu_used_pct", "stale_after_s": 120 },
+    { "name": "DB databases not online", "category": "db", "target": "demo-app", "source": "demo-db-health", "metric": "dbs_not_online",
+      "stale_after_s": 120, "policy": { "direction": "high", "red_on": 1 } },
+    { "name": "App queue depth", "category": "app", "target": "demo-app", "source": "demo-web-health", "metric": "queue",
+      "service_group": "Demo service", "stale_after_s": 120, "policy": { "direction": "high", "amber_on": 50, "red_on": 200 } }
+  ],
+  "boards": [
+    { "uid": "demo-problems", "kind": "board", "title": "Demo: problems",
+      "definition": { "widgets": [{ "kind": "category_tiles", "w": 12 }, { "kind": "problem_list", "w": 12, "options": { "max": 10 } }] } }
+  ]
+}

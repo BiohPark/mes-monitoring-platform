@@ -19,6 +19,7 @@ maintenance windows, a monthly report on paper, and a wall screen.
 | **Alert** | Red opens an alert; acknowledge, take, note, hand over at shift change; an acknowledgement expires. Notifications go to a rotated alert file through an outbox (at least once). |
 | **Keep** | Raw samples 30 days, hourly summaries 2 years (settings), state transitions, alerts and an append-only audit log for good. Collection continues through a database outage and is written afterwards with its real times. |
 | **Show** | Summary with a one-line verdict, signal list and detail charts (1 h – 30 d, fixed windows), alert console, maintenance (planned and quick), monthly availability report (prints on A4), wall rotation that says when it is stale. |
+| **Configure** | By the admin screens, or by a *configuration bundle*: a JSON file with placeholders, prepared anywhere, plus a values file that exists only at the site; preview first, then apply exactly that plan. |
 | **Operate** | Roles `admin` / `operator` / `viewer` / `wall`; HTTPS from a PFX; secrets in a DPAPI file or machine variables — never in the database; diagnostics that can be shared without site names; install, upgrade, rollback, backup and restore-check scripts. |
 
 Deliberately absent: agents on targets, auto-discovery, e-mail / messenger channels (the alert file is the interface),
@@ -71,9 +72,10 @@ export MMP_DB_SERVER=127.0.0.1 MMP_DB_PORT=14330 MMP_DB_NAME=mmp MMP_DB_TRUST_CE
 MMP_MIGRATE_USER=mmp_schema MMP_MIGRATE_PASSWORD=… MMP_ADMIN_PASSWORD='<12+ characters>' node dist/server.cjs --migrate-only
 # 3. the platform, with the collectors' reader credentials by name
 MMP_DB_USER=mmp_app MMP_DB_PASSWORD=… MMP_SRC_READER_USER=<a read-only login> MMP_SRC_READER_PASSWORD=… node dist/server.cjs
-# 4. a fake target and six synthetic signals (one deliberately without a source) through the admin API
+# 4. a fake target, and six synthetic signals (one deliberately without a source) from the example bundle
 node tools/fake-target.js 18080
-MMP_ADMIN_PASSWORD='<the same>' DB_PORT=14330 node tools/demo-setup.js
+MMP_ADMIN_PASSWORD='<the same>' node dist/server.cjs --config-preview examples/demo.mmp.json --values examples/demo.values.json
+MMP_ADMIN_PASSWORD='<the same>' node dist/server.cjs --config-apply examples/demo.mmp.json --values examples/demo.values.json --plan <the fingerprint the preview printed>
 ```
 Open `http://127.0.0.1:8480/` and sign in as `admin`.
 

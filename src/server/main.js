@@ -10,6 +10,9 @@
 //                                  throwaway copy, read it, drop the copy. Never restores over the live database.
 //   mmp --schema-status            with the schema owner's login (or the runtime's): what this executable finds in the
 //                                  database — applied, pending, problems — read only (upgrade.ps1, rollback.ps1)
+//   mmp --config-preview <bundle> [--values <file>] [--update]   what importing a configuration bundle would do (I1)
+//   mmp --config-apply <bundle> [--values <file>] --plan <fingerprint> [--update]   do exactly what that preview showed
+//   mmp --config-export <file>     the configuration as a bundle (site-local); all three: --url, --ca-file, --login
 //   mmp --version                  version, commit and the newest migration this executable ships; no database
 //   mmp --diagnose --out <file>    the share text and the last 2 000 log events (safe fields only) into a text file
 // Stop: <run dir>/stop.<run_id> (ops/stop.ps1), SIGINT or SIGTERM — the cycle in progress and a running maintenance
@@ -50,8 +53,9 @@ const backupOnly = argAfter('--backup');
 const restoreCheckOnly = argAfter('--restore-check');
 const schemaStatusOnly = process.argv.includes('--schema-status');
 const versionOnly = process.argv.includes('--version');
+const configMode = ['--config-preview', '--config-apply', '--config-export'].find(f => process.argv.includes(f)) || null;
 // --diagnose writes nothing (no log folder, no log line): its standard output is the share text
-const log = diagnoseOnly || versionOnly ? Object.assign(() => {}, { recent: () => [] }) : createLogger({ dir: logDir });
+const log = diagnoseOnly || versionOnly || configMode ? Object.assign(() => {}, { recent: () => [] }) : createLogger({ dir: logDir });
 
 let control = null;   // run folder (S-27); cleared on a clean stop and on a refused start
 let stopDone = null;  // the shutdown in progress, if any: a start-up error during a stop waits for it
@@ -297,6 +301,8 @@ async function main() {
   // --migrate-only keeps the default signal handling: an interrupted run dies and its one transaction rolls back
   if (migrateOnly) return runMigrations(ac.signal);
   if (versionOnly) { const m = migrationFiles(); printKv({ version: build.version, commit: build.commit, migrations_max: m.length ? Number(m[m.length - 1].name.slice(0, 3)) : 0 }); return; }
+  // a client of the running MMP's API (configcli.js): no database, no log file
+  if (configMode) { process.exitCode = await require('./configcli').run(process.argv.slice(2), env); return; }
   if (schemaStatusOnly) return runSchemaStatus();
   if (backupOnly !== null) return runBackup();
   if (restoreCheckOnly !== null) return runRestoreCheck();
