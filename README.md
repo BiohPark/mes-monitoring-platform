@@ -14,8 +14,8 @@ maintenance windows, a monthly report on paper, and a wall screen.
 
 | | |
 |---|---|
-| **Collect** | `http_check` (status, response time, values from a JSON body) and `sql_scan` (one read-only query → numbers). Each source runs on its own interval, isolated from the others, with time, row and byte limits. Where a collector may connect is an allow-list. |
-| **Judge** | A policy per signal: direction, Amber and Red thresholds, how many samples in a row. No data, stale data and collection failures are **Gray (unknown)**, never Green and never Red. |
+| **Collect** | `http_check` (status, response time, values from a JSON body) and `sql_scan` (one read-only query → numbers). Each source runs on its own interval, isolated from the others, with time, row and byte limits. HTTP collection connects only to addresses on an allow-list; SQL collection connects to the server its source names, with a read-only login. |
+| **Judge** | A policy per signal: direction, Amber and Red thresholds, how many samples in a row. What MMP could not find out — no data, stale data, a failure of the collection itself — is **Gray (unknown)**, never Green and never Red; a failure the target itself reported (an HTTP 5xx, a refused connection) counts toward Amber / Red like a bad value. |
 | **Alert** | Red opens an alert; acknowledge, take, note, hand over at shift change; an acknowledgement expires. Notifications go to a rotated alert file through an outbox (at least once). |
 | **Keep** | Raw samples 30 days, hourly summaries 2 years (settings), state transitions, alerts and an append-only audit log for good. Collection continues through a database outage and is written afterwards with its real times. |
 | **Show** | Summary with a one-line verdict, signal list and detail charts (1 h – 30 d, fixed windows), alert console, maintenance (planned and quick), monthly availability report (prints on A4), wall rotation that says when it is stale. |
@@ -30,7 +30,7 @@ dashboards beyond the built-in widgets, multi-site federation, any cloud depende
  targets (not touched)            mmp.exe (Windows scheduled task, ordinary account)            people
  ┌──────────────┐  HTTP / SQL   ┌────────────────────────────────────────────────────┐   HTTPS  ┌──────────────┐
  │ web / WAS    │◄──────────────│ collectors ─► engine (judge, alerts, maintenance)  │◄─────────│ browser      │
- │ SQL Server   │  read-only    │      │                 │ one writer                │          │ wall screen  │
+ │ SQL Server   │               │      │                 │ one writer                │          │ wall screen  │
  │ app health   │               │      ▼                 ▼                           │          └──────────────┘
  └──────────────┘               │ outbox ─► alerts.log   SQL Server (storage) ◄── API + embedded React UI      │
                                 └────────────────────────────────────────────────────┘
@@ -61,10 +61,21 @@ npm run build                                                  # dist/server.cjs
 npm test                                                       # node --test; database tests need MMP_SA_PASSWORD
 ```
 
-A running instance with a fake target: create an empty database and its logins as in
-[docs/operations.md](docs/operations.md#install), run `node dist/server.cjs --migrate-only` and `node dist/server.cjs`
-with the `MMP_DB_*` variables set, then `node tools/fake-target.js 18080` and `node tools/demo-setup.js` register four
-synthetic signals through the admin API. Open `http://127.0.0.1:8480/`.
+A running instance with a fake target (four terminals' worth; every password is one you make up):
+
+```sh
+# 1. an empty database "mmp", a schema owner and a runtime login: the two blocks of T-SQL in docs/operations.md (Install),
+#    run as sa against 127.0.0.1,14330
+export MMP_DB_SERVER=127.0.0.1 MMP_DB_PORT=14330 MMP_DB_NAME=mmp MMP_DB_TRUST_CERT=1
+# 2. schema, grants and the first administrator (then block 2: the runtime user into mmp_runtime)
+MMP_MIGRATE_USER=mmp_schema MMP_MIGRATE_PASSWORD=… MMP_ADMIN_PASSWORD='<12+ characters>' node dist/server.cjs --migrate-only
+# 3. the platform, with the collectors' reader credentials by name
+MMP_DB_USER=mmp_app MMP_DB_PASSWORD=… MMP_SRC_READER_USER=<a read-only login> MMP_SRC_READER_PASSWORD=… node dist/server.cjs
+# 4. a fake target and six synthetic signals (one deliberately without a source) through the admin API
+node tools/fake-target.js 18080
+MMP_ADMIN_PASSWORD='<the same>' DB_PORT=14330 node tools/demo-setup.js
+```
+Open `http://127.0.0.1:8480/` and sign in as `admin`.
 
 Single executable and release folder: `npm run sea:win` (or `sea:mac`) and `npm run release:win` →
 `dist/release/` with `mmp.exe`, the `ops\` scripts, `SHA256SUMS`, an SBOM and the documents.
@@ -72,8 +83,10 @@ Single executable and release folder: `npm run sea:win` (or `sea:mac`) and `npm 
 ## Install at a site
 
 Tested by CI on Windows Server 2025 with SQL Server 2022 Express (install, kill and restart, backup, upgrade,
-rollback); Windows 10/11 and older server versions are expected to work and are not tested here. Express is enough
-for about 1 000 signals at 30 s ([docs/storage-gate.md](docs/storage-gate.md)). From the extracted release folder, in an elevated Windows PowerShell:
+rollback); Windows 10/11 and older server versions are expected to work and are not tested here. Express was
+measured at 500 signals × 30 s (a development measurement, not a production acceptance); about 1 000 signals at
+30 s is a projection from that
+([docs/storage-gate.md](docs/storage-gate.md)). From the extracted release folder, in an elevated Windows PowerShell:
 
 ```powershell
 .\ops\verify-release.ps1                    # every file against SHA256SUMS
@@ -82,13 +95,16 @@ for about 1 000 signals at 30 s ([docs/storage-gate.md](docs/storage-gate.md)). 
 ```
 
 Step by step, with what each step prints and what a failure code means: **[docs/site-guide.md](docs/site-guide.md)**.
-Every script ends with a *share block* — the only output meant to leave the site.
+The install, upgrade, rollback, backup and verify scripts end with a *share block* — codes only, the one output meant
+to leave the site.
 
 ## Security posture, in short
 
 - Three database logins: a schema owner used only to migrate, a runtime login that is a member of one role and is
   **refused if it has more**, read-only logins for collectors. History tables cannot be updated or deleted by the runtime.
-- Collectors run one `SELECT`, cannot name the platform's own secrets, and connect only where the allow-list permits.
+- SQL collectors run one `SELECT` with a read-only login; HTTP collectors connect only where the allow-list permits
+  (a source configured to `POST` can change its target; a draft test refuses to send one); no collector can
+  name the platform's own secrets.
 - HTTPS inside the executable; plain HTTP only on loopback or for one named reverse proxy.
 - Sessions in the database, login throttling, same-origin checks on every change, every admin change audited.
 - The build fails on a dependency outside MIT / Apache-2.0 / BSD / ISC; the release carries an SBOM and checksums.

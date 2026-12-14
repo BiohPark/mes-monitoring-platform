@@ -9,14 +9,16 @@ const path = require('node:path');
 const root = path.join(__dirname, '..');
 const read = f => fs.readFileSync(path.join(root, f), 'utf8');
 const DOCS = ['README.md', 'AGENTS.md', 'CLAUDE.md', 'CHANGELOG.md', ...fs.readdirSync(path.join(root, 'docs')).filter(f => f.endsWith('.md')).map(f => `docs/${f}`),
-  ...fs.readdirSync(path.join(root, 'docs/adr')).map(f => `docs/adr/${f}`)];
+  ...fs.readdirSync(path.join(root, 'docs/adr')).filter(f => f.endsWith('.md')).map(f => `docs/adr/${f}`)];
+// links are looked for in prose only: fenced blocks and inline code may hold `](` that is not a link
+const prose = text => text.replace(/```[\s\S]*?```/g, '').replace(/`[^`\n]*`/g, '');
 // GitHub's anchor of a heading: lower case, punctuation dropped, spaces to hyphens
 const anchors = text => new Set(text.split('\n').filter(l => /^#{1,6} /.test(l)).map(l => l.replace(/^#+ /, '').trim().toLowerCase().replace(/[^\p{L}\p{N} _-]/gu, '').replace(/ /g, '-')));
 
 test('D1 relative links in the documents resolve (files and headings)', () => {
   const bad = [];
   for (const doc of DOCS) {
-    const text = read(doc);
+    const text = prose(read(doc));
     for (const m of text.matchAll(/\]\(([^)\s]+)\)/g)) {
       const href = m[1];
       if (/^(https?:|mailto:)/.test(href)) continue;
@@ -33,7 +35,7 @@ test('D1 the release folder\'s documents link only to what the release carries',
   const shipped = new Set(['docs/operations.md', 'docs/site-guide.md', 'CHANGELOG.md']);
   const bad = [];
   for (const doc of ['docs/operations.md', 'docs/site-guide.md']) {
-    for (const m of read(doc).matchAll(/\]\(([^)\s#]+)(#[^)]*)?\)/g)) {
+    for (const m of prose(read(doc)).matchAll(/\]\(([^)\s#]+)(#[^)]*)?\)/g)) {
       if (/^(https?:|mailto:)/.test(m[1])) continue;
       const target = path.join(path.dirname(doc), m[1]).split(path.sep).join('/');
       if (!shipped.has(target)) bad.push(`${doc}: ${m[1]}`);
@@ -48,9 +50,18 @@ test('D1 flags and scripts named in the documents exist; variables the server re
   const bad = [];
   for (const doc of ['README.md', 'AGENTS.md', 'docs/site-guide.md', 'docs/operations.md']) {
     const text = read(doc);
-    for (const m of text.matchAll(/mmp\.exe'?\s+((?:--[a-z-]+\s*)+)/g)) for (const flag of m[1].trim().split(/\s+/)) if (!main.includes(`'${flag}'`)) bad.push(`${doc}: mmp.exe ${flag}`);
+    // (the executable and the development entry take the same flags; a flag counts as supported when main.js tests for it)
+    const supported = new Set([...main.matchAll(/(?:includes|argAfter)\('(--[a-z-]+)'\)/g)].map(m => m[1]));
+    for (const m of text.matchAll(/(?:mmp\.exe'?|server\.cjs)\s+((?:--[a-z-]+[ \t]*)+)/g)) for (const flag of m[1].trim().split(/\s+/)) if (!supported.has(flag)) bad.push(`${doc}: ${flag}`);
+    // a -Parameter written on the same line as an ops script must be one of that script's parameters
+    for (const line of text.split('\n')) {
+      const sc = /ops[\\/]([a-z-]+\.ps1)((?:\s+(?:-[A-Za-z]+|[^-\s`|#][^\s`|#]*))*)/.exec(line);
+      if (!sc || !scripts.has(sc[1])) continue;
+      const params = new Set([...read(`ops/${sc[1]}`).matchAll(/\$([A-Za-z]+)\b(?=[^\n]*[,\n)]|\s*=)/g)].map(m => m[1].toLowerCase()));
+      for (const pm of sc[2].matchAll(/\s-([A-Za-z]+)/g)) if (!params.has(pm[1].toLowerCase()) && !['executionpolicy', 'file', 'algorithm'].includes(pm[1].toLowerCase())) bad.push(`${doc}: ${sc[1]} -${pm[1]}`);
+    }
     for (const m of text.matchAll(/ops[\\/]([a-z-]+\.ps1)/g)) if (!scripts.has(m[1])) bad.push(`${doc}: ops/${m[1]}`);
-    for (const m of text.matchAll(/npm run ([a-z:]+)/g)) if (!(m[1] in require('../package.json').scripts)) bad.push(`${doc}: npm run ${m[1]}`);
+    for (const m of text.matchAll(/npm run ([a-z0-9:_-]+)/g)) if (!(m[1] in require('../package.json').scripts)) bad.push(`${doc}: npm run ${m[1]}`);
   }
   // what the server reads from its environment (internal child-process variables are not settings)
   const INTERNAL = new Set(['MMP_PROBE_EXE', 'MMP_SECRETS_PATH']);
@@ -59,6 +70,6 @@ test('D1 flags and scripts named in the documents exist; variables the server re
   const walk = d => fs.readdirSync(d, { withFileTypes: true }).forEach(e => (e.isDirectory() ? walk(path.join(d, e.name)) : e.name.endsWith('.js') && [...fs.readFileSync(path.join(d, e.name), 'utf8').matchAll(/\b(?:env|e)\.(MMP_[A-Z0-9_]+)\b/g)].forEach(m => vars.add(m[1]))));
   walk(path.join(root, 'src/server'));
   assert.ok(vars.size > 20, `variables found: ${vars.size}`);
-  for (const v of vars) if (!INTERNAL.has(v) && !ops.includes(v)) bad.push(`docs/operations.md does not mention ${v}`);
+  for (const v of vars) if (!INTERNAL.has(v) && !new RegExp(`\\b${v}\\b`).test(ops)) bad.push(`docs/operations.md does not mention ${v}`);
   assert.deepStrictEqual(bad, []);
 });

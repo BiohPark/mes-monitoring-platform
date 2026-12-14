@@ -14,8 +14,10 @@ How a site runs it: [docs/operations.md](docs/operations.md), [docs/site-guide.m
 3. **Logs and share texts carry codes, not messages.** `log({ event, code, … })` with our own event names and reason
    codes; never `e.message`, a path, a URL or a name. Anything that can leave a site (diagnostics share text, the
    scripts' share block) is built from allow-lists — add to the list, do not loosen the filter.
-4. **Unknown is Gray.** No data, stale data and collection failures never become Green or Red. A change that turns a
-   failure into a value is a bug.
+4. **Unknown is Gray.** What MMP could not find out — no data, stale data, a failure of the collection itself
+   (`collector_fail`) — never becomes Green or Red. A failure the *target* reported (`target_fail`: an HTTP 5xx, a refused
+   connection; `failure_class_map` decides which is which) counts toward Amber / Red like a bad value. A change that
+   moves a reason from one class to the other, or turns a failure into a number, needs a reason and a test.
 5. **History is append-only.** `state_transition` and `audit_log` cannot be updated or deleted by the runtime login
    (`db/grants.sql` denies it). Admin changes disable, they do not delete, and each one writes an audit row in the same
    transaction.
@@ -51,7 +53,7 @@ db/migrations/       NNN_name.sql, applied in order inside one transaction; db/g
 ops/                 Windows PowerShell 5.1 scripts (install, upgrade, rollback, backup, stop, secrets); common.ps1
 build/               build.mjs (bundle), sea.mjs (single executable), release.mjs (release folder), licenses.mjs (gate)
 test/                node --test; helpers.js (fresh database per file), browser.js (Playwright Chromium)
-.github/             ci.yml: tests, license gate, migration paths, Windows executable, Windows install/upgrade end to end
+.github/             workflows/ci.yml: tests, license gate, migration paths, Windows executable, Windows install/upgrade end to end
 tools/               fake-target.js, demo-setup.js (synthetic demo)
 docs/                operations.md (reference), site-guide.md, adr/, storage-gate.md, checklist.md
 ```
@@ -75,20 +77,25 @@ npm run sea:win && npm run release:win      # mmp.exe and dist/release/ (sea:mac
 
 ## How things must be done
 
-**Writes and locks.** Two application locks order all writing:
-- `mmp_storage_writer` — taken first by every writer of samples, buckets, states, transitions and alerts: the engine's
-  per-signal transaction (`inTx` in `engine.js`) and the retention jobs. Inside it, the lock rules of
-  [docs/storage-gate.md](docs/storage-gate.md) apply (bucket row before samples, seek-only joins, no `HOLDLOCK`).
-- `mmp_admin_save` — taken by admin saves (`adminLock` in `api.js`); a save that changes a source or a signal takes the
-  storage-writer lock after it, in that order, and bumps `config_version` so results of the old meaning are not stored
-  under the new one.
+**Writes and locks.** Application locks order the writing:
+- `mmp_storage_writer` — taken first by every writer of *storage* rows (samples, buckets, states, transitions, and the
+  alerts the engine opens and closes): the engine's per-signal transaction (`inTx` in `engine.js`) and the retention
+  jobs. Inside it, the lock rules of [docs/storage-gate.md](docs/storage-gate.md) apply (bucket row before samples,
+  seek-only joins, no `HOLDLOCK`).
+- `mmp_admin_save` — taken by admin saves (`adminLock` in `api.js`). A save that changes a source or a signal takes the
+  storage-writer lock *after* it — never the other way round — and, when the change alters what the numbers mean
+  (source type or configuration, a signal's target, metric or source), bumps `config_version` so results of the old
+  meaning are not stored under the new one.
+- What people do to an alert (acknowledge, take, note — `alerts.js`, called from `api.js`) is its own short transaction
+  on the alert's row with its audit row, without the storage-writer lock; the engine's transaction re-reads the row.
 - `mmp_migrate` (shared by a running platform, exclusive for a migration) and `mmp_instance` (one platform per
   database) are held for the process's life; see `db.js`.
-Never write storage rows from the API outside these paths; never take the two locks in the other order.
+Do not add a new kind of storage write to the API; if you must touch these paths, read `engine.js`'s `inTx` and the
+save loop in `api.js` first and keep the order admin → storage.
 
 **Schema changes.** A change is a new file `db/migrations/NNN_what.sql` (batches split on `GO`), plus the grants for
 any new table in `db/grants.sql` (the runtime starts only with exactly the grants it needs — `runtimeObjectAccess` in
-`db.js` lists them), plus the migration-path CI. Files listed in `db/migrations/FROZEN.json` can never change again;
+`db.js` compares what the login has with what `grants.sql` says, table by table), plus the migration-path CI. Files listed in `db/migrations/FROZEN.json` can never change again;
 **until the pilot candidate the list is empty and `001_init.sql` may still be edited** — when you do, say in the
 CHANGELOG that trial databases must be recreated. The site never edits the schema by hand and adds no tables or
 triggers of its own to the MMP database.
@@ -98,16 +105,22 @@ triggers of its own to the MMP database.
   failure reasons in `failure_class_map` (migration) and `reasons.js` → form fields in `src/web/forms.js` +
   `strings.js` → contract test (`t-contract`, `t-adapter`) → operations.md.
 - *An admin entity or field*: `ENTITIES` in `api.js` (cols, check) → migration + `grants.sql` → the route in
-  `test/t-role.test.js`'s table (every route is listed with who may call it) → form + strings → audit shows it.
-- *An API route*: add it to `t-role`'s table; a `GET` never writes (the role test checks the audit log is untouched);
+  `test/t-role.test.js`'s table (every route is listed with who may call it) → a new tab also in `ADMIN_TABS`
+  (`src/web/pages.jsx`) and `TABS` (`src/web/changes.mjs`, the change history's links) → form + strings.
+- *An API route*: add it to `t-role`'s table; a `GET` changes no application data and writes no audit row (session
+  bookkeeping — renewal, expiry — is the one exception);
   every change request is JSON + same-origin; wall accounts get only what their boards show (`forWall`).
 - *A board widget*: `WIDGETS` and the board check in `api.js` → wall projection → `src/web/board.jsx` → strings.
 - *A log event or reason code*: our own snake_case word; if it must appear in diagnostics or a share block, add it to
-  `reasons.js` (`REASONS` / `EVENT_WORDS`) or `ops/common.ps1` (`$script:MmpCodes`).
+  `reasons.js` (`REASONS` / `EVENT_WORDS`) or `ops/common.ps1` (`$script:MmpCodes`); a new *start refusal* also to
+  `$script:MmpRefusals` there (or the scripts wait for a `ready` that never comes) and to operations.md's table; a new
+  field of an event that may be shared to `SAFE_EVENT_KEYS` in `diagnostics.js`.
 - *A setting*: `SETTING_LIMITS` in `api.js`, seed in the migration, `SAFE_SETTINGS` if it may be shared, operations.md.
 - *An environment variable*: take it from the `env` object the caller passes (`process.env` only as a parameter's
   default) — `main.js` passes the environment with the secrets file laid over it, and a direct `process.env` read
-  would miss that. Name it `MMP_…`, document it in operations.md ("Credential injection").
+  would miss that. Name it `MMP_…`, document it in operations.md ("Credential injection"), list it in `ENV_NAMES` (`diagnostics.js`); if
+  its value names the site (a host, an account, a path) add it to `siteValues` in `main.js` so a diagnostics file masks
+  it; if it is a secret that may live in the secrets file, to `ALLOWED` in `secrets.js` and `ops/set-secret.ps1`.
 
 **Web.** Every user-visible text lives in `src/web/strings.js` (Korean); components take `t('key')`. State is in the
 URL hash where a reload should keep it. Color is never the only signal (text + pattern). Timers and fetches are
@@ -116,7 +129,12 @@ released on unmount — `t-timer` counts them.
 **Ops scripts.** Windows PowerShell 5.1, **ASCII only** (a test enforces it: a non-ASCII character can break parsing
 on a machine with another code page). No modules beyond what ships with Windows. Passwords are typed or passed as
 `SecureString` / `PSCredential`, never on a command line. A script changes nothing it does not say; every step checks
-before it acts so a re-run is safe; it ends with a share block built from the fixed lists in `common.ps1`.
+before it acts so a re-run is safe. The scripts an operator reports from (`verify-release`, `install`, `upgrade`,
+`rollback`, `backup`, `restore-check`) end with a share block built from the fixed lists in `common.ps1`.
+
+**The earlier name.** The product was renamed; `test/t-name.test.js` fails on its old three-letter name anywhere in a
+tracked path or text — also inside a new identifier that merely contains those letters in a row (the test names the
+few ordinary words and camelCase joins it lets through; add yours there only if it is truly unrelated).
 
 **Tests.** A fix comes with a test that fails without it — revert the fix once and watch it fail. Prefer the real
 database and the real server process over mocks. Go through [docs/checklist.md](docs/checklist.md) before asking for
