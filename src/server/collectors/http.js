@@ -19,6 +19,7 @@ const OPS = {
   '<': (a, b) => a < b, '<=': (a, b) => a <= b, '>': (a, b) => a > b, '>=': (a, b) => a >= b,
   contains: (a, b) => String(a ?? '').includes(String(b)),
 };
+const { secretKey } = require('../redact');
 const HEADERS = ['accept', 'accept-language', 'cache-control', 'user-agent', 'x-request-id'];
 const HEADER_MAX = 200;
 const FIELD = /^(status|response_ms|body(\.[A-Za-z0-9_]+)*)$/;
@@ -31,6 +32,8 @@ function validate(cfg) {
     const u = new URL(cfg.url);
     if (!/^https?:$/.test(u.protocol)) errs.push('url must be http or https');
     if (u.username || u.password) errs.push('url must not carry credentials');
+    // nor in its query: the address is stored, audited and shown (a credential is a variable's name under auth)
+    if ([...u.searchParams.keys()].some(k => secretKey(k))) errs.push('url must not carry a credential in its query: use auth');
     if (u.port === '0') errs.push('url port 0 is not a port');
     // an address that no setting can allow is refused at once (what http_allow allows is decided when collecting)
     const host = u.hostname.replace(/^\[|\]$/g, '');

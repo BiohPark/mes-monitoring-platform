@@ -956,7 +956,7 @@ function createApi({ pool, engine, log = () => {}, cookieSecure: cookieSecureOpt
         if (!n) throw new Invalid(['this is the last active administrator']);
       }
       // a source collecting differently (type or configuration): every signal it feeds means something new
-      if (spec.table === 'source' && before && (o.source_type !== before.source_type || JSON.stringify(o.config_json ?? null) !== JSON.stringify(before.config_json == null ? null : typeof before.config_json === 'string' ? JSON.parse(before.config_json) : before.config_json))) {
+      if (spec.table === 'source' && before && (o.source_type !== before.source_type || canon(o.config_json ?? null) !== canon(before.config_json == null ? null : typeof before.config_json === 'string' ? JSON.parse(before.config_json) : before.config_json))) {
         await txReq().input('id', sql.Int, id).query('UPDATE signal SET config_version = config_version + 1 WHERE source_id = @id');
       }
       const after = await getOne(id, txReq);
@@ -1256,30 +1256,44 @@ function createApi({ pool, engine, log = () => {}, cookieSecure: cookieSecureOpt
     try {
       if (!(await adminLock(txReq))) { await tx.rollback(); return reply.code(503).send({ error: 'busy', hint: 'another change is being saved; try again' }); }
       if (!(await actorOk(txReq, req.user))) { await tx.rollback(); return reply.code(403).send({ error: 'not allowed' }); }
-      if (pre.resolved.sources.length || pre.resolved.signals.length) await writerLock(txReq, 5000);
+      // the storage lock, as a form save of a source or signal takes it — but only when existing ones can change
+      // (update): rows that are only created change no signal's meaning, and a long create-only import or preview
+      // must not hold the engine's writes
+      if (mode === 'update' && (pre.resolved.sources.length || pre.resolved.signals.length)) await writerLock(txReq, 5000);
       const idRow = (await txReq().query('SELECT DB_NAME() AS d, @@SERVERNAME AS s, (SELECT CONVERT(varchar(33), create_date, 126) FROM sys.databases WHERE database_id = DB_ID()) AS c')).recordset[0];
-      out = await bundle.run({ ENTITIES, txReq, fromRow, actor: req.user.login, Invalid, values: body.values || {} }, pre.resolved, { mode });
-      print = bundle.fingerprint(pre.digest, mode, `${idRow.s}/${idRow.d}/${idRow.c}`, out.plan);
-      const answer = { name: pre.resolved.name, mode, fingerprint: print, counts: out.counts, impact: out.impact, plan: out.plan.map(({ before_updated, ...p }) => p) };
+      out = await bundle.run({ ENTITIES, txReq, fromRow, actor: req.user.login, Invalid, values: body.values || {}, labels: pre.labels }, pre.resolved, { mode });
+      print = bundle.fingerprint(pre.digest, mode, `${idRow.s}/${idRow.d}/${idRow.c}`, out);
+      const answer = { name: pre.resolved.name, mode, fingerprint: print, counts: out.counts, impact: out.impact, plan: out.plan.map(({ base, ...p }) => p) };
       if (!commit) { await tx.rollback(); return reply.send({ ...answer, applied: false, ok: out.errors === 0 }); }
       if (out.errors) { await tx.rollback(); return reply.code(422).send({ error: 'bundle_refused', ...answer, applied: false }); }
       if (print !== body.plan) { await tx.rollback(); return reply.code(409).send({ error: 'plan_changed', hint: 'the configuration or the bundle changed since the preview: preview again', ...answer, applied: false }); }
       // one row for the import itself: which bundle (its name and digest), how it went — never the values
       await audit(req.user.login, 'import', 'config', pre.resolved.name || '-', null, { bundle_sha256: pre.digest, mode, counts: out.counts, impact: out.impact }, txReq);
       await tx.commit();
-      if (engine.configChanged) engine.configChanged();
-      capsGen++; capsKept.clear();
+      // (only when something was written: an import that found everything the same must not put collections off)
+      const wrote = kinds => out.plan.some(p => kinds.includes(p.kind) && (p.action === 'create' || p.action === 'update'));
+      if (wrote(['targets', 'sources', 'signals']) && engine.configChanged) engine.configChanged();
+      if (wrote(['boards'])) { capsGen++; capsKept.clear(); }
       return reply.send({ ...answer, applied: true, ok: true });
     } catch (e) { await tx.rollback().catch(() => {}); if (isBusy(e)) return reply.code(503).send({ error: 'busy', hint: 'the database is busy; try again' }); throw e; }
   }
   app.post('/api/v1/admin/config/preview', { preHandler: admin }, (req, reply) => adminGate(reply, () => configRun(req, reply, false)));
   app.post('/api/v1/admin/config/apply', { preHandler: admin }, (req, reply) => adminGate(reply, () => configRun(req, reply, true)));
   // what is configured, as a bundle: it names the site — a site-local file (said in it). Audited, so it is a POST.
-  app.post('/api/v1/admin/config/export', { preHandler: admin }, async (req, reply) => {
-    const out = await bundle.exportAll({ txReq: poolReq, fromRow, ENTITIES, presetUids: PRESET_UIDS });
-    await audit(req.user.login, 'export', 'config', '-', null, { counts: Object.fromEntries(bundle.KINDS.map(k => [k, out[k].length])) });
-    return reply.send(out);
-  });
+  app.post('/api/v1/admin/config/export', { preHandler: admin }, (req, reply) => adminGate(reply, async () => {
+    // read in one transaction under the admin lock: no save lands between the tables it reads
+    const tx = new sql.Transaction(pool);
+    await tx.begin();
+    const txReq = () => new sql.Request(tx);
+    try {
+      if (!(await adminLock(txReq))) { await tx.rollback(); return reply.code(503).send({ error: 'busy', hint: 'another change is being saved; try again' }); }
+      if (!(await actorOk(txReq, req.user))) { await tx.rollback(); return reply.code(403).send({ error: 'not allowed' }); }
+      const out = await bundle.exportAll({ txReq, fromRow, ENTITIES, presetUids: PRESET_UIDS });
+      await audit(req.user.login, 'export', 'config', '-', null, { counts: Object.fromEntries(bundle.KINDS.map(k => [k, out[k].length])) }, txReq);
+      await tx.commit();
+      return reply.send(out);
+    } catch (e) { await tx.rollback().catch(() => {}); if (isBusy(e)) return reply.code(503).send({ error: 'busy', hint: 'the database is busy; try again' }); throw e; }
+  }));
 
   app.get('/api/v1/admin/settings', { preHandler: admin }, async () => (await pool.request().query('SELECT * FROM setting')).recordset);
   app.put('/api/v1/admin/settings/:key', { preHandler: admin }, (req, reply) => adminGate(reply, () => putSetting(req, reply)));

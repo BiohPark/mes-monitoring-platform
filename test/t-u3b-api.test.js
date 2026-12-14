@@ -180,7 +180,8 @@ test('Signal changes: named fields of the signal and its rule, newest first; val
       assert.deepStrictEqual(got.changes.map(x => [x.id, x.at_utc, x.entity, x.changes.map(f => f.field).join(',')]), adm.changes.map(x => [x.id, x.at_utc, x.entity, x.changes.map(f => f.field).join(',')]));
       assert.deepStrictEqual([...new Set(got.changes.flatMap(x => Object.keys(x)))].sort(), ['action', 'at_utc', 'changes', 'entity', 'id']);
       assert.deepStrictEqual([...new Set(got.changes.flatMap(x => x.changes.flatMap(f => Object.keys(f))))], ['field']);
-      assert.ok(!/MARK-PRIVATE|chg-a2|admin|85/.test(who.raw[who.raw.length - 1]));
+      // (times and row numbers are digits of their own: a "85" in a millisecond is not the threshold)
+      assert.ok(!/MARK-PRIVATE|chg-a2|admin|85/.test(who.raw[who.raw.length - 1].replace(/"at_utc":"[^"]*"/g, '').replace(/"id":\d+/g, '')));
     }
     await bad(wall.get(`/api/v1/signals/${a.id}/changes`), 403);
     await bad(viewer.get('/api/v1/signals/999999/changes'), 404);
