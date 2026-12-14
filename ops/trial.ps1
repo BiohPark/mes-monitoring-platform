@@ -303,6 +303,10 @@ function Invoke-Provoke {
   $script:exit = 0
 }
 
+# the names of the programs running as an account (by its SID)
+function Get-MmpProcessesOf([string]$Sid) {
+  return @(Get-CimInstance -ClassName Win32_Process -ErrorAction SilentlyContinue | Where-Object { $o = $null; try { $o = (Invoke-CimMethod -InputObject $_ -MethodName GetOwnerSid -ErrorAction Stop).Sid } catch { $o = $null }; $o -eq $Sid } | ForEach-Object { $_.Name })
+}
 # is the scheduled task MMP the one this kit registered: it runs this installation's mmp.exe as the kit's account?
 # $null: no such task
 function Test-TrialTask([string]$AccountSid) {
@@ -483,6 +487,13 @@ function Invoke-Remove {
       [GC]::Collect(); [GC]::WaitForPendingFinalizers()
       $prof = Get-CimInstance -ClassName Win32_UserProfile -Filter "SID = '$sid'" -ErrorAction SilentlyContinue
       for ($i = 0; $i -lt 90 -and $prof -and $prof.Loaded; $i++) { Start-Sleep -Seconds 2; $prof = Get-CimInstance -ClassName Win32_UserProfile -Filter "SID = '$sid'" -ErrorAction SilentlyContinue }
+      if ($prof -and $prof.Loaded -and -not (Get-MmpProcessesOf $sid).Count) {
+        # nothing runs as the account and Windows still keeps its registry hive loaded (it can, until the next start):
+        # ask for exactly that hive to be unloaded. Refused while anything really uses it.
+        foreach ($hive in "HKU\${sid}_Classes", "HKU\$sid") { & reg.exe unload $hive 2>$null | Out-Null }
+        Start-Sleep -Seconds 2
+        $prof = Get-CimInstance -ClassName Win32_UserProfile -Filter "SID = '$sid'" -ErrorAction SilentlyContinue
+      }
       if ($prof) {
         $gone = $false
         try { $prof | Remove-CimInstance -ErrorAction Stop; $gone = $true } catch { $why = $_.Exception }
@@ -497,10 +508,12 @@ function Invoke-Remove {
         }
         if (-not $gone) {
           # what still runs as the account (program names only), for whoever looks into it
-          $procs = @(Get-CimInstance -ClassName Win32_Process -ErrorAction SilentlyContinue | Where-Object { $o = $null; try { $o = (Invoke-CimMethod -InputObject $_ -MethodName GetOwnerSid -ErrorAction Stop).Sid } catch { $o = $null }; $o -eq $sid } | ForEach-Object { $_.Name })
+          $procs = @(Get-MmpProcessesOf $sid)
           $code = 0; try { $code = [int]$why.HResult } catch { $code = 0 }
           Write-Host ("the account's profile could not be removed (loaded: {0}; error 0x{1:X8}; programs running as the account: {2})" -f [bool]$prof.Loaded, $code, $(if ($procs.Count) { $procs -join ', ' } else { 'none' }))
-          Write-Host 'restart the PC, then run -Remove again'
+          # until then the account cannot be used for anything
+          if ($acct) { try { Disable-LocalUser -SID $sid -ErrorAction Stop } catch { } }
+          Write-Host 'Windows lets go of it at the next start: restart the PC, then run -Remove again (the account is switched off until then)'
           $left += 'profile'
         }
       }

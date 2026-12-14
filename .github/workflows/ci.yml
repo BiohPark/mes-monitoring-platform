@@ -500,14 +500,25 @@ jobs:
           # 6. removed, and nothing of it left: task, account, profile, folders, variables, databases, logins, the right
           $sid = (Get-LocalUser -Name 'mmp-trial').SID.Value
           Kit -Remove
-          if ($script:code -ne 0) { throw 'remove' }; Need 'step remove ok nothing_left'
-          Clean
-          if (Test-Path 'C:\ProgramData\MMP-trial') { throw 'the journal folder is left' }
-          if (Get-CimInstance Win32_UserProfile -Filter "SID = '$sid'" -ErrorAction SilentlyContinue) { throw 'the profile is left' }
           secedit.exe /export /cfg "$env:RUNNER_TEMP\pol.inf" /areas USER_RIGHTS | Out-Null
           if (Select-String -Path "$env:RUNNER_TEMP\pol.inf" -Pattern ([regex]::Escape($sid)) -Quiet) { throw 'the batch-logon entry is left' }
-          Kit -Remove
-          if ($script:code -ne 0) { throw 'a second remove is a harmless no-op' }; Need 'step journal skip no_journal'
+          if ($script:code -eq 0) {
+            Need 'step remove ok nothing_left'
+            Clean
+            if (Test-Path 'C:\ProgramData\MMP-trial') { throw 'the journal folder is left' }
+            if (Get-CimInstance Win32_UserProfile -Filter "SID = '$sid'" -ErrorAction SilentlyContinue) { throw 'the profile is left' }
+            Kit -Remove
+            if ($script:code -ne 0) { throw 'a second remove is a harmless no-op' }; Need 'step journal skip no_journal'
+          } else {
+            # Windows can keep an account's profile loaded until the next start although nothing runs as it. Then the kit
+            # must have removed everything else, switched the account off, kept its journal and said so - and no more.
+            Need 'step remove fail profile_in_use'
+            Kit
+            $exists = @($script:out | Where-Object { $_ -match '^\s+EXISTS ' })
+            if ($exists.Count -ne 2 -or -not ($exists -match 'local account') -or -not ($exists -match 'journal')) { throw "more than the account and the journal is left: $($exists -join ' | ')" }
+            if ((Get-LocalUser -Name 'mmp-trial').Enabled) { throw 'the account that could not be removed is still enabled' }
+            Write-Host '::warning::the trial account''s profile stayed loaded on this runner: removal needs a restart there (everything else was removed)'
+          }
           exit 0
       - name: What Windows says when a step failed (task state, its last result, Task Scheduler's own events, folder permissions)
         if: failure()
