@@ -34,5 +34,10 @@ foreach ($badText in "MMP_DB_NAME=a`r`nMMP_DB_NAME=b`r`n", "MMP_DB_NAME=a`r`nnot
 $threw = $false; try { Test-MmpEnvValues @{ MMP_DB_SERVER = "a`nb" } } catch { $threw = $true }; if (-not $threw) { throw 'a line break in a value' }
 $threw = $false; try { Test-MmpEnvValues @{ MMP_DB_NAME = '"mmp"' } } catch { $threw = $true }; if (-not $threw) { throw 'a quoted value' }
 Test-MmpEnvValues @{ MMP_DB_SERVER = 'sql.example'; MMP_PORT = '8480' }
+# the replace step of the settings writer, as it is called there: over a file that exists already
+[IO.File]::WriteAllText($f, "MMP_PORT=1`r`n"); [IO.File]::WriteAllText("$f.tmp", "MMP_PORT=2`r`n")
+[IO.File]::Replace("$f.tmp", $f, [NullString]::Value)
+if ((Read-MmpEnvFile $f).MMP_PORT -ne '2' -or (Test-Path "$f.tmp")) { throw 'replace' }
+if (-not (Select-String -LiteralPath (Join-Path $PSScriptRoot '..\..\ops\common.ps1') -SimpleMatch '[IO.File]::Replace($tmp, $Path, [NullString]::Value)' -Quiet)) { throw 'the writer replaces with a null that is not a null' }
 Remove-Item -LiteralPath $f
 'settings reader ok'
