@@ -50,12 +50,13 @@ $LogDir = [Environment]::GetEnvironmentVariable('EMS_LOG_DIR', 'Machine'); if (-
 $Incomplete = @('copied', 'copy_failed', 'migrate_failed', 'migrated', 'start_failed')
 
 function Invoke-Migrate($exe) {
+  # (what the migrate run prints goes to the console, not into this function's result)
   # a hard stop leaves the heartbeat unclosed: wait until the dead platform's heartbeat is old enough (a few minutes at most)
   $mig = $null
   for ($i = 0; $i -lt 6; $i++) {
     $since = (Get-Date).ToUniversalTime()
     $env:EMS_LOG_DIR = $LogDir
-    try { & (Join-Path $InstallDir 'ops\migrate.ps1') -ExePath $exe -MigrateUser $MigrateUser -MigratePassword $MigratePassword -TrustServerCert:$TrustServerCert; $mx = $LASTEXITCODE } finally { Remove-Item Env:EMS_LOG_DIR -ErrorAction SilentlyContinue }
+    try { & (Join-Path $InstallDir 'ops\migrate.ps1') -ExePath $exe -MigrateUser $MigrateUser -MigratePassword $MigratePassword -TrustServerCert:$TrustServerCert | Out-Host; $mx = $LASTEXITCODE } finally { Remove-Item Env:EMS_LOG_DIR -ErrorAction SilentlyContinue }
     $mig = if ($mx -eq 0) { 'ok' } else { Get-EmsRunCode $LogDir $since $mx }
     if ($mig -ne 'migrate_locked') { break }
     Start-Sleep -Seconds 30
