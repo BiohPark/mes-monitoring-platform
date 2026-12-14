@@ -245,7 +245,7 @@ function Write-MmpEnvFile([string]$Path, $Values, [Security.Principal.SecurityId
   # a file of its own name first, then put in place in one step: a reader never sees half a file
   $tmp = "$Path.$PID.tmp"
   [IO.File]::WriteAllText($tmp, (($lines -join "`r`n") + "`r`n"), (New-Object Text.UTF8Encoding($false)))
-  if (Test-Path -LiteralPath $Path) { [IO.File]::Replace($tmp, $Path, [NullString]::Value)   # (a plain $null reaches .NET as an empty string: not a path) } else { [IO.File]::Move($tmp, $Path) }
+  if (Test-Path -LiteralPath $Path) { [IO.File]::Replace($tmp, $Path, [NullString]::Value) } else { [IO.File]::Move($tmp, $Path) }   # (a plain $null reaches .NET as an empty string: not a path)
 }
 
 # the storage settings for a tool run of mmp.exe: what was given, else the installation's settings (its file, or the
