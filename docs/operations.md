@@ -3,7 +3,7 @@
 One executable (`mmp.exe`), one SQL Server database, a Windows scheduled task. Times are stored in UTC and shown in Asia/Seoul.
 
 ## Install
-> An installation under the product's earlier name is not upgraded: remove it with its own `install-task.ps1 -Uninstall -PurgeSecrets`, drop its (trial) database and install MMP new. `install.ps1` stops with `legacy_install_found` while such a task, process or machine variable exists.
+> An installation under the product's earlier name is not upgraded: stop it (its own `ops\stop.ps1 -Disable`), remove it with its own `install-task.ps1 -Uninstall -PurgeSecrets` (add `-TaskName <name>` when its task was given another name; a build too old to know `-PurgeSecrets`, or one whose folder is gone: unregister the task, delete its secrets file and remove its machine variables by hand), drop its (trial) database and install MMP new. `install.ps1` stops with `legacy_install_found` while a scheduled task runs the old executable, a process of that name runs, or the machine variables its installer wrote exist; it lists what it found. When those belong to other software that happens to use the same letters, `-IgnoreLegacy` skips the check. A scheduled task named `MMP` that runs something else is never touched (`task_name_taken`).
 
 **With the script** (B6): from the extracted release folder, in an elevated Windows PowerShell —
 1. Unblock the downloaded zip **before** extracting it (Properties → Unblock): Windows marks downloaded files and PowerShell refuses marked scripts. `.\ops\verify-release.ps1` checks every file against `SHA256SUMS` and for the mark; it never unblocks anything.
@@ -210,7 +210,7 @@ MMP decides at start how its port (`MMP_PORT`, 8480) is opened; a combination th
 | **This machine only** | `MMP_HOST` unset or a loopback address, no PFX | this server (a trial; a proxy or tunnel running on this server — then also `MMP_PROXY=127.0.0.1`) |
 | **Approved proxy** | `MMP_PLAIN_HTTP=1` + `MMP_PROXY=<the proxy's address>` | plain HTTP, but only for that address and this server; everybody else gets 403 `proxy_only` |
 
-- A network address (`MMP_HOST=0.0.0.0` or the server's address) without a PFX and without the proxy exception is refused: `plain_http_refused`. **Upgrading from a build before B5b**: an installation made by the earlier `install-task.ps1` has `MMP_HOST=0.0.0.0` — choose one of the three rows *before* swapping the executable, and run the new `mmp.exe --diagnose` first: `verdict.fail: web_port_refused` means it would not start.
+- A network address (`MMP_HOST=0.0.0.0` or the server's address) without a PFX and without the proxy exception is refused: `plain_http_refused`.
 - **The PFX**: the server certificate with its private key (and the intermediate certificates), from the site's CA. Export it with **AES256-SHA256** — `Export-PfxCertificate -Cert <cert> -FilePath mmp.pfx -Password <secure string> -CryptoAlgorithmOption AES256_SHA256`, or that choice in the certificate export wizard. An export with the old RC2 encryption is refused (`tls_pfx_unreadable`, reason `legacy_encryption`); the other reasons are `file`, `password`, `no_key`, `format`. For a trial without a CA: `New-SelfSignedCertificate -DnsName <name> -CertStoreLocation Cert:\LocalMachine\My -KeyExportPolicy Exportable`, export as above, and browsers will warn until the certificate is trusted on them.
 - Keep the PFX where only the task account and administrators can read it (the secrets folder below is such a place).
 - **Names**: a certificate's names are not taken as names of MMP by themselves. When users open MMP by a DNS name, list it in `MMP_HOSTS` (see Accounts).
@@ -249,7 +249,7 @@ MMP decides at start how its port (`MMP_PORT`, 8480) is opened; a combination th
 A failure before the copy puts the old MMP back as it was. A failure after it stops and says to run `rollback.ps1`; nothing is undone silently. Ends with a share block.
 
 By hand: `stop.ps1 -Disable` · back up · keep the old files · copy · `migrate.ps1 -ExePath … -MigrateUser mmp_schema` (all pending migrations and `grants.sql` in one transaction; refused with nothing changed — `migrate_locked` — while a platform or another migrate run holds the schema lock, or while a heartbeat is younger than two cycles + 10 s without a recorded clean stop; and on `schema_refused`) · `Enable-ScheduledTask MMP; Start-ScheduledTask MMP` · `ready` in `mmp.log`, `restart_count` + 1.
-**First upgrade to B1 or later**: the runtime login must change from `db_owner` to a member of `mmp_runtime` only (`ALTER ROLE db_owner DROP MEMBER mmp_app; ALTER ROLE mmp_runtime ADD MEMBER mmp_app;` as the schema owner), or the start is refused (exit 5).
+An installation older than the rename to MMP is not upgraded: see the note at the top of Install.
 
 ## Rollback
 `.\ops\rollback.ps1` (from the installation folder) reads `upgrade.json`, stops and disables MMP and asks the **old** executable what it finds in the database:

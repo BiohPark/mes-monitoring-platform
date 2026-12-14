@@ -26,7 +26,7 @@ $script:MmpCodes = @(
   'backup_locked', 'backup_unusable', 'restore_not_permitted', 'restore_check_foreign', 'restore_space_short', 'fatal',
   # the scripts' own
   'ready_timeout', 'not_running', 'hard_kill', 'no_record', 'restore_needed', 'no_backup', 'has_migrations', 'old_build_started', 'purged',
-  'task_not_run', 'batch_right_failed', 'legacy_install_found', 'upgrade_incomplete', 'resumed', 'backup_file_reused', 'restore_check_copy_left', 'wrong_database', 'prev_changed', 'wrong_recovery_point', 'unlisted_file')
+  'task_not_run', 'batch_right_failed', 'legacy_install_found', 'legacy_check_failed', 'task_name_taken', 'upgrade_incomplete', 'resumed', 'backup_file_reused', 'restore_check_copy_left', 'wrong_database', 'prev_changed', 'wrong_recovery_point', 'unlisted_file')
 
 function New-MmpShare([string]$Script) {
   return @{ script = $Script; version = 'unknown'; lines = New-Object Collections.Generic.List[string]; exit = $null }
@@ -242,15 +242,33 @@ function Grant-MmpBatchLogon([string]$Sid) {
   finally { foreach ($e in 'cur', 'inf', 'sdb', 'jfm') { Remove-Item -LiteralPath "$tmp.$e" -ErrorAction SilentlyContinue } }
 }
 
-# An installation under the product's earlier name (the letters are put together here so that the name itself is not
-# written in this file): its scheduled task, a running process, or machine variables. MMP does not take anything over
-# from it - it is removed first. Returns what was found (words for the console), empty when nothing.
+# Signs of an installation of this product under its earlier name (the letters are put together here so that the name
+# itself is not written in this file): a scheduled task that runs that executable (directly or through a wrapper's
+# arguments), a running process of that name, or the machine variables its installer wrote. Other software may use
+# the same three letters: only these exact signs count, and what was found is named so the operator can judge.
+# Returns @{ found = <list of words for the console>; tasks = <task names>; failed = <bool: Task Scheduler could not be read> }
 function Find-MmpLegacy {
-  $old = 'e' + 'ms'
-  $found = @()
-  try { foreach ($t in Get-ScheduledTask -ErrorAction SilentlyContinue) { foreach ($a in $t.Actions) { if ("$($a.Execute)" -match "(^|[\\/])$old\.exe`"?$") { $found += "scheduled task '$($t.TaskName)'" } } } } catch { }
-  if (Get-Process -Name $old -ErrorAction SilentlyContinue) { $found += "a running $old.exe" }
-  $vars = @([Environment]::GetEnvironmentVariables('Machine').Keys | Where-Object { $_ -like ($old.ToUpper() + '_*') })
-  if ($vars.Count) { $found += "$($vars.Count) machine variables $($old.ToUpper())_*" }
-  return $found
+  $old = 'e' + 'ms'; $OLD = $old.ToUpper()
+  $found = @(); $tasks = @(); $failed = $false
+  try {
+    foreach ($t in Get-ScheduledTask -ErrorAction Stop) {
+      foreach ($a in $t.Actions) {
+        if ("$($a.Execute) $($a.Arguments)" -match "(^|[\\/\s`"'])$old\.exe") { $tasks += "$($t.TaskPath)$($t.TaskName)"; $found += "scheduled task '$($t.TaskPath)$($t.TaskName)' runs $old.exe" }
+      }
+    }
+  } catch { $failed = $true }
+  if (Get-Process -Name $old -ErrorAction SilentlyContinue) { $found += "a process $old.exe is running" }
+  $known = @('DB_SERVER', 'DB_NAME', 'DB_USER', 'DB_PASSWORD', 'LOG_DIR', 'RUN_DIR', 'PORT', 'HOST', 'SECRETS_FILE', 'TLS_PFX') | ForEach-Object { "${OLD}_$_" }
+  $vars = @([Environment]::GetEnvironmentVariables('Machine').Keys | Where-Object { $known -contains $_ })
+  if ($vars.Count) { $found += "machine variables: $($vars -join ', ')" }
+  return @{ found = $found; tasks = $tasks; failed = $failed }
+}
+
+# Is the scheduled task of that name ours - does it run the mmp.exe of this installation folder? $null when there is no
+# such task. A task of the same name that runs something else is somebody else's: never stopped, disabled or replaced.
+function Test-MmpTaskIsOurs([string]$TaskName, [string]$ExePath) {
+  $t = Get-ScheduledTask -TaskName $TaskName -ErrorAction SilentlyContinue
+  if (-not $t) { return $null }
+  foreach ($a in $t.Actions) { if ("$($a.Execute)".Trim('"') -ieq $ExePath) { return $true } }
+  return $false
 }

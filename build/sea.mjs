@@ -16,6 +16,10 @@ if (!['win-x64', 'darwin-arm64'].includes(target)) throw new Error('target: win-
 for (const f of ['mmp.exe', 'mmp']) fs.rmSync(path.join(dist, f), { force: true });
 const pre = gate({ root, write: false });
 if (!pre.ok) { console.log(JSON.stringify({ event: 'licenses', ...pre })); console.error('sea failed: license check (run the build first)'); process.exit(1); }
+// the bundle in dist/ must be this product's and of this source tree (a dist/ left from before a rename or an older
+// commit would be packed under the new name, with valid checksums)
+let stamped = null; try { stamped = JSON.parse(fs.readFileSync(path.join(dist, 'build-stamp.json'), 'utf8')); } catch { stamped = null; }
+if (!stamped || stamped.product !== 'mmp') { console.error('sea failed: dist/ holds no bundle of this product (run `npm run build` first)'); process.exit(1); }
 fs.mkdirSync(cache, { recursive: true });
 
 const sha256 = f => crypto.createHash('sha256').update(fs.readFileSync(f)).digest('hex');

@@ -114,6 +114,8 @@ if ($GrantBatchLogon) {
   Write-Host "granted 'Log on as a batch job' to $RunAs"
 }
 
+if ((Test-MmpTaskIsOurs $TaskName $ExePath) -eq $false) { Write-Host "a scheduled task named $TaskName exists and runs something else: not replaced (-TaskName gives MMP's task another name)"; Done 15 'task_name_taken' }
+
 # 2. register (Task Scheduler checks the password here) - disabled until the machine settings below are written
 if (-not $Credential) { $Credential = Get-Credential -UserName $RunAs -Message "Password for $RunAs (stored by Task Scheduler)" }
 try {

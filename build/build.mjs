@@ -14,7 +14,7 @@ fs.mkdirSync(path.join(dist, 'web'), { recursive: true });
 const { execFileSync } = await import('node:child_process');
 const gitOut = args => { try { return execFileSync('git', args, { cwd: root, encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] }).trim(); } catch { return ''; } };
 let version = 'unknown'; try { version = JSON.parse(fs.readFileSync(path.join(root, 'package.json'), 'utf8')).version; } catch { /* a bare build folder (license tests) */ }
-const stamp = { version, commit: gitOut(['rev-parse', '--short=12', 'HEAD']) || 'unknown',
+const stamp = { product: 'mmp', version, commit: gitOut(['rev-parse', '--short=12', 'HEAD']) || 'unknown',
   dirty: gitOut(['status', '--porcelain', '--untracked-files=no']) !== '', built_utc: new Date().toISOString() };
 const server = await esbuild.build({
   entryPoints: [path.join(root, `src/server/${entry}.js`)], bundle: true, platform: 'node', target: 'node24', format: 'cjs',

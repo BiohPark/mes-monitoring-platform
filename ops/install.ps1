@@ -38,6 +38,7 @@ param(
   [string]$SecretsFile,
   [switch]$DbTrustCert,
   [switch]$GrantBatchLogon,
+  [switch]$IgnoreLegacy,
   [string]$LogDir = 'C:\ProgramData\MMP\logs',
   [string]$RunDir = 'C:\ProgramData\MMP\run',
   [switch]$PrintSql,
@@ -82,13 +83,27 @@ function Invoke-Steps {
   if (-not (Test-MmpElevated)) { Add-MmpStep $share 'verify' 'fail' 'not_elevated'; return }
   $RunAs = Resolve-MmpAccount $RunAs
 
-  # 0. an installation under the earlier product name is not taken over: it is removed first
-  $legacy = @(Find-MmpLegacy)
-  if ($legacy.Count) {
-    Write-Host "found an installation under the earlier name: $($legacy -join '; ')"
-    Write-Host 'remove it with ITS OWN ops\install-task.ps1 -Uninstall -PurgeSecrets (stop it first), drop its trial database, then run this again'
-    Add-MmpStep $share 'legacy' 'fail' 'legacy_install_found'; return
+  # 0. an installation of this product under its earlier name is not taken over: it is removed first (or, when what
+  # was found belongs to other software that uses the same letters, the operator says so with -IgnoreLegacy)
+  if (-not $IgnoreLegacy) {
+    $legacy = Find-MmpLegacy
+    if ($legacy.failed) { Write-Host 'Task Scheduler could not be read: cannot tell whether an earlier installation is here (-IgnoreLegacy skips this check)'; Add-MmpStep $share 'legacy' 'fail' 'legacy_check_failed'; return }
+    if ($legacy.found.Count) {
+      Write-Host 'signs of an installation under the earlier name:'
+      foreach ($f in $legacy.found) { Write-Host "  - $f" }
+      Write-Host 'If this is an earlier TRIAL of this product: stop it (its ops\stop.ps1 -Disable), then from ITS folder run'
+      if ($legacy.tasks.Count) { foreach ($t in $legacy.tasks) { Write-Host "    .\ops\install-task.ps1 -Uninstall -PurgeSecrets -TaskName '$(Split-Path $t -Leaf)'" } }
+      else { Write-Host '    .\ops\install-task.ps1 -Uninstall -PurgeSecrets' }
+      Write-Host '(a build too old to know -PurgeSecrets, or a folder that is gone: unregister that task, delete its secrets file and'
+      Write-Host ' remove the machine variables listed above by hand)'
+      Write-Host 'and have its trial database dropped. Then run this again.'
+      Write-Host 'If it belongs to OTHER software, change nothing and run this again with -IgnoreLegacy.'
+      Add-MmpStep $share 'legacy' 'fail' 'legacy_install_found'; return
+    }
   }
+  # a task of our name that runs something else is not ours to stop or replace
+  $exePath = Join-Path $InstallDir 'mmp.exe'
+  if ((Test-MmpTaskIsOurs 'MMP' $exePath) -eq $false) { Write-Host "a scheduled task named MMP exists and does not run $exePath"; Add-MmpStep $share 'task' 'fail' 'task_name_taken'; return }
 
   # 1. the files
   if ($SkipVerify) { Add-MmpStep $share 'verify' 'skip' }
