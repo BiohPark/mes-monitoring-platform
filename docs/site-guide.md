@@ -61,8 +61,9 @@ and MMP **refuses to start with more** (`runtime_privileged`); collectors get se
 
 ## 3. Install  **[changes the machine]**
 
-What it changes: copies the release to `C:\Program Files\MMP`; creates `C:\ProgramData\MMP\{logs,run,secrets}` with
-permissions for Administrators, SYSTEM and the task account only; writes `MMP_*` machine environment variables;
+What it changes: copies the release to `C:\Program Files\MMP`; creates `C:\ProgramData\MMP\{config,logs,run,secrets}` with
+permissions for Administrators, SYSTEM and the task account only; writes the settings file
+`C:\ProgramData\MMP\config\mmp.env` (database, port, folders — no secret; nothing goes into the machine environment);
 stores the runtime password in the DPAPI secrets file; registers the scheduled task `MMP` (start at boot, restart
 within about two minutes after a crash). With `-GrantBatchLogon` it also adds the task account to "Log on as a batch
 job" in the local security policy (only that right).
@@ -153,7 +154,7 @@ not in the release folder you installed from.
    ```
    Names must start with `MMP_SRC_`. The value never appears in MMP's screens, database or logs.
    *Installed without `-SecretsFile`?* Then MMP does not read that file: set each one as a machine variable instead, with
-   typed input (the command is in operations.md "Credential injection"), and restart the task the same way.
+   typed input (the command is in operations.md "Settings and secrets"), and restart the task the same way.
 2. **Where HTTP collection may go** — the setting `http_allow`. Its default `loopback,private` already covers this
    machine and the private address ranges; nothing outside the list is contacted. There is no screen for settings: to
    change it see operations.md "Where collection may connect, and how" and "Retention" (the settings API). An HTTP
@@ -188,8 +189,7 @@ not done for that name or MMP was not restarted.
 
 ## 6. When something is wrong  **[reads — except `--probe-host` and `--out`, which need a yes]**
 
-Open a **new** elevated PowerShell first: the settings are machine variables, and a window that was open during the
-installation does not have them.
+The installed `mmp.exe` finds the installation's settings file by itself, from any folder.
 ```powershell
 & 'C:\Program Files\MMP\mmp.exe' --diagnose                      # prints the share text; writes nothing
 & 'C:\Program Files\MMP\mmp.exe' --diagnose --probe-host         # also checks PowerShell, DPAPI, permissions - for YOUR account
@@ -213,7 +213,8 @@ do** — send the text, never a screenshot or the log file.
 | Upgrade | from the **new** release folder (the only command here that is not run in the installation folder): `.\ops\upgrade.ps1` (backs up while the old one runs, keeps the old release in `prev\`) |
 | Roll back | from the installation folder: `.\ops\rollback.ps1`; after a schema change it prints the restore the DBA must do first |
 | Keep a copy of the configuration | `& .\mmp.exe --config-export <new file>` — the file names the site: it stays at the site |
-| Remove | `.\ops\install-task.ps1 -Uninstall -PurgeSecrets` (task, secrets file, `MMP_*` machine variables); folders, database and logins are the site's to remove |
+| Change a setting | edit `C:\ProgramData\MMP\config\mmp.env` (operations.md "Settings and secrets"), then `.\ops\stop.ps1; Start-ScheduledTask MMP` |
+| Remove | `.\ops\install-task.ps1 -Uninstall -PurgeSecrets` (task, settings file, secrets file); folders, database and logins are the site's to remove |
 
 ## For agents working at a site
 

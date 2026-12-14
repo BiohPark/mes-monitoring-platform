@@ -361,7 +361,22 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw 'install did not finish' }
           foreach ($want in 'step copy skip same_build', 'step migrate ok', 'step task ok', 'step ready ok', 'step health ok') { if (-not ($out -contains $want)) { throw "missing: $want" } }
           if ("$out" -match [regex]::Escape($env:MMP_E2E_RUNTIME_PASSWORD) -or "$out" -match [regex]::Escape($env:MMP_E2E_ADMIN_PASSWORD)) { throw 'a password in the output' }
-          foreach ($k in 'MMP_DB_PASSWORD', 'MMP_TLS_PFX_PASSWORD') { if ([Environment]::GetEnvironmentVariable($k, 'Machine')) { throw "$k is in the machine environment" } }
+          # C1: the installation is its folders, its task and its settings file - nothing in the machine environment
+          $left = @([Environment]::GetEnvironmentVariables('Machine').Keys | Where-Object { $_ -like 'MMP_*' })
+          if ($left.Count) { throw "MMP_* in the machine environment: $($left -join ' ')" }
+          $envFile = 'C:\ProgramData\MMP\config\mmp.env'
+          $cfg = Get-Content $envFile
+          foreach ($want in 'MMP_DB_SERVER=127.0.0.1', 'MMP_DB_USER=mmp_app', 'MMP_HOST=127.0.0.1', 'MMP_SECRETS_FILE=C:\ProgramData\MMP\secrets\secrets.bin') { if (-not ($cfg -contains $want)) { throw "not in mmp.env: $want" } }
+          if ($cfg -match 'PASSWORD') { throw 'a password name in mmp.env' }
+          $act = (Get-ScheduledTask -TaskName MMP).Actions[0]
+          if ($act.Arguments -ne ('--settings "' + $envFile + '"')) { throw "task arguments: $($act.Arguments)" }
+          $acl = [IO.Directory]::GetAccessControl((Split-Path $envFile -Parent), 'Access')
+          $tsid = (New-Object Security.Principal.NTAccount "$env:COMPUTERNAME\mmpci-svc").Translate([Security.Principal.SecurityIdentifier]).Value
+          $who = @($acl.GetAccessRules($true, $true, [Security.Principal.SecurityIdentifier]) | ForEach-Object { $_.IdentityReference.Value } | Sort-Object -Unique)
+          if (-not $acl.AreAccessRulesProtected -or (($who -join ' ') -ne ((@('S-1-5-18', 'S-1-5-32-544', $tsid) | Sort-Object) -join ' '))) { throw "config folder ACL: $($who -join ' ')" }
+          # an administrator's own tool run, no flag: the executable finds the installation's settings by itself
+          $dg = (& "$env:ProgramFiles\MMP\mmp.exe" --diagnose) -join "`n"
+          foreach ($want in 'config.source: env_file', 'config.env_shadowed: 0') { if ($dg -notmatch "(?m)^$([regex]::Escape($want))\r?$") { throw "missing in --diagnose: $want" } }
           node .github\scripts\win-e2e.js capacity 8480; if ($LASTEXITCODE) { throw 'capacity' }
           node .github\scripts\win-e2e.js reader-cannot-write; if ($LASTEXITCODE) { throw 'S-10' }
       - name: Killed, it comes back by itself; stop.ps1 stops it cleanly
@@ -428,7 +443,7 @@ jobs:
           # and the old executable itself refuses to start on the newer schema (its normal start, not only the script's check)
           $env:MMP_DB_SERVER = '127.0.0.1'; $env:MMP_DB_USER = 'mmp_app'; $env:MMP_DB_PASSWORD = $env:MMP_E2E_RUNTIME_PASSWORD; $env:MMP_DB_TRUST_CERT = '1'
           $env:MMP_LOG_DIR = Join-Path $env:RUNNER_TEMP 'a-on-b-logs'; $env:MMP_RUN_DIR = Join-Path $env:RUNNER_TEMP 'a-on-b-run'
-          node .github\scripts\expect.js --exit 3 --event schema_refused '--' (Join-Path $env:RUNNER_TEMP 'relA\mmp.exe')
+          node .github\scripts\expect.js --exit 3 --event schema_refused '--' (Join-Path $env:RUNNER_TEMP 'relA\mmp.exe') --no-settings
           if ($LASTEXITCODE) { throw 'build A started on schema 2' }
           if (-not (Select-String -Path (Join-Path $env:MMP_LOG_DIR 'mmp.log') -Pattern '"schema_newer"' -Quiet)) { throw 'the refusal does not name schema_newer' }
           foreach ($k in 'MMP_DB_SERVER', 'MMP_DB_USER', 'MMP_DB_PASSWORD', 'MMP_DB_TRUST_CERT', 'MMP_LOG_DIR', 'MMP_RUN_DIR') { Remove-Item "env:$k" }
@@ -445,6 +460,7 @@ jobs:
           if ($LASTEXITCODE) { throw 'uninstall' }
           if (Get-ScheduledTask -TaskName MMP -ErrorAction SilentlyContinue) { throw 'task left' }
           if (Test-Path 'C:\ProgramData\MMP\secrets\secrets.bin') { throw 'secrets file left' }
+          if (Test-Path 'C:\ProgramData\MMP\config\mmp.env') { throw 'settings file left' }
           $left = @([Environment]::GetEnvironmentVariables('Machine').Keys | Where-Object { $_ -like 'MMP_*' })
           if ($left.Count) { throw "machine variables left: $($left -join ' ')" }
       # B6b: the trial kit on the same runner, after the installation above is cleared away. The kit's own passwords are

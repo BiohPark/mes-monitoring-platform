@@ -33,6 +33,7 @@ const { build } = require('./build-info');
 const { probeHost } = require('./hostcheck');
 const { verdict } = require('./diag-rules');
 const { loadSecrets } = require('./secrets');
+const { load: loadEnvFile } = require('./envfile');
 const fs = require('node:fs');
 const { tlsMode, readPfx, openPfx, validity, usable, stampOfBytes } = require('./tlsconf');
 
@@ -41,9 +42,17 @@ const { tlsMode, readPfx, openPfx, validity, usable, stampOfBytes } = require('.
 const EXIT = { fatal: 1, schema: 3, admin: 4, access: 5 };
 // the environment everything reads its settings and secrets from: the process's own, and once the secrets file is
 // opened (boot) that object with the file's values over it. process.env itself is never written.
+// C1: with a settings file (mmp.env, envfile.js) the settings come from it alone; it is read first of all, before
+// the log and run folders are chosen. A file that cannot be used is a start refusal (below, after the log exists):
+// until then the folders are the environment's, or - for the standard layout ...\MMP\config\mmp.env - the logs folder
+// beside the file's folder, so the refusal is written where the installation's log is looked for.
 let env = process.env;
+let envInfo = { source: 'environment', file: null, names: 0, shadowed: [] };
+let envError = null;
+try { const loaded = loadEnvFile({ sea: inSea }); env = loaded.env; envInfo = loaded.info; } catch (e) { envError = e; }
 const baseDir = inSea ? path.dirname(process.execPath) : process.cwd();
-const logDir = path.resolve(baseDir, env.MMP_LOG_DIR || 'logs');
+const besideFile = envError && envError.file && !env.MMP_LOG_DIR ? path.join(path.dirname(path.dirname(envError.file)), 'logs') : null;
+const logDir = besideFile || path.resolve(baseDir, env.MMP_LOG_DIR || 'logs');
 const runDir = path.resolve(baseDir, env.MMP_RUN_DIR || 'run');
 const migrateOnly = process.argv.includes('--migrate-only');
 const diagnoseOnly = process.argv.includes('--diagnose');
@@ -91,6 +100,9 @@ async function openSecrets(signal) {
       : /^ps_/.test(x.reason) ? 'Windows PowerShell could not be run to open the file (blocked or too slow): see the site check under diagnostics' : 'the secrets file is damaged: write it again with ops/set-secret.ps1') });
   }
 }
+const ENV_HINTS = { no_file: 'the settings file named by --settings / MMP_SETTINGS_FILE is not there', no_path: '--settings needs a path', cannot_read: 'the account MMP runs as cannot read the settings file',
+  encoding: 'save the settings file as UTF-8', too_large: 'the settings file is larger than 64 KiB', not_name_value: 'a line is neither NAME=value, a # comment nor blank', unknown_name: 'a name on that line is not a setting (docs/operations.md lists them)',
+  repeated_name: 'a setting is given twice', quoted_value: 'write the value without quotes', secret_name: 'a secret does not go into the settings file: use ops/set-secret.ps1' };
 const TLS_HINTS = { plain_http_refused: 'MMP_HOST is a network address: give MMP_TLS_PFX (HTTPS), or MMP_PLAIN_HTTP=1 with MMP_PROXY when an approved proxy in front speaks HTTPS, or leave MMP_HOST unset (this machine only)',
   plain_http_needs_proxy: 'MMP_PLAIN_HTTP=1 needs MMP_PROXY=<the address of the proxy>: only that address is answered',
   tls_config_conflict: 'MMP_TLS_PFX and MMP_PLAIN_HTTP=1 are both set: remove one',
@@ -231,6 +243,7 @@ function siteValues(e, secretNames = []) {
     if (k === 'MMP_DB_SERVER' || k === 'MMP_HOSTS') for (const x of v.split(/[\\,]/)) { const h = x.trim(); out.push([k, h]); if (/[A-Za-z]/.test(h)) out.push([k, h.split('.')[0]]); }
   }
   const host = require('node:os').hostname();
+  if (envInfo.file) out.push(['settings file', envInfo.file], ['settings folder', path.dirname(envInfo.file)]);
   out.push(['log folder', logDir], ['run folder', runDir], ['host name', host], ['host name', host.split('.')[0]]);
   // longest first: a folder before the host name inside it
   return out.filter(([, v, secret]) => v && (secret || (v.length >= 4 && !/^(localhost|127\.0\.0\.1|::1|mmp|sa|admin)$/i.test(v)))).sort((a, b) => b[1].length - a[1].length);
@@ -242,7 +255,7 @@ async function diagnoseRun(progress) {
   // goes on with the environment alone
   let secrets; try { const s = await loadSecrets({ env }); env = s.env; secrets = s.info; secretNamesSeen = s.info.names || []; } catch (x) { secrets = { error: x.reason || 'error' }; }
   let tls = null; try { const w = webPort(); tls = { mode: w.mode, cert: w.tls ? w.tls.facts : null }; } catch (x) { tls = { mode: x.event || 'error', reason: (x.detail && x.detail.reason) || null, cert: null }; }
-  const collectDiagnostics = o => collectAll({ ...o, tls, secrets });
+  const collectDiagnostics = o => collectAll({ ...o, tls, secrets, envFile: envError ? { error: envError.code, reason: envError.reason, line: envError.line || null } : envInfo });
   try {
     // the host first, without the database: what Windows says is known even when the database is not (D2).
     // --probe-host also starts the PowerShell check (DPAPI, language mode, elevation, ACL)
@@ -298,6 +311,12 @@ async function main() {
   })());
   const onSignal = s => shutdown(s);
   if (diagnoseOnly) return diagnose();
+  // a settings file that was asked for and cannot be used: nothing runs on other settings instead
+  if (envError && !versionOnly) {
+    if (configMode) { process.stderr.write(`the settings file cannot be used (${envError.code}${envError.line ? `, line ${envError.line}` : ''}: ${envError.reason})\n`); process.exitCode = 1; return; }
+    throw new Refused(EXIT.access, envError.code, { reason: envError.reason, ...(envError.line ? { line: envError.line } : {}), hint: ENV_HINTS[envError.reason] || 'see docs/operations.md, "Settings and secrets"' });
+  }
+  if (envInfo.shadowed.length) log({ event: 'env_shadowed', count: envInfo.shadowed.length, hint: 'settings in the machine environment are ignored: the settings file is used' });
   // --migrate-only keeps the default signal handling: an interrupted run dies and its one transaction rolls back
   if (migrateOnly) return runMigrations(ac.signal);
   if (versionOnly) { const m = migrationFiles(); printKv({ version: build.version, commit: build.commit, migrations_max: m.length ? Number(m[m.length - 1].name.slice(0, 3)) : 0 }); return; }
@@ -419,7 +438,7 @@ async function main() {
     const owner = () => !!lockState && (lockState.state === 'held' || lockState.state === 'retaken') && !needSchema;
     let reloadTls;
     ({ app, reloadTls } = createApi({ pool: apiPool, engine, log, cookieSecure: env.MMP_COOKIE_SECURE === '1', hosts: String(env.MMP_HOSTS || '').split(','), owner,
-      tls: web.tls, hsts: env.MMP_HSTS === '1', proxy: web.mode !== 'https' && env.MMP_PROXY ? env.MMP_PROXY : null, diag: { tlsMode: web.mode, secrets: secrets.info, env, logDir, runDir, lock: () => lockState, maintenance: () => (maintenance ? maintenance.last : null), startedMs: Date.now() - Math.round(process.uptime() * 1000) } }));
+      tls: web.tls, hsts: env.MMP_HSTS === '1', proxy: web.mode !== 'https' && env.MMP_PROXY ? env.MMP_PROXY : null, diag: { tlsMode: web.mode, secrets: secrets.info, envFile: envInfo, env, logDir, runDir, lock: () => lockState, maintenance: () => (maintenance ? maintenance.last : null), startedMs: Date.now() - Math.round(process.uptime() * 1000) } }));
     const port = Number(env.MMP_PORT || 8480);
     // ("localhost" would make one listener per address it resolves to; one listener, so a renewed certificate reaches every connection)
     await app.listen({ port, host: !env.MMP_HOST || /^localhost$/i.test(env.MMP_HOST) ? '127.0.0.1' : env.MMP_HOST.replace(/^\[(.*)\]$/, '$1') });

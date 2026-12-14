@@ -22,7 +22,7 @@ $script:MmpCodes = @(
   'schema_behind', 'migration_running', 'schema_lock_lost', 'instance_running', 'instance_lock_lost', 'schema_refused',
   'admin_missing', 'admin_disabled', 'admin_password_short', 'runtime_privileged', 'runtime_grants_missing',
   'secrets_unreadable', 'plain_http_refused', 'plain_http_needs_proxy', 'tls_config_conflict', 'tls_pfx_unreadable',
-  'db_cert_config_conflict', 'db_ca_file_unreadable', 'db_connect_failed', 'migrate_locked', 'heartbeat_recent',
+  'db_cert_config_conflict', 'db_ca_file_unreadable', 'env_file_missing', 'env_file_unreadable', 'env_file_invalid', 'env_file_secret', 'db_connect_failed', 'migrate_locked', 'heartbeat_recent',
   'backup_locked', 'backup_unusable', 'restore_not_permitted', 'restore_check_foreign', 'restore_space_short', 'fatal',
   # the scripts' own
   'ready_timeout', 'not_running', 'hard_kill', 'no_record', 'restore_needed', 'no_backup', 'has_migrations', 'old_build_started', 'purged',
@@ -83,7 +83,7 @@ function Get-MmpEvents([string]$LogDir, [datetime]$Since) {
 # wait for MMP to say ready (after $Since) or refuse to start; returns @{ ok; code; event }
 $script:MmpRefusals = @('schema_behind', 'migration_running', 'schema_lock_lost', 'instance_running', 'instance_lock_lost', 'schema_refused',
   'admin_missing', 'runtime_privileged', 'runtime_grants_missing', 'secrets_unreadable', 'plain_http_refused', 'plain_http_needs_proxy',
-  'tls_config_conflict', 'tls_pfx_unreadable', 'db_cert_config_conflict', 'db_ca_file_unreadable', 'fatal')
+  'tls_config_conflict', 'tls_pfx_unreadable', 'db_cert_config_conflict', 'db_ca_file_unreadable', 'env_file_missing', 'env_file_unreadable', 'env_file_invalid', 'env_file_secret', 'fatal')
 # -UntilReady: a refusal is not an answer (after a kill the first restarts are refused until the old heartbeat is old enough)
 function Wait-MmpReady([string]$LogDir, [datetime]$Since, [int]$TimeoutSec = 150, [switch]$UntilReady) {
   $start = Get-Date
@@ -134,6 +134,9 @@ function Invoke-MmpExe([string]$ExePath, [string[]]$Arguments, [hashtable]$Env, 
   $old = @{}
   foreach ($k in $Env.Keys) { $old[$k] = [Environment]::GetEnvironmentVariable($k, 'Process'); [Environment]::SetEnvironmentVariable($k, $Env[$k], 'Process') }
   try {
+    # a tool run is given its settings by the caller (the child's environment): the executable must not lay the
+    # installation's settings file over them
+    if (-not ($Arguments -contains '--settings') -and -not ($Arguments -contains '--no-settings')) { $Arguments = @($Arguments) + '--no-settings' }
     if ($Capture) {
       # mmp.exe writes UTF-8; Windows PowerShell would decode it with the console's code page (a path in Korean, garbled)
       $enc = [Console]::OutputEncoding
@@ -178,8 +181,59 @@ function Get-MmpRunCode([string]$LogDir, [datetime]$Since, [int]$Exit) {
 }
 
 # the storage settings for a tool run of mmp.exe: what was given, else the machine variables install-task.ps1 wrote
-function Get-MmpDbEnv([string]$DbServer, [int]$DbPort, [string]$DbName, [switch]$TrustServerCert) {
-  $m = { param($k) [Environment]::GetEnvironmentVariable($k, 'Machine') }
+# --- the settings file (C1): C:\ProgramData\MMP\config\mmp.env, NAME=value lines. The executable has the strict
+# parser (src/server/envfile.js); this reader follows the same rules for what the scripts need to know.
+$script:MmpEnvFile = 'C:\ProgramData\MMP\config\mmp.env'
+# -> hashtable of the settings in the file; $null when there is no file
+function Read-MmpEnvFile([string]$Path = $script:MmpEnvFile) {
+  if (-not $Path -or -not (Test-Path -LiteralPath $Path)) { return $null }
+  $h = @{}
+  foreach ($raw in ([IO.File]::ReadAllText($Path, (New-Object Text.UTF8Encoding($false))) -split "`r?`n")) {
+    $line = $raw.Trim().TrimStart([char]0xFEFF)
+    if (-not $line -or $line.StartsWith('#')) { continue }
+    $eq = $line.IndexOf('=')
+    if ($eq -lt 1) { continue }
+    $v = $line.Substring($eq + 1).Trim()
+    if ($v) { $h[$line.Substring(0, $eq).Trim()] = $v }
+  }
+  return $h
+}
+# one setting of the installation: from its settings file when it has one (the file is then the whole truth: a name it
+# does not have is not set), else from the machine environment (an installation made before the file existed)
+function Get-MmpSetting([string]$Name, [string]$Default = $null, [string]$EnvFile = $script:MmpEnvFile) {
+  $f = Read-MmpEnvFile $EnvFile
+  $v = if ($null -ne $f) { $f[$Name] } else { [Environment]::GetEnvironmentVariable($Name, 'Machine') }
+  if ($v) { return $v }
+  return $Default
+}
+# write the settings file: only the names given, in the order given, none with a line break in it; into a folder that
+# only Administrators and SYSTEM may change and the task account may read; through a temporary file
+function Write-MmpEnvFile([string]$Path, $Values, [Security.Principal.SecurityIdentifier]$AccountSid) {
+  $dir = [IO.Path]::GetDirectoryName($Path)
+  New-Item -ItemType Directory -Force -Path $dir | Out-Null
+  $acl = New-Object System.Security.AccessControl.DirectorySecurity
+  $acl.SetAccessRuleProtection($true, $false)
+  $acl.SetOwner((New-Object System.Security.Principal.SecurityIdentifier 'S-1-5-32-544'))
+  $inherit = 'ContainerInherit, ObjectInherit'
+  foreach ($who in 'S-1-5-18', 'S-1-5-32-544') { $acl.AddAccessRule((New-Object System.Security.AccessControl.FileSystemAccessRule((New-Object System.Security.Principal.SecurityIdentifier $who), 'FullControl', $inherit, 'None', 'Allow'))) }
+  if ($AccountSid) { $acl.AddAccessRule((New-Object System.Security.AccessControl.FileSystemAccessRule($AccountSid, 'ReadAndExecute', $inherit, 'None', 'Allow'))) }
+  Set-Acl -Path $dir -AclObject $acl
+  $lines = @('# MMP settings (docs\operations.md, "Settings and secrets"). NAME=value, one per line; no quotes; # starts a comment line.', '# Secrets do not go here: ops\set-secret.ps1. After a change: ops\stop.ps1, then Start-ScheduledTask.')
+  foreach ($k in $Values.Keys) {
+    $v = [string]$Values[$k]
+    if (-not $v) { continue }
+    if ($v -match "[`r`n`0]") { throw "the value of $k has a line break in it" }
+    $lines += "$k=$($v.Trim())"
+  }
+  $tmp = "$Path.new"
+  [IO.File]::WriteAllText($tmp, (($lines -join "`r`n") + "`r`n"), (New-Object Text.UTF8Encoding($false)))
+  Move-Item -LiteralPath $tmp -Destination $Path -Force
+}
+
+# the storage settings for a tool run of mmp.exe: what was given, else the installation's settings (its file, or the
+# machine variables of an installation made before the file existed)
+function Get-MmpDbEnv([string]$DbServer, [int]$DbPort, [string]$DbName, [switch]$TrustServerCert, [string]$EnvFile = $script:MmpEnvFile) {
+  $m = { param($k) Get-MmpSetting $k $null $EnvFile }
   $e = @{
     MMP_DB_SERVER = $(if ($DbServer) { $DbServer } else { & $m 'MMP_DB_SERVER' })
     MMP_DB_PORT = $(if ($DbPort) { "$DbPort" } elseif (& $m 'MMP_DB_PORT') { & $m 'MMP_DB_PORT' } else { '1433' })
@@ -189,7 +243,7 @@ function Get-MmpDbEnv([string]$DbServer, [int]$DbPort, [string]$DbName, [switch]
     # a tool run does not open the secrets file (it is the task account's)
     MMP_SECRETS_FILE = $null
   }
-  if (-not $e.MMP_DB_SERVER) { throw '-DbServer is required (no MMP_DB_SERVER machine variable)' }
+  if (-not $e.MMP_DB_SERVER) { throw '-DbServer is required (the installation has no MMP_DB_SERVER setting)' }
   return $e
 }
 # "key: value" lines of mmp.exe --backup / --restore-check -> hashtable

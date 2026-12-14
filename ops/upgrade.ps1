@@ -46,7 +46,7 @@ function Save-Record([string]$Phase) {
   $script:rec.phase = $Phase; $script:rec.updated_utc = (Get-Date).ToUniversalTime().ToString('o')
   $script:rec | ConvertTo-Json -Depth 4 | Set-Content -LiteralPath $script:recFile -Encoding UTF8
 }
-$LogDir = [Environment]::GetEnvironmentVariable('MMP_LOG_DIR', 'Machine'); if (-not $LogDir) { $LogDir = 'C:\ProgramData\MMP\logs' }
+$LogDir = Get-MmpSetting 'MMP_LOG_DIR' 'C:\ProgramData\MMP\logs'
 $Incomplete = @('copied', 'copy_failed', 'migrate_failed', 'migrated', 'start_failed')
 
 function Invoke-Migrate($exe) {

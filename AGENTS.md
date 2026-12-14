@@ -45,6 +45,7 @@ src/server/
   collectors/        index.js (registry), http.js, sql.js, dest.js (where HTTP may go), creds.js (MMP_SRC_ only)
   classify.js reasons.js             failure classes; the list of reason codes that may be repeated outward
   diagnostics.js diag-rules.js hostcheck.js perf.js    remote-support diagnostics and the site check
+  envfile.js         the installation's settings file (mmp.env): parser, where it is found, precedence
   secrets.js tlsconf.js auth.js loginlimit.js redact.js    DPAPI secrets file, PFX, scrypt, throttling, masking
   bundle.js configcli.js    configuration bundles: shape, placeholders, the import through the forms' row write; its CLI client
   backup.js          copy-only backup, restore check into a throwaway copy
@@ -124,7 +125,8 @@ triggers of its own to the MMP database.
 - *A setting*: `SETTING_LIMITS` in `api.js`, seed in the migration, `SAFE_SETTINGS` if it may be shared, operations.md.
 - *An environment variable*: take it from the `env` object the caller passes (`process.env` only as a parameter's
   default) — `main.js` passes the environment with the secrets file laid over it, and a direct `process.env` read
-  would miss that. Name it `MMP_…`, document it in operations.md ("Credential injection"), list it in `ENV_NAMES` (`diagnostics.js`); if
+  would miss that. Name it `MMP_…`, document it in operations.md ("Settings and secrets"), add a *setting* to `SETTINGS` in `envfile.js` (the names the
+  settings file takes — never a secret), list it in `ENV_NAMES` (`diagnostics.js`); if
   its value names the site (a host, an account, a path) add it to `siteValues` in `main.js` so a diagnostics file masks
   it; if it is a secret that may live in the secrets file, to `ALLOWED` in `secrets.js` and `ops/set-secret.ps1`.
 

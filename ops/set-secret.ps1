@@ -33,7 +33,7 @@
 [CmdletBinding()]
 param(
   [string]$Name,
-  [string]$File = $(if ($f = [Environment]::GetEnvironmentVariable('MMP_SECRETS_FILE', 'Machine')) { $f } else { 'C:\ProgramData\MMP\secrets\secrets.bin' }),
+  [string]$File,   # (omitted: the installation's MMP_SECRETS_FILE setting, else C:\ProgramData\MMP\secrets\secrets.bin)
   [string]$Account,
   [switch]$Remove,
   [switch]$List,
@@ -44,6 +44,8 @@ begin { $piped = $null }
 process { if ($PSBoundParameters.ContainsKey('Value')) { $piped = $Value } }
 end {
   $ErrorActionPreference = 'Stop'
+  . (Join-Path $PSScriptRoot 'common.ps1')
+  if (-not $File) { $File = Get-MmpSetting 'MMP_SECRETS_FILE' 'C:\ProgramData\MMP\secrets\secrets.bin' }
   [void][Reflection.Assembly]::Load('System.Security, Version=4.0.0.0, Culture=neutral, PublicKeyToken=b03f5f7f11d50a3a')
   $utf8 = New-Object Text.UTF8Encoding($false)
   $File = [IO.Path]::GetFullPath($File)

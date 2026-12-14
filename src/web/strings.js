@@ -258,6 +258,7 @@ const ko = {
   'verdict.tls_cert_expired': 'HTTPS 인증서 기한이 지났습니다. 새 PFX 파일로 바꾸세요(재시작 없이 1분 안에 반영)',
   'verdict.tls_cert_expiring': 'HTTPS 인증서 기한이 30일 안에 끝납니다',
   'verdict.secrets_unreadable': '비밀값 파일(MMP_SECRETS_FILE)을 열 수 없습니다. 관리자 PowerShell에서 set-secret.ps1 -Account <작업 계정>으로 권한을 다시 주거나, 값을 다시 넣으세요',
+  'verdict.env_file_unusable': '설정 파일(mmp.env)을 쓸 수 없습니다 — 줄 번호와 이유를 보고 고치세요', 'verdict.env_shadowed': '설정 파일을 쓰고 있어 머신 환경 변수의 같은 설정은 무시됩니다. 환경 변수를 지우세요',
   'verdict.secrets_shadowed': '비밀값 파일에 있는 이름이 머신 환경 변수에도 남아 있습니다. 환경 변수를 지우세요',
   'verdict.http_allow_empty': 'HTTP 수집이 허용된 주소가 없습니다(http_allow가 비어 있음)',
   'diag.copy': '공유용 복사', 'diag.reload': '새로 읽기', 'diag.copied': '복사했습니다 — 대화에 붙여 넣으세요',

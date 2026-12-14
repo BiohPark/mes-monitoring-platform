@@ -1054,7 +1054,7 @@ function createApi({ pool, engine, log = () => {}, cookieSecure: cookieSecureOpt
   let hostPassive = null; let hostChecked = null; let hostChecking = false;
   const hostFacts = async () => hostChecked || await (hostPassive ||= probeHost({ active: false, env: diag.env || process.env, sea: inSea }).catch(() => null));
   const diagnose = async () => collectDiagnostics({ pool, engine, log, env: diag.env || process.env, logDir: diag.logDir, runDir: diag.runDir, lock: diag.lock, startedMs: diag.startedMs,
-    host: await hostFacts(), maintenance: diag.maintenance, tls: diag.tlsMode ? { mode: diag.tlsMode, cert: tlsFacts } : null, secrets: diag.secrets || null });
+    host: await hostFacts(), maintenance: diag.maintenance, tls: diag.tlsMode ? { mode: diag.tlsMode, cert: tlsFacts } : null, secrets: diag.secrets || null, envFile: diag.envFile || null });
   app.get('/api/v1/admin/diagnostics', { preHandler: admin }, async (req, reply) => { reply.header('cache-control', 'no-store'); return diagnose(); });
   app.get('/api/v1/admin/diagnostics/share', { preHandler: admin }, async (req, reply) => reply.header('cache-control', 'no-store').type('text/plain; charset=utf-8').send(shareText(await diagnose())));
   // D2: the site environment check (one Windows PowerShell: DPAPI, language mode, elevation, executable ACL). It starts a

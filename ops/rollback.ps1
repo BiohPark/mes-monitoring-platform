@@ -33,7 +33,7 @@ $ErrorActionPreference = 'Stop'
 . (Join-Path $PSScriptRoot 'common.ps1')
 $share = New-MmpShare 'rollback'
 $script:exit = 1
-$LogDir = [Environment]::GetEnvironmentVariable('MMP_LOG_DIR', 'Machine'); if (-not $LogDir) { $LogDir = 'C:\ProgramData\MMP\logs' }
+$LogDir = Get-MmpSetting 'MMP_LOG_DIR' 'C:\ProgramData\MMP\logs'
 
 function Invoke-Steps {
   if (-not (Test-MmpElevated)) { Add-MmpStep $share 'record' 'fail' 'not_elevated'; return }

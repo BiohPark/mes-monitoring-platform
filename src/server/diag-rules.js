@@ -110,6 +110,8 @@ function verdict(d, { now = Date.now() } = {}) {
   // secrets: a file that could not be opened (--diagnose goes on without it); a machine variable the file already replaces
   const sec = d.config && d.config.secrets;
   if (sec && sec.error) add('fail', 'secrets_unreadable'); else if (sec && (sec.shadowed || []).length) add('warn', 'secrets_shadowed');
+  const ef = d.config && d.config.env_file;
+  if (ef && ef.error) add('fail', 'env_file_unusable'); else if (ef && (ef.shadowed || []).length) add('warn', 'env_shadowed');
   // HTTP collection is allowed nowhere
   if (typeof set.http_allow === 'string' && set.http_allow.trim() === '') add('info', 'http_allow_empty');
   const rank = { fail: 0, warn: 1, info: 2 };

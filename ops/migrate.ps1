@@ -16,9 +16,11 @@
 param(
   [Parameter(Mandatory)] [string]$ExePath,
   [Parameter(Mandatory)] [string]$MigrateUser,
-  [string]$DbServer = [Environment]::GetEnvironmentVariable('MMP_DB_SERVER', 'Machine'),
-  [int]$DbPort = $(if ($p = [Environment]::GetEnvironmentVariable('MMP_DB_PORT', 'Machine')) { [int]$p } else { 1433 }),
-  [string]$DbName = $(if ($n = [Environment]::GetEnvironmentVariable('MMP_DB_NAME', 'Machine')) { $n } else { 'mmp' }),
+  # (omitted: the installation's settings - its settings file, or the machine variables of an older installation)
+  [string]$DbServer,
+  [int]$DbPort,
+  [string]$DbName,
+  [string]$EnvFile,
   [switch]$FirstInstall,
   # the storage server's certificate is not checked (a stock local SQL Server Express): as MMP_DB_TRUST_CERT=1; the
   # machine variable install-task.ps1 -DbTrustCert writes is used when this is not given
@@ -27,13 +29,16 @@ param(
   [Security.SecureString]$MigratePassword,
   [Security.SecureString]$AdminPassword
 )
-if (-not $DbServer) { throw '-DbServer is required (no MMP_DB_SERVER machine variable yet)' }
 $ErrorActionPreference = 'Stop'
+. (Join-Path $PSScriptRoot 'common.ps1')
+if (-not $EnvFile) { $EnvFile = $script:MmpEnvFile }
+$db = Get-MmpDbEnv $DbServer $DbPort $DbName -TrustServerCert:$TrustServerCert -EnvFile $EnvFile
+$DbServer = $db.MMP_DB_SERVER; $DbPort = [int]$db.MMP_DB_PORT; $DbName = $db.MMP_DB_NAME
 $plain = { param($s) [Runtime.InteropServices.Marshal]::PtrToStringAuto([Runtime.InteropServices.Marshal]::SecureStringToBSTR($s)) }
 $env:MMP_DB_SERVER = $DbServer; $env:MMP_DB_PORT = "$DbPort"; $env:MMP_DB_NAME = $DbName
 $env:MMP_MIGRATE_USER = $MigrateUser
-foreach ($k in 'MMP_DB_TRUST_CERT', 'MMP_DB_CA_FILE') { if (-not (Test-Path "Env:$k")) { $v = [Environment]::GetEnvironmentVariable($k, 'Machine'); if ($v) { Set-Item "Env:$k" $v } } }
-if ($TrustServerCert) { $env:MMP_DB_TRUST_CERT = '1' }
+foreach ($k in 'MMP_DB_TRUST_CERT', 'MMP_DB_CA_FILE') { if ($db[$k]) { Set-Item "Env:$k" $db[$k] } else { Remove-Item "Env:$k" -ErrorAction SilentlyContinue } }
+$env:MMP_SECRETS_FILE = $null
 if (-not $MigratePassword) { $MigratePassword = Read-Host "password for $MigrateUser" -AsSecureString }
 $env:MMP_MIGRATE_PASSWORD = & $plain $MigratePassword
 if ($FirstInstall) {
@@ -41,7 +46,8 @@ if ($FirstInstall) {
   $env:MMP_ADMIN_PASSWORD = & $plain $AdminPassword
 }
 try {
-  & $ExePath --migrate-only
+  # (--no-settings: this run is given its settings here, the installation's file is not laid over them)
+  & $ExePath --migrate-only --no-settings
   if ($LASTEXITCODE -ne 0) { $code = $LASTEXITCODE; Write-Host "migrate failed (exit code $code) - see the log lines above; nothing was changed"; exit $code }
 } finally {
   Remove-Item Env:MMP_MIGRATE_PASSWORD, Env:MMP_ADMIN_PASSWORD, Env:MMP_MIGRATE_USER -ErrorAction SilentlyContinue

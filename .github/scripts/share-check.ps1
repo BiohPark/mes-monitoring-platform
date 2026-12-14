@@ -18,3 +18,13 @@ $v = New-MmpShare 'x'; Set-MmpShareVersion $v 'plantpc01'; if ($v.version -ne 'o
 if ((ConvertTo-MmpHolderSid '*S-1-5-32-544') -ne 'S-1-5-32-544') { throw 'holder SID' }
 if ($null -ne (ConvertTo-MmpHolderSid 'no-such-account-xyz')) { throw 'an unknown name resolved' }
 'holder ok'
+# C1: the scripts' reader of the settings file follows the executable's rules (comments, blanks, the first "=", trimming,
+# an empty value is "not set"); with a file, a name it does not have is not set at all
+$f = Join-Path ([IO.Path]::GetTempPath()) ("mmp-env-" + [Guid]::NewGuid().ToString('N') + '.env')
+[IO.File]::WriteAllText($f, [string][char]0xFEFF + "# c`r`n`r`nMMP_DB_SERVER = sql.plant.example `r`nMMP_DB_CA_FILE=C:\certs\a=b #1.pem`r`n  # x`r`nMMP_TLS_PFX=`r`n", (New-Object Text.UTF8Encoding($false)))
+$h = Read-MmpEnvFile $f
+if ($h.Count -ne 2 -or $h.MMP_DB_SERVER -ne 'sql.plant.example' -or $h.MMP_DB_CA_FILE -ne 'C:\certs\a=b #1.pem') { throw "Read-MmpEnvFile: $($h.Keys -join ',')" }
+if ((Get-MmpSetting 'MMP_DB_SERVER' 'd' $f) -ne 'sql.plant.example' -or (Get-MmpSetting 'MMP_PORT' '8480' $f) -ne '8480') { throw 'Get-MmpSetting' }
+if ($null -ne (Read-MmpEnvFile (Join-Path ([IO.Path]::GetTempPath()) 'no-such-mmp.env'))) { throw 'a missing file is no file' }
+Remove-Item -LiteralPath $f
+'settings reader ok'

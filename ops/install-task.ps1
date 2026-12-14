@@ -12,9 +12,11 @@
     not". A bare name (-RunAs mmp-svc) means the local account of that name when one exists - also on a domain-joined PC.
   - Order: the account is checked and the task registered (Task Scheduler checks the password) BEFORE any machine
     variable or folder permission is written, so a wrong password or a refused account changes nothing else.
-  - Credentials are machine environment variables (MMP_DB_PASSWORD of the runtime login) entered here as secure input,
-    or - with -SecretsFile - the DPAPI secrets file (ops/set-secret.ps1); then no password is left in the machine
-    environment (one set there before is removed).
+  - Settings (database, port, folders) are written into the installation's settings file
+    (C:\ProgramData\MMP\config\mmp.env; -EnvFile names another) - nothing into the machine environment. The task
+    starts mmp.exe with --settings <that file>.
+  - Passwords: with -SecretsFile in the DPAPI secrets file (ops/set-secret.ps1), none in the machine environment;
+    without it the runtime login's password is a machine variable, entered here as secure input.
   - The run folder (MMP_RUN_DIR) holds run.json and stop requests (stop.ps1): only the task account, Administrators
     and SYSTEM may write there.
   Exit 0 registered and started - 10 not elevated - 11 account not found - 12 account is an administrator -
@@ -45,6 +47,9 @@ param(
   [switch]$Loopback,
   [string[]]$HostNames,
   [string]$SecretsFile,
+  # the settings file this installation is given (C:\ProgramData\MMP\config\mmp.env): everything set here goes into it,
+  # nothing into the machine environment
+  [string]$EnvFile,
   # the storage server's certificate is not checked (MMP_DB_TRUST_CERT=1): a stock SQL Server on this same machine
   [switch]$DbTrustCert,
   # give the task account the right "Log on as a batch job" (local security policy). Without it Task Scheduler cannot
@@ -60,6 +65,7 @@ param(
 )
 $ErrorActionPreference = 'Stop'
 . (Join-Path $PSScriptRoot 'common.ps1')
+if (-not $EnvFile) { $EnvFile = $script:MmpEnvFile }
 function Done([int]$Exit, [string]$Code) { Write-Host "code: $Code"; exit $Exit }
 
 if ($Uninstall) {
@@ -69,15 +75,16 @@ if ($Uninstall) {
     Write-Host "removed task $TaskName"
   } else { Write-Host "task $TaskName not found" }
   if ($PurgeSecrets) {
-    $file = [Environment]::GetEnvironmentVariable('MMP_SECRETS_FILE', 'Machine')
-    if (-not $file) { $file = 'C:\ProgramData\MMP\secrets\secrets.bin' }
+    # the secrets file this installation names (in its settings file, or - an older installation - the machine variable)
+    $file = Get-MmpSetting 'MMP_SECRETS_FILE' 'C:\ProgramData\MMP\secrets\secrets.bin' $EnvFile
     if (Test-Path -LiteralPath $file) { Remove-Item -LiteralPath $file -Force; Write-Host 'removed the secrets file' }
+    if (Test-Path -LiteralPath $EnvFile) { Remove-Item -LiteralPath $EnvFile -Force; Write-Host 'removed the settings file' }
     $names = @([Environment]::GetEnvironmentVariables('Machine').Keys | Where-Object { $_ -like 'MMP_*' })
     foreach ($k in $names) { [Environment]::SetEnvironmentVariable($k, $null, 'Machine') }
     Write-Host "removed $($names.Count) MMP_* machine variables"
     Done 0 'purged'
   }
-  Write-Host '(environment variables, folders and the secrets file are left in place: -PurgeSecrets removes the secrets)'
+  Write-Host '(the settings file, folders and the secrets file are left in place: -PurgeSecrets removes the settings and the secrets)'
   Done 0 'ok'
 }
 
@@ -87,7 +94,8 @@ if (-not $DryRun -and -not (Test-Path $ExePath)) { throw "not found: $ExePath" }
 # the approved HTTPS proxy at that address only), -Loopback (this machine only: a proxy or tunnel on this server, or a trial)
 if (@($PfxPath, $PlainHttpProxy, $Loopback.IsPresent | Where-Object { $_ }).Count -ne 1) { throw 'say how the web port is opened: -PfxPath <file>, -PlainHttpProxy <address> or -Loopback' }
 
-$action   = New-ScheduledTaskAction -Execute $ExePath -WorkingDirectory (Split-Path $ExePath -Parent)
+# the task starts MMP with its settings file named (quoted: a path may have a space in it)
+$action   = New-ScheduledTaskAction -Execute $ExePath -Argument "--settings `"$EnvFile`"" -WorkingDirectory (Split-Path $ExePath -Parent)
 $boot     = New-ScheduledTaskTrigger -AtStartup
 $watchdog = New-ScheduledTaskTrigger -Once -At (Get-Date).AddMinutes(1) -RepetitionInterval (New-TimeSpan -Minutes 1)
 $settings = New-ScheduledTaskSettingsSet `
@@ -128,20 +136,21 @@ try {
 }
 Disable-ScheduledTask -TaskName $TaskName | Out-Null
 
-# 3. machine environment: names only in this script, values typed by the operator (or given as SecureString)
+# 3. the settings file: everything this script was told, and nothing in the machine environment
 # (a proxy given as an IPv6 address reaches MMP over IPv6: every address of both families then)
 $bind = if ($Loopback) { '127.0.0.1' } elseif ($PlainHttpProxy -match ':') { '::' } else { '0.0.0.0' }
-$vars = @{ MMP_DB_SERVER = $DbServer; MMP_DB_PORT = "$DbPort"; MMP_DB_NAME = $DbName; MMP_DB_USER = $DbUser; MMP_PORT = "$Port"; MMP_HOST = $bind; MMP_LOG_DIR = $LogDir; MMP_RUN_DIR = $RunDir }
-# the settings of the other ways are removed (both together is a start refusal)
-$vars.MMP_TLS_PFX = if ($PfxPath) { $PfxPath } else { $null }
-$vars.MMP_PLAIN_HTTP = if ($PlainHttpProxy) { '1' } else { $null }
-$vars.MMP_PROXY = if ($PlainHttpProxy) { $PlainHttpProxy } else { $null }
-if ($HostNames) { $vars.MMP_HOSTS = ($HostNames -join ',') }
-$vars.MMP_DB_TRUST_CERT = if ($DbTrustCert) { '1' } else { $null }
-# without -SecretsFile the setting is removed (an installation made with one before would otherwise still demand the file)
-$vars.MMP_SECRETS_FILE = if ($SecretsFile) { $SecretsFile } else { $null }
-if ($SecretsFile) { $vars.MMP_DB_PASSWORD = $null; $vars.MMP_TLS_PFX_PASSWORD = $null }   # the file holds them; none stays in the machine environment
-foreach ($k in $vars.Keys) { [Environment]::SetEnvironmentVariable($k, $vars[$k], 'Machine') }
+$vars = [ordered]@{ MMP_DB_SERVER = $DbServer; MMP_DB_PORT = "$DbPort"; MMP_DB_NAME = $DbName; MMP_DB_USER = $DbUser
+  MMP_DB_TRUST_CERT = $(if ($DbTrustCert) { '1' } else { '' })
+  MMP_PORT = "$Port"; MMP_HOST = $bind; MMP_HOSTS = $(if ($HostNames) { $HostNames -join ',' } else { '' })
+  # exactly one way of opening the web port is written (two together is a start refusal)
+  MMP_TLS_PFX = "$PfxPath"; MMP_PLAIN_HTTP = $(if ($PlainHttpProxy) { '1' } else { '' }); MMP_PROXY = "$PlainHttpProxy"
+  MMP_SECRETS_FILE = "$SecretsFile"; MMP_LOG_DIR = $LogDir; MMP_RUN_DIR = $RunDir }
+# what the file already has and this script has no parameter for stays (a CA file, HSTS, timings set by hand)
+$had = Read-MmpEnvFile $EnvFile
+if ($had) { foreach ($k in 'MMP_DB_CA_FILE', 'MMP_HSTS', 'MMP_COOKIE_SECURE', 'MMP_SHUTDOWN_MS', 'MMP_LOCK_CHECK_MS', 'MMP_TLS_CHECK_MS', 'MMP_MIGRATE_LOCK_MS') { if ($had[$k]) { $vars[$k] = $had[$k] } } }
+Write-MmpEnvFile $EnvFile $vars $sid
+Write-Host "settings: $EnvFile"
+# the two passwords: in the secrets file (set-secret.ps1), or - without one - machine variables as before
 if (-not $SecretsFile) {
   $given = @{ MMP_DB_PASSWORD = $DbPassword; MMP_TLS_PFX_PASSWORD = $PfxPassword }
   foreach ($k in @('MMP_DB_PASSWORD') + @(if ($PfxPath) { 'MMP_TLS_PFX_PASSWORD' })) {
@@ -150,7 +159,10 @@ if (-not $SecretsFile) {
     if (-not $s) { $s = Read-Host "$k" -AsSecureString }
     [Environment]::SetEnvironmentVariable($k, (ConvertFrom-MmpSecure $s), 'Machine')
   }
-}
+} else { foreach ($k in 'MMP_DB_PASSWORD', 'MMP_TLS_PFX_PASSWORD') { if ([Environment]::GetEnvironmentVariable($k, 'Machine')) { [Environment]::SetEnvironmentVariable($k, $null, 'Machine') } } }
+# settings an earlier installation left in the machine environment are not used any more (the file is): said, not removed
+$stale = @([Environment]::GetEnvironmentVariables('Machine').Keys | Where-Object { $vars.Contains("$_".ToUpper()) -or "$_" -ieq 'MMP_DB_CA_FILE' })
+if ($stale.Count) { Write-Host "note: $($stale.Count) MMP_* setting(s) are still in the machine environment; MMP ignores them now (remove them when convenient)" }
 # log and run folders: the ACL is replaced, not merged - no inherited or earlier entries; full control for SYSTEM and
 # Administrators, modify for the task account. Anyone else can neither read the logs nor ask MMP to stop.
 foreach ($dir in $LogDir, $RunDir) {

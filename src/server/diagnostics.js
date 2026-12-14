@@ -119,7 +119,7 @@ async function perfFacts(pool) {
 
 // the full picture (site screen). lock: () => { state, at } from the running platform; engine, log: may be absent (--diagnose)
 // tls: { mode, cert } and secrets: { source, count, ignored, shadowed } | { error } as main knows them
-async function collect({ pool, engine = null, log = null, env = process.env, logDir = null, runDir = null, lock = null, startedMs = null, light = false, host = null, maintenance = null, tls = null, secrets = null }) {
+async function collect({ pool, engine = null, log = null, env = process.env, logDir = null, runDir = null, lock = null, startedMs = null, light = false, host = null, maintenance = null, tls = null, secrets = null, envFile = null }) {
   const out = {
     at_utc: new Date().toISOString(),
     app: { ...build, sea: inSea, node: process.version, os: `${os.type()} ${os.release()} ${os.arch()}`, pid: process.pid,
@@ -129,6 +129,8 @@ async function collect({ pool, engine = null, log = null, env = process.env, log
       port: Number(env.MMP_PORT || 8480), bind: !env.MMP_HOST || LOOPBACK.test(env.MMP_HOST) ? 'loopback' : env.MMP_HOST === '0.0.0.0' || env.MMP_HOST === '::' ? 'all' : 'address',
       cookie_secure: env.MMP_COOKIE_SECURE === '1', trust_cert: env.MMP_DB_TRUST_CERT === '1', db_cert: dbCertState(env),
       tls: tls ? { mode: tls.mode, ...(tls.reason ? { reason: tls.reason } : {}), cert: tls.cert ? { ...tls.cert, ...validity(tls.cert) } : null } : null, secrets,
+      // where the settings come from (C1): the settings file, or the environment
+      env_file: envFile ? (envFile.error ? { error: envFile.error, reason: envFile.reason, line: envFile.line } : { source: envFile.source, names: envFile.names, shadowed: envFile.shadowed || [] }) : null,
       log_dir: logDir, log_dir_state: logDir ? dirState(logDir) : null, run_dir: runDir, run_dir_state: runDir ? dirState(runDir) : null,
     },
     db: pool ? await step(() => dbFacts(pool, { light })) : { error: 'no_connection' },
@@ -179,7 +181,7 @@ async function collect({ pool, engine = null, log = null, env = process.env, log
 }
 
 // --- share text: only safe fields; names become numbers
-const SAFE_EVENT_KEYS = new Set(['at', 'event', 'code', 'kind', 'attempts', 'number', 'attempt', 'count', 'ms', 'reason', 'exit', 'version', 'signal_id', 'alert_id', 'restart_count', 'startup_ms', 'sea',
+const SAFE_EVENT_KEYS = new Set(['at', 'event', 'line', 'code', 'kind', 'attempts', 'number', 'attempt', 'count', 'ms', 'reason', 'exit', 'version', 'signal_id', 'alert_id', 'restart_count', 'startup_ms', 'sea',
   'pending_dropped', 'abandoned', 'route', 'applied', 'pending', 'checks', 'missing', 'problems', 'hours', 'rows', 'deleted', 'local_date', 'port']);
 const SAFE_SETTINGS = new Set(['cycle_s', 'self_stale_s', 'raw_days', 'hourly_days', 'heartbeat_days', 'retention_hour_local', 'retention_batch', 'display_tz', 'buffer_max', 'collect_max',
   'accept_hours', 'finalized_before_utc', 'finalize_pending_utc', 'engine_generation', 'last_purge_local_date', 'stopped_utc']);
@@ -251,6 +253,7 @@ function shareText(d, { events = 100 } = {}) {
   // the certificate's names and the collectors' variable names are the site's: counted, not printed
   if (d.config.tls) { const c = d.config.tls.cert; L.push(`tls.mode: ${code(d.config.tls.mode)}`); if (d.config.tls.reason) L.push(`tls.reason: ${errCode(d.config.tls.reason)}`); if (c) L.push(`tls.cert: days_left=${val(c.days_left)} self_signed=${!!c.self_signed} names=${(c.dns || []).length + (c.ips || []).length}`); }
   if (d.config.secrets) { const s = d.config.secrets; L.push(s.error ? `secrets.error: ${code(s.error)}` : `secrets.source: ${code(s.source)}`); if (!s.error) { L.push(`secrets.count: ${val(s.count)}`); L.push(`secrets.ignored: ${val(s.ignored)}`); L.push(`secrets.shadowed: ${(s.shadowed || []).length}`); } }
+  if (d.config.env_file) { const f = d.config.env_file; L.push(f.error ? `config.env_file_error: ${code(f.error)} ${code(f.reason)}${f.line ? ` line=${val(f.line)}` : ''}` : `config.source: ${code(f.source)}`); if (!f.error) { L.push(`config.env_file_names: ${val(f.names)}`); L.push(`config.env_shadowed: ${(f.shadowed || []).length}`); } }
   L.push(`config.env_set: ${Object.entries(d.config.env).filter(([, v]) => v).map(([k]) => k).join(' ') || '-'}`);
   L.push(`config.env_missing: ${Object.entries(d.config.env).filter(([, v]) => !v).map(([k]) => k).join(' ') || '-'}`);
   for (const k of ['log_dir_state', 'run_dir_state']) if (d.config[k]) L.push(`config.${k}: exists=${d.config[k].exists} writable=${d.config[k].writable} free_bytes=${val(d.config[k].free_bytes)}`);
