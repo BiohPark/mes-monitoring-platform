@@ -484,10 +484,22 @@ function Invoke-Remove {
       $prof = Get-CimInstance -ClassName Win32_UserProfile -Filter "SID = '$sid'" -ErrorAction SilentlyContinue
       for ($i = 0; $i -lt 90 -and $prof -and $prof.Loaded; $i++) { Start-Sleep -Seconds 2; $prof = Get-CimInstance -ClassName Win32_UserProfile -Filter "SID = '$sid'" -ErrorAction SilentlyContinue }
       if ($prof) {
-        try { $prof | Remove-CimInstance -ErrorAction Stop } catch {
+        $gone = $false
+        try { $prof | Remove-CimInstance -ErrorAction Stop; $gone = $true } catch { $why = $_.Exception }
+        if (-not $gone -and -not $prof.Loaded -and $prof.LocalPath -and ("$($prof.LocalPath)" -like (Join-Path $env:SystemDrive 'Users\*'))) {
+          # not loaded, and Windows still would not delete it: what a profile is - its folder and its entry in the
+          # profile list - is removed directly (the folder only inside the Users folder, the entry only for this SID)
+          try {
+            if (Test-Path -LiteralPath $prof.LocalPath) { & cmd.exe /c rd /s /q "$($prof.LocalPath)" 2>$null | Out-Null }
+            $key = "HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\ProfileList\$sid"
+            if (-not (Test-Path -LiteralPath $prof.LocalPath)) { if (Test-Path -LiteralPath $key) { Remove-Item -LiteralPath $key -Recurse -Force -ErrorAction Stop }; $gone = $true }
+          } catch { $gone = $false }
+        }
+        if (-not $gone) {
           # what still runs as the account (program names only), for whoever looks into it
           $procs = @(Get-CimInstance -ClassName Win32_Process -ErrorAction SilentlyContinue | Where-Object { $o = $null; try { $o = (Invoke-CimMethod -InputObject $_ -MethodName GetOwnerSid -ErrorAction Stop).Sid } catch { $o = $null }; $o -eq $sid } | ForEach-Object { $_.Name })
-          Write-Host "the account's profile is still loaded (reference count $($prof.RefCount); programs running as the account: $(if ($procs.Count) { $procs -join ', ' } else { 'none' }))"
+          $code = 0; try { $code = [int]$why.HResult } catch { $code = 0 }
+          Write-Host ("the account's profile could not be removed (loaded: {0}; error 0x{1:X8}; programs running as the account: {2})" -f [bool]$prof.Loaded, $code, $(if ($procs.Count) { $procs -join ', ' } else { 'none' }))
           Write-Host 'restart the PC, then run -Remove again'
           $left += 'profile'
         }
