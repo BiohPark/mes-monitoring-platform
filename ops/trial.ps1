@@ -490,7 +490,8 @@ function Invoke-Remove {
       if ($prof -and $prof.Loaded -and -not (Get-MmpProcessesOf $sid).Count) {
         # nothing runs as the account and Windows still keeps its registry hive loaded (it can, until the next start):
         # ask for exactly that hive to be unloaded. Refused while anything really uses it.
-        foreach ($hive in "HKU\${sid}_Classes", "HKU\$sid") { & reg.exe unload $hive 2>$null | Out-Null }
+        # (through cmd, its output thrown away there: a refusal is an answer, not an error of this script)
+        foreach ($hive in "HKU\${sid}_Classes", "HKU\$sid") { & cmd.exe /c "reg.exe unload $hive >nul 2>&1" | Out-Null }
         Start-Sleep -Seconds 2
         $prof = Get-CimInstance -ClassName Win32_UserProfile -Filter "SID = '$sid'" -ErrorAction SilentlyContinue
       }
@@ -501,7 +502,7 @@ function Invoke-Remove {
           # not loaded, and Windows still would not delete it: what a profile is - its folder and its entry in the
           # profile list - is removed directly (the folder only inside the Users folder, the entry only for this SID)
           try {
-            if (Test-Path -LiteralPath $prof.LocalPath) { & cmd.exe /c rd /s /q "$($prof.LocalPath)" 2>$null | Out-Null }
+            if (Test-Path -LiteralPath $prof.LocalPath) { & cmd.exe /c "rd /s /q `"$($prof.LocalPath)`" >nul 2>&1" | Out-Null }
             $key = "HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\ProfileList\$sid"
             if (-not (Test-Path -LiteralPath $prof.LocalPath)) { if (Test-Path -LiteralPath $key) { Remove-Item -LiteralPath $key -Recurse -Force -ErrorAction Stop }; $gone = $true }
           } catch { $gone = $false }
