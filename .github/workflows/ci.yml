@@ -519,13 +519,16 @@ jobs:
           Get-WinEvent -FilterHashtable @{ LogName = 'Application'; Level = 2; StartTime = (Get-Date).AddMinutes(-30) } -MaxEvents 10 -ErrorAction SilentlyContinue | Select-Object TimeCreated, ProviderName, Id, Message | Format-List | Out-String -Width 300
           foreach ($d in 'C:\ProgramData\MMP\logs', 'C:\ProgramData\MMP\run', "$env:ProgramFiles\MMP") { if (Test-Path $d) { icacls $d; Get-ChildItem $d | Format-Table Name, Length, LastWriteTime -AutoSize | Out-String } }
           [Environment]::GetEnvironmentVariables('Machine').Keys | Where-Object { $_ -like 'MMP_*' } | Sort-Object
+      - name: Collect the logs in one place (the artifact wants one drive)
+        if: always()
+        run: Copy-Item -Recurse 'C:\ProgramData\MMP\logs' (Join-Path $env:RUNNER_TEMP 'logs-last') -ErrorAction SilentlyContinue; exit 0
       - name: Logs of the run (synthetic data only)
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: windows-e2e-logs
           path: |
-            C:\ProgramData\MMP\logs
+            ${{ runner.temp }}\logs-last
             ${{ runner.temp }}\logs-install
             ${{ runner.temp }}\logs-trial
           retention-days: 14
