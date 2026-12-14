@@ -374,6 +374,9 @@ jobs:
           $tsid = (New-Object Security.Principal.NTAccount "$env:COMPUTERNAME\mmpci-svc").Translate([Security.Principal.SecurityIdentifier]).Value
           $who = @($acl.GetAccessRules($true, $true, [Security.Principal.SecurityIdentifier]) | ForEach-Object { $_.IdentityReference.Value } | Sort-Object -Unique)
           if (-not $acl.AreAccessRulesProtected -or (($who -join ' ') -ne ((@('S-1-5-18', 'S-1-5-32-544', $tsid) | Sort-Object) -join ' '))) { throw "config folder ACL: $($who -join ' ')" }
+          # owned by Administrators; the task account may read and nothing more
+          if ([IO.Directory]::GetAccessControl((Split-Path $envFile -Parent), 'Owner').GetOwner([Security.Principal.SecurityIdentifier]).Value -ne 'S-1-5-32-544') { throw 'config folder owner' }
+          if (@($acl.GetAccessRules($true, $true, [Security.Principal.SecurityIdentifier]) | Where-Object { $_.IdentityReference.Value -eq $tsid -and ([int64]$_.FileSystemRights -band 0xD0156) }).Count) { throw 'the task account can write its own settings' }
           # an administrator's own tool run, no flag: the executable finds the installation's settings by itself
           $dg = (& "$env:ProgramFiles\MMP\mmp.exe" --diagnose) -join "`n"
           foreach ($want in 'config.source: env_file', 'config.env_shadowed: 0') { if ($dg -notmatch "(?m)^$([regex]::Escape($want))\r?$") { throw "missing in --diagnose: $want" } }

@@ -57,7 +57,8 @@ function parse(buf) {
 // (The flag is --settings, not --env-file: Node itself reads a flag of that name wherever it stands on the command line.)
 // Which file, if any: --settings <path> | MMP_SETTINGS_FILE | (Windows, single executable) %ProgramData%\MMP\config\mmp.env
 // when it is there. --no-settings: none. -> { file, explicit } | null; throws env_file_missing for an empty --settings.
-function locate({ argv = process.argv, env = process.env, sea = false, platform = process.platform, exists = fs.existsSync } = {}) {
+const present = f => { try { fs.statSync(f); return true; } catch (e) { return e.code !== 'ENOENT' && e.code !== 'ENOTDIR'; } };
+function locate({ argv = process.argv, env = process.env, sea = false, platform = process.platform, exists = present } = {}) {
   if (argv.includes('--no-settings')) return null;
   const i = argv.indexOf('--settings');
   if (i >= 0) {
@@ -67,7 +68,8 @@ function locate({ argv = process.argv, env = process.env, sea = false, platform 
   }
   if (env.MMP_SETTINGS_FILE) return { file: path.resolve(env.MMP_SETTINGS_FILE), explicit: true };
   if (sea && platform === 'win32') {
-    const std = path.join(env.ProgramData || 'C:\\ProgramData', 'MMP', 'config', 'mmp.env');
+    const std = path.win32.join(env.ProgramData || 'C:\\ProgramData', 'MMP', 'config', 'mmp.env');
+    // there, or there and not readable by this account (then reading it fails and says so - never a silent fallback)
     if (exists(std)) return { file: std, explicit: false };
   }
   return null;
@@ -84,14 +86,19 @@ function load({ argv, env = process.env, sea = false, platform, exists } = {}) {
   }
   let parsed;
   try { parsed = parse(buf); } catch (e) { throw Object.assign(e, { file: at.file }); }
-  // settings from the file only; everything else (the system's own variables, secrets, per-run names) as it was
-  const out = {}; const shadowed = [];
-  for (const [k, v] of Object.entries(env)) {
-    if (SETTING.has(k.toUpperCase())) { if (v != null && v !== '') shadowed.push(k.toUpperCase()); continue; }
-    out[k] = v;
-  }
-  Object.assign(out, parsed.values);
-  return { env: out, info: { source: 'env_file', file: at.file, names: parsed.names.length, shadowed: [...new Set(shadowed)].sort() } };
+  // Settings from the file only; everything else (the system's own variables, secrets, per-run names) as it was.
+  // A view over the environment, not a copy: on Windows process.env finds a variable whatever its case, and a copy
+  // into a plain object would lose that for PATH, SystemRoot, a secret set in lower case ...
+  const isSetting = k => typeof k === 'string' && SETTING.has(k.toUpperCase());
+  const shadowed = [...new Set(Object.keys(env).filter(k => isSetting(k) && env[k] != null && env[k] !== '').map(k => k.toUpperCase()))].sort();
+  const values = Object.assign(Object.create(null), parsed.values);
+  const view = new Proxy(values, {
+    get: (t, k) => (isSetting(k) ? t[k.toUpperCase()] : env[k]),
+    has: (t, k) => (isSetting(k) ? k.toUpperCase() in t : k in env),
+    ownKeys: t => [...new Set([...Object.keys(env).filter(k => !isSetting(k)), ...Reflect.ownKeys(t)])],
+    getOwnPropertyDescriptor: (t, k) => { const v = isSetting(k) ? t[k.toUpperCase()] : env[k]; return v === undefined ? undefined : { value: v, enumerable: true, configurable: true, writable: true }; },
+  });
+  return { env: view, info: { source: 'env_file', file: at.file, names: parsed.names.length, shadowed } };
 }
 
 module.exports = { SETTINGS, parse, locate, load, isSecretName: SECRET };

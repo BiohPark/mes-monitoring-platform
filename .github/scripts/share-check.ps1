@@ -26,5 +26,13 @@ $h = Read-MmpEnvFile $f
 if ($h.Count -ne 2 -or $h.MMP_DB_SERVER -ne 'sql.plant.example' -or $h.MMP_DB_CA_FILE -ne 'C:\certs\a=b #1.pem') { throw "Read-MmpEnvFile: $($h.Keys -join ',')" }
 if ((Get-MmpSetting 'MMP_DB_SERVER' 'd' $f) -ne 'sql.plant.example' -or (Get-MmpSetting 'MMP_PORT' '8480' $f) -ne '8480') { throw 'Get-MmpSetting' }
 if ($null -ne (Read-MmpEnvFile (Join-Path ([IO.Path]::GetTempPath()) 'no-such-mmp.env'))) { throw 'a missing file is no file' }
+foreach ($badText in "MMP_DB_NAME=a`r`nMMP_DB_NAME=b`r`n", "MMP_DB_NAME=a`r`nnot a setting`r`n") {
+  [IO.File]::WriteAllText($f, $badText, (New-Object Text.UTF8Encoding($false)))
+  $threw = $false; try { [void](Read-MmpEnvFile $f) } catch { $threw = $true; if ("$_" -match 'MMP_DB_NAME|not a setting') { throw 'the refusal repeats the file' } }
+  if (-not $threw) { throw 'a file the executable refuses was read' }
+}
+$threw = $false; try { Test-MmpEnvValues @{ MMP_DB_SERVER = "a`nb" } } catch { $threw = $true }; if (-not $threw) { throw 'a line break in a value' }
+$threw = $false; try { Test-MmpEnvValues @{ MMP_DB_NAME = '"mmp"' } } catch { $threw = $true }; if (-not $threw) { throw 'a quoted value' }
+Test-MmpEnvValues @{ MMP_DB_SERVER = 'sql.example'; MMP_PORT = '8480' }
 Remove-Item -LiteralPath $f
 'settings reader ok'

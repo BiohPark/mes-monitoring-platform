@@ -29,7 +29,7 @@ $script:MmpCodes = @(
   'task_not_run', 'batch_right_failed', 'legacy_install_found', 'legacy_check_failed', 'task_name_taken',
   # the trial kit (ops/trial.ps1)
   'sql_unreachable', 'sql_not_sysadmin', 'sql_windows_auth_only', 'sql_tcp_off', 'sql_dynamic_port', 'exists_already', 'no_journal', 'journal_exists', 'left_not_ours', 'nothing_left', 'kept_logs',
-  'not_collected', 'no_ready_since_boot', 'probe_mismatch', 'acl_open', 'not_installed', 'stopped_by_hook', 'import_refused', 'account_failed', 'policy_unreadable', 'profile_in_use', 'upgrade_incomplete', 'resumed', 'backup_file_reused', 'restore_check_copy_left', 'wrong_database', 'prev_changed', 'wrong_recovery_point', 'unlisted_file')
+  'not_collected', 'no_ready_since_boot', 'probe_mismatch', 'acl_open', 'not_installed', 'stopped_by_hook', 'import_refused', 'account_failed', 'policy_unreadable', 'profile_in_use', 'rollback_incompatible', 'wrong_database', 'upgrade_incomplete', 'resumed', 'backup_file_reused', 'restore_check_copy_left', 'wrong_database', 'prev_changed', 'wrong_recovery_point', 'unlisted_file')
 
 function New-MmpShare([string]$Script) {
   return @{ script = $Script; version = 'unknown'; lines = New-Object Collections.Generic.List[string]; exit = $null }
@@ -90,7 +90,9 @@ function Wait-MmpReady([string]$LogDir, [datetime]$Since, [int]$TimeoutSec = 150
   $deadline = $start.AddSeconds($TimeoutSec)
   while ((Get-Date) -lt $deadline) {
     $refusal = $null
-    foreach ($e in (Get-MmpEvents $LogDir $Since)) {
+    $beside = Join-Path (Split-Path (Split-Path $script:MmpEnvFile -Parent) -Parent) 'logs'
+    $events = @(Get-MmpEvents $LogDir $Since) + @(if ($beside -ine $LogDir) { Get-MmpEvents $beside $Since | Where-Object { "$($_.event)" -like 'env_file_*' } })
+    foreach ($e in $events) {
       if ($e.event -eq 'ready') { return @{ ok = $true; code = $null; event = $e } }
       # "another MMP wrote its heartbeat moments ago" passes by itself (after a kill, or a restore of a backup taken while
       # MMP ran): the task tries again every minute - not an answer
@@ -187,14 +189,21 @@ $script:MmpEnvFile = 'C:\ProgramData\MMP\config\mmp.env'
 # -> hashtable of the settings in the file; $null when there is no file
 function Read-MmpEnvFile([string]$Path = $script:MmpEnvFile) {
   if (-not $Path -or -not (Test-Path -LiteralPath $Path)) { return $null }
-  $h = @{}
+  $h = @{}; $seen = @{}; $lineNo = 0
+  $trim = { param($t) "$t".Trim().Trim([char]0xFEFF).Trim() }   # (as the executable trims: blanks and a byte-order mark)
   foreach ($raw in ([IO.File]::ReadAllText($Path, (New-Object Text.UTF8Encoding($false))) -split "`r?`n")) {
-    $line = $raw.Trim().TrimStart([char]0xFEFF)
+    $lineNo++
+    $line = & $trim $raw
     if (-not $line -or $line.StartsWith('#')) { continue }
     $eq = $line.IndexOf('=')
-    if ($eq -lt 1) { continue }
-    $v = $line.Substring($eq + 1).Trim()
-    if ($v) { $h[$line.Substring(0, $eq).Trim()] = $v }
+    # what the executable would refuse is not acted on here either (the line number only: the content is the site's)
+    if ($eq -lt 1) { throw "the settings file has a line that is not NAME=value (line $lineNo)" }
+    $name = & $trim $line.Substring(0, $eq)
+    if ($seen.ContainsKey($name)) { throw "the settings file gives a setting twice (line $lineNo)" }
+    $seen[$name] = $true
+    $v = & $trim $line.Substring($eq + 1)
+    if ($v -match '^(".*"|''.*'')$') { throw "the settings file has a value in quotes (line $lineNo)" }
+    if ($v) { $h[$name] = $v }
   }
   return $h
 }
@@ -208,6 +217,15 @@ function Get-MmpSetting([string]$Name, [string]$Default = $null, [string]$EnvFil
 }
 # write the settings file: only the names given, in the order given, none with a line break in it; into a folder that
 # only Administrators and SYSTEM may change and the task account may read; through a temporary file
+# the values a settings file may be written with: none with a line break or wrapped in quotes (the executable would
+# refuse the file at the next start). Called BEFORE anything on the machine is changed.
+function Test-MmpEnvValues($Values) {
+  foreach ($k in $Values.Keys) {
+    $v = [string]$Values[$k]
+    if ($v -match "[`r`n`0]") { throw "the value given for $k has a line break in it" }
+    if ($v.Trim() -match '^(".*"|''.*'')$') { throw "the value given for $k is wrapped in quotes: give it without" }
+  }
+}
 function Write-MmpEnvFile([string]$Path, $Values, [Security.Principal.SecurityIdentifier]$AccountSid) {
   $dir = [IO.Path]::GetDirectoryName($Path)
   New-Item -ItemType Directory -Force -Path $dir | Out-Null
@@ -217,29 +235,31 @@ function Write-MmpEnvFile([string]$Path, $Values, [Security.Principal.SecurityId
   $inherit = 'ContainerInherit, ObjectInherit'
   foreach ($who in 'S-1-5-18', 'S-1-5-32-544') { $acl.AddAccessRule((New-Object System.Security.AccessControl.FileSystemAccessRule((New-Object System.Security.Principal.SecurityIdentifier $who), 'FullControl', $inherit, 'None', 'Allow'))) }
   if ($AccountSid) { $acl.AddAccessRule((New-Object System.Security.AccessControl.FileSystemAccessRule($AccountSid, 'ReadAndExecute', $inherit, 'None', 'Allow'))) }
-  Set-Acl -Path $dir -AclObject $acl
+  [IO.Directory]::SetAccessControl($dir, $acl)
   $lines = @('# MMP settings (docs\operations.md, "Settings and secrets"). NAME=value, one per line; no quotes; # starts a comment line.', '# Secrets do not go here: ops\set-secret.ps1. After a change: ops\stop.ps1, then Start-ScheduledTask.')
   foreach ($k in $Values.Keys) {
     $v = [string]$Values[$k]
     if (-not $v) { continue }
-    if ($v -match "[`r`n`0]") { throw "the value of $k has a line break in it" }
     $lines += "$k=$($v.Trim())"
   }
-  $tmp = "$Path.new"
+  # a file of its own name first, then put in place in one step: a reader never sees half a file
+  $tmp = "$Path.$PID.tmp"
   [IO.File]::WriteAllText($tmp, (($lines -join "`r`n") + "`r`n"), (New-Object Text.UTF8Encoding($false)))
-  Move-Item -LiteralPath $tmp -Destination $Path -Force
+  if (Test-Path -LiteralPath $Path) { [IO.File]::Replace($tmp, $Path, $null) } else { [IO.File]::Move($tmp, $Path) }
 }
 
 # the storage settings for a tool run of mmp.exe: what was given, else the installation's settings (its file, or the
 # machine variables of an installation made before the file existed)
-function Get-MmpDbEnv([string]$DbServer, [int]$DbPort, [string]$DbName, [switch]$TrustServerCert, [string]$EnvFile = $script:MmpEnvFile) {
-  $m = { param($k) Get-MmpSetting $k $null $EnvFile }
+function Get-MmpDbEnv([string]$DbServer, [int]$DbPort, [string]$DbName, [switch]$TrustServerCert) {
+  $m = { param($k) Get-MmpSetting $k }
   $e = @{
     MMP_DB_SERVER = $(if ($DbServer) { $DbServer } else { & $m 'MMP_DB_SERVER' })
     MMP_DB_PORT = $(if ($DbPort) { "$DbPort" } elseif (& $m 'MMP_DB_PORT') { & $m 'MMP_DB_PORT' } else { '1433' })
     MMP_DB_NAME = $(if ($DbName) { $DbName } elseif (& $m 'MMP_DB_NAME') { & $m 'MMP_DB_NAME' } else { 'mmp' })
     MMP_DB_TRUST_CERT = $(if ($TrustServerCert) { '1' } else { & $m 'MMP_DB_TRUST_CERT' })
-    MMP_DB_CA_FILE = (& $m 'MMP_DB_CA_FILE')
+    # (asking not to check the certificate and naming a CA to check it against is a refusal: the explicit choice wins)
+    MMP_DB_CA_FILE = $(if ($TrustServerCert) { $null } else { & $m 'MMP_DB_CA_FILE' })
+    MMP_LOG_DIR = (& $m 'MMP_LOG_DIR'); MMP_MIGRATE_LOCK_MS = (& $m 'MMP_MIGRATE_LOCK_MS')
     # a tool run does not open the secrets file (it is the task account's)
     MMP_SECRETS_FILE = $null
   }

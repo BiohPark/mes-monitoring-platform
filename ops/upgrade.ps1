@@ -50,13 +50,14 @@ $LogDir = Get-MmpSetting 'MMP_LOG_DIR' 'C:\ProgramData\MMP\logs'
 $Incomplete = @('copied', 'copy_failed', 'migrate_failed', 'migrated', 'start_failed')
 
 function Invoke-Migrate($exe) {
+  # the database is the one this attempt recorded (and backed up): not whatever the settings say by now
   # (what the migrate run prints goes to the console, not into this function's result)
   # a hard stop leaves the heartbeat unclosed: wait until the dead platform's heartbeat is old enough (a few minutes at most)
   $mig = $null
   for ($i = 0; $i -lt 6; $i++) {
     $since = (Get-Date).ToUniversalTime()
     $env:MMP_LOG_DIR = $LogDir
-    try { & (Join-Path $InstallDir 'ops\migrate.ps1') -ExePath $exe -MigrateUser $MigrateUser -MigratePassword $MigratePassword -TrustServerCert:$TrustServerCert | Out-Host; $mx = $LASTEXITCODE } finally { Remove-Item Env:MMP_LOG_DIR -ErrorAction SilentlyContinue }
+    try { & (Join-Path $InstallDir 'ops\migrate.ps1') -ExePath $exe -MigrateUser $MigrateUser -MigratePassword $MigratePassword -TrustServerCert:$TrustServerCert -DbServer ([string]$script:rec.db_server) -DbPort ([int]$script:rec.db_port) -DbName ([string]$script:rec.db_name) | Out-Host; $mx = $LASTEXITCODE } finally { Remove-Item Env:MMP_LOG_DIR -ErrorAction SilentlyContinue }
     $mig = if ($mx -eq 0) { 'ok' } else { Get-MmpRunCode $LogDir $since $mx }
     if ($mig -ne 'migrate_locked') { break }
     Start-Sleep -Seconds 30
@@ -97,6 +98,9 @@ function Invoke-Steps {
     if ($last -and $Incomplete -contains [string]$last.phase -and [string]$last.new_sha256 -eq $newHash) {
       if (-not $Resume) { Write-Host "the last upgrade to this build stopped at '$($last.phase)': run this again with -Resume, or .\ops\rollback.ps1"; Add-MmpStep $share 'copy' 'fail' 'upgrade_incomplete'; return }
       $script:rec = $last; $script:recFile = $recordFile
+      # the settings must still name the database this attempt recorded and backed up
+      $now = Get-MmpDbEnv $null 0 $null -TrustServerCert:$TrustServerCert
+      if ($now.MMP_DB_SERVER -ne [string]$last.db_server -or $now.MMP_DB_NAME -ne [string]$last.db_name -or $now.MMP_DB_PORT -ne [string]$last.db_port) { Write-Host 'the settings name another database than the one this upgrade recorded: put them back, or roll back'; Add-MmpStep $share 'record' 'fail' 'wrong_database'; return }
       Add-MmpStep $share 'copy' 'skip' 'resumed'
       Invoke-MigrateAndStart $exe
       return

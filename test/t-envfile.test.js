@@ -49,14 +49,16 @@ test('C1 mmp.env: where it is looked for, and that it is the whole truth for set
   const win = extra => locate({ argv: A([]), env: { ProgramData: 'C:\\ProgramData' }, sea: true, platform: 'win32', ...extra });
   assert.strictEqual(win({ exists: () => false }), null);
   assert.strictEqual(win({ exists: () => true }).explicit, false);
-  assert.strictEqual(path.win32.normalize(win({ exists: () => true }).file.replace(/^.*C:/, 'C:')).endsWith('ProgramData\\MMP\\config\\mmp.env') || win({ exists: () => true }).file.includes('mmp.env'), true, std);
+  assert.strictEqual(win({ exists: f => f === std }).file, std, 'exactly the installation\'s file');
   assert.strictEqual(locate({ argv: A([]), env: {}, sea: false, platform: 'win32', exists: () => true }), null, 'development: nothing is picked up by itself');
 
   // settings from the file only; secrets and everything else from the environment
   const env = { PATH: '/bin', MMP_DB_SERVER: 'stale-machine', MMP_TLS_PFX: 'C:\\old.pfx', mmp_hosts: 'old.example', MMP_DB_PASSWORD: 'pw-from-env', MMP_SRC_READER_USER: 'reader', MMP_MIGRATE_USER: 'owner', MMP_MIGRATIONS_DIR: '/dev/migrations' };
-  const r = load({ argv: A(['--settings', file]), env });
-  assert.deepStrictEqual(r.env, { PATH: '/bin', MMP_DB_PASSWORD: 'pw-from-env', MMP_SRC_READER_USER: 'reader', MMP_MIGRATE_USER: 'owner', MMP_MIGRATIONS_DIR: '/dev/migrations', MMP_DB_SERVER: 'from-file', MMP_PORT: '9001' },
+  const r = load({ argv: A(['--settings', file]), env: { ...env, mmp_src_lower: 'x' } });
+  assert.deepStrictEqual({ ...r.env }, { PATH: '/bin', MMP_DB_PASSWORD: 'pw-from-env', MMP_SRC_READER_USER: 'reader', MMP_MIGRATE_USER: 'owner', MMP_MIGRATIONS_DIR: '/dev/migrations', mmp_src_lower: 'x', MMP_DB_SERVER: 'from-file', MMP_PORT: '9001' },
     'a stale machine MMP_TLS_PFX does not come back; names are matched whatever their case');
+  // a view, not a copy: what is not a setting is asked of the environment itself (on Windows that lookup ignores case)
+  assert.strictEqual(r.env.MMP_DB_PASSWORD, 'pw-from-env'); assert.strictEqual(r.env.MMP_TLS_PFX, undefined); assert.strictEqual(r.env.mmp_db_server, 'from-file'); assert.strictEqual('MMP_HOSTS' in r.env, false); assert.strictEqual('PATH' in r.env, true);
   assert.deepStrictEqual(r.info, { source: 'env_file', file, names: 2, shadowed: ['MMP_DB_SERVER', 'MMP_HOSTS', 'MMP_TLS_PFX'] });
   assert.deepStrictEqual(load({ argv: A([]), env }).info, { source: 'environment', file: null, names: 0, shadowed: [] });
   assert.strictEqual(load({ argv: A([]), env }).env, env, 'no file: the environment as it is');
@@ -108,9 +110,14 @@ test('C1 the real process: started from a settings file alone; a bad file is a r
     const d2 = spawnMmp(bare, ['--diagnose', '--settings', file]); let o2 = ''; d2.child.stdout.on('data', x => { o2 += x; });
     assert.strictEqual(await d2.exited, 0); assert.match(o2, /^config\.env_file_error: env_file_invalid unknown_name line=10$/m); assert.match(o2, /^verdict\.fail: .*env_file_unusable/m);
     // --no-settings: a tool run uses exactly its caller's environment
-    write([]);
+    // (the file named by the variable is one the executable refuses: read at all, and the run would end with exit 5)
+    write(['MMP_NOPE=1']);
     const st = spawnMmp({ ...rt.env, MMP_SETTINGS_FILE: file, MMP_DB_NAME: 'mmp_t_envf' }, ['--schema-status', '--no-settings']); let o3 = ''; st.child.stdout.on('data', x => { o3 += x; });
     assert.strictEqual(await st.exited, 0); assert.match(o3, /^applied_max: 1$/m);
+    assert.strictEqual(await spawnMmp({ ...rt.env, MMP_SETTINGS_FILE: file, MMP_DB_NAME: 'mmp_t_envf' }, ['--schema-status']).exited, 5, 'without the flag the bad file is a refusal');
+    // --version alone answers whatever the file; together with another mode it is that mode, and the refusal stands
+    assert.strictEqual(await spawnMmp({ MMP_SETTINGS_FILE: file }, ['--version']).exited, 0);
+    assert.strictEqual(await spawnMmp({ ...rt.env, MMP_SETTINGS_FILE: file }, ['--version', '--schema-status']).exited, 5);
     void start;
   } finally { await pool.close(); }
 });

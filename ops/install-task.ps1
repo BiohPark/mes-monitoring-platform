@@ -13,7 +13,7 @@
   - Order: the account is checked and the task registered (Task Scheduler checks the password) BEFORE any machine
     variable or folder permission is written, so a wrong password or a refused account changes nothing else.
   - Settings (database, port, folders) are written into the installation's settings file
-    (C:\ProgramData\MMP\config\mmp.env; -EnvFile names another) - nothing into the machine environment. The task
+    (C:\ProgramData\MMP\config\mmp.env) - nothing into the machine environment. The task
     starts mmp.exe with --settings <that file>.
   - Passwords: with -SecretsFile in the DPAPI secrets file (ops/set-secret.ps1), none in the machine environment;
     without it the runtime login's password is a machine variable, entered here as secure input.
@@ -47,9 +47,8 @@ param(
   [switch]$Loopback,
   [string[]]$HostNames,
   [string]$SecretsFile,
-  # the settings file this installation is given (C:\ProgramData\MMP\config\mmp.env): everything set here goes into it,
-  # nothing into the machine environment
-  [string]$EnvFile,
+  # the CA that signed the storage server's certificate (a PEM file); not together with -DbTrustCert
+  [string]$DbCaFile,
   # the storage server's certificate is not checked (MMP_DB_TRUST_CERT=1): a stock SQL Server on this same machine
   [switch]$DbTrustCert,
   # give the task account the right "Log on as a batch job" (local security policy). Without it Task Scheduler cannot
@@ -65,7 +64,7 @@ param(
 )
 $ErrorActionPreference = 'Stop'
 . (Join-Path $PSScriptRoot 'common.ps1')
-if (-not $EnvFile) { $EnvFile = $script:MmpEnvFile }
+$EnvFile = $script:MmpEnvFile   # one installation a machine: its settings are C:\ProgramData\MMP\config\mmp.env
 function Done([int]$Exit, [string]$Code) { Write-Host "code: $Code"; exit $Exit }
 
 if ($Uninstall) {
@@ -76,7 +75,7 @@ if ($Uninstall) {
   } else { Write-Host "task $TaskName not found" }
   if ($PurgeSecrets) {
     # the secrets file this installation names (in its settings file, or - an older installation - the machine variable)
-    $file = Get-MmpSetting 'MMP_SECRETS_FILE' 'C:\ProgramData\MMP\secrets\secrets.bin' $EnvFile
+    $file = Get-MmpSetting 'MMP_SECRETS_FILE' 'C:\ProgramData\MMP\secrets\secrets.bin'
     if (Test-Path -LiteralPath $file) { Remove-Item -LiteralPath $file -Force; Write-Host 'removed the secrets file' }
     if (Test-Path -LiteralPath $EnvFile) { Remove-Item -LiteralPath $EnvFile -Force; Write-Host 'removed the settings file' }
     $names = @([Environment]::GetEnvironmentVariables('Machine').Keys | Where-Object { $_ -like 'MMP_*' })
@@ -124,6 +123,23 @@ if ($GrantBatchLogon) {
 
 if ((Test-MmpTaskIsOurs $TaskName $ExePath) -eq $false) { Write-Host "a scheduled task named $TaskName exists and runs something else: not replaced (-TaskName gives MMP's task another name)"; Done 15 'task_name_taken' }
 
+# the settings file's content: everything this script was told, and nothing in the machine environment. Put together
+# and checked here, BEFORE the task is registered: a value the file cannot hold stops the script with nothing changed.
+# (a proxy given as an IPv6 address reaches MMP over IPv6: every address of both families then)
+$bind = if ($Loopback) { '127.0.0.1' } elseif ($PlainHttpProxy -match ':') { '::' } else { '0.0.0.0' }
+$vars = [ordered]@{ MMP_DB_SERVER = $DbServer; MMP_DB_PORT = "$DbPort"; MMP_DB_NAME = $DbName; MMP_DB_USER = $DbUser
+  MMP_DB_TRUST_CERT = $(if ($DbTrustCert) { '1' } else { '' }); MMP_DB_CA_FILE = "$DbCaFile"
+  MMP_PORT = "$Port"; MMP_HOST = $bind; MMP_HOSTS = $(if ($HostNames) { $HostNames -join ',' } else { '' })
+  # exactly one way of opening the web port is written (two together is a start refusal)
+  MMP_TLS_PFX = "$PfxPath"; MMP_PLAIN_HTTP = $(if ($PlainHttpProxy) { '1' } else { '' }); MMP_PROXY = "$PlainHttpProxy"
+  MMP_SECRETS_FILE = "$SecretsFile"; MMP_LOG_DIR = $LogDir; MMP_RUN_DIR = $RunDir }
+# what the file already has and this script has no parameter for stays (a CA file, HSTS, timings set by hand)
+# (from the file when there is one; from the machine variables when this run switches an older installation over)
+$keep = @('MMP_HSTS', 'MMP_COOKIE_SECURE', 'MMP_SHUTDOWN_MS', 'MMP_LOCK_CHECK_MS', 'MMP_TLS_CHECK_MS', 'MMP_MIGRATE_LOCK_MS') + @(if (-not $DbCaFile -and -not $DbTrustCert) { 'MMP_DB_CA_FILE' })
+foreach ($k in $keep) { $v = Get-MmpSetting $k; if ($v) { $vars[$k] = $v } }
+if ($DbTrustCert -and $DbCaFile) { throw '-DbTrustCert (do not check the certificate) and -DbCaFile (check it against this CA) cannot go together' }
+Test-MmpEnvValues $vars
+
 # 2. register (Task Scheduler checks the password here) - disabled until the machine settings below are written
 if (-not $Credential) { $Credential = Get-Credential -UserName $RunAs -Message "Password for $RunAs (stored by Task Scheduler)" }
 try {
@@ -136,18 +152,7 @@ try {
 }
 Disable-ScheduledTask -TaskName $TaskName | Out-Null
 
-# 3. the settings file: everything this script was told, and nothing in the machine environment
-# (a proxy given as an IPv6 address reaches MMP over IPv6: every address of both families then)
-$bind = if ($Loopback) { '127.0.0.1' } elseif ($PlainHttpProxy -match ':') { '::' } else { '0.0.0.0' }
-$vars = [ordered]@{ MMP_DB_SERVER = $DbServer; MMP_DB_PORT = "$DbPort"; MMP_DB_NAME = $DbName; MMP_DB_USER = $DbUser
-  MMP_DB_TRUST_CERT = $(if ($DbTrustCert) { '1' } else { '' })
-  MMP_PORT = "$Port"; MMP_HOST = $bind; MMP_HOSTS = $(if ($HostNames) { $HostNames -join ',' } else { '' })
-  # exactly one way of opening the web port is written (two together is a start refusal)
-  MMP_TLS_PFX = "$PfxPath"; MMP_PLAIN_HTTP = $(if ($PlainHttpProxy) { '1' } else { '' }); MMP_PROXY = "$PlainHttpProxy"
-  MMP_SECRETS_FILE = "$SecretsFile"; MMP_LOG_DIR = $LogDir; MMP_RUN_DIR = $RunDir }
-# what the file already has and this script has no parameter for stays (a CA file, HSTS, timings set by hand)
-$had = Read-MmpEnvFile $EnvFile
-if ($had) { foreach ($k in 'MMP_DB_CA_FILE', 'MMP_HSTS', 'MMP_COOKIE_SECURE', 'MMP_SHUTDOWN_MS', 'MMP_LOCK_CHECK_MS', 'MMP_TLS_CHECK_MS', 'MMP_MIGRATE_LOCK_MS') { if ($had[$k]) { $vars[$k] = $had[$k] } } }
+# 3. the settings file (its content was put together and checked above, before the task was touched)
 Write-MmpEnvFile $EnvFile $vars $sid
 Write-Host "settings: $EnvFile"
 # the two passwords: in the secrets file (set-secret.ps1), or - without one - machine variables as before

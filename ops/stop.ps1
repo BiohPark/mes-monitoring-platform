@@ -20,13 +20,12 @@
 param(
   [string]$TaskName = 'MMP',
   [string]$RunDir,   # (omitted: the installation's MMP_RUN_DIR setting, else C:\ProgramData\MMP\run)
-  [string]$EnvFile,
   [int]$TimeoutSec = 60,
   [switch]$Disable
 )
 $ErrorActionPreference = 'Stop'
 . (Join-Path $PSScriptRoot 'common.ps1')
-if (-not $RunDir) { $RunDir = Get-MmpSetting 'MMP_RUN_DIR' 'C:\ProgramData\MMP\run' $(if ($EnvFile) { $EnvFile } else { $script:MmpEnvFile }) }
+if (-not $RunDir) { $RunDir = Get-MmpSetting 'MMP_RUN_DIR' 'C:\ProgramData\MMP\run' }
 if ($Disable) { Disable-ScheduledTask -TaskName $TaskName | Out-Null; Write-Host "task $TaskName disabled" }
 
 # the running MMP process that wrote a run.<run_id>.json, or $null (pids are reused: same start time, give or take a minute).

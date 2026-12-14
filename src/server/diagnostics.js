@@ -13,7 +13,7 @@ const { verdict, finalizeLag } = require('./diag-rules');
 const { isReason, isEventCode } = require('./reasons');
 
 const { LOOPBACK, validity } = require('./tlsconf');
-const ENV_NAMES = ['MMP_DB_CA_FILE', 'MMP_DB_SERVER', 'MMP_DB_PORT', 'MMP_DB_NAME', 'MMP_DB_USER', 'MMP_DB_PASSWORD', 'MMP_DB_TRUST_CERT', 'MMP_PORT', 'MMP_HOST', 'MMP_HOSTS', 'MMP_TLS_PFX', 'MMP_TLS_PFX_PASSWORD', 'MMP_PLAIN_HTTP', 'MMP_PROXY', 'MMP_HSTS', 'MMP_SECRETS_FILE', 'MMP_LOG_DIR', 'MMP_RUN_DIR',
+const ENV_NAMES = ['MMP_DB_CA_FILE', 'MMP_DB_SERVER', 'MMP_DB_PORT', 'MMP_DB_NAME', 'MMP_DB_USER', 'MMP_DB_PASSWORD', 'MMP_DB_TRUST_CERT', 'MMP_PORT', 'MMP_HOST', 'MMP_HOSTS', 'MMP_TLS_PFX', 'MMP_TLS_PFX_PASSWORD', 'MMP_PLAIN_HTTP', 'MMP_PROXY', 'MMP_HSTS', 'MMP_SECRETS_FILE', 'MMP_SETTINGS_FILE', 'MMP_LOG_DIR', 'MMP_RUN_DIR',
   'MMP_COOKIE_SECURE', 'MMP_SHUTDOWN_MS', 'MMP_LOCK_CHECK_MS', 'MMP_ADMIN_PASSWORD', 'MMP_MIGRATE_USER', 'MMP_MIGRATE_PASSWORD', 'HTTP_PROXY', 'HTTPS_PROXY', 'NO_PROXY'];
 
 const step = async (fn, fallback = null) => { try { return await fn(); } catch (e) { return fallback === null ? { error: e.code || e.name || 'error', number: e.number } : fallback; } };

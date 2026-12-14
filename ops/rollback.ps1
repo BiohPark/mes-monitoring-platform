@@ -49,6 +49,15 @@ function Invoke-Steps {
   # and the database must be the one the upgrade worked on
   $db = Get-MmpDbEnv $null 0 $null -TrustServerCert:$TrustServerCert
   if ($db.MMP_DB_SERVER -ne [string]$rec.db_server -or $db.MMP_DB_NAME -ne [string]$rec.db_name -or ($rec.db_port -and $db.MMP_DB_PORT -ne [string]$rec.db_port)) { Write-Host "the machine settings name another database than the upgrade record ($($rec.db_name))"; Add-MmpStep $share 'record' 'fail' 'wrong_database'; return }
+  # a build from before the settings file reads the machine environment only; under a task that starts it with
+  # --settings it would run on stale or missing settings. Checked before anything is stopped or swapped.
+  $knows = Select-String -LiteralPath (Join-Path $prevDir 'ops\common.ps1') -Pattern 'Read-MmpEnvFile' -Quiet -ErrorAction SilentlyContinue
+  $t = Get-ScheduledTask -TaskName $TaskName -ErrorAction SilentlyContinue
+  if (-not $knows -and $t -and @($t.Actions | Where-Object { "$($_.Arguments)" -match '--settings' }).Count) {
+    Write-Host 'the kept build is from before the settings file, and this installation has been switched to one since: it cannot be put back as it is.'
+    Write-Host 'Install that release again from its own folder if it is needed (its install-task.ps1 writes the machine variables it reads).'
+    Add-MmpStep $share 'record' 'fail' 'rollback_incompatible'; return
+  }
   Add-MmpStep $share 'record' 'ok'
 
   & (Join-Path $InstallDir 'ops\stop.ps1') -TaskName $TaskName -Disable

@@ -51,7 +51,8 @@ let envInfo = { source: 'environment', file: null, names: 0, shadowed: [] };
 let envError = null;
 try { const loaded = loadEnvFile({ sea: inSea }); env = loaded.env; envInfo = loaded.info; } catch (e) { envError = e; }
 const baseDir = inSea ? path.dirname(process.execPath) : process.cwd();
-const besideFile = envError && envError.file && !env.MMP_LOG_DIR ? path.join(path.dirname(path.dirname(envError.file)), 'logs') : null;
+// (never the environment's folder here: with a settings file in play a machine MMP_LOG_DIR is stale by definition)
+const besideFile = envError ? (envError.file ? path.join(path.dirname(path.dirname(envError.file)), 'logs') : inSea && process.platform === 'win32' ? path.win32.join(process.env.ProgramData || 'C:\\ProgramData', 'MMP', 'logs') : null) : null;
 const logDir = besideFile || path.resolve(baseDir, env.MMP_LOG_DIR || 'logs');
 const runDir = path.resolve(baseDir, env.MMP_RUN_DIR || 'run');
 const migrateOnly = process.argv.includes('--migrate-only');
@@ -243,7 +244,9 @@ function siteValues(e, secretNames = []) {
     if (k === 'MMP_DB_SERVER' || k === 'MMP_HOSTS') for (const x of v.split(/[\\,]/)) { const h = x.trim(); out.push([k, h]); if (/[A-Za-z]/.test(h)) out.push([k, h.split('.')[0]]); }
   }
   const host = require('node:os').hostname();
-  if (envInfo.file) out.push(['settings file', envInfo.file], ['settings folder', path.dirname(envInfo.file)]);
+  const sf = envInfo.file || (envError && envError.file);
+  if (sf) out.push(['settings file', sf], ['settings folder', path.dirname(sf)]);
+  if (process.env.MMP_SETTINGS_FILE) out.push(['MMP_SETTINGS_FILE', process.env.MMP_SETTINGS_FILE]);
   out.push(['log folder', logDir], ['run folder', runDir], ['host name', host], ['host name', host.split('.')[0]]);
   // longest first: a folder before the host name inside it
   return out.filter(([, v, secret]) => v && (secret || (v.length >= 4 && !/^(localhost|127\.0\.0\.1|::1|mmp|sa|admin)$/i.test(v)))).sort((a, b) => b[1].length - a[1].length);
@@ -312,14 +315,16 @@ async function main() {
   const onSignal = s => shutdown(s);
   if (diagnoseOnly) return diagnose();
   // a settings file that was asked for and cannot be used: nothing runs on other settings instead
-  if (envError && !versionOnly) {
-    if (configMode) { process.stderr.write(`the settings file cannot be used (${envError.code}${envError.line ? `, line ${envError.line}` : ''}: ${envError.reason})\n`); process.exitCode = 1; return; }
+  if (versionOnly && !migrateOnly && !schemaStatusOnly && backupOnly === null && restoreCheckOnly === null && !configMode) { const m = migrationFiles(); printKv({ version: build.version, commit: build.commit, migrations_max: m.length ? Number(m[m.length - 1].name.slice(0, 3)) : 0 }); return; }
+  // (--version alone says what the executable is and reads no setting; with any other mode it is that mode that counts)
+  const justVersion = versionOnly && !migrateOnly && !schemaStatusOnly && backupOnly === null && restoreCheckOnly === null && !configMode;
+  if (envError && !justVersion) {
+    if (configMode) { process.stderr.write(`the settings file cannot be used (${envError.code}${envError.line ? `, line ${envError.line}` : ''}: ${envError.reason})\n`); process.exitCode = EXIT.access; return; }
     throw new Refused(EXIT.access, envError.code, { reason: envError.reason, ...(envError.line ? { line: envError.line } : {}), hint: ENV_HINTS[envError.reason] || 'see docs/operations.md, "Settings and secrets"' });
   }
   if (envInfo.shadowed.length) log({ event: 'env_shadowed', count: envInfo.shadowed.length, hint: 'settings in the machine environment are ignored: the settings file is used' });
   // --migrate-only keeps the default signal handling: an interrupted run dies and its one transaction rolls back
   if (migrateOnly) return runMigrations(ac.signal);
-  if (versionOnly) { const m = migrationFiles(); printKv({ version: build.version, commit: build.commit, migrations_max: m.length ? Number(m[m.length - 1].name.slice(0, 3)) : 0 }); return; }
   // a client of the running MMP's API (configcli.js): no database, no log file
   if (configMode) { process.exitCode = await require('./configcli').run(process.argv.slice(2), env); return; }
   if (schemaStatusOnly) return runSchemaStatus();

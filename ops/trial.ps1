@@ -15,7 +15,7 @@
 
   What -Install creates (and -Plan lists, and -Remove removes - only these, and only when they are still the ones it
   made): the local account mmp-trial (ordinary, with the right to log on as a batch job); the scheduled task MMP;
-  C:\Program Files\MMP and C:\ProgramData\MMP; the MMP_* machine variables; the databases mmp_trial (MMP's storage)
+  C:\Program Files\MMP and C:\ProgramData\MMP (its settings file is in there); the databases mmp_trial (MMP's storage)
   and mmp_trial_probe (the synthetic numbers); the SQL logins mmp_trial_schema, mmp_trial_app, mmp_trial_reader;
   and its own journal in C:\ProgramData\MMP-trial. Task Scheduler keeps the account's password, as for any task that
   runs without a signed-in user. Passwords are made at random and never shown; the one you type is the web sign-in
@@ -159,6 +159,7 @@ function Invoke-Plan {
   Write-Host '-Install would create (and -Remove would remove):'
   foreach ($k in $p.Keys) { Write-Host ("  {0}  {1}" -f $(if ($p[$k]) { 'EXISTS' } else { '      ' }), $k) }
   Write-Host '  also: the right "Log on as a batch job" for that account (local security policy); Task Scheduler keeps the account''s password'
+  Write-Host "  MMP's settings are a file in its data folder ($($Names.DataDir)\config\mmp.env); nothing is put into the machine environment"
   Write-Host 'It changes nothing else: not SQL Server''s settings, services, the firewall, power settings or any security product.'
   $taken = @($p.Values | Where-Object { $_ }).Count
   if ($taken) { Add-MmpStep $share 'collision' 'warn' 'exists_already' } else { Add-MmpStep $share 'collision' 'ok' 'nothing_left' }
@@ -260,6 +261,8 @@ function Invoke-Install {
     $ve = Start-Entry $J 'variables' 'MMP_*'
     $set = @{}; foreach ($v in $VarNames) { $val = [Environment]::GetEnvironmentVariable($v, 'Machine'); if ($val -and $v -notmatch 'PASSWORD') { $set[$v] = $val } }
     Complete-Entry $J $ve $set
+    # (settings are a file inside the kit's own data folder now; it goes with that folder. An older kit's journal of
+    #  machine variables is still read by -Remove.)
     if ($ix -ne 0) { Add-MmpStep $share 'task' 'fail' "exit_$ix"; return }
     Add-MmpStep $share 'task' 'ok'
     if ((Wait-MmpHealth $Port 90) -ne 200) { Add-MmpStep $share 'health' 'fail' 'ready_timeout'; return }
