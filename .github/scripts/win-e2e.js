@@ -8,7 +8,7 @@
 //   node win-e2e.js schema <n>        schema_version max must be n
 //   node win-e2e.js dba-restore <upgrade.json>   the DBA restore rollback.ps1 prints, with the recorded backup file
 //   node win-e2e.js reader-cannot-write          S-10: the collectors' reader login is refused a write
-//   node win-e2e.js capacity <port>  (admin password from EMS_E2E_ADMIN_PASSWORD)   the platform's capacity signal: green with a real percentage
+//   node win-e2e.js capacity <port>  (admin password from EMS_E2E_ADMIN_PASSWORD)   the platform's capacity signal: measured on Express (not Gray) and green
 const fs = require('node:fs');
 const path = require('node:path');
 const sql = require(path.join(__dirname, '../../node_modules/mssql'));
@@ -88,7 +88,8 @@ const cmds = {
       const s = await call('GET', '/api/v1/summary');
       const c = s.platform && s.platform.capacity;
       if (c && c.pct != null) {
-        if (c.state !== 'green' || !(c.pct > 0)) fail(`capacity ${c.state} ${c.pct}`);
+        // (a new database is a few MB of 10 GB: 0.0 % after rounding — measured, on Express, and green is the claim)
+        if (c.state !== 'green' || !(c.pct >= 0 && c.pct < 5)) fail(`capacity ${c.state} ${c.pct}`);
         console.log(`capacity green ${c.pct} % of the Express limit`); return;
       }
       await new Promise(r => setTimeout(r, 2000));
