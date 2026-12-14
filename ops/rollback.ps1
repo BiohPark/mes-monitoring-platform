@@ -1,18 +1,18 @@
 <#
 .SYNOPSIS
-  Put the build that was installed before the last upgrade back, from the record upgrade.ps1 kept (upgrade.json,
-  ems.prev.exe, ops.prev\).
+  Put the build that was installed before the last upgrade back, from the record upgrade.ps1 kept (upgrade.json and the
+  old release in prev\).
 
 .DESCRIPTION
   Run in an elevated Windows PowerShell from the installation folder (.\ops\rollback.ps1).
-  1. Checks the record against what is there: ems.prev.exe must be the file the upgrade kept (SHA-256), the machine
+  1. Checks the record against what is there: prev\ems.exe must be the file the upgrade kept (SHA-256), the machine
      settings must name the database the upgrade worked on. Then stops EMS and disables its task.
   2. Reads the database's schema version (with the installed executable) and compares it with the version before the
      upgrade. Higher: the upgrade applied a migration the old build does not know, and the database must first be
      restored from the backup the upgrade made - a DBA step, never done by a script: this prints the T-SQL with the
      recorded file and stops (exit 6). Everything written after that backup is lost by the restore. When the DBA has
      restored it, run this again with -AfterRestore. Lower: restored from another backup - refused.
-  3. Puts ems.prev.exe and ops.prev\ back, re-applies the old build's grants (its migrate run: no schema change), enables
+  3. Puts the old release back (every file of it, so its SHA256SUMS holds again), re-applies the old build's grants (its migrate run: no schema change), enables
      and starts the task if it was enabled before the upgrade, and waits until EMS says ready.
   Exit 0 rolled back - 6 a restore is needed first - 1 a step failed (the share block says which and why).
 
@@ -42,10 +42,10 @@ function Invoke-Steps {
   $rec = Get-Content -LiteralPath $recordFile -Raw | ConvertFrom-Json
   if ([string]$rec.phase -eq 'rolled_back') { Write-Host 'this upgrade was already rolled back'; Add-EmsStep $share 'record' 'skip' 'no_record'; $script:exit = 0; return }
   Set-EmsShareVersion $share ([string]$rec.old_build)
-  $exe = Join-Path $InstallDir 'ems.exe'; $prev = Join-Path $InstallDir 'ems.prev.exe'; $prevOps = Join-Path $InstallDir 'ops.prev'
-  if (-not (Test-Path -LiteralPath $prev) -or -not (Test-Path -LiteralPath $prevOps)) { Write-Host 'ems.prev.exe or ops.prev is missing'; Add-EmsStep $share 'record' 'fail' 'file_missing'; return }
+  $exe = Join-Path $InstallDir 'ems.exe'; $prevDir = Join-Path $InstallDir 'prev'; $prev = Join-Path $prevDir 'ems.exe'
+  if (-not (Test-Path -LiteralPath $prev)) { Write-Host 'the old release (prev\ems.exe) is missing'; Add-EmsStep $share 'record' 'fail' 'file_missing'; return }
   # the kept executable must be the one this record kept (a later attempt that stopped early never replaced it)
-  if (-not $rec.prev_sha256 -or (Get-FileHash -LiteralPath $prev -Algorithm SHA256).Hash -ne [string]$rec.prev_sha256) { Write-Host 'ems.prev.exe is not the one the upgrade record kept'; Add-EmsStep $share 'record' 'fail' 'prev_changed'; return }
+  if (-not $rec.prev_sha256 -or (Get-FileHash -LiteralPath $prev -Algorithm SHA256).Hash -ne [string]$rec.prev_sha256) { Write-Host 'prev\ems.exe is not the one the upgrade record kept'; Add-EmsStep $share 'record' 'fail' 'prev_changed'; return }
   # and the database must be the one the upgrade worked on
   $db = Get-EmsDbEnv $null 0 $null -TrustServerCert:$TrustServerCert
   if ($db.EMS_DB_SERVER -ne [string]$rec.db_server -or $db.EMS_DB_NAME -ne [string]$rec.db_name -or ($rec.db_port -and $db.EMS_DB_PORT -ne [string]$rec.db_port)) { Write-Host "the machine settings name another database than the upgrade record ($($rec.db_name))"; Add-EmsStep $share 'record' 'fail' 'wrong_database'; return }
@@ -88,11 +88,11 @@ Then: .\ops\rollback.ps1 -AfterRestore
   if ($now -lt $before) { Write-Host "the database is at schema version $now, the upgrade started at ${before} - it was restored from another backup"; Add-EmsStep $share 'rollback' 'fail' 'wrong_recovery_point'; return }
 
   # put the old files back
-  Copy-Item -LiteralPath $prev -Destination $exe -Force
-  $ops = Join-Path $InstallDir 'ops'
-  Remove-Item -LiteralPath $ops -Recurse -Force
-  Copy-Item -LiteralPath $prevOps -Destination $ops -Recurse -Force
-  foreach ($f in 'build-info.json', 'SHA256SUMS') { $p = Join-Path $InstallDir "$f.prev"; if (Test-Path -LiteralPath $p) { Copy-Item -LiteralPath $p -Destination (Join-Path $InstallDir $f) -Force } }
+  # the new release's files go (a file only it had would not be in the old SHA256SUMS), the old ones come back
+  foreach ($f in Get-ChildItem -LiteralPath $InstallDir -File) { if ($f.Name -notlike 'upgrade*.json') { Remove-Item -LiteralPath $f.FullName -Force } }
+  foreach ($d in 'ops', 'docs') { $p = Join-Path $InstallDir $d; if (Test-Path -LiteralPath $p) { Remove-Item -LiteralPath $p -Recurse -Force } }
+  foreach ($f in Get-ChildItem -LiteralPath $prevDir -File) { Copy-Item -LiteralPath $f.FullName -Destination $InstallDir }
+  foreach ($d in 'ops', 'docs') { $p = Join-Path $prevDir $d; if (Test-Path -LiteralPath $p) { Copy-Item -LiteralPath $p -Destination $InstallDir -Recurse } }
   Add-EmsStep $share 'swap' 'ok'
 
   # the old build's grants (a newer grants.sql may have taken one away that it needs)

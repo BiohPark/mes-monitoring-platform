@@ -121,11 +121,16 @@ async function restoreCheck(cfg, { file, files, log = () => {} }) {
     const moves = list.map((f, i) => ({ logical: f.LogicalName, physical: joinServer(f.Type === 'L' ? paths.log : paths.data, `${copy}_${i}.${f.Type === 'L' ? 'ldf' : i === 0 ? 'mdf' : 'ndf'}`), bytes: Number(f.Size) || 0, type: f.Type }));
     if (moves.some(m => m.type !== 'D' && m.type !== 'L')) throw fail('restore_file_type', { types: [...new Set(moves.map(m => m.type))] });   // FILESTREAM / full-text: not ours
     // the space it needs, where the server lets us see it (VIEW SERVER STATE); unknown is said, not guessed
-    const free = await pool.request().query("SELECT MIN(v.available_bytes) AS free FROM sys.master_files f CROSS APPLY sys.dm_os_volume_stats(f.database_id, f.file_id) v WHERE f.database_id = DB_ID('master')")
-      .then(r => (r.recordset[0].free == null ? null : Number(r.recordset[0].free)), () => null);
-    const need = moves.reduce((s, m) => s + m.bytes, 0);
-    out.space = free == null ? 'unknown' : free > need * 1.1 ? 'ok' : 'short';
-    if (out.space === 'short') throw fail('restore_space_short', { need_bytes: need, free_bytes: free });
+    // (the volumes of the data and the log folder, known through a database file already in each folder; none there: unknown)
+    const freeIn = dir => pool.request().input('d', sql.NVarChar(4000), dir.replace(/[\\/]+$/, '') + '%').query(`SELECT TOP (1) v.available_bytes AS free
+        FROM sys.master_files f CROSS APPLY sys.dm_os_volume_stats(f.database_id, f.file_id) v WHERE f.physical_name LIKE @d`)
+      .then(r => (r.recordset[0] ? Number(r.recordset[0].free) : null), () => null);
+    const need = { D: 0, L: 0 }; for (const m of moves) need[m.type] += m.bytes;
+    const freeData = await freeIn(paths.data); const freeLog = paths.log === paths.data ? null : await freeIn(paths.log);
+    const sameVolume = paths.log === paths.data;
+    const short = (free, bytes) => free != null && free <= bytes * 1.1;
+    if (sameVolume ? short(freeData, need.D + need.L) : short(freeData, need.D) || short(freeLog, need.L)) throw fail('restore_space_short', { need_bytes: need.D + need.L, free_bytes: freeData });
+    out.space = freeData == null || (!sameVolume && freeLog == null) ? 'unknown' : 'ok';
     const taken = (await pool.request().input('c', sql.NVarChar(128), copy).query('SELECT DB_ID(@c) AS id')).recordset[0].id;
     if (taken != null) { const name = copy; copy = null; throw fail('restore_name_taken', { copy: name }); }   // not ours: never dropped
     ours = true;

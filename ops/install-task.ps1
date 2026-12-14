@@ -111,8 +111,9 @@ if (-not $Credential) { $Credential = Get-Credential -UserName $RunAs -Message "
 try {
   Register-ScheduledTask -TaskName $TaskName -InputObject $task -User $RunAs -Password $Credential.GetNetworkCredential().Password -Force -ErrorAction Stop | Out-Null
 } catch {
-  $hr = $_.Exception.HResult
-  if ($hr -eq -2147023570 -or "$($_.Exception.Message)" -match '0x8007052E') { Write-Host 'Task Scheduler refused the user name or password'; Done 13 'bad_password' }
+  # a CIM error: the Win32 code is in the error id (HRESULT 0x8007052e) and in ErrorData (1326), the message is localized
+  $code = $null; try { $code = $_.Exception.ErrorData.error_Code } catch { $code = $null }
+  if ("$($_.FullyQualifiedErrorId)" -match '0x8007052e' -or $code -eq 1326) { Write-Host 'Task Scheduler refused the user name or password'; Done 13 'bad_password' }
   throw
 }
 Disable-ScheduledTask -TaskName $TaskName | Out-Null
@@ -169,10 +170,12 @@ for ($i = 0; $i -lt 15; $i++) {
   if ($state -eq 'Running') { break }
   if ($result -ne $NOT_YET_RUN -and $result -ne $RUNNING -and $result -ne 0) { break }
 }
-if ($state -ne 'Running') {
+# LastTaskResult is EMS's own exit code once it ran (1, 3, 4, 5: a start refusal, said in ems.log - not this script's
+# business); Task Scheduler's own failures to start it are HRESULTs (0x8xxxxxxx)
+if ($state -ne 'Running' -and $result -ge [uint32]2147483648) {
   if ($result -eq $BATCH_DENIED) { Write-Host "the account may not log on as a batch job here (a local or domain policy): ask for 'Log on as a batch job' for $RunAs"; Done 14 'batch_logon_denied' }
   if ($result -eq $BAD_PASSWORD) { Write-Host 'the stored password does not work for the account'; Done 13 'bad_password' }
-  if ($result -ne 0 -and $result -ne $NOT_YET_RUN -and $result -ne $RUNNING) { Write-Host ('the task did not start: 0x{0:X8}' -f $result); Done 15 'task_start_failed' }
+  Write-Host ('the task did not start: 0x{0:X8}' -f $result); Done 15 'task_start_failed'
 }
 Write-Host "registered and started $TaskName -> $(if ($PfxPath) { 'https' } else { 'http' })://localhost:$Port/"
 Write-Host "check: Get-ScheduledTaskInfo -TaskName $TaskName ; kill test: Stop-Process -Name ems -Force, then wait up to 2 minutes"

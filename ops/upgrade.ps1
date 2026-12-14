@@ -6,7 +6,7 @@
 .DESCRIPTION
   Run in an elevated Windows PowerShell from the NEW release folder (.\ops\upgrade.ps1).
   The record of an attempt is written to upgrade.pending.json in the installation folder first; when the old files have
-  been kept (ems.prev.exe, ops.prev\) it becomes upgrade.json - the record ops\rollback.ps1 trusts - with the SHA-256 of
+  been kept (the whole old release in prev\) it becomes upgrade.json - the record ops\rollback.ps1 trusts - with the SHA-256 of
   the kept and the new executable. A failed attempt before that point never replaces the record of the last real upgrade.
   No secret is in either file.
   - The backup is made by the NEW executable (ems.exe --backup) while the old EMS still runs.
@@ -140,14 +140,14 @@ function Invoke-Steps {
     Save-Record 'reverted'
   }
 
-  # 4. keep the old executable and scripts; from here the record is the one rollback reads
+  # 4. keep the whole old release (executable, scripts, docs, lists) in prev\; from here the record is the one rollback reads
   try {
-    Copy-Item -LiteralPath $exe -Destination (Join-Path $InstallDir 'ems.prev.exe') -Force
-    $prevOps = Join-Path $InstallDir 'ops.prev'
-    if (Test-Path -LiteralPath $prevOps) { Remove-Item -LiteralPath $prevOps -Recurse -Force }
-    Copy-Item -LiteralPath (Join-Path $InstallDir 'ops') -Destination $prevOps -Recurse -Force
-    foreach ($f in 'build-info.json', 'SHA256SUMS') { $p = Join-Path $InstallDir $f; if (Test-Path -LiteralPath $p) { Copy-Item -LiteralPath $p -Destination "$p.prev" -Force } else { Remove-Item -LiteralPath "$p.prev" -ErrorAction SilentlyContinue } }
-    $script:rec.prev_sha256 = (Get-FileHash -LiteralPath (Join-Path $InstallDir 'ems.prev.exe') -Algorithm SHA256).Hash
+    $prevDir = Join-Path $InstallDir 'prev'
+    if (Test-Path -LiteralPath $prevDir) { Remove-Item -LiteralPath $prevDir -Recurse -Force }
+    New-Item -ItemType Directory -Path $prevDir | Out-Null
+    foreach ($f in Get-ChildItem -LiteralPath $InstallDir -File) { if ($f.Name -notlike 'upgrade*.json') { Copy-Item -LiteralPath $f.FullName -Destination $prevDir } }
+    foreach ($d in 'ops', 'docs') { $p = Join-Path $InstallDir $d; if (Test-Path -LiteralPath $p) { Copy-Item -LiteralPath $p -Destination $prevDir -Recurse } }
+    $script:rec.prev_sha256 = (Get-FileHash -LiteralPath (Join-Path $prevDir 'ems.exe') -Algorithm SHA256).Hash
     $script:recFile = $recordFile
     Save-Record 'kept'
     Remove-Item -LiteralPath $pendingFile -ErrorAction SilentlyContinue

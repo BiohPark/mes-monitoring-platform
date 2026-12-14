@@ -74,7 +74,9 @@ Set-EmsShareVersion $share (Get-EmsBuild $Folder)
 $script:exit = 1
 # the steps; each failure adds its line and returns (the share block is written in every case)
 function Invoke-Steps {
-  foreach ($p in 'DbServer', 'RunAs') { if (-not $PSBoundParameters.ContainsKey($p)) { throw "-$p is required" } }
+  # (the script's parameters, read directly: $PSBoundParameters inside this function would be the function's own)
+  if (-not $DbServer) { throw '-DbServer is required' }
+  if (-not $RunAs) { throw '-RunAs is required' }
   if (@($PfxPath, $PlainHttpProxy, $Loopback.IsPresent | Where-Object { $_ }).Count -ne 1) { throw 'say how the web port is opened: -PfxPath <file>, -PlainHttpProxy <address> or -Loopback' }
   if (-not (Test-EmsElevated)) { Add-EmsStep $share 'verify' 'fail' 'not_elevated'; return }
   $RunAs = Resolve-EmsAccount $RunAs
@@ -111,7 +113,9 @@ function Invoke-Steps {
   elseif ($sleep -gt 0) { Write-Host "this machine sleeps after $([int]($sleep / 60)) minutes on mains power: EMS does not run while it sleeps"; Add-EmsStep $share 'sleep' 'warn' 'sleep_on_ac' }
   else { Add-EmsStep $share 'sleep' 'ok' }
 
-  # 4. schema, grants, first administrator (one transaction; again harmless)
+  # 4. schema, grants, first administrator (one transaction; again harmless). On a re-run the task may already have
+  # started EMS (it holds the schema lock): stop it and keep it disabled until the task step registers it again
+  if (Get-ScheduledTask -TaskName 'EMS' -ErrorAction SilentlyContinue) { & (Join-Path $InstallDir 'ops\stop.ps1') -Disable | Out-Host }
   $since = (Get-Date).ToUniversalTime()
   $env:EMS_LOG_DIR = $LogDir
   try {

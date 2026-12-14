@@ -65,8 +65,8 @@ test('B6 backup and restore check', { skip: skipNoDb, timeout: 240000 }, async (
     assert.strictEqual(b1.schema_version, 1);
     assert.ok(b1.pages > 0, `pages from the server's message: ${b1.pages}`);
     assert.strictEqual(b1.sha256, 'not_local', 'the file is on the SQL Server machine (a container here)');
-    assert.ok(b1.backup_set_id === 'not_visible' || Number(b1.backup_set_id) > 0);
-    if (b1.backup_set_id !== 'not_visible') assert.strictEqual(b1.position, 1, 'the only set in its file');
+    assert.ok(Number(b1.backup_set_id) > 0, `msdb history is readable by default: ${b1.backup_set_id}`);
+    assert.strictEqual(b1.position, 1, 'the only set in its file');
     const hist = (await master.request().input('f', sql.NVarChar(4000), b1.file).query(`SELECT b.is_copy_only, b.has_backup_checksums FROM msdb.dbo.backupset b
       JOIN msdb.dbo.backupmediafamily m ON m.media_set_id = b.media_set_id WHERE m.physical_device_name = @f`)).recordset;
     assert.deepStrictEqual(hist.map(r => [r.is_copy_only, r.has_backup_checksums]), [[true, true]], 'copy-only (the site\'s backup chain is not touched), with checksums');
@@ -89,6 +89,7 @@ test('B6 backup and restore check', { skip: skipNoDb, timeout: 240000 }, async (
     assert.strictEqual(r.admins, 1);
     assert.strictEqual(Number(r.rows.audit_log), before.audit, 'the copy holds what the backup held');
     assert.strictEqual(r.dropped, 'yes');
+    assert.strictEqual(r.space, 'ok', 'free space read on the data folder\'s volume');
     assert.deepStrictEqual(await copies(master), [], 'no copy left behind');
     // the live database is untouched: same rows, same schema, still online and multi-user
     assert.deepStrictEqual(await counts(), before);

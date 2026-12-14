@@ -20,6 +20,7 @@ param(
 )
 $ErrorActionPreference = 'Stop'
 . (Join-Path $PSScriptRoot 'common.ps1')
+$Folder = (Resolve-Path -LiteralPath $Folder).Path.TrimEnd('\', '/')
 $share = New-EmsShare 'verify'
 Set-EmsShareVersion $share (Get-EmsBuild $Folder)
 $exit = 0
@@ -29,10 +30,11 @@ if (-not (Test-Path -LiteralPath $list)) {
   Add-EmsStep $share 'verify' 'fail' 'list_missing'; $exit = 3
 } else {
   $bad = 0; $missing = 0; $n = 0; $malformed = 0; $listed = @{}
-  foreach ($line in (Get-Content -LiteralPath $list)) {
+  foreach ($raw in (Get-Content -LiteralPath $list)) {
+    $line = $raw.TrimStart([char]0xFEFF)   # a list saved with a byte-order mark
     if (-not $line.Trim()) { continue }
     if ($line -notmatch '^([0-9a-f]{64}) [ *](.+)$') { $malformed++; continue }
-    $want = $Matches[1]; $name = $Matches[2]; $n++; $listed[($name -replace '/', '\').ToLowerInvariant()] = $true
+    $want = $Matches[1]; $name = $Matches[2]; $n++; $listed[($name -replace '\\', '/').ToLowerInvariant()] = $true
     $f = Join-Path $Folder ($name -replace '/', '\')
     if (-not (Test-Path -LiteralPath $f)) { Write-Host "missing: $name"; $missing++; continue }
     $got = (Get-FileHash -LiteralPath $f -Algorithm SHA256).Hash.ToLowerInvariant()
@@ -43,19 +45,19 @@ if (-not (Test-Path -LiteralPath $list)) {
   foreach ($f in Get-ChildItem -LiteralPath $Folder -Recurse -File) {
     $rel = $f.FullName.Substring($Folder.TrimEnd('\', '/').Length).TrimStart('\', '/')
     if ($rel -ieq 'SHA256SUMS') { continue }
-    if (-not $listed.ContainsKey($rel.ToLowerInvariant())) { $unlisted += $rel }
+    if (-not $listed.ContainsKey(($rel -replace '\\', '/').ToLowerInvariant())) { $unlisted += $rel }
   }
   Write-Host "checked $n files: $bad differ, $missing missing, $($unlisted.Count) not in the list, $malformed lines not understood"
   if ($unlisted.Count) { Write-Host "not in SHA256SUMS: $($unlisted -join ', ')" }
   if ($bad) { Add-EmsStep $share 'verify' 'fail' 'sha_mismatch'; $exit = 2 }
   elseif ($missing -or $unlisted.Count) { Add-EmsStep $share 'verify' 'fail' 'file_missing'; $exit = 3 }
-  elseif ($malformed -or $n -eq 0) { Add-EmsStep $share 'verify' 'fail' 'list_missing'; $exit = 3 }
+  elseif ($malformed -or $n -eq 0 -or -not $listed.ContainsKey('ems.exe')) { Add-EmsStep $share 'verify' 'fail' 'list_missing'; $exit = 3 }
   else { Add-EmsStep $share 'verify' 'ok' }
 }
 # the mark of the web, on every file of the folder (the stream exists or not; its zone number is printed locally)
 $marked = @()
 foreach ($f in Get-ChildItem -LiteralPath $Folder -Recurse -File) {
-  $z = Get-Item -LiteralPath $f.FullName -Stream 'Zone.Identifier' -ErrorAction SilentlyContinue
+  $z = $null; try { $z = Get-Item -LiteralPath $f.FullName -Stream 'Zone.Identifier' -ErrorAction SilentlyContinue } catch { $z = $null }   # (no streams off NTFS)
   if ($z) { $marked += $f.FullName.Substring($Folder.Length).TrimStart('\', '/') }
 }
 if ($marked.Count) {

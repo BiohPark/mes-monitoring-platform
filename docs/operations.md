@@ -14,7 +14,7 @@ One executable (`ems.exe`), one SQL Server database, a Windows scheduled task. T
    step task fail batch_logon_denied
    exit 1
    ```
-   Codes of the task step: `account_missing`, `account_is_admin` (EMS's account must be an ordinary one), `bad_password`, `batch_logon_denied` (a local or domain policy denies "Log on as a batch job" — ask for it for that account), `task_start_failed`. A bare `-RunAs name` means the local account of that name when one exists (also on a domain-joined PC); the account is checked and the task registered before any machine setting or folder permission is written.
+   Codes of the task step: `account_missing`, `account_is_admin` (EMS's account must be an ordinary one), `bad_password`, `batch_logon_denied` (a local or domain policy denies "Log on as a batch job" — ask for it for that account), `task_start_failed`. The account must be an ordinary one that can run programs: a local account made with `New-LocalUser` is in no group — add it to *Users* (`Add-LocalGroupMember -SID S-1-5-32-545 -Member <name>`). A bare `-RunAs name` means the local account of that name when one exists (also on a domain-joined PC); the account is checked and the task registered before any machine setting or folder permission is written.
 
 **By hand** (what the script does, for a site that runs the steps itself):
 1. **Database and logins** — three logins, none shared:
@@ -242,17 +242,18 @@ EMS decides at start how its port (`EMS_PORT`, 8480) is opened; a combination th
 1. verify the new folder; the new executable reads the database (`ems.exe --schema-status`: applied, pending, problems) — a database it would refuse stops the upgrade here, nothing changed;
 2. **the record** `upgrade.json` in the installation folder (old and new build, whether the task was enabled, the schema version before, the backup) — written first, updated after each phase; no secret in it;
 3. **a backup while the old EMS still runs** (`backup.ps1`, below). `-NoBackup` is accepted only when the new release brings no migration;
-4. `stop.ps1 -Disable`; the old `ems.exe` is kept as `ems.prev.exe` and the old scripts as `ops.prev\`; the new files are copied;
-5. migrate (after a hard stop it waits until the dead platform's heartbeat is old enough); enable, start, wait for `ready`.
+4. `stop.ps1 -Disable`; the whole old release (executable, scripts, docs, `SHA256SUMS`) is kept in `prev\` and its SHA-256 recorded; the record becomes `upgrade.json` only now (a failed attempt before this never replaces the record of the last upgrade); the new files are copied;
+5. migrate (after a hard stop it waits until the dead platform's heartbeat is old enough); enable, start, wait for `ready`. An attempt that stopped after the copy is finished with `upgrade.ps1 -Resume`.
 A failure before the copy puts the old EMS back as it was. A failure after it stops and says to run `rollback.ps1`; nothing is undone silently. Ends with a share block.
 
-By hand: `stop.ps1 -Disable` · back up · keep `ems.prev.exe` · copy · `migrate.ps1 -ExePath … -MigrateUser ems_schema` (all pending migrations and `grants.sql` in one transaction; refused with nothing changed — `migrate_locked` — while a platform or another migrate run holds the schema lock, or while a heartbeat is younger than two cycles + 10 s without a recorded clean stop; and on `schema_refused`) · `Enable-ScheduledTask EMS; Start-ScheduledTask EMS` · `ready` in `ems.log`, `restart_count` + 1.
+By hand: `stop.ps1 -Disable` · back up · keep the old files · copy · `migrate.ps1 -ExePath … -MigrateUser ems_schema` (all pending migrations and `grants.sql` in one transaction; refused with nothing changed — `migrate_locked` — while a platform or another migrate run holds the schema lock, or while a heartbeat is younger than two cycles + 10 s without a recorded clean stop; and on `schema_refused`) · `Enable-ScheduledTask EMS; Start-ScheduledTask EMS` · `ready` in `ems.log`, `restart_count` + 1.
 **First upgrade to B1 or later**: the runtime login must change from `db_owner` to a member of `ems_runtime` only (`ALTER ROLE db_owner DROP MEMBER ems_app; ALTER ROLE ems_runtime ADD MEMBER ems_app;` as the schema owner), or the start is refused (exit 5).
 
 ## Rollback
 `.\ops\rollback.ps1` (from the installation folder) reads `upgrade.json`, stops and disables EMS and asks the **old** executable what it finds in the database:
-- **no new migration was applied**: it puts `ems.prev.exe` and `ops.prev\` back, re-applies the old build's grants (its `--migrate-only`; no schema change) and starts it if the task was enabled before;
-- **a migration was applied** (the old build sees `schema_newer`): the database must first be restored from the upgrade's backup. That is **a DBA step, never a script's**: `rollback.ps1` prints the T-SQL with the recorded file, backup set and SHA-256 and stops (exit 6):
+- first it checks that `prev\ems.exe` is the file the upgrade kept and that the machine settings name the database it worked on;
+- **no new migration was applied** (schema version as before): it puts the old release back (every file), re-applies the old build's grants (its `--migrate-only`; no schema change) and starts it if the task was enabled before;
+- **a migration was applied** (schema version higher than before): the database must first be restored from the upgrade's backup. That is **a DBA step, never a script's**: `rollback.ps1` prints the T-SQL with the recorded file, backup set and SHA-256 and stops (exit 6):
   ```sql
   USE master;
   RESTORE HEADERONLY FROM DISK = N'<file>';   -- one set, the right database, IsCopyOnly 1
@@ -260,7 +261,7 @@ By hand: `stop.ps1 -Disable` · back up · keep `ems.prev.exe` · copy · `migra
   RESTORE DATABASE [ems] FROM DISK = N'<file>' WITH FILE = 1, REPLACE, CHECKSUM, RECOVERY;
   ALTER DATABASE [ems] SET MULTI_USER;
   ```
-  Everything EMS recorded after the backup is lost. Then `rollback.ps1 -AfterRestore` finishes as above.
+  Everything EMS recorded after the backup is lost. Then `rollback.ps1 -AfterRestore` finishes as above. A database at a *lower* version than before the upgrade was restored from another backup: refused (`wrong_recovery_point`).
 - Uninstall: `.\ops\install-task.ps1 -Uninstall` removes the task; `-PurgeSecrets` also removes the secrets file and every `EMS_*` machine variable. The installation and log folders, the database and the logins stay (they are the site's to remove).
 
 ## Backup and restore check (S-19)

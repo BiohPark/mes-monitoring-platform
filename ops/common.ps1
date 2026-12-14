@@ -89,6 +89,9 @@ function Wait-EmsReady([string]$LogDir, [datetime]$Since, [int]$TimeoutSec = 150
     $refusal = $null
     foreach ($e in (Get-EmsEvents $LogDir $Since)) {
       if ($e.event -eq 'ready') { return @{ ok = $true; code = $null; event = $e } }
+      # "another EMS wrote its heartbeat moments ago" passes by itself (after a kill, or a restore of a backup taken while
+      # EMS ran): the task tries again every minute - not an answer
+      if ($e.event -eq 'instance_running' -and [string]$e.reason -eq 'heartbeat_recent') { continue }
       if ($script:EmsRefusals -contains $e.event) { $refusal = $e }
     }
     # the task retries a refused start every minute; a refusal that is still the last word after 20 s is the answer
@@ -122,6 +125,9 @@ function Resolve-EmsAccount([string]$Name) {
 # run ems.exe with extra variables for that one process only (passwords included), then take them out again.
 # Returns the exit code; the executable's standard output is passed through to the console unless -Capture.
 function Invoke-EmsExe([string]$ExePath, [string[]]$Arguments, [hashtable]$Env, [switch]$Capture) {
+  # a line on standard error must not end the calling script (Windows PowerShell turns redirected native stderr into
+  # error records, and the scripts stop on errors): the exit code is the answer
+  $ErrorActionPreference = 'Continue'
   $old = @{}
   foreach ($k in $Env.Keys) { $old[$k] = [Environment]::GetEnvironmentVariable($k, 'Process'); [Environment]::SetEnvironmentVariable($k, $Env[$k], 'Process') }
   try {

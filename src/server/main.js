@@ -162,16 +162,10 @@ async function diagnose() {
   // hung server must not keep it up). Exit 0 always: the output is the result
   const finish = text => new Promise(() => process.stdout.write(text, () => process.exit(0)));
   const outFile = argAfter('--out');
-  const safeText = (d, events) => { try { return shareText(d, { events }); } catch (e) { return `EMS diagnostics ${new Date().toISOString()}\ndiagnose_error: ${e && /^[A-Za-z0-9_]{1,64}$/.test(e.code || e.name) ? e.code || e.name : 'error'}\n`; } };
-  let partial = null;
-  const timer = setTimeout(() => {
-    const d = partial || { at_utc: new Date().toISOString(), app: {}, config: { env: {} }, db: {} };
-    d.db = { ...(d.db || {}), error: 'diagnose_timeout' }; d.events = logTail(path.join(logDir, 'ems.log'));
-    finish(safeText(d));
-  }, DIAGNOSE_MS);
-  const d = await diagnoseRun(x => { partial = x; });
-  clearTimeout(timer);
-  if (outFile !== null) {
+  // --out: the text goes into a new file, after the site's values are searched for in it (also when the run timed out)
+  let writing = false;   // once: the deadline and the finished run must not both write
+  function writeOut(d) {
+    if (writing) return; writing = true;
     if (!outFile) { process.stderr.write('--out needs a file name\n'); process.exit(1); }
     d.events = logTail(path.join(logDir, 'ems.log'), 2000);
     const text = safeText(d, 2000) + `release.sha256sums: ${releaseCheck()}\n`;
@@ -188,21 +182,34 @@ async function diagnose() {
     body += `masked: ${masked}\n`;
     try { fs.writeFileSync(outFile, body, { flag: 'wx' }); } catch (e) { process.stderr.write(`cannot write ${e.code || 'error'}\n`); process.exit(1); }
     process.stdout.write(`written: ${Buffer.byteLength(body)} bytes — read it before it leaves this machine\n`, () => process.exit(0));
-    return;
   }
+  const safeText = (d, events) => { try { return shareText(d, { events }); } catch (e) { return `EMS diagnostics ${new Date().toISOString()}\ndiagnose_error: ${e && /^[A-Za-z0-9_]{1,64}$/.test(e.code || e.name) ? e.code || e.name : 'error'}\n`; } };
+  let partial = null;
+  const timer = setTimeout(() => {
+    const d = partial || { at_utc: new Date().toISOString(), app: {}, config: { env: {} }, db: {} };
+    d.db = { ...(d.db || {}), error: 'diagnose_timeout' }; d.events = logTail(path.join(logDir, 'ems.log'));
+    if (outFile !== null) writeOut(d); else finish(safeText(d));
+  }, DIAGNOSE_MS);
+  const d = await diagnoseRun(x => { partial = x; });
+  clearTimeout(timer);
+  if (outFile !== null) return writeOut(d);
   return finish(safeText(d));
 }
 // the release list next to the executable (SHA256SUMS), checked: ok | mismatch | missing (no list) | unreadable
 function releaseCheck() {
   try {
     const dir = path.dirname(process.execPath);
-    let list; try { list = fs.readFileSync(path.join(dir, 'SHA256SUMS'), 'utf8'); } catch { return 'missing'; }
+    let list; try { list = fs.readFileSync(path.join(dir, 'SHA256SUMS'), 'utf8').replace(/^\uFEFF/, ''); } catch { return 'missing'; }
+    let n = 0;
     for (const line of list.split(/\r?\n/)) {
-      const m = /^([0-9a-f]{64}) [ *](.+)$/.exec(line.trim()); if (!m) continue;
+      if (!line.trim()) continue;
+      const m = /^([0-9a-f]{64}) [ *](.+)$/.exec(line.trim()); if (!m) return 'mismatch';   // a line that is not a hash and a name
+      n++;
       const f = path.join(dir, ...m[2].split(/[\\/]/));
       let h; try { h = require('node:crypto').createHash('sha256').update(fs.readFileSync(f)).digest('hex'); } catch { return 'mismatch'; }
       if (h !== m[1]) return 'mismatch';
     }
+    if (!n) return 'missing';
     return 'ok';
   } catch { return 'unreadable'; }
 }
@@ -210,11 +217,12 @@ function releaseCheck() {
 function siteValues(e, secretNames = []) {
   const out = [];
   const fromFile = new Set(secretNames);
-  for (const [k, v] of Object.entries(e)) {
+  for (const [key, v] of Object.entries(e)) {
     if (!v || typeof v !== 'string') continue;
+    const k = key.toUpperCase();   // (Windows names its variables in any case)
     // every value the secrets file gave, and anything named like a secret (EMS_SRC_APIKEY, EMS_SRC_X_CREDENTIAL, ...)
-    if (fromFile.has(k) || (/^EMS_/.test(k) && !/_ENV$/.test(k) && /(PASS|PWD|_PW$|TOKEN|SECRET|KEY|CRED|AUTH)/.test(k))) { if (v.length >= 4) out.push([k, v, true]); continue; }
-    if (['EMS_DB_USER', 'EMS_LOG_DIR', 'EMS_RUN_DIR', 'EMS_MIGRATE_USER', 'EMS_DBA_USER', 'EMS_DB_NAME', 'COMPUTERNAME', 'USERDOMAIN', 'USERNAME', 'USERDNSDOMAIN', 'LOGONSERVER'].includes(k)) out.push([k, v.replace(/^\\\\/, '')]);
+    if (fromFile.has(key) || fromFile.has(k) || (/^EMS_/.test(k) && !/_ENV$/.test(k) && /(PASS|PWD|_PW$|TOKEN|SECRET|KEY|CRED|AUTH)/.test(k))) { if (v.length >= 4) out.push([k, v, true]); continue; }
+    if (['EMS_DB_USER', 'EMS_LOG_DIR', 'EMS_RUN_DIR', 'EMS_MIGRATE_USER', 'EMS_DBA_USER', 'EMS_DB_NAME', 'EMS_PROXY', 'EMS_TLS_PFX', 'EMS_DB_CA_FILE', 'EMS_SECRETS_FILE', 'COMPUTERNAME', 'USERDOMAIN', 'USERNAME', 'USERDNSDOMAIN', 'LOGONSERVER'].includes(k)) out.push([k, v.replace(/^\\\\/, '')]);
     // a server setting is host\instance,port: each part on its own, and the first label of a dotted name
     if (k === 'EMS_DB_SERVER' || k === 'EMS_HOSTS') for (const x of v.split(/[\\,]/)) { const h = x.trim(); out.push([k, h]); if (/[A-Za-z]/.test(h)) out.push([k, h.split('.')[0]]); }
   }

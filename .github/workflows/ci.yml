@@ -332,7 +332,9 @@ jobs:
           Write-Host "setup exit $($p.ExitCode) after $([int]((Get-Date) - $t0).TotalSeconds) s"
           if ($p.ExitCode -and $p.ExitCode -ne 3010) { Get-ChildItem "$env:ProgramFiles\Microsoft SQL Server\*\Setup Bootstrap\Log\Summary.txt" -ErrorAction SilentlyContinue | Get-Content | Select-Object -Last 40; throw 'SQL Server setup failed' }
           Restart-Service MSSQLSERVER
-          for ($i = 0; $i -lt 30; $i++) { if (Test-NetConnection -ComputerName 127.0.0.1 -Port 1433 -InformationLevel Quiet -WarningAction SilentlyContinue) { break }; Start-Sleep 2 }
+          $up = $false
+          for ($i = 0; $i -lt 30 -and -not $up; $i++) { $up = Test-NetConnection -ComputerName 127.0.0.1 -Port 1433 -InformationLevel Quiet -WarningAction SilentlyContinue; if (-not $up) { Start-Sleep 2 } }
+          if (-not $up) { throw 'SQL Server does not listen on 1433' }
           Write-Host 'SQL Server listens on 1433'
       - name: The DBA's part (database, schema owner, runtime and reader logins) and a task account
         run: |
@@ -340,6 +342,8 @@ jobs:
           foreach ($k in 'SCHEMA', 'RUNTIME', 'READER', 'ADMIN', 'TASK') { $v = "Pw9-$k-" + [Guid]::NewGuid().ToString('N'); Write-Host "::add-mask::$v"; "EMS_E2E_$($k)_PASSWORD=$v" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8; Set-Item "env:EMS_E2E_$($k)_PASSWORD" $v }
           node .github\scripts\win-e2e.js provision; if ($LASTEXITCODE) { throw 'provision' }
           New-LocalUser -Name 'emsci-svc' -Password (ConvertTo-SecureString $env:EMS_E2E_TASK_PASSWORD -AsPlainText -Force) -PasswordNeverExpires | Out-Null
+          # (New-LocalUser, unlike "net user /add", puts the account in no group: an ordinary account is one of Users)
+          Add-LocalGroupMember -SID 'S-1-5-32-545' -Member 'emsci-svc'
       - name: Install from release A (stops at ready until the runtime user is in ems_runtime, then resumes)
         run: |
           $ErrorActionPreference = 'Stop'
@@ -366,15 +370,17 @@ jobs:
           $log = 'C:\ProgramData\EMS\logs'
           $before = @(Get-EmsEvents $log ([datetime]'2000-01-01') | Where-Object { $_.event -eq 'ready' })[-1].restart_count
           $since = (Get-Date).ToUniversalTime()
+          # the process is the task account's: an administrator kills it with the debug privilege (as taskkill does)
+          [Diagnostics.Process]::EnterDebugMode()
           Stop-Process -Name ems -Force
           $r = Wait-EmsReady $log $since 180 -UntilReady
           if (-not $r.ok) { throw "not back after a kill: $($r.code)" }
           Write-Host "back after $([int]((Get-Date).ToUniversalTime() - $since).TotalSeconds) s, restart_count $before -> $($r.event.restart_count)"
           if ([int]$r.event.restart_count -ne [int]$before + 1) { throw 'restart_count' }
-          & "$env:ProgramFiles\EMS\ops\stop.ps1"
+          & "$env:ProgramFiles\EMS\ops\stop.ps1" -Disable
           if ($LASTEXITCODE -ne 0) { throw "stop.ps1 exit $LASTEXITCODE" }
           if (-not @(Get-EmsEvents $log $since | Where-Object { $_.event -eq 'shutdown_complete' }).Count) { throw 'no shutdown_complete' }
-          $since = (Get-Date).ToUniversalTime(); Start-ScheduledTask EMS
+          $since = (Get-Date).ToUniversalTime(); Enable-ScheduledTask EMS | Out-Null; Start-ScheduledTask EMS
           if (-not (Wait-EmsReady $log $since 120).ok) { throw 'not ready again' }
       - name: Backup by the schema owner, restore check by a DBA login
         run: |
