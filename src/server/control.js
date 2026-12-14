@@ -1,7 +1,7 @@
 'use strict';
 // S-27: graceful stop on Windows. Task Scheduler's Stop-ScheduledTask kills the process (no SIGTERM), so an operator
 // (ops/stop.ps1) asks for a stop by creating <run dir>/stop.<run_id>, the id read from <run dir>/run.<run_id>.json.
-// That file is written (atomically) at start, before the database is reached, so a stop also works while EMS still waits
+// That file is written (atomically) at start, before the database is reached, so a stop also works while MMP still waits
 // for its database. Each process has its own file: a second start (refused later by the database locks) never overwrites
 // the running one's. At start, files of processes that are gone and stop files without a live run are removed, so a request
 // meant for one run can never stop the next one.

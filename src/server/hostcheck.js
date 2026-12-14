@@ -1,10 +1,10 @@
 'use strict';
 // Site environment check (D2): what only the Windows server itself can say — can this account use DPAPI (where B5 keeps
-// secrets), does a security product hold PowerShell in Constrained Language, is EMS running elevated, can ordinary users
+// secrets), does a security product hold PowerShell in Constrained Language, is MMP running elevated, can ordinary users
 // replace the executable, was it downloaded (mark of the web), which time zone the OS uses.
 // The passive part reads files and the process only. The active part starts ONE Windows PowerShell (one -Command argument, no
-// shell, fixed text, minimal environment) and is only run when asked: `ems --diagnose --probe-host` or the screen's
-// 「환경 점검 실행」. Its output is read only from lines we print ourselves (EMS_<KEY>=<token>); anything else is ignored.
+// shell, fixed text, minimal environment) and is only run when asked: `mmp --diagnose --probe-host` or the screen's
+// 「환경 점검 실행」. Its output is read only from lines we print ourselves (MMP_<KEY>=<token>); anything else is ignored.
 const fs = require('node:fs');
 const path = require('node:path');
 const crypto = require('node:crypto');
@@ -20,25 +20,25 @@ const OUT_MAX = 64 * 1024;
 // (add file/subfolder), delete, change permissions, take ownership.
 const SCRIPT = [
   "$ErrorActionPreference = 'Stop'",
-  "'EMS_LANG=' + $ExecutionContext.SessionState.LanguageMode",
+  "'MMP_LANG=' + $ExecutionContext.SessionState.LanguageMode",
   // elevation from the token's own SIDs (no name lookup: IsInRole stopped the run on the Windows CI runner):
   // SYSTEM S-1-5-18; elevated = the High (or System) mandatory level S-1-16-12288 / S-1-16-16384 in the token
   "try { $id = [Security.Principal.WindowsIdentity]::GetCurrent() } catch { $id = $null }",
-  "try { 'EMS_SYSTEM=' + [int]($id.User.Value -eq 'S-1-5-18') } catch { 'EMS_SYSTEM=error' }",
-  "try { $g = @($id.Groups | ForEach-Object { $_.Value }); 'EMS_ADMIN=' + [int](($g -contains 'S-1-16-12288') -or ($g -contains 'S-1-16-16384')) } catch { 'EMS_ADMIN=error' }",
-  "try { 'EMS_SESSION=' + [Diagnostics.Process]::GetCurrentProcess().SessionId } catch { 'EMS_SESSION=error' }",
+  "try { 'MMP_SYSTEM=' + [int]($id.User.Value -eq 'S-1-5-18') } catch { 'MMP_SYSTEM=error' }",
+  "try { $g = @($id.Groups | ForEach-Object { $_.Value }); 'MMP_ADMIN=' + [int](($g -contains 'S-1-16-12288') -or ($g -contains 'S-1-16-16384')) } catch { 'MMP_ADMIN=error' }",
+  "try { 'MMP_SESSION=' + [Diagnostics.Process]::GetCurrentProcess().SessionId } catch { 'MMP_SESSION=error' }",
   // .NET calls only, no cmdlet from a module (Add-Type, New-Object, Get-Item, Split-Path): loading a module stopped the
   // run on the Windows CI runner. Core language and ForEach-Object need no module
-  "try { [void][Reflection.Assembly]::Load('System.Security, Version=4.0.0.0, Culture=neutral, PublicKeyToken=b03f5f7f11d50a3a'); 'EMS_DPAPI_LOAD=ok' } catch { 'EMS_DPAPI_LOAD=fail' }",
-  "foreach ($s in 'CurrentUser', 'LocalMachine') { try { $b = [byte[]]::new(16); [Security.Cryptography.RNGCryptoServiceProvider]::new().GetBytes($b); $e = [Security.Cryptography.ProtectedData]::Protect($b, $null, $s); $d = [Security.Cryptography.ProtectedData]::Unprotect($e, $null, $s); if ([Convert]::ToBase64String($d) -eq [Convert]::ToBase64String($b)) { 'EMS_DPAPI_' + $s + '=ok' } else { 'EMS_DPAPI_' + $s + '=mismatch' } } catch { $h = $_.Exception.HResult; if ($_.Exception.InnerException) { $h = $_.Exception.InnerException.HResult }; 'EMS_DPAPI_' + $s + '=fail_' + ('{0:X8}' -f $h) } }",
+  "try { [void][Reflection.Assembly]::Load('System.Security, Version=4.0.0.0, Culture=neutral, PublicKeyToken=b03f5f7f11d50a3a'); 'MMP_DPAPI_LOAD=ok' } catch { 'MMP_DPAPI_LOAD=fail' }",
+  "foreach ($s in 'CurrentUser', 'LocalMachine') { try { $b = [byte[]]::new(16); [Security.Cryptography.RNGCryptoServiceProvider]::new().GetBytes($b); $e = [Security.Cryptography.ProtectedData]::Protect($b, $null, $s); $d = [Security.Cryptography.ProtectedData]::Unprotect($e, $null, $s); if ([Convert]::ToBase64String($d) -eq [Convert]::ToBase64String($b)) { 'MMP_DPAPI_' + $s + '=ok' } else { 'MMP_DPAPI_' + $s + '=mismatch' } } catch { $h = $_.Exception.HResult; if ($_.Exception.InnerException) { $h = $_.Exception.InnerException.HResult }; 'MMP_DPAPI_' + $s + '=fail_' + ('{0:X8}' -f $h) } }",
   "$users = @('S-1-1-0', 'S-1-5-11', 'S-1-5-32-545')",
-  "foreach ($k in 'EXE', 'DIR') { try { $t = $env:EMS_PROBE_EXE; if (-not $t) { 'EMS_ACL_' + $k + '=none'; continue }; $m = 0xD0006; $acl = $null; if ($k -eq 'DIR') { $t = [IO.Path]::GetDirectoryName($t); $m = 0xD0046; $acl = [IO.Directory]::GetAccessControl($t, 'Access') } else { $acl = [IO.File]::GetAccessControl($t, 'Access') }; $w = 0; foreach ($a in $acl.GetAccessRules($true, $true, [Security.Principal.SecurityIdentifier])) { if ($a.AccessControlType -ne 'Allow') { continue }; if ([int]$a.PropagationFlags -band 2) { continue }; $sid = $a.IdentityReference.Value; if (($users -contains $sid) -and ([int64]$a.FileSystemRights -band $m)) { $w = 1 } }; 'EMS_ACL_' + $k + '=' + $w } catch { 'EMS_ACL_' + $k + '=error' } }",
-  "'EMS_DONE=1'",
+  "foreach ($k in 'EXE', 'DIR') { try { $t = $env:MMP_PROBE_EXE; if (-not $t) { 'MMP_ACL_' + $k + '=none'; continue }; $m = 0xD0006; $acl = $null; if ($k -eq 'DIR') { $t = [IO.Path]::GetDirectoryName($t); $m = 0xD0046; $acl = [IO.Directory]::GetAccessControl($t, 'Access') } else { $acl = [IO.File]::GetAccessControl($t, 'Access') }; $w = 0; foreach ($a in $acl.GetAccessRules($true, $true, [Security.Principal.SecurityIdentifier])) { if ($a.AccessControlType -ne 'Allow') { continue }; if ([int]$a.PropagationFlags -band 2) { continue }; $sid = $a.IdentityReference.Value; if (($users -contains $sid) -and ([int64]$a.FileSystemRights -band $m)) { $w = 1 } }; 'MMP_ACL_' + $k + '=' + $w } catch { 'MMP_ACL_' + $k + '=error' } }",
+  "'MMP_DONE=1'",
   'exit 0',
-// before each statement its number: a run that stops says where (EMS_STEP keeps the last one printed)
-].map((st, i, all) => (i === 0 || i === all.length - 1 ? st : `'EMS_STEP=${i}'; ${st}`)).join('; ');
+// before each statement its number: a run that stops says where (MMP_STEP keeps the last one printed)
+].map((st, i, all) => (i === 0 || i === all.length - 1 ? st : `'MMP_STEP=${i}'; ${st}`)).join('; ');
 
-const TOKEN = /^EMS_([A-Za-z_]{1,32})=([A-Za-z0-9_]{0,40})\r?$/;
+const TOKEN = /^MMP_([A-Za-z_]{1,32})=([A-Za-z0-9_]{0,40})\r?$/;
 function parse(stdout) {
   const out = {};
   for (const line of String(stdout).split('\n')) { const m = TOKEN.exec(line); if (m) out[m[1].toUpperCase()] = m[2]; }
@@ -72,7 +72,7 @@ function runPowerShell({ env = process.env, exePath, spawnFn = spawn, timeoutMs 
   const childEnv = {};
   for (const k of keep) if (env[k] != null) childEnv[k] = env[k];
   childEnv.Path = [path.win32.join(root, 'System32'), root, path.win32.join(root, 'System32', 'WindowsPowerShell', 'v1.0')].join(';');
-  if (exePath) childEnv.EMS_PROBE_EXE = exePath;
+  if (exePath) childEnv.MMP_PROBE_EXE = exePath;
   Object.assign(childEnv, extraEnv);
   const t0 = Date.now();
   return new Promise(resolve => {
@@ -102,7 +102,7 @@ function sha256File(file) {
   });
 }
 
-// passive facts (no child process). `sea`: running as the single executable (the hash is of ems.exe, not of node)
+// passive facts (no child process). `sea`: running as the single executable (the hash is of mmp.exe, not of node)
 async function passive({ platform = process.platform, env = process.env, execPath = process.execPath, sea = false, readFn } = {}) {
   const sess = env.SESSIONNAME;
   const out = {

@@ -1,4 +1,4 @@
-// EMS web: login, routes (all state in the hash URL), navigation, focus. Times are stored in UTC and shown in display_tz.
+// MMP web: login, routes (all state in the hash URL), navigation, focus. Times are stored in UTC and shown in display_tz.
 import { createRoot } from 'react-dom/client';
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { t } from './strings';
@@ -112,8 +112,8 @@ function App() {
     // carries the old one) — the login shows only when that says so too
     const out = () => { const n = ++meSeq.current; asking.current++; api('/api/v1/me').then(v => { if (n === meSeq.current) setMeRaw(v); }, e => { if (n === meSeq.current && e.status === 401) { setExpired(true); setMeRaw(null); } }).finally(() => { asking.current--; }); };
     const again = () => recheck();
-    window.addEventListener('ems-logout', out); window.addEventListener('ems-recheck', again);
-    return () => { window.removeEventListener('ems-logout', out); window.removeEventListener('ems-recheck', again); };
+    window.addEventListener('mmp-logout', out); window.addEventListener('mmp-recheck', again);
+    return () => { window.removeEventListener('mmp-logout', out); window.removeEventListener('mmp-recheck', again); };
   }, [recheck, setMe]);
   useEffect(() => { if (me === null) clearDrafts(); }, [me]);   // signed out: nothing typed for an alert is kept for whoever signs in next
   const r = me ? resolve(route, me) : null;

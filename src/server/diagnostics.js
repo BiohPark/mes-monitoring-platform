@@ -13,8 +13,8 @@ const { verdict, finalizeLag } = require('./diag-rules');
 const { isReason, isEventCode } = require('./reasons');
 
 const { LOOPBACK, validity } = require('./tlsconf');
-const ENV_NAMES = ['EMS_DB_CA_FILE', 'EMS_DB_SERVER', 'EMS_DB_PORT', 'EMS_DB_NAME', 'EMS_DB_USER', 'EMS_DB_PASSWORD', 'EMS_DB_TRUST_CERT', 'EMS_PORT', 'EMS_HOST', 'EMS_HOSTS', 'EMS_TLS_PFX', 'EMS_TLS_PFX_PASSWORD', 'EMS_PLAIN_HTTP', 'EMS_PROXY', 'EMS_HSTS', 'EMS_SECRETS_FILE', 'EMS_LOG_DIR', 'EMS_RUN_DIR',
-  'EMS_COOKIE_SECURE', 'EMS_SHUTDOWN_MS', 'EMS_LOCK_CHECK_MS', 'EMS_ADMIN_PASSWORD', 'EMS_MIGRATE_USER', 'EMS_MIGRATE_PASSWORD', 'HTTP_PROXY', 'HTTPS_PROXY', 'NO_PROXY'];
+const ENV_NAMES = ['MMP_DB_CA_FILE', 'MMP_DB_SERVER', 'MMP_DB_PORT', 'MMP_DB_NAME', 'MMP_DB_USER', 'MMP_DB_PASSWORD', 'MMP_DB_TRUST_CERT', 'MMP_PORT', 'MMP_HOST', 'MMP_HOSTS', 'MMP_TLS_PFX', 'MMP_TLS_PFX_PASSWORD', 'MMP_PLAIN_HTTP', 'MMP_PROXY', 'MMP_HSTS', 'MMP_SECRETS_FILE', 'MMP_LOG_DIR', 'MMP_RUN_DIR',
+  'MMP_COOKIE_SECURE', 'MMP_SHUTDOWN_MS', 'MMP_LOCK_CHECK_MS', 'MMP_ADMIN_PASSWORD', 'MMP_MIGRATE_USER', 'MMP_MIGRATE_PASSWORD', 'HTTP_PROXY', 'HTTPS_PROXY', 'NO_PROXY'];
 
 const step = async (fn, fallback = null) => { try { return await fn(); } catch (e) { return fallback === null ? { error: e.code || e.name || 'error', number: e.number } : fallback; } };
 // read only: a missing folder is reported, not made
@@ -126,8 +126,8 @@ async function collect({ pool, engine = null, log = null, env = process.env, log
       uptime_s: Math.round(process.uptime()), started_utc: startedMs ? new Date(startedMs).toISOString() : null, restart_count: engine ? engine.restartCount : null },
     config: {
       env: Object.fromEntries(ENV_NAMES.map(n => [n, env[n] != null && env[n] !== ''])),
-      port: Number(env.EMS_PORT || 8480), bind: !env.EMS_HOST || LOOPBACK.test(env.EMS_HOST) ? 'loopback' : env.EMS_HOST === '0.0.0.0' || env.EMS_HOST === '::' ? 'all' : 'address',
-      cookie_secure: env.EMS_COOKIE_SECURE === '1', trust_cert: env.EMS_DB_TRUST_CERT === '1', db_cert: dbCertState(env),
+      port: Number(env.MMP_PORT || 8480), bind: !env.MMP_HOST || LOOPBACK.test(env.MMP_HOST) ? 'loopback' : env.MMP_HOST === '0.0.0.0' || env.MMP_HOST === '::' ? 'all' : 'address',
+      cookie_secure: env.MMP_COOKIE_SECURE === '1', trust_cert: env.MMP_DB_TRUST_CERT === '1', db_cert: dbCertState(env),
       tls: tls ? { mode: tls.mode, ...(tls.reason ? { reason: tls.reason } : {}), cert: tls.cert ? { ...tls.cert, ...validity(tls.cert) } : null } : null, secrets,
       log_dir: logDir, log_dir_state: logDir ? dirState(logDir) : null, run_dir: runDir, run_dir_state: runDir ? dirState(runDir) : null,
     },
@@ -236,7 +236,7 @@ function siteSafePerm(list, ids) {
 function shareText(d, { events = 100 } = {}) {
   const tableIds = new Map();
   if (d.db && d.db.access && !d.db.access.error) d = { ...d, db: { ...d.db, access: { missing: siteSafePerm(d.db.access.missing, tableIds), denied: siteSafePerm(d.db.access.denied, tableIds) } } };
-  const L = [`EMS diagnostics ${d.at_utc}`];
+  const L = [`MMP diagnostics ${d.at_utc}`];
   const kv = (prefix, o, keys) => { for (const k of keys || Object.keys(o || {})) if (o && k in o) L.push(`${prefix}.${k}: ${val(deep(o[k]))}`); };
   // stored reason codes: only ours or the failure map's (reasons.js says why a shape test is not enough here)
   // counts under a key that became "?" add up instead of overwriting each other

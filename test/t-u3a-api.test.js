@@ -17,9 +17,9 @@ test('U3a API: a refused save names the fields; duplicates name the real key; ha
     let b = await bad(c.post('/api/v1/admin/sources', { source_type: 'http_check', name: '', interval_s: 0, config_json: { url: 'ftp://x', method: 'PUT', auth: { type: 'bearer', token_env: 'HOME' }, conditions: [{ field: 'nope', op: '==' }], values: { q: 'x' } } }), 400);
     assert.deepStrictEqual(Object.keys(b.fields).sort(), ['config_json.auth.token_env', 'config_json.conditions', 'config_json.method', 'config_json.url', 'config_json.values', 'interval_s', 'name']);
     assert.ok(b.errors.length >= 7 && b.fields.name[0] === 'name is required');
-    b = await bad(c.post('/api/v1/admin/sources', { source_type: 'sql_scan', name: 's', config_json: { server: '', database: 'd', user_env: 'EMS_SRC_U', password_env: 'EMS_SRC_P', port: 70000, query: 'DELETE x' } }), 400);
+    b = await bad(c.post('/api/v1/admin/sources', { source_type: 'sql_scan', name: 's', config_json: { server: '', database: 'd', user_env: 'MMP_SRC_U', password_env: 'MMP_SRC_P', port: 70000, query: 'DELETE x' } }), 400);
     assert.deepStrictEqual(Object.keys(b.fields).sort(), ['config_json.port', 'config_json.query', 'config_json.server']);
-    b = await bad(c.post('/api/v1/admin/sources', { source_type: 'sql_scan', name: 's', config_json: { server: 'x', database: 'd', user_env: 'EMS_SRC_U', query: 'SELECT 1 AS v' } }), 400);
+    b = await bad(c.post('/api/v1/admin/sources', { source_type: 'sql_scan', name: 's', config_json: { server: 'x', database: 'd', user_env: 'MMP_SRC_U', query: 'SELECT 1 AS v' } }), 400);
     assert.deepStrictEqual(Object.keys(b.fields), ['config_json.password_env']);
     assert.deepStrictEqual(Object.keys((await bad(c.post('/api/v1/admin/channels', { name: 'c2', kind: 'log', group_wait_s: null }), 400)).fields), ['group_wait_s'], 'not a database error');
     b = await bad(c.post('/api/v1/admin/targets', { name: 'x'.repeat(129) }), 400);
@@ -37,7 +37,7 @@ test('U3a API: a refused save names the fields; duplicates name the real key; ha
     assert.deepStrictEqual(Object.keys(b.fields).sort(), ['direction', 'enter_n', 'signal_id']);
     assert.deepStrictEqual(Object.keys((await bad(c.post('/api/v1/admin/policies', { signal_id: 999999, exit_n: 0 }), 400)).fields).sort(), ['exit_n', 'signal_id']);
     // a port saved as digits in text (rows from before the check) can still be saved
-    assert.strictEqual((await c.post('/api/v1/admin/sources', { source_type: 'sql_scan', name: 'text-port', config_json: { server: 'db', database: 'd', user_env: 'EMS_SRC_U', password_env: 'EMS_SRC_P', port: '1433', query: 'SELECT 1 AS v' } })).config_json.port, '1433');
+    assert.strictEqual((await c.post('/api/v1/admin/sources', { source_type: 'sql_scan', name: 'text-port', config_json: { server: 'db', database: 'd', user_env: 'MMP_SRC_U', password_env: 'MMP_SRC_P', port: '1433', query: 'SELECT 1 AS v' } })).config_json.port, '1433');
     b = await bad(c.post('/api/v1/admin/maintenance', { name: 'w', reason: 'planned work', kind: 'weekly', weekdays: 0, local_start: '25:00', duration_min: 0, tz: 'Nowhere/X', scope: 'target', scope_id: 12345 }), 400);
     assert.deepStrictEqual(Object.keys(b.fields).sort(), ['duration_min', 'local_start', 'scope_id', 'tz', 'weekdays']);
     b = await bad(c.post('/api/v1/admin/users', { login: 'bad login', role: 'x', password: 'short' }), 400);

@@ -1,7 +1,7 @@
 'use strict';
 // Rollup v2 (P-3) and retention. Storage is UTC; the daily job hour and the daily table follow the display time zone.
 //
-// Every writer of storage rows takes the applock 'ems_storage_writer' first (one writer at a time: the engine's
+// Every writer of storage rows takes the applock 'mmp_storage_writer' first (one writer at a time: the engine's
 // per-signal transaction, roll, finalize, purge, and the admin save that changes a signal's meaning). Inside, the
 // storage gate's order holds: bucket_state before sample_raw (docs/storage-gate.md, lock rules).
 //   roll      a dirty, non-final bucket: its summary is recomputed from raw (count/sum/min/max per config_version)
@@ -53,7 +53,7 @@ function stateSeconds(startKey, transitions, from, to) {
 // waitMs stays below the request timeout (30 s): a busy lock comes back as EWRITER_BUSY from the server, not as a request
 // timeout that would read as "the database is away"
 async function writerLock(req, waitMs = 20000) {
-  const rc = (await req().input('w', sql.Int, waitMs).query("DECLARE @rc int; EXEC @rc = sp_getapplock @Resource = 'ems_storage_writer', @LockMode = 'Exclusive', @LockOwner = 'Transaction', @LockTimeout = @w; SELECT @rc AS rc")).recordset[0].rc;
+  const rc = (await req().input('w', sql.Int, waitMs).query("DECLARE @rc int; EXEC @rc = sp_getapplock @Resource = 'mmp_storage_writer', @LockMode = 'Exclusive', @LockOwner = 'Transaction', @LockTimeout = @w; SELECT @rc AS rc")).recordset[0].rc;
   if (rc < 0) throw Object.assign(new Error('storage writer busy'), { code: 'EWRITER_BUSY' });
 }
 async function inTx(pool, fn) {

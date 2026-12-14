@@ -1,11 +1,11 @@
 'use strict';
 // CI: wait until the test SQL Server accepts the SA login (up to ~2 minutes), then create any empty databases named
-// on the command line (e.g. `ems_ci_smoke` for the bundle smoke start). Uses the platform's own connection code.
+// on the command line (e.g. `mmp_ci_smoke` for the bundle smoke start). Uses the platform's own connection code.
 const { dbConfig, connect } = require('../../src/server/db');
 
 const env = {
-  EMS_DB_SERVER: process.env.EMS_TEST_DB_HOST || '127.0.0.1', EMS_DB_PORT: process.env.EMS_TEST_DB_PORT || '14330',
-  EMS_DB_USER: 'sa', EMS_DB_PASSWORD: process.env.EMS_SA_PASSWORD, EMS_DB_TRUST_CERT: '1', EMS_DB_NAME: 'master',
+  MMP_DB_SERVER: process.env.MMP_TEST_DB_HOST || '127.0.0.1', MMP_DB_PORT: process.env.MMP_TEST_DB_PORT || '14330',
+  MMP_DB_USER: 'sa', MMP_DB_PASSWORD: process.env.MMP_SA_PASSWORD, MMP_DB_TRUST_CERT: '1', MMP_DB_NAME: 'master',
 };
 
 (async () => {

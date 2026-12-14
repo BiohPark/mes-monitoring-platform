@@ -223,7 +223,7 @@ test('U3a: forms end to end — test collection, save, next cycle; field errors;
     await page.click('nav a:text-is("요약")');
     await seen('[data-testid=board-t1-summary]');
     // the hanging test is the only request that could still be open: it is gone from the page and from the engine
-    let left = -1; for (let i = 0; i < 40 && left !== 0; i++) { await sleep(100); left = await page.evaluate(() => window.__ems.fetches.size); }
+    let left = -1; for (let i = 0; i < 40 && left !== 0; i++) { await sleep(100); left = await page.evaluate(() => window.__mmp.fetches.size); }
     assert.strictEqual(left, 0, 'the request was cancelled');
     for (let i = 0; i < 40 && app.engine.probingCount; i++) await sleep(100);
     assert.strictEqual(app.engine.probingCount, 0, 'and the collection behind it');
@@ -269,7 +269,7 @@ test('U3a: maintenance times are typed in the display time zone whatever the bro
     await c.put('/api/v1/admin/settings/display_tz', { value: 'Europe/Berlin' });
     await page.goto('about:blank'); await page.goto(`${app.base}/#/summary`);
     await page.locator('[data-testid=board-t1-summary]').waitFor({ timeout: 10000 });
-    await page.waitForFunction(() => window.__ems.fetches.size === 0);
+    await page.waitForFunction(() => window.__mmp.fetches.size === 0);
     await page.evaluate(() => { location.hash = '#/admin/maintenance'; });
     await page.locator('[data-testid=admin-maintenance] table').waitFor({ timeout: 10000 });
     await page.fill('#fld-name', 'autumn'); await page.fill('#fld-reason', 'planned work'); await page.fill('#fld-start_utc', '2026-10-25 02:30'); await page.fill('#fld-end_utc', '2026-10-25 04:00');

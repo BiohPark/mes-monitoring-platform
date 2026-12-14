@@ -158,6 +158,6 @@ test('U1b: values, thresholds, state band, sample gaps; ranges; refresh keeps th
       assert.deepStrictEqual((await page.locator('main tbody tr td:nth-child(2) a').allInnerTexts()).sort(), ['Platform', 'chart-b'], 'signals without a service');
     }
     await sleep(200);
-    assert.deepStrictEqual(await page.evaluate(() => window.__ems.fetches.size), 0, 'nothing left in flight');
+    assert.deepStrictEqual(await page.evaluate(() => window.__mmp.fetches.size), 0, 'nothing left in flight');
   } finally { hold = false; await browser.close(); await app.close(); await pool.close(); }
 });

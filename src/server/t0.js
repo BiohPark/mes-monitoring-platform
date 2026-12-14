@@ -7,14 +7,14 @@ const { readAsset, typeOf, inSea } = require('./assets');
 const { hashPassword, verifyPassword } = require('./auth');
 
 const env = k => process.env[k];
-const port = Number(env('EMS_PORT') || 8480);
+const port = Number(env('MMP_PORT') || 8480);
 
 async function dbCheck() {
-  if (!env('EMS_DB_SERVER')) return { ok: false, skipped: 'EMS_DB_SERVER not set' };
+  if (!env('MMP_DB_SERVER')) return { ok: false, skipped: 'MMP_DB_SERVER not set' };
   const pool = new sql.ConnectionPool({
-    server: env('EMS_DB_SERVER'), port: Number(env('EMS_DB_PORT') || 1433), database: env('EMS_DB_NAME') || 'master',
-    user: env('EMS_DB_USER'), password: env('EMS_DB_PASSWORD'),
-    options: { encrypt: true, trustServerCertificate: env('EMS_DB_TRUST_CERT') === '1' }, connectionTimeout: 8000, requestTimeout: 8000,
+    server: env('MMP_DB_SERVER'), port: Number(env('MMP_DB_PORT') || 1433), database: env('MMP_DB_NAME') || 'master',
+    user: env('MMP_DB_USER'), password: env('MMP_DB_PASSWORD'),
+    options: { encrypt: true, trustServerCertificate: env('MMP_DB_TRUST_CERT') === '1' }, connectionTimeout: 8000, requestTimeout: 8000,
   });
   const started = Date.now();
   try {
@@ -44,7 +44,7 @@ async function main() {
     if (!buf) return reply.code(404).send('not found');
     return reply.type(typeOf(name)).send(buf);
   });
-  await app.listen({ port, host: env('EMS_HOST') || '127.0.0.1' });
+  await app.listen({ port, host: env('MMP_HOST') || '127.0.0.1' });
   const ms = Number(process.hrtime.bigint() - t0) / 1e6;
   console.log(JSON.stringify({ event: 'ready', port, sea: inSea, startup_ms: Math.round(ms), process_uptime_ms: Math.round(process.uptime() * 1000) }));
 }

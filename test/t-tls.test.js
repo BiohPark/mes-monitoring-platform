@@ -11,7 +11,7 @@ const http = require('node:http');
 const tls = require('node:tls');
 const net = require('node:net');
 const { execFileSync } = require('node:child_process');
-const { skipNoDb, freshDb, startApp, runtimeLogin, spawnEms, sleep, dbEnv, ADMIN_PW } = require('./helpers');
+const { skipNoDb, freshDb, startApp, runtimeLogin, spawnMmp, sleep, dbEnv, ADMIN_PW } = require('./helpers');
 const { ensureBuilt } = require('./browser');
 const { tlsMode, readPfx } = require('../src/server/tlsconf');
 const { verdict } = require('../src/server/diag-rules');
@@ -19,11 +19,11 @@ const { shareText } = require('../src/server/diagnostics');
 const { connect, dbConfig, migrate } = require('../src/server/db');
 
 const PW = 'pfx-test-password';
-const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'ems-tls-'));
+const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'mmp-tls-'));
 const ssl = (...a) => execFileSync('openssl', a, { stdio: ['ignore', 'pipe', 'pipe'] });
 // a self-signed certificate for `names` (DNS) and 127.0.0.1, valid until `days` from now (negative: already over), as a PFX
 // from: days from now the certificate starts being valid (default: it already is)
-function makePfx(name, { names = ['ems.plant.example'], days = 30, from = null, password = PW, legacy = false } = {}) {
+function makePfx(name, { names = ['mmp.plant.example'], days = 30, from = null, password = PW, legacy = false } = {}) {
   const key = path.join(dir, `${name}.key`); const crt = path.join(dir, `${name}.crt`); const pfx = path.join(dir, `${name}.pfx`);
   const san = [...names.map(n => `DNS:${n}`), 'IP:127.0.0.1'].join(',');
   if (days > 0 && !from) ssl('req', '-x509', '-newkey', 'rsa:2048', '-nodes', '-keyout', key, '-out', crt, '-days', String(days), '-subj', `/CN=${names[0]}`, '-addext', `subjectAltName=${san}`);
@@ -52,18 +52,18 @@ const get = (port, p, { ca, host = '127.0.0.1', method = 'GET', headers = {}, bo
 
 test('TLS settings: which mode, and what is refused', () => {
   assert.strictEqual(tlsMode({}), 'plain_loopback');
-  for (const h of ['127.0.0.1', 'localhost', '::1', '127.0.0.5']) assert.strictEqual(tlsMode({ EMS_HOST: h }), 'plain_loopback', h);
-  for (const h of ['0.0.0.0', '::', '10.1.2.3', 'ems.plant.example', '127.0.0.1.example']) assert.throws(() => tlsMode({ EMS_HOST: h }), e => e.code === 'plain_http_refused', h);
-  assert.strictEqual(tlsMode({ EMS_HOST: '0.0.0.0', EMS_PLAIN_HTTP: '1', EMS_PROXY: '10.9.9.9' }), 'plain_network');
-  for (const p of [undefined, '', 'proxy.example', '10.9.9.9/24']) assert.throws(() => tlsMode({ EMS_HOST: '0.0.0.0', EMS_PLAIN_HTTP: '1', EMS_PROXY: p }), e => e.code === 'plain_http_needs_proxy', String(p));
-  assert.strictEqual(tlsMode({ EMS_HOST: '0.0.0.0', EMS_TLS_PFX: 'x.pfx' }), 'https');
-  assert.strictEqual(tlsMode({ EMS_TLS_PFX: 'x.pfx' }), 'https', 'also on this machine only');
-  assert.throws(() => tlsMode({ EMS_TLS_PFX: 'x.pfx', EMS_PLAIN_HTTP: '1' }), e => e.code === 'tls_config_conflict');
-  assert.strictEqual(tlsMode({ EMS_HOST: '0.0.0.0', EMS_PLAIN_HTTP: 'yes', EMS_TLS_PFX: 'x.pfx' }), 'https', 'only "1" is the exception');
+  for (const h of ['127.0.0.1', 'localhost', '::1', '127.0.0.5']) assert.strictEqual(tlsMode({ MMP_HOST: h }), 'plain_loopback', h);
+  for (const h of ['0.0.0.0', '::', '10.1.2.3', 'mmp.plant.example', '127.0.0.1.example']) assert.throws(() => tlsMode({ MMP_HOST: h }), e => e.code === 'plain_http_refused', h);
+  assert.strictEqual(tlsMode({ MMP_HOST: '0.0.0.0', MMP_PLAIN_HTTP: '1', MMP_PROXY: '10.9.9.9' }), 'plain_network');
+  for (const p of [undefined, '', 'proxy.example', '10.9.9.9/24']) assert.throws(() => tlsMode({ MMP_HOST: '0.0.0.0', MMP_PLAIN_HTTP: '1', MMP_PROXY: p }), e => e.code === 'plain_http_needs_proxy', String(p));
+  assert.strictEqual(tlsMode({ MMP_HOST: '0.0.0.0', MMP_TLS_PFX: 'x.pfx' }), 'https');
+  assert.strictEqual(tlsMode({ MMP_TLS_PFX: 'x.pfx' }), 'https', 'also on this machine only');
+  assert.throws(() => tlsMode({ MMP_TLS_PFX: 'x.pfx', MMP_PLAIN_HTTP: '1' }), e => e.code === 'tls_config_conflict');
+  assert.strictEqual(tlsMode({ MMP_HOST: '0.0.0.0', MMP_PLAIN_HTTP: 'yes', MMP_TLS_PFX: 'x.pfx' }), 'https', 'only "1" is the exception');
 
-  const good = makePfx('unit', { names: ['ems.plant.example', 'ems2.plant.example', '*.wild.example'] });
+  const good = makePfx('unit', { names: ['mmp.plant.example', 'mmp2.plant.example', '*.wild.example'] });
   const r = readPfx(good.pfx, PW);
-  assert.deepStrictEqual([r.facts.cn, r.facts.dns, r.facts.ips, r.facts.self_signed, r.facts.days_left >= 28 && r.facts.days_left <= 30], ['ems.plant.example', ['ems.plant.example', 'ems2.plant.example', '*.wild.example'], ['127.0.0.1'], true, true]);
+  assert.deepStrictEqual([r.facts.cn, r.facts.dns, r.facts.ips, r.facts.self_signed, r.facts.days_left >= 28 && r.facts.days_left <= 30], ['mmp.plant.example', ['mmp.plant.example', 'mmp2.plant.example', '*.wild.example'], ['127.0.0.1'], true, true]);
   const why = (file, pw) => { try { readPfx(file, pw); return null; } catch (e) { return [e.code, e.reason]; } };
   assert.deepStrictEqual(why(good.pfx, 'not-the-password'), ['tls_pfx_unreadable', 'password']);
   assert.deepStrictEqual(why(good.pfx, undefined), ['tls_pfx_unreadable', 'password'], 'no password given');
@@ -92,15 +92,15 @@ test('TLS settings: which mode, and what is refused', () => {
   assert.deepStrictEqual(v({ mode: 'plain_http_refused', cert: null }), ['fail:web_port_refused']);
   assert.deepStrictEqual(v({ mode: 'tls_pfx_unreadable', reason: 'password', cert: null }), ['fail:tls_pfx_unreadable']);
   assert.deepStrictEqual(v({ mode: 'https', cert: { days_left: 100, not_yet_valid: true } }), ['fail:tls_cert_not_yet_valid']);
-  const text = shareText({ at_utc: new Date().toISOString(), app: {}, db: { error: 'no_connection' }, config: { env: {}, tls: { mode: 'https', cert: r.facts }, secrets: { source: 'dpapi', count: 3, ignored: 1, shadowed: ['EMS_SRC_SITE_TOKEN'] } } });
+  const text = shareText({ at_utc: new Date().toISOString(), app: {}, db: { error: 'no_connection' }, config: { env: {}, tls: { mode: 'https', cert: r.facts }, secrets: { source: 'dpapi', count: 3, ignored: 1, shadowed: ['MMP_SRC_SITE_TOKEN'] } } });
   assert.match(text, /^tls\.mode: https$/m); assert.match(text, /^tls\.cert: days_left=\d+ self_signed=true names=4$/m);
   assert.match(text, /^secrets\.source: dpapi$/m); assert.match(text, /^secrets\.count: 3$/m); assert.match(text, /^secrets\.shadowed: 1$/m);
-  assert.ok(!/plant\.example|EMS_SRC_SITE_TOKEN|127\.0\.0\.1/.test(text), 'the certificate\'s names and the collectors\' variable names stay on the site');
+  assert.ok(!/plant\.example|MMP_SRC_SITE_TOKEN|127\.0\.0\.1/.test(text), 'the certificate\'s names and the collectors\' variable names stay on the site');
 });
 
 test('HTTPS: only HTTPS on the port, TLS 1.2 or newer, Secure cookie, HSTS, certificate names, renewal without a restart, time limit', { skip: skipNoDb, timeout: 120e3 }, async () => {
   const pool = await freshDb('tls');
-  const a = makePfx('a', { names: ['ems.plant.example', '*.wild.example'] });
+  const a = makePfx('a', { names: ['mmp.plant.example', '*.wild.example'] });
   const cfg = readPfx(a.pfx, PW);
   const app = await startApp(pool, { api: { tls: cfg, requestTimeoutMs: 1000 } });
   try {
@@ -116,26 +116,26 @@ test('HTTPS: only HTTPS on the port, TLS 1.2 or newer, Secure cookie, HSTS, cert
     assert.match(await oldTls(), /PROTOCOL|ALERT|VERSION|ECONNRESET/i);
     const modern = await new Promise(res => { const s = tls.connect({ host: '127.0.0.1', port, ca: a.crt, minVersion: 'TLSv1.2' }, () => { const v = s.getProtocol(); s.destroy(); res(v); }); s.on('error', e => res(e.code)); });
     assert.match(modern, /^TLSv1\.[23]$/);
-    // the session cookie is Secure whatever EMS_COOKIE_SECURE says
+    // the session cookie is Secure whatever MMP_COOKIE_SECURE says
     const login = await get(port, '/api/v1/login', { ca: a.crt, method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ login: 'admin', password: ADMIN_PW }) });
     assert.strictEqual(login.status, 200);
     assert.match(String(login.headers['set-cookie']), /; Secure/);
-    // a certificate's names are not names of this server by themselves (a shared certificate names other things): EMS_HOSTS says
-    assert.strictEqual((await get(port, '/api/v1/health', { ca: a.crt, host: 'ems.plant.example' })).status, 421);
+    // a certificate's names are not names of this server by themselves (a shared certificate names other things): MMP_HOSTS says
+    assert.strictEqual((await get(port, '/api/v1/health', { ca: a.crt, host: 'mmp.plant.example' })).status, 421);
     // origin check with https
     const cookie = String(login.headers['set-cookie']).split(';')[0];
-    const out = h => get(port, '/api/v1/logout', { ca: a.crt, method: 'POST', headers: { 'content-type': 'application/json', cookie: 'ems_sid=none', ...h }, body: '{}' }).then(r => r.status);
+    const out = h => get(port, '/api/v1/logout', { ca: a.crt, method: 'POST', headers: { 'content-type': 'application/json', cookie: 'mmp_sid=none', ...h }, body: '{}' }).then(r => r.status);
     assert.deepStrictEqual([await out({ origin: `https://127.0.0.1:${port}` }), await out({ origin: `https://127.0.0.1:${port + 1}` }), await out({ origin: `http://127.0.0.1:${port}` })], [200, 403, 403], 'this origin; another port; the same address over plain HTTP');
     assert.strictEqual((await get(port, '/api/v1/me', { ca: a.crt, headers: { cookie } })).status, 200);
 
     // renewal: connections made after the new file is taken up show the new certificate and its names
-    const b = makePfx('b', { names: ['ems-new.plant.example'] });
+    const b = makePfx('b', { names: ['mmp-new.plant.example'] });
     assert.notStrictEqual(readPfx(b.pfx, PW).facts.serial, cfg.facts.serial);
     app.reloadTls(readPfx(b.pfx, PW));
     await assert.rejects(get(port, '/api/v1/health', { ca: a.crt }), 'the old certificate is not shown any more');
     const now = await get(port, '/api/v1/health', { ca: b.crt });
     assert.ok([200, 503].includes(now.status) && now.serial === readPfx(b.pfx, PW).facts.serial);
-    assert.strictEqual(app.tlsFacts().cn, 'ems-new.plant.example');
+    assert.strictEqual(app.tlsFacts().cn, 'mmp-new.plant.example');
     assert.match(await oldTls(), /PROTOCOL|ALERT|VERSION|ECONNRESET/i, 'after the renewal too');
     assert.strictEqual((await get(port, '/api/v1/me', { ca: b.crt, headers: { cookie } })).status, 200, 'sessions go on');
 
@@ -201,7 +201,7 @@ test('Proxy exception: plain HTTP is answered for the proxy and this machine onl
       const st = async p => { peer = p; return (await fetch(`http://127.0.0.1:${six.app.server.address().port}/api/v1/health`)).status; };
       assert.deepStrictEqual([await st('fd00:1::10') === 403, await st('fd00:1:0:0:0:0:0:10') === 403, await st('fd00:1::20'), await st('::1') === 403], [false, false, 403, false]);
     } finally { await six.app.close(); }
-    // HSTS: only with EMS_HSTS=1
+    // HSTS: only with MMP_HSTS=1
     const h = await get(withHsts.app.server.address().port, '/api/v1/health', { ca: a.crt });
     assert.strictEqual(h.headers['strict-transport-security'], 'max-age=31536000');
   } finally { await withHsts.app.close(); await app.close(); await pool.close(); }
@@ -209,24 +209,24 @@ test('Proxy exception: plain HTTP is answered for the proxy and this machine onl
 
 test('Start: a network address needs HTTPS or the proxy exception; with a PFX the bundle answers over HTTPS and takes up a renewed file', { skip: skipNoDb, timeout: 180e3 }, async () => {
   ensureBuilt();
-  const db = 'ems_t_tls_boot';
+  const db = 'mmp_t_tls_boot';
   const pool = await freshDb('tls_boot');
   const rt = await runtimeLogin('tls_boot', db);
   // --migrate-only applies the grants (the schema is there already)
-  const mig = spawnEms({ ...dbEnv(), EMS_DB_NAME: db, EMS_MIGRATE_USER: 'sa', EMS_MIGRATE_PASSWORD: process.env.EMS_SA_PASSWORD }, ['--migrate-only']);
+  const mig = spawnMmp({ ...dbEnv(), MMP_DB_NAME: db, MMP_MIGRATE_USER: 'sa', MMP_MIGRATE_PASSWORD: process.env.MMP_SA_PASSWORD }, ['--migrate-only']);
   assert.strictEqual(await mig.exited, 0);
-  const refused = async (env, event) => { const p = spawnEms({ ...rt.env, EMS_PORT: '0', ...env }); const code = await p.exited; const e = p.events.find(x => x.event === event); assert.ok(e, `${event}; saw ${p.events.map(x => x.event).join(',')}`); assert.strictEqual(code, 5); return e; };
+  const refused = async (env, event) => { const p = spawnMmp({ ...rt.env, MMP_PORT: '0', ...env }); const code = await p.exited; const e = p.events.find(x => x.event === event); assert.ok(e, `${event}; saw ${p.events.map(x => x.event).join(',')}`); assert.strictEqual(code, 5); return e; };
   try {
-    assert.match((await refused({ EMS_HOST: '0.0.0.0' }, 'plain_http_refused')).hint, /EMS_TLS_PFX/);
-    await refused({ EMS_HOST: '0.0.0.0', EMS_PLAIN_HTTP: '1', EMS_TLS_PFX: 'x.pfx' }, 'tls_config_conflict');
-    assert.match((await refused({ EMS_HOST: '0.0.0.0', EMS_PLAIN_HTTP: '1' }, 'plain_http_needs_proxy')).hint, /EMS_PROXY/);
-    const a = makePfx('boot', { names: ['ems.plant.example'] });
-    const bad = await refused({ EMS_HOST: '0.0.0.0', EMS_TLS_PFX: a.pfx, EMS_TLS_PFX_PASSWORD: 'not-the-password' }, 'tls_pfx_unreadable');
+    assert.match((await refused({ MMP_HOST: '0.0.0.0' }, 'plain_http_refused')).hint, /MMP_TLS_PFX/);
+    await refused({ MMP_HOST: '0.0.0.0', MMP_PLAIN_HTTP: '1', MMP_TLS_PFX: 'x.pfx' }, 'tls_config_conflict');
+    assert.match((await refused({ MMP_HOST: '0.0.0.0', MMP_PLAIN_HTTP: '1' }, 'plain_http_needs_proxy')).hint, /MMP_PROXY/);
+    const a = makePfx('boot', { names: ['mmp.plant.example'] });
+    const bad = await refused({ MMP_HOST: '0.0.0.0', MMP_TLS_PFX: a.pfx, MMP_TLS_PFX_PASSWORD: 'not-the-password' }, 'tls_pfx_unreadable');
     assert.strictEqual(bad.reason, 'password');
     assert.ok(!JSON.stringify(bad).includes('not-the-password'));
 
     // the approved exception: starts, and says so
-    const plain = spawnEms({ ...rt.env, EMS_PORT: '0', EMS_HOST: '0.0.0.0', EMS_PLAIN_HTTP: '1', EMS_PROXY: '10.9.9.9' });
+    const plain = spawnMmp({ ...rt.env, MMP_PORT: '0', MMP_HOST: '0.0.0.0', MMP_PLAIN_HTTP: '1', MMP_PROXY: '10.9.9.9' });
     try {
       const ready = await plain.wait('ready');
       assert.strictEqual(ready.tls, 'plain_network');
@@ -234,12 +234,12 @@ test('Start: a network address needs HTTPS or the proxy exception; with a PFX th
       assert.ok([200, 503].includes((await fetch(`http://127.0.0.1:${ready.port}/api/v1/health`)).status));
     } finally { await plain.kill(); }
     await sleep(200);
-    await pool.request().query('DELETE FROM heartbeat');   // (the killed process's last heartbeat is not "another EMS")
+    await pool.request().query('DELETE FROM heartbeat');   // (the killed process's last heartbeat is not "another MMP")
 
     // HTTPS, an expired certificate does not stop the start (it is said); a renewed file is taken up
-    const old = makePfx('expired', { names: ['ems.plant.example'], days: -1 });
+    const old = makePfx('expired', { names: ['mmp.plant.example'], days: -1 });
     const live = path.join(dir, 'live.pfx'); fs.copyFileSync(old.pfx, live);
-    const p = spawnEms({ ...rt.env, EMS_PORT: '0', EMS_HOST: '0.0.0.0', EMS_TLS_PFX: live, EMS_TLS_PFX_PASSWORD: PW, EMS_TLS_CHECK_MS: '300' });
+    const p = spawnMmp({ ...rt.env, MMP_PORT: '0', MMP_HOST: '0.0.0.0', MMP_TLS_PFX: live, MMP_TLS_PFX_PASSWORD: PW, MMP_TLS_CHECK_MS: '300' });
     try {
       const ready = await p.wait('ready');
       assert.strictEqual(ready.tls, 'https');
@@ -252,7 +252,7 @@ test('Start: a network address needs HTTPS or the proxy exception; with a PFX th
       fs.copyFileSync(a.pfx, live);
       await p.wait('tls_reloaded');
       // now a valid certificate is in service: a file that is over, or not valid yet, does not replace it
-      const future = makePfx('future', { names: ['ems.plant.example'], from: 5, days: 30 });
+      const future = makePfx('future', { names: ['mmp.plant.example'], from: 5, days: 30 });
       for (const [file, reason] of [[old.pfx, 'expired'], [future.pfx, 'not_yet_valid']]) {
         const n = p.events.length;
         fs.copyFileSync(file, live);

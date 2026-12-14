@@ -18,11 +18,11 @@ test('B6 release folder: checksums, SBOM, no dev tools', { timeout: 120000 }, as
   const { release, purl } = await import('../build/release.mjs');
   assert.strictEqual(purl('@azure/core-auth', '1.2.3'), 'pkg:npm/%40azure/core-auth@1.2.3');
   // a stand-in project: the real bundle's metafiles and packages, a stand-in executable
-  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'ems-rel-'));
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'mmp-rel-'));
   fs.mkdirSync(path.join(tmp, 'dist'));
   for (const f of ['meta-server.json', 'meta-web.json', 'THIRD_PARTY_LICENSES', 'build-stamp.json']) fs.copyFileSync(path.join(dist, f), path.join(tmp, 'dist', f));
   fs.writeFileSync(path.join(tmp, 'dist', 'NODE_LICENSE'), 'node license text');
-  fs.writeFileSync(path.join(tmp, 'dist', 'ems.exe'), 'not really an executable');
+  fs.writeFileSync(path.join(tmp, 'dist', 'mmp.exe'), 'not really an executable');
   const exeSha = crypto.createHash('sha256').update('not really an executable').digest('hex');
   fs.writeFileSync(path.join(tmp, 'dist', 'build-info-win-x64.json'), JSON.stringify({ node: 'v24.0.0', sha256: exeSha, runtime_sha256: 'r'.repeat(64) }));
   fs.cpSync(path.join(root, 'ops'), path.join(tmp, 'ops'), { recursive: true });
@@ -40,7 +40,7 @@ test('B6 release folder: checksums, SBOM, no dev tools', { timeout: 120000 }, as
   const walk = d => fs.readdirSync(d, { withFileTypes: true }).flatMap(e => (e.isDirectory() ? walk(path.join(d, e.name)).map(x => `${e.name}/${x}`) : [e.name]));
   assert.deepStrictEqual(walk(out).filter(f => f !== 'SHA256SUMS').sort(), names);
   for (const m of listed) assert.strictEqual(crypto.createHash('sha256').update(fs.readFileSync(path.join(out, ...m[2].split('/')))).digest('hex'), m[1], m[2]);
-  for (const want of ['ems.exe', 'THIRD_PARTY_LICENSES', 'NODE_LICENSE', 'ops/install-task.ps1', 'ops/migrate.ps1', 'ops/stop.ps1', 'ops/set-secret.ps1', 'docs/operations.md', 'sbom.cdx.json', 'build-info.json']) assert.ok(names.includes(want), want);
+  for (const want of ['mmp.exe', 'THIRD_PARTY_LICENSES', 'NODE_LICENSE', 'ops/install-task.ps1', 'ops/migrate.ps1', 'ops/stop.ps1', 'ops/set-secret.ps1', 'docs/operations.md', 'sbom.cdx.json', 'build-info.json']) assert.ok(names.includes(want), want);
   assert.strictEqual(r.files, names.length + 1);
 
   // the SBOM: exactly the packages THIRD_PARTY_LICENSES lists (same name, version, license), plus node; no dev tool

@@ -222,10 +222,10 @@ test('U2a: the console — order, one alert (acknowledge, note, take back, take)
     const periods = await page.locator('[data-testid=periods] tbody tr').evaluateAll(rs => rs.map(r => [r.querySelector('[data-state]') ? r.querySelector('[data-state]').dataset.state : r.cells[0].textContent, r.cells[2].textContent]));
     assert.deepStrictEqual(periods.map(x => x[0]), ['green', 'amber', 'red', '기록 시작 전']);
     assert.ok(periods.every(x => x[1] !== '지금'), JSON.stringify(periods));
-    const fixedTimers = await page.evaluate(() => window.__ems.timers.size);
+    const fixedTimers = await page.evaluate(() => window.__mmp.timers.size);
     await page.click('[data-testid=chart-now]'); await gone('[data-testid=chart-fixed]'); await seen('[data-testid=chart-band] rect');
     assert.strictEqual(await hash(), `#/signals/${sigs[A]}`);
-    assert.strictEqual(await page.evaluate(() => window.__ems.timers.size), fixedTimers + 2, 'the sliding range has its two timers (values, changes); the fixed one had neither');
+    assert.strictEqual(await page.evaluate(() => window.__mmp.timers.size), fixedTimers + 2, 'the sliding range has its two timers (values, changes); the fixed one had neither');
     assert.strictEqual((await page.locator('[data-testid=periods] tbody tr >> nth=0').innerText()).includes('지금'), true, 'a sliding range reaches now');
     // the head names the signal's open alert
     await seen('[data-testid=signal-alert]');

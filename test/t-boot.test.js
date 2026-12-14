@@ -3,24 +3,24 @@
 // The refusals run the built server (dist/server.cjs) as a child, the way Task Scheduler starts it.
 const test = require('node:test');
 const assert = require('node:assert');
-const { sql, skipNoDb, freshDb, startApp, client, catIds, dbEnv, runtimeLogin, spawnEms, dbProxy, sleep, ADMIN_PW } = require('./helpers');
+const { sql, skipNoDb, freshDb, startApp, client, catIds, dbEnv, runtimeLogin, spawnMmp, dbProxy, sleep, ADMIN_PW } = require('./helpers');
 const { ensureBuilt } = require('./browser');
 const { createFakeTarget } = require('../tools/fake-target');
 const { dbConfig, connect, grantRules } = require('../src/server/db');
 const { createMaintenance } = require('../src/server/retention');
 const { settings } = require('../src/server/engine');
 
-const saEnv = db => ({ ...dbEnv(), EMS_DB_NAME: db });
+const saEnv = db => ({ ...dbEnv(), MMP_DB_NAME: db });
 const refused = async (env, event, code, args) => {
-  const p = spawnEms(env, args);
+  const p = spawnMmp(env, args);
   try { await p.wait(event, 30000); assert.strictEqual(await p.exited, code, `${event} exits ${code}`); } finally { await p.kill(); }
   return p;
 };
 
 test('Start refusals and --migrate-only', { skip: skipNoDb, timeout: 180e3 }, async () => {
   ensureBuilt();
-  const db = 'ems_t_boot_mig';
-  const m = await connect(dbConfig({ ...dbEnv(), EMS_DB_NAME: 'master' }), { retries: 1 });
+  const db = 'mmp_t_boot_mig';
+  const m = await connect(dbConfig({ ...dbEnv(), MMP_DB_NAME: 'master' }), { retries: 1 });
   await m.request().batch(`IF DB_ID('${db}') IS NOT NULL BEGIN ALTER DATABASE [${db}] SET SINGLE_USER WITH ROLLBACK IMMEDIATE; DROP DATABASE [${db}] END; CREATE DATABASE [${db}]`);
   await m.close();
 
@@ -28,53 +28,53 @@ test('Start refusals and --migrate-only', { skip: skipNoDb, timeout: 180e3 }, as
   const p0 = await refused(saEnv(db), 'runtime_privileged', 5);
   assert.ok(p0.events.find(e => e.event === 'runtime_privileged').checks.includes('sysadmin'));
   // a short first-admin password is refused without DDL
-  await refused({ ...saEnv(db), EMS_ADMIN_PASSWORD: 'short' }, 'admin_password_short', 4, ['--migrate-only']);
+  await refused({ ...saEnv(db), MMP_ADMIN_PASSWORD: 'short' }, 'admin_password_short', 4, ['--migrate-only']);
   const pool = await connect(dbConfig(saEnv(db)), { retries: 1 });
   try {
     assert.strictEqual((await pool.request().query("SELECT OBJECT_ID('schema_version') AS id")).recordset[0].id, null, 'no DDL ran');
     // migrate-only: migrations + grants + first administrator in one run
-    const mig = spawnEms({ ...saEnv(db), EMS_ADMIN_PASSWORD: ADMIN_PW }, ['--migrate-only']);
+    const mig = spawnMmp({ ...saEnv(db), MMP_ADMIN_PASSWORD: ADMIN_PW }, ['--migrate-only']);
     assert.strictEqual(await mig.exited, 0);
     assert.deepStrictEqual(mig.events.filter(e => e.event === 'migration_applied').map(e => e.version), require('../src/server/db').migrationFiles().map(f => Number(f.name.slice(0, 3))), 'every shipped file, in order');
     assert.ok(mig.events.some(e => e.event === 'grants_applied') && mig.events.some(e => e.event === 'admin_created'));
     assert.deepStrictEqual((await pool.request().query("SELECT actor, action, entity_id FROM audit_log")).recordset, [{ actor: 'system', action: 'create', entity_id: 'admin' }]);
     // again: nothing pending, grants re-applied, no second administrator
-    const again = spawnEms({ ...saEnv(db), EMS_ADMIN_PASSWORD: ADMIN_PW }, ['--migrate-only']);
+    const again = spawnMmp({ ...saEnv(db), MMP_ADMIN_PASSWORD: ADMIN_PW }, ['--migrate-only']);
     assert.strictEqual(await again.exited, 0);
     assert.ok(!again.events.some(e => e.event === 'migration_applied' || e.event === 'admin_created'));
 
-    // the runtime login (ems_runtime only) starts, and is refused for each broken precondition
+    // the runtime login (mmp_runtime only) starts, and is refused for each broken precondition
     const rt = await runtimeLogin('boot_mig', db);
     // a running platform holds the schema lock: --migrate-only is refused with nothing changed
-    const ok = spawnEms({ ...rt.env, EMS_PORT: '0' });
+    const ok = spawnMmp({ ...rt.env, MMP_PORT: '0' });
     try {
       await ok.wait('ready', 30000);
-      await refused({ ...saEnv(db), EMS_MIGRATE_LOCK_MS: '500' }, 'migrate_locked', 3, ['--migrate-only']);
+      await refused({ ...saEnv(db), MMP_MIGRATE_LOCK_MS: '500' }, 'migrate_locked', 3, ['--migrate-only']);
       // one platform per database: a second one is refused, the first keeps running
-      await refused({ ...rt.env, EMS_PORT: '0' }, 'instance_running', 3);
+      await refused({ ...rt.env, MMP_PORT: '0' }, 'instance_running', 3);
       assert.strictEqual(ok.child.exitCode, null, 'the first platform is still running');
     } finally { await ok.kill(); }
     // a killed platform (its locks went with it) still has a fresh heartbeat: the next start waits until it is two cycles
     // + 10 s old — a platform whose lock connection merely dropped is caught the same way
-    const crashed = await refused({ ...rt.env, EMS_PORT: '0' }, 'instance_running', 3);
+    const crashed = await refused({ ...rt.env, MMP_PORT: '0' }, 'instance_running', 3);
     assert.strictEqual(crashed.events.find(e => e.event === 'instance_running').reason, 'heartbeat_recent');
     await pool.request().query("UPDATE setting SET value = '1' WHERE [key] = 'cycle_s'");   // window 12 s
     let next = null;
     for (let i = 0; i < 12 && !next; i++) {
-      const p = spawnEms({ ...rt.env, EMS_PORT: '0' });
+      const p = spawnMmp({ ...rt.env, MMP_PORT: '0' });
       const ev = await Promise.race([p.wait('ready', 30000).then(() => 'ready'), p.wait('instance_running', 30000).then(() => 'busy')]).catch(() => 'other');
       if (ev === 'ready') next = p; else { await p.kill(); await sleep(2000); }
     }
     assert.ok(next, 'starts once the heartbeat is old');
     // a clean stop records itself: the next start (and a migration) need not wait
     next.child.kill('SIGTERM'); assert.strictEqual(await next.exited, 0);
-    const after = spawnEms({ ...rt.env, EMS_PORT: '0' });
+    const after = spawnMmp({ ...rt.env, MMP_PORT: '0' });
     try { await after.wait('ready', 30000); } finally { await after.kill(); }
     await pool.request().query("UPDATE setting SET value = '10' WHERE [key] = 'cycle_s'; DELETE FROM heartbeat");
     // and a migration in progress (lock held exclusively) keeps the platform from starting
     const holder = new sql.Transaction(pool); await holder.begin();
     try {
-      await new sql.Request(holder).query("EXEC sp_getapplock @Resource = 'ems_migrate', @LockMode = 'Exclusive', @LockOwner = 'Transaction'");
+      await new sql.Request(holder).query("EXEC sp_getapplock @Resource = 'mmp_migrate', @LockMode = 'Exclusive', @LockOwner = 'Transaction'");
       await refused(rt.env, 'migration_running', 3);
     } finally { await holder.rollback(); }
 
@@ -103,14 +103,14 @@ test('Start refusals and --migrate-only', { skip: skipNoDb, timeout: 180e3 }, as
 
     await pool.request().query("UPDATE app_user SET disabled = 1 WHERE login = 'admin'");
     await refused(rt.env, 'admin_missing', 4);
-    await refused({ ...saEnv(db), EMS_ADMIN_PASSWORD: ADMIN_PW }, 'admin_disabled', 4, ['--migrate-only']);   // never silently replaced
+    await refused({ ...saEnv(db), MMP_ADMIN_PASSWORD: ADMIN_PW }, 'admin_disabled', 4, ['--migrate-only']);   // never silently replaced
     await pool.request().query("UPDATE app_user SET disabled = 0 WHERE login = 'admin'");
 
     // a grant taken away: refused with the table named; a role a DBA might add (db_ddladmin): refused as privileged
-    await pool.request().query('REVOKE INSERT ON dbo.heartbeat FROM ems_runtime; REVOKE DELETE ON dbo.app_session FROM ems_runtime');
+    await pool.request().query('REVOKE INSERT ON dbo.heartbeat FROM mmp_runtime; REVOKE DELETE ON dbo.app_session FROM mmp_runtime');
     const p4 = await refused(rt.env, 'runtime_grants_missing', 5);
     assert.deepStrictEqual([...p4.events.find(e => e.event === 'runtime_grants_missing').missing].sort(), ['app_session:DELETE', 'heartbeat:INSERT']);
-    await pool.request().query('GRANT INSERT ON dbo.heartbeat TO ems_runtime; GRANT DELETE ON dbo.app_session TO ems_runtime');
+    await pool.request().query('GRANT INSERT ON dbo.heartbeat TO mmp_runtime; GRANT DELETE ON dbo.app_session TO mmp_runtime');
     await pool.request().query(`ALTER ROLE db_ddladmin ADD MEMBER ${rt.login}`);
     const p5 = await refused(rt.env, 'runtime_privileged', 5);
     assert.ok(p5.events.find(e => e.event === 'runtime_privileged').checks.includes('db_ddladmin'));
@@ -120,7 +120,7 @@ test('Start refusals and --migrate-only', { skip: skipNoDb, timeout: 180e3 }, as
       [`ALTER ROLE db_datawriter ADD MEMBER ${rt.login}`, `ALTER ROLE db_datawriter DROP MEMBER ${rt.login}`, 'db_datawriter'],
       [`ALTER ROLE db_securityadmin ADD MEMBER ${rt.login}`, `ALTER ROLE db_securityadmin DROP MEMBER ${rt.login}`, 'db_securityadmin'],
       [`GRANT ALTER ON SCHEMA::dbo TO ${rt.login}`, `REVOKE ALTER ON SCHEMA::dbo FROM ${rt.login}`, 'schema_alter'],
-      [`GRANT UPDATE (actor) ON dbo.audit_log TO ems_runtime`, `REVOKE UPDATE (actor) ON dbo.audit_log FROM ems_runtime`, 'audit_log.actor:UPDATE'],   // on the same principal a column grant beats the table DENY
+      [`GRANT UPDATE (actor) ON dbo.audit_log TO mmp_runtime`, `REVOKE UPDATE (actor) ON dbo.audit_log FROM mmp_runtime`, 'audit_log.actor:UPDATE'],   // on the same principal a column grant beats the table DENY
       [`GRANT INSERT ON dbo.heartbeat TO ${rt.login} WITH GRANT OPTION`, `REVOKE INSERT ON dbo.heartbeat FROM ${rt.login} CASCADE`, 'heartbeat:INSERT:GRANT_OPTION'],   // may pass it on
       [`GRANT DELETE ON dbo.app_user TO ${rt.login}`, `REVOKE DELETE ON dbo.app_user FROM ${rt.login}`, 'app_user:DELETE'],   // anything grants.sql does not give
       [`GRANT UPDATE (name) ON dbo.signal_category TO ${rt.login}`, `REVOKE UPDATE (name) ON dbo.signal_category FROM ${rt.login}`, 'signal_category.name:UPDATE'],   // a column, on a table with no UPDATE
@@ -131,7 +131,7 @@ test('Start refusals and --migrate-only', { skip: skipNoDb, timeout: 180e3 }, as
         const p6 = await refused(rt.env, 'runtime_privileged', 5);
         assert.ok(p6.events.find(e => e.event === 'runtime_privileged').checks.includes(check), check);
       } else {
-        const ok2 = spawnEms({ ...rt.env, EMS_PORT: '0' });
+        const ok2 = spawnMmp({ ...rt.env, MMP_PORT: '0' });
         try { await ok2.wait('ready', 30000); } finally { await ok2.kill(); }
         const rp = await rt.pool();
         try { const e = await rp.request().query('DELETE FROM audit_log').then(() => null, x => x); assert.strictEqual(e && e.number, 229); } finally { await rp.close(); }
@@ -143,7 +143,7 @@ test('Start refusals and --migrate-only', { skip: skipNoDb, timeout: 180e3 }, as
 
 test('Runtime login: does its whole job, cannot rewrite history or change the schema', { skip: skipNoDb, timeout: 120e3 }, async () => {
   const sa = await freshDb('boot_rt');
-  const rt = await runtimeLogin('boot_rt', 'ems_t_boot_rt');
+  const rt = await runtimeLogin('boot_rt', 'mmp_t_boot_rt');
   const pool = await rt.pool();
   const app = await startApp(pool, { budgetMs: 1500 });
   const f = createFakeTarget(); f.setMode('down500'); const port = await f.listen();
@@ -192,8 +192,8 @@ test('Runtime login: does its whole job, cannot rewrite history or change the sc
 test('Route ids, last administrator, health', { skip: skipNoDb, timeout: 90e3 }, async () => {
   const sa = await freshDb('boot_api');
   const proxy = dbProxy(); await proxy.up();
-  const rt = await runtimeLogin('boot_api', 'ems_t_boot_api');
-  const pool = await connect(dbConfig({ ...rt.env, EMS_DB_PORT: String(proxy.port) }), { retries: 1 });
+  const rt = await runtimeLogin('boot_api', 'mmp_t_boot_api');
+  const pool = await connect(dbConfig({ ...rt.env, MMP_DB_PORT: String(proxy.port) }), { retries: 1 });
   const app = await startApp(pool);
   try {
     const anon = await fetch(`${app.base}/api/v1/signals/abc/transitions`);
@@ -223,12 +223,12 @@ test('Route ids, last administrator, health', { skip: skipNoDb, timeout: 90e3 },
     assert.deepStrictEqual(await health(), { code: 503, body: { status: 'down' }, cache: 'no-store' }, 'collection loop not running');
     // the very first cycles fail (settings unreadable): degraded, not "starting" — nothing has ever been saved
     await sa.request().query("UPDATE setting SET value = '1' WHERE [key] = 'cycle_s'");
-    await sa.request().query('DENY SELECT ON dbo.setting TO ems_runtime');
+    await sa.request().query('DENY SELECT ON dbo.setting TO mmp_runtime');
     app.engine.start();
     let d0 = null;
     for (let i = 0; i < 40 && !(d0 && d0.body.status === 'degraded'); i++) { await sleep(250); d0 = await health(); }
     assert.deepStrictEqual(d0, { code: 503, body: { status: 'degraded' }, cache: 'no-store' });
-    await sa.request().query('REVOKE SELECT ON dbo.setting FROM ems_runtime');
+    await sa.request().query('REVOKE SELECT ON dbo.setting FROM mmp_runtime');
     for (let i = 0; i < 50 && (await health()).code !== 200; i++) await sleep(200);
     assert.deepStrictEqual(await health(), { code: 200, body: { status: 'ok' }, cache: 'no-store' });
 
@@ -239,13 +239,13 @@ test('Route ids, last administrator, health', { skip: skipNoDb, timeout: 90e3 },
       const src = await c.post('/api/v1/admin/sources', { source_type: 'http_check', name: 'h-http', interval_s: 1, timeout_ms: 1000, config_json: { url: `http://127.0.0.1:${port}/health` } });
       const t = await c.post('/api/v1/admin/targets', { name: 't-h' });
       await c.post('/api/v1/admin/signals', { name: 'h', category_id: cats.app, target_id: t.id, metric: 'up', source_id: src.id });
-      await sa.request().query('REVOKE INSERT ON dbo.sample_raw FROM ems_runtime');
+      await sa.request().query('REVOKE INSERT ON dbo.sample_raw FROM mmp_runtime');
       const r = await app.engine.runCycle({ force: true });
       assert.ok(r.save_failed >= 1);
       assert.deepStrictEqual((await health()).body, { status: 'degraded' });
       const self = (await sa.request().input('s', sql.Int, app.engine.selfSignalId).query('SELECT state, last_reason_code, last_value FROM signal_state WHERE signal_id = @s')).recordset[0];
       assert.deepStrictEqual({ state: self.state, reason: self.last_reason_code }, { state: 'red', reason: 'plat_save_failed' });
-      await sa.request().query('GRANT INSERT ON dbo.sample_raw TO ems_runtime');
+      await sa.request().query('GRANT INSERT ON dbo.sample_raw TO mmp_runtime');
       assert.strictEqual((await app.engine.runCycle({ force: true })).save_failed, 0);
       assert.strictEqual((await health()).code, 200);
     } finally { await f.close(); }
@@ -254,11 +254,11 @@ test('Route ids, last administrator, health', { skip: skipNoDb, timeout: 90e3 },
     await sa.request().query("UPDATE setting SET value = '1' WHERE [key] = 'cycle_s'");
     await sleep(1500);
     // settings unreadable: the loop fails before any cycle runs, and health says degraded (not merely stale later)
-    await sa.request().query('DENY SELECT ON dbo.setting TO ems_runtime');
+    await sa.request().query('DENY SELECT ON dbo.setting TO mmp_runtime');
     let d = null;
     for (let i = 0; i < 60 && !(d && d.body.status === 'degraded'); i++) { await sleep(250); d = await health(); }
     assert.deepStrictEqual(d, { code: 503, body: { status: 'degraded' }, cache: 'no-store' });
-    await sa.request().query('REVOKE SELECT ON dbo.setting FROM ems_runtime');
+    await sa.request().query('REVOKE SELECT ON dbo.setting FROM mmp_runtime');
     for (let i = 0; i < 60 && (await health()).code !== 200; i++) await sleep(250);
     await proxy.down();
     // a query to a vanished server can wait for the driver's timeout: then the missing complete save says it (stale)
@@ -276,8 +276,8 @@ test('Route ids, last administrator, health', { skip: skipNoDb, timeout: 90e3 },
 });
 
 test('--migrate-only is all or nothing, and one at a time', { skip: skipNoDb }, async () => {
-  const db = 'ems_t_boot_atom';
-  const m = await connect(dbConfig({ ...dbEnv(), EMS_DB_NAME: 'master' }), { retries: 1 });
+  const db = 'mmp_t_boot_atom';
+  const m = await connect(dbConfig({ ...dbEnv(), MMP_DB_NAME: 'master' }), { retries: 1 });
   await m.request().batch(`IF DB_ID('${db}') IS NOT NULL BEGIN ALTER DATABASE [${db}] SET SINGLE_USER WITH ROLLBACK IMMEDIATE; DROP DATABASE [${db}] END; CREATE DATABASE [${db}]`);
   await m.close();
   const pool = await connect(dbConfig(saEnv(db)), { retries: 1 });
@@ -288,11 +288,11 @@ test('--migrate-only is all or nothing, and one at a time', { skip: skipNoDb }, 
     await assert.rejects(migrate(pool, { files, admin: { login: 'admin', pwHash: 'x' } }));
     const left = (await pool.request().query("SELECT COUNT(*) AS n FROM sys.tables")).recordset[0].n;
     assert.strictEqual(left, 0, 'no table left behind');
-    assert.strictEqual((await pool.request().query("SELECT DATABASE_PRINCIPAL_ID('ems_runtime') AS id")).recordset[0].id, null, 'no role left behind');
+    assert.strictEqual((await pool.request().query("SELECT DATABASE_PRINCIPAL_ID('mmp_runtime') AS id")).recordset[0].id, null, 'no role left behind');
     // another migrator holds the lock: refused after lockMs, nothing applied
     const holder = new sql.Transaction(pool); await holder.begin();
     try {
-      await new sql.Request(holder).query("EXEC sp_getapplock @Resource = 'ems_migrate', @LockMode = 'Exclusive', @LockOwner = 'Transaction'");
+      await new sql.Request(holder).query("EXEC sp_getapplock @Resource = 'mmp_migrate', @LockMode = 'Exclusive', @LockOwner = 'Transaction'");
       await assert.rejects(migrate(pool, { lockMs: 300 }), e => e.code === 'migrate_locked');
     } finally { await holder.rollback(); }
     assert.deepStrictEqual(await migrate(pool, {}), [1], 'applies once the lock is free');

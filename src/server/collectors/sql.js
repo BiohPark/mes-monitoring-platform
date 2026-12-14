@@ -156,7 +156,7 @@ async function collect(cfg, ctx) {
   if (ctx.signal && ctx.signal.aborted) return fail('plat_adapter_error');
   const pool = new sql.ConnectionPool({
     server: cfg.server, port: Number(cfg.port || 1433), database: cfg.database, user, password,
-    options: { encrypt: true, trustServerCertificate: cfg.trust_cert === true, readOnlyIntent: true, appName: 'ems-monitor' },
+    options: { encrypt: true, trustServerCertificate: cfg.trust_cert === true, readOnlyIntent: true, appName: 'mmp-monitor' },
     pool: { max: 1, min: 0 }, connectionTimeout: ctx.timeout_ms, requestTimeout: ctx.timeout_ms,
   });
   pool.on('error', () => {});
@@ -165,7 +165,7 @@ async function collect(cfg, ctx) {
   if (ctx.signal) ctx.signal.addEventListener('abort', onAbort, { once: true });
   try {
     await pool.connect();
-    if (ctx.signal && ctx.signal.aborted) throw Object.assign(new Error('aborted'), { ems_reason: 'plat_adapter_error' });   // cancelled during the login: no query
+    if (ctx.signal && ctx.signal.aborted) throw Object.assign(new Error('aborted'), { mmp_reason: 'plat_adapter_error' });   // cancelled during the login: no query
     const textsize = textSizeFor(ctx.max_bytes);
     let columns = null;   // the first result set's column types
     const rows = await new Promise((resolve, reject) => {
@@ -182,7 +182,7 @@ async function collect(cfg, ctx) {
         if (cut) req.cancel();
       });
       req.on('error', e => { if (!cut) reject(e); });
-      req.on('done', () => (cut ? reject(Object.assign(new Error('cut'), { ems_reason: cut })) : resolve(got)));
+      req.on('done', () => (cut ? reject(Object.assign(new Error('cut'), { mmp_reason: cut })) : resolve(got)));
       // TEXTSIZE caps every (n)varchar(max)/varbinary(max) value on the server, so one huge value never reaches memory whole
       req.query(`SET TEXTSIZE ${textsize};\n${cfg.query}`);
     });
@@ -203,7 +203,7 @@ async function collect(cfg, ctx) {
     }
     return out;
   } catch (e) {
-    if (e.ems_reason) return fail(e.ems_reason);
+    if (e.mmp_reason) return fail(e.mmp_reason);
     return fail(failReason(e));   // the classifier decides target vs collector; this is only the reason code
   } finally {
     if (ctx.signal) ctx.signal.removeEventListener('abort', onAbort);

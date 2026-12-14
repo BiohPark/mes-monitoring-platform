@@ -16,7 +16,7 @@ const LIMITS = { max_bytes: [1048576, 1073741824], keep: [1, 50] };
 // a name inside the log folder: no path, not the platform's own log, no staging name, no name a rotation gives its old
 // files (alerts.log.1: another channel's rotation would remove it), nothing Windows treats as a device
 const fileNameOk = n => typeof n === 'string' && /^[A-Za-z0-9._-]{1,64}$/.test(n) && !n.startsWith('.') && !n.endsWith('.')
-  && !/^ems\.log(\.|$)/i.test(n) && !/\.rotating$/i.test(n) && !/\.\d+$/.test(n) && !/^(con|prn|aux|nul|com[0-9]|lpt[0-9])(\.|$)/i.test(n);
+  && !/^mmp\.log(\.|$)/i.test(n) && !/\.rotating$/i.test(n) && !/\.\d+$/.test(n) && !/^(con|prn|aux|nul|com[0-9]|lpt[0-9])(\.|$)/i.test(n);
 const intIn = (v, [lo, hi], d) => (Number.isInteger(v) && v >= lo && v <= hi ? v : d);
 // what a channel row means (a row written around the API still gets sane values)
 function settingsOf(cfg) {

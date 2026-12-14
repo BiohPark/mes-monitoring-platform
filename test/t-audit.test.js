@@ -9,8 +9,8 @@ const { maskDeep, maskText, changedKeys, csvCell, secretKey } = require('../src/
 test('Redaction and CSV cells (unit)', () => {
   for (const k of ['password', 'Password', 'db_pwd', 'apiKey', 'api_key', 'x-api-key', 'client_secret', 'token', 'accessToken', 'credential', 'Authorization', 'authorization', 'Cookie', 'pw_hash', 'pw_mark', 'passphrase', 'private_key', 'privateKey', 'Proxy-Authorization', 'credentials', 'secrets', 'tokens', 'passwords', 'secret_key', 'access_key', 'private-key', 'pfx_passphrase', 'old_pw_hash', 'passwd', 'pw']) assert.ok(secretKey(k), k);
   for (const k of ['password_env', 'token_env', 'name', 'url', 'tokens_per_min', 'author', 'spw', 'key', 'keyboard', 'status']) assert.ok(!secretKey(k), k);
-  assert.deepStrictEqual(maskDeep({ name: 'a', password: 'p', cfg: { headers: { Authorization: 'Bearer x', Accept: 'j' }, auth: { token_env: 'EMS_SRC_T', token: 't' }, list: [{ secret: 's', ok: 1 }] }, pw: null, apikey: null }),
-    { name: 'a', password: '***', cfg: { headers: { Authorization: '***', Accept: 'j' }, auth: { token_env: 'EMS_SRC_T', token: '***' }, list: [{ secret: '***', ok: 1 }] }, pw: null, apikey: null });
+  assert.deepStrictEqual(maskDeep({ name: 'a', password: 'p', cfg: { headers: { Authorization: 'Bearer x', Accept: 'j' }, auth: { token_env: 'MMP_SRC_T', token: 't' }, list: [{ secret: 's', ok: 1 }] }, pw: null, apikey: null }),
+    { name: 'a', password: '***', cfg: { headers: { Authorization: '***', Accept: 'j' }, auth: { token_env: 'MMP_SRC_T', token: '***' }, list: [{ secret: '***', ok: 1 }] }, pw: null, apikey: null });
   // a row stored with its JSON columns as text: opened, masked, closed again
   assert.deepStrictEqual(maskDeep({ config_json: '{"headers":{"Authorization":"Bearer x"},"password":"p","url":"u"}', note: '[not json', broken_json: 'bad{' }),
     { config_json: '{"headers":{"Authorization":"***"},"password":"***","url":"u"}', note: '[not json', broken_json: '(unreadable)' });

@@ -1,10 +1,10 @@
 'use strict';
 // Registers the synthetic demo target through the admin API only (no code, no restart): 4 signals
 // (web/WAS = HTTP, OS = SQL DMV, DB = SQL, app = HTTP body value). Credentials are env var NAMES.
-// usage: EMS_URL=http://127.0.0.1:8480 EMS_ADMIN_PASSWORD=… FAKE_URL=http://127.0.0.1:18080 DB_PORT=14330 node tools/demo-setup.js
+// usage: MMP_URL=http://127.0.0.1:8480 MMP_ADMIN_PASSWORD=… FAKE_URL=http://127.0.0.1:18080 DB_PORT=14330 node tools/demo-setup.js
 const { DMV } = require('../src/server/presets');
 
-const base = process.env.EMS_URL || 'http://127.0.0.1:8480';
+const base = process.env.MMP_URL || 'http://127.0.0.1:8480';
 let cookie = '';
 async function call(method, path, body) {
   const r = await fetch(base + path, { method, headers: { 'content-type': 'application/json', cookie }, body: body ? JSON.stringify(body) : undefined });
@@ -15,11 +15,11 @@ async function call(method, path, body) {
 }
 
 (async () => {
-  await call('POST', '/api/v1/login', { login: 'admin', password: process.env.EMS_ADMIN_PASSWORD });
+  await call('POST', '/api/v1/login', { login: 'admin', password: process.env.MMP_ADMIN_PASSWORD });
   const cats = Object.fromEntries((await call('GET', '/api/v1/admin/categories')).map(c => [c.code, c.id]));
   const target = await call('POST', '/api/v1/admin/targets', { name: 'demo-app', kind: 'system' });
   const fake = process.env.FAKE_URL || 'http://127.0.0.1:18080';
-  const db = { server: process.env.DB_HOST || '127.0.0.1', port: Number(process.env.DB_PORT || 1433), database: 'master', user_env: 'EMS_SRC_READER_USER', password_env: 'EMS_SRC_READER_PASSWORD', trust_cert: true };
+  const db = { server: process.env.DB_HOST || '127.0.0.1', port: Number(process.env.DB_PORT || 1433), database: 'master', user_env: 'MMP_SRC_READER_USER', password_env: 'MMP_SRC_READER_PASSWORD', trust_cert: true };
   const sources = {
     web: await call('POST', '/api/v1/admin/sources', { source_type: 'http_check', name: 'demo-web-health', interval_s: 10, timeout_ms: 2000, config_json: { url: `${fake}/health`, conditions: [{ field: 'status', op: '==', value: 200 }, { field: 'body.status', op: '==', value: 'UP' }], values: { queue: 'body.queue' } } }),
     os: await call('POST', '/api/v1/admin/sources', { source_type: 'sql_scan', name: 'demo-db-os-memory', interval_s: 30, timeout_ms: 5000, config_json: { ...db, query: DMV.os_memory.query, values: DMV.os_memory.values } }),

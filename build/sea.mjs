@@ -13,7 +13,7 @@ const target = process.argv[2];   // win-x64 | darwin-arm64
 const NODE = process.version;     // the blob format must match the runtime it is injected into
 const FUSE = 'NODE_SEA_FUSE_fce680ab2cc467b6e072b8b5df1996b2';
 if (!['win-x64', 'darwin-arm64'].includes(target)) throw new Error('target: win-x64 | darwin-arm64');
-for (const f of ['ems.exe', 'ems']) fs.rmSync(path.join(dist, f), { force: true });
+for (const f of ['mmp.exe', 'mmp']) fs.rmSync(path.join(dist, f), { force: true });
 const pre = gate({ root, write: false });
 if (!pre.ok) { console.log(JSON.stringify({ event: 'licenses', ...pre })); console.error('sea failed: license check (run the build first)'); process.exit(1); }
 fs.mkdirSync(cache, { recursive: true });
@@ -64,7 +64,7 @@ const cfg = { main: path.join(dist, 'server.cjs'), output: path.join(dist, 'sea-
 fs.writeFileSync(path.join(dist, 'sea-config.json'), JSON.stringify(cfg, null, 2));
 execFileSync(process.execPath, ['--experimental-sea-config', path.join(dist, 'sea-config.json')], { stdio: 'inherit' });
 
-const exe = path.join(dist, target === 'win-x64' ? 'ems.exe' : 'ems');
+const exe = path.join(dist, target === 'win-x64' ? 'mmp.exe' : 'mmp');
 fs.copyFileSync(rt.bin, exe);
 fs.chmodSync(exe, 0o755);
 const postject = path.join(root, 'node_modules/postject/dist/cli.js');

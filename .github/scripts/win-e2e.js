@@ -2,20 +2,20 @@
 // B6 Windows end-to-end (CI only): what the DBA does around an installation, done with the SA login of the runner's own
 // SQL Server Express — never by the product scripts. Passwords come from the environment (masked in the log).
 //   node win-e2e.js provision         database + schema owner (db_owner) + runtime login/user + a reader login (S-10)
-//   node win-e2e.js grant-runtime     block 2: the runtime user into ems_runtime (after the first migrate)
+//   node win-e2e.js grant-runtime     block 2: the runtime user into mmp_runtime (after the first migrate)
 //   node win-e2e.js seed <tag>        a row the restore must bring back (a setting written as SA)
 //   node win-e2e.js expect-seed <tag> <present|absent>
 //   node win-e2e.js schema <n>        schema_version max must be n
 //   node win-e2e.js dba-restore <upgrade.json>   the DBA restore rollback.ps1 prints, with the recorded backup file
 //   node win-e2e.js reader-cannot-write          S-10: the collectors' reader login is refused a write
-//   node win-e2e.js capacity <port>  (admin password from EMS_E2E_ADMIN_PASSWORD)   the platform's capacity signal: measured on Express (not Gray) and green
+//   node win-e2e.js capacity <port>  (admin password from MMP_E2E_ADMIN_PASSWORD)   the platform's capacity signal: measured on Express (not Gray) and green
 const fs = require('node:fs');
 const path = require('node:path');
 const sql = require(path.join(__dirname, '../../node_modules/mssql'));
 
-const DB = process.env.EMS_E2E_DB || 'ems';
-const cfg = (database = 'master', user = 'sa', password = process.env.EMS_E2E_SA_PASSWORD) => ({
-  server: '127.0.0.1', port: Number(process.env.EMS_E2E_PORT || 1433), database, user, password,
+const DB = process.env.MMP_E2E_DB || 'mmp';
+const cfg = (database = 'master', user = 'sa', password = process.env.MMP_E2E_SA_PASSWORD) => ({
+  server: '127.0.0.1', port: Number(process.env.MMP_E2E_PORT || 1433), database, user, password,
   options: { encrypt: true, trustServerCertificate: true }, connectionTimeout: 15000, requestTimeout: 120000,
 });
 const fail = m => { console.error(`win-e2e: ${m}`); process.exit(1); };
@@ -29,16 +29,16 @@ const login = (name, pwVar) => `DECLARE @s_${name} nvarchar(max) = CASE WHEN SUS
 const cmds = {
   async provision() {
     await withPool(cfg(), p => p.request()
-      .input('ps', sql.NVarChar(128), process.env.EMS_E2E_SCHEMA_PASSWORD).input('pr', sql.NVarChar(128), process.env.EMS_E2E_RUNTIME_PASSWORD).input('pd', sql.NVarChar(128), process.env.EMS_E2E_READER_PASSWORD)
-      .batch(`IF DB_ID('${DB}') IS NULL CREATE DATABASE [${DB}]; ${login('ems_schema', '@ps')} ${login('ems_app', '@pr')} ${login('ems_reader', '@pd')}`));
+      .input('ps', sql.NVarChar(128), process.env.MMP_E2E_SCHEMA_PASSWORD).input('pr', sql.NVarChar(128), process.env.MMP_E2E_RUNTIME_PASSWORD).input('pd', sql.NVarChar(128), process.env.MMP_E2E_READER_PASSWORD)
+      .batch(`IF DB_ID('${DB}') IS NULL CREATE DATABASE [${DB}]; ${login('mmp_schema', '@ps')} ${login('mmp_app', '@pr')} ${login('mmp_reader', '@pd')}`));
     await withPool(cfg(DB), p => p.request().batch(`
-      IF DATABASE_PRINCIPAL_ID('ems_schema') IS NULL CREATE USER ems_schema FOR LOGIN ems_schema; ALTER ROLE db_owner ADD MEMBER ems_schema;
-      IF DATABASE_PRINCIPAL_ID('ems_app') IS NULL CREATE USER ems_app FOR LOGIN ems_app;
-      IF DATABASE_PRINCIPAL_ID('ems_reader') IS NULL CREATE USER ems_reader FOR LOGIN ems_reader; ALTER ROLE db_datareader ADD MEMBER ems_reader;`));
-    await withPool(cfg(), p => p.request().batch('GRANT VIEW SERVER STATE TO ems_reader'));
+      IF DATABASE_PRINCIPAL_ID('mmp_schema') IS NULL CREATE USER mmp_schema FOR LOGIN mmp_schema; ALTER ROLE db_owner ADD MEMBER mmp_schema;
+      IF DATABASE_PRINCIPAL_ID('mmp_app') IS NULL CREATE USER mmp_app FOR LOGIN mmp_app;
+      IF DATABASE_PRINCIPAL_ID('mmp_reader') IS NULL CREATE USER mmp_reader FOR LOGIN mmp_reader; ALTER ROLE db_datareader ADD MEMBER mmp_reader;`));
+    await withPool(cfg(), p => p.request().batch('GRANT VIEW SERVER STATE TO mmp_reader'));
     console.log('provisioned');
   },
-  async 'grant-runtime'() { await withPool(cfg(DB), p => p.request().batch('ALTER ROLE ems_runtime ADD MEMBER ems_app')); console.log('runtime user in ems_runtime'); },
+  async 'grant-runtime'() { await withPool(cfg(DB), p => p.request().batch('ALTER ROLE mmp_runtime ADD MEMBER mmp_app')); console.log('runtime user in mmp_runtime'); },
   async seed(tag) {
     await withPool(cfg(DB), p => p.request().input('k', sql.NVarChar(64), `ci_seed_${tag}`).query("INSERT setting ([key], value, updated_by) VALUES (@k, N'1', 'ci')"));
     console.log(`seeded ${tag}`);
@@ -66,7 +66,7 @@ const cmds = {
     console.log('restored over the live database (DBA step)');
   },
   async 'reader-cannot-write'() {
-    const c = cfg(DB, 'ems_reader', process.env.EMS_E2E_READER_PASSWORD);
+    const c = cfg(DB, 'mmp_reader', process.env.MMP_E2E_READER_PASSWORD);
     const n = await withPool(c, p => p.request().query('SELECT COUNT(*) AS n FROM setting')).then(r => r.recordset[0].n);
     let refused = null;
     try { await withPool(c, p => p.request().query("INSERT setting ([key], value, updated_by) VALUES ('ci_reader_write', '1', 'ci')")); } catch (e) { refused = e.number; }
@@ -74,7 +74,7 @@ const cmds = {
     console.log(`reader reads (${n} settings) and is refused a write (229)`);
   },
   async capacity(port) {
-    const pw = process.env.EMS_E2E_ADMIN_PASSWORD;
+    const pw = process.env.MMP_E2E_ADMIN_PASSWORD;
     const base = `http://127.0.0.1:${port}`;
     let cookie = '';
     const call = async (method, p, body) => {

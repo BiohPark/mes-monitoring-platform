@@ -280,7 +280,7 @@ test('Capacity: Amber at 70 % of the Express limit, never Red; not Express or un
 test('Capacity: the runtime login can read the data file size it measures', { skip: skipNoDb }, async () => {
   const { runtimeLogin } = require('./helpers');
   const sa = await freshDb('cap_rt');
-  const rt = await runtimeLogin('cap_rt', 'ems_t_cap_rt');
+  const rt = await runtimeLogin('cap_rt', 'mmp_t_cap_rt');
   const pool = await rt.pool();
   try {
     const r = (await q(pool, "SELECT CAST(SERVERPROPERTY('EngineEdition') AS int) AS ed, (SELECT SUM(CAST(size AS bigint)) * 8192 FROM sys.database_files WHERE type_desc = 'ROWS') AS bytes"))[0];

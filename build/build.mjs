@@ -19,7 +19,7 @@ const stamp = { version, commit: gitOut(['rev-parse', '--short=12', 'HEAD']) || 
 const server = await esbuild.build({
   entryPoints: [path.join(root, `src/server/${entry}.js`)], bundle: true, platform: 'node', target: 'node24', format: 'cjs',
   outfile: path.join(dist, 'server.cjs'), metafile: true, legalComments: 'none', minify: false, logLevel: 'warning',
-  define: { EMS_BUILD: JSON.stringify(stamp) },
+  define: { MMP_BUILD: JSON.stringify(stamp) },
   external: ['node:*'],
   alias: { '@azure/identity': path.join(root, 'build/stubs/azure-identity.cjs') },   // SQL logins only — see stub
 });

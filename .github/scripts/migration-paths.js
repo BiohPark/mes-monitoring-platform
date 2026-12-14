@@ -5,7 +5,7 @@
 //      then the full folder is applied on top.
 // Every path must apply each file once, report no `migration_changed_after_apply`, change nothing on a second run,
 // and end with the same schema and seed rows as the new install (columns, indexes, row counts per table).
-// Needs EMS_SA_PASSWORD (+ EMS_TEST_DB_HOST / EMS_TEST_DB_PORT). Databases are named ems_ci_mig_* and dropped at the end.
+// Needs MMP_SA_PASSWORD (+ MMP_TEST_DB_HOST / MMP_TEST_DB_PORT). Databases are named mmp_ci_mig_* and dropped at the end.
 const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
@@ -15,8 +15,8 @@ const { dbConfig, connect, migrate } = require('../../src/server/db');
 const DIR = path.join(__dirname, '../../db/migrations');
 const FILES = fs.readdirSync(DIR).filter(f => /^\d{3}_.+\.sql$/.test(f)).sort();
 const env = name => ({
-  EMS_DB_SERVER: process.env.EMS_TEST_DB_HOST || '127.0.0.1', EMS_DB_PORT: process.env.EMS_TEST_DB_PORT || '14330',
-  EMS_DB_USER: 'sa', EMS_DB_PASSWORD: process.env.EMS_SA_PASSWORD, EMS_DB_TRUST_CERT: '1', EMS_DB_NAME: name,
+  MMP_DB_SERVER: process.env.MMP_TEST_DB_HOST || '127.0.0.1', MMP_DB_PORT: process.env.MMP_TEST_DB_PORT || '14330',
+  MMP_DB_USER: 'sa', MMP_DB_PASSWORD: process.env.MMP_SA_PASSWORD, MMP_DB_TRUST_CERT: '1', MMP_DB_NAME: name,
 });
 const made = [];
 
@@ -25,13 +25,13 @@ async function master(fn) {
   try { return await fn(m); } finally { await m.close(); }
 }
 async function fresh(name) {
-  const db = `ems_ci_mig_${name}`;
+  const db = `mmp_ci_mig_${name}`;
   await master(m => m.request().batch(`IF DB_ID('${db}') IS NOT NULL BEGIN ALTER DATABASE [${db}] SET SINGLE_USER WITH ROLLBACK IMMEDIATE; DROP DATABASE [${db}] END; CREATE DATABASE [${db}]`));
   made.push(db);
   return connect(dbConfig(env(db)), { retries: 1 });
 }
 function folderWith(n) {
-  const d = fs.mkdtempSync(path.join(os.tmpdir(), 'ems-mig-'));
+  const d = fs.mkdtempSync(path.join(os.tmpdir(), 'mmp-mig-'));
   for (const f of FILES.slice(0, n)) fs.copyFileSync(path.join(DIR, f), path.join(d, f));
   return d;
 }

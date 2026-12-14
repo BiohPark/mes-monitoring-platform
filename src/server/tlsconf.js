@@ -1,8 +1,8 @@
 'use strict';
-// HTTPS inside the executable (S-11): the server certificate comes from a PKCS#12 file (EMS_TLS_PFX, password
-// EMS_TLS_PFX_PASSWORD). Plain HTTP is spoken on this machine only (loopback), or — the approved exception, a
-// TLS-terminating proxy the site already runs — on the network with EMS_PLAIN_HTTP=1 and the proxy's address in
-// EMS_PROXY: then only that address (and this machine) is answered.
+// HTTPS inside the executable (S-11): the server certificate comes from a PKCS#12 file (MMP_TLS_PFX, password
+// MMP_TLS_PFX_PASSWORD). Plain HTTP is spoken on this machine only (loopback), or — the approved exception, a
+// TLS-terminating proxy the site already runs — on the network with MMP_PLAIN_HTTP=1 and the proxy's address in
+// MMP_PROXY: then only that address (and this machine) is answered.
 // Everything here throws { code, reason? } for main to turn into a start refusal; nothing logs or returns the password.
 const fs = require('node:fs');
 const tls = require('node:tls');
@@ -15,12 +15,12 @@ const refuse = (code, reason) => Object.assign(new Error(code), { code, ...(reas
 
 // 'https' | 'plain_loopback' | 'plain_network'; throws tls_config_conflict, plain_http_refused, plain_http_needs_proxy
 function tlsMode(env = process.env) {
-  const loop = !env.EMS_HOST || LOOPBACK.test(env.EMS_HOST);
-  const plain = env.EMS_PLAIN_HTTP === '1';
-  if (env.EMS_TLS_PFX) { if (plain) throw refuse('tls_config_conflict'); return 'https'; }
-  if (loop) { if (env.EMS_PROXY && !net.isIP(env.EMS_PROXY)) throw refuse('plain_http_needs_proxy'); return 'plain_loopback'; }   // (a proxy on this machine: EMS_PROXY=127.0.0.1)
+  const loop = !env.MMP_HOST || LOOPBACK.test(env.MMP_HOST);
+  const plain = env.MMP_PLAIN_HTTP === '1';
+  if (env.MMP_TLS_PFX) { if (plain) throw refuse('tls_config_conflict'); return 'https'; }
+  if (loop) { if (env.MMP_PROXY && !net.isIP(env.MMP_PROXY)) throw refuse('plain_http_needs_proxy'); return 'plain_loopback'; }   // (a proxy on this machine: MMP_PROXY=127.0.0.1)
   if (!plain) throw refuse('plain_http_refused');
-  if (!net.isIP(String(env.EMS_PROXY || ''))) throw refuse('plain_http_needs_proxy');
+  if (!net.isIP(String(env.MMP_PROXY || ''))) throw refuse('plain_http_needs_proxy');
   return 'plain_network';
 }
 

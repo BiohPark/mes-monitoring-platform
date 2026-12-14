@@ -11,7 +11,7 @@ const MIB = 1048576;
 const lines = f => (fs.existsSync(f) ? fs.readFileSync(f, 'utf8').split('\n').filter(Boolean) : []);
 
 test('alert file: rotates at max_bytes, keeps `keep` old files, whole lines only', async () => {
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'ems-alog-'));
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'mmp-alog-'));
   const append = createAlertLog({ logDir: dir });
   const cfg = { file: 'alerts.log', max_bytes: MIB, keep: 2 };
   const f = path.join(dir, 'alerts.log');
@@ -27,7 +27,7 @@ test('alert file: rotates at max_bytes, keeps `keep` old files, whole lines only
 });
 
 test('alert file: a rename that fails keeps writing to the same file and says so once a minute', async () => {
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'ems-alog-'));
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'mmp-alog-'));
   const events = []; let clock = 0; let broken = true;
   const io = { ...fs.promises, rename: async (a, b) => { if (broken) throw Object.assign(new Error('busy'), { code: 'EBUSY' }); return fs.promises.rename(a, b); } };
   const append = createAlertLog({ logDir: dir, log: e => events.push(e), io, now: () => clock });
@@ -58,7 +58,7 @@ test('alert file: settings of a channel row — a name inside the log folder, li
 });
 
 test('alert file: a live file that cannot be renamed costs no old file, however often it is tried', async () => {
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'ems-alog-'));
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'mmp-alog-'));
   const f = path.join(dir, 'alerts.log');
   let locked = false;
   const io = { ...fs.promises, rename: async (a, b) => { if (locked && a === f) throw Object.assign(new Error('busy'), { code: 'EPERM' }); return fs.promises.rename(a, b); } };
@@ -82,7 +82,7 @@ test('alert file: a live file that cannot be renamed costs no old file, however 
 });
 
 test('alert file: an old file held open costs one step of history at most, and the staging file is finished at the next write', async () => {
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'ems-alog-'));
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'mmp-alog-'));
   const f = path.join(dir, 'alerts.log');
   let held = null;
   const io = { ...fs.promises, rename: async (a, b) => { if (held && a === held) throw Object.assign(new Error('busy'), { code: 'EBUSY' }); return fs.promises.rename(a, b); } };
@@ -112,13 +112,13 @@ test('alert file: an old file held open costs one step of history at most, and t
 
 test('alert file: names that are not a plain file in the log folder are refused', () => {
   for (const n of ['alerts.log', 'site-1.alerts', 'a.b_c-d']) assert.ok(fileNameOk(n), n);
-  for (const n of ['ems.log', 'EMS.LOG', 'ems.log.1', 'alerts.log.1', 'x.07', 'x.rotating', 'NUL', 'nul.log', 'CON', 'com1', 'LPT9.txt', 'trailing.', '.hidden', '..', 'a/b', 'a\\b', '', 'x'.repeat(65), null, 5]) assert.ok(!fileNameOk(n), String(n));
-  assert.strictEqual(settingsOf({ file: 'ems.log' }).file, 'alerts.log');
+  for (const n of ['mmp.log', 'MMP.LOG', 'mmp.log.1', 'alerts.log.1', 'x.07', 'x.rotating', 'NUL', 'nul.log', 'CON', 'com1', 'LPT9.txt', 'trailing.', '.hidden', '..', 'a/b', 'a\\b', '', 'x'.repeat(65), null, 5]) assert.ok(!fileNameOk(n), String(n));
+  assert.strictEqual(settingsOf({ file: 'mmp.log' }).file, 'alerts.log');
   assert.strictEqual(settingsOf({ file: 'NUL' }).file, 'alerts.log');
 });
 
 test('alert file: a write that fails half way is taken back; a torn last line does not swallow the next one', async () => {
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'ems-alog-'));
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'mmp-alog-'));
   const f = path.join(dir, 'alerts.log');
   let fail = false;
   const io = { ...fs.promises, open: async (...a) => { const fh = await fs.promises.open(...a); if (fail) { const w = fh.appendFile.bind(fh); fh.appendFile = async d => { await w(String(d).slice(0, 5)); throw Object.assign(new Error('disk full'), { code: 'ENOSPC' }); }; } return fh; } };

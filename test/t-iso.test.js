@@ -21,7 +21,7 @@ test('T-ISO: a misbehaving source does not hold up the others', { skip: skipNoDb
     const c = await client(app.base);
     const cats = await catIds(c);
     await c.put('/api/v1/admin/settings/cycle_s', { value: '1' });
-    const db = { server: '127.0.0.1', port: Number(process.env.EMS_TEST_DB_PORT || 14330), database: 'master', user_env: 'EMS_SRC_READER_USER', password_env: 'EMS_SRC_READER_PASSWORD', trust_cert: true };
+    const db = { server: '127.0.0.1', port: Number(process.env.MMP_TEST_DB_PORT || 14330), database: 'master', user_env: 'MMP_SRC_READER_USER', password_env: 'MMP_SRC_READER_PASSWORD', trust_cert: true };
     const defs = {
       healthy: { source_type: 'http_check', timeout_ms: 1000, config_json: { url: `http://127.0.0.1:${pOk}/health`, conditions: [{ field: 'body.status', op: '==', value: 'UP' }] } },
       hang: { source_type: 'http_check', timeout_ms: 800, config_json: { url: `http://127.0.0.1:${pHang}/health` } },

@@ -17,8 +17,8 @@ concurrency:
   cancel-in-progress: true
 
 env:
-  EMS_TEST_DB_HOST: 127.0.0.1
-  EMS_TEST_DB_PORT: '14330'
+  MMP_TEST_DB_HOST: 127.0.0.1
+  MMP_TEST_DB_PORT: '14330'
 
 jobs:
   test:
@@ -37,7 +37,7 @@ jobs:
         run: test "$(node -v)" = "v$(cat .nvmrc)"
       - run: npm ci
       - name: SQL Server (random SA password per run)
-        run: bash .github/scripts/start-mssql.sh ems_ci_smoke
+        run: bash .github/scripts/start-mssql.sh mmp_ci_smoke
       - name: Headless Chromium for T-SELF / T-TIMER (playwright-core is a dev dependency; it finds its own browser)
         run: npx --no-install playwright-core install --with-deps chromium
       - name: Tests (no test may skip in CI; no forced exit, so a leaked timer, socket or pool hangs and fails the job)
@@ -52,18 +52,18 @@ jobs:
           grep -qx '# skipped 0' test-results.tap || { echo '::error::tests were skipped (DB or browser missing)'; exit 1; }
       - name: Bundle migrates as the schema owner, then starts as the runtime login (a privileged login is refused)
         env:
-          EMS_DB_SERVER: 127.0.0.1
-          EMS_DB_PORT: ${{ env.EMS_TEST_DB_PORT }}
-          EMS_DB_NAME: ems_ci_smoke
-          EMS_DB_TRUST_CERT: '1'
-          EMS_PORT: '18480'
-          EMS_LOG_DIR: ${{ runner.temp }}/ems-logs
-          EMS_RUN_DIR: ${{ runner.temp }}/ems-run
+          MMP_DB_SERVER: 127.0.0.1
+          MMP_DB_PORT: ${{ env.MMP_TEST_DB_PORT }}
+          MMP_DB_NAME: mmp_ci_smoke
+          MMP_DB_TRUST_CERT: '1'
+          MMP_PORT: '18480'
+          MMP_LOG_DIR: ${{ runner.temp }}/mmp-logs
+          MMP_RUN_DIR: ${{ runner.temp }}/mmp-run
         run: |
           npm run build
-          EMS_DB_USER=sa EMS_DB_PASSWORD="$EMS_SA_PASSWORD" node .github/scripts/smoke.js runtime_privileged 60000 -- node dist/server.cjs
-          EMS_MIGRATE_USER=sa EMS_MIGRATE_PASSWORD="$EMS_SA_PASSWORD" EMS_ADMIN_PASSWORD="ci-admin-$(openssl rand -hex 12)" node dist/server.cjs --migrate-only
-          node .github/scripts/smoke-runtime.js ems_ci_smoke ready 90000 --get http://127.0.0.1:18480/ -- node dist/server.cjs
+          MMP_DB_USER=sa MMP_DB_PASSWORD="$MMP_SA_PASSWORD" node .github/scripts/smoke.js runtime_privileged 60000 -- node dist/server.cjs
+          MMP_MIGRATE_USER=sa MMP_MIGRATE_PASSWORD="$MMP_SA_PASSWORD" MMP_ADMIN_PASSWORD="ci-admin-$(openssl rand -hex 12)" node dist/server.cjs --migrate-only
+          node .github/scripts/smoke-runtime.js mmp_ci_smoke ready 90000 --get http://127.0.0.1:18480/ -- node dist/server.cjs
       - if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
@@ -152,27 +152,27 @@ jobs:
         run: node -e "if (!require('./dist/sea-config.json').assets['grants.sql']) { console.error('grants.sql missing from SEA assets'); process.exit(1) }"
       - name: Executable starts (no database here — waits for the first connection attempt)
         env:
-          EMS_DB_SERVER: 127.0.0.1
-          EMS_DB_PORT: '9'
-          EMS_DB_USER: ci
-          EMS_DB_PASSWORD: not-a-secret-ci-placeholder
-          EMS_LOG_DIR: ${{ runner.temp }}/ems-logs
-        run: node .github/scripts/smoke.js db_connect_failed 60000 -- dist/ems.exe
+          MMP_DB_SERVER: 127.0.0.1
+          MMP_DB_PORT: '9'
+          MMP_DB_USER: ci
+          MMP_DB_PASSWORD: not-a-secret-ci-placeholder
+          MMP_LOG_DIR: ${{ runner.temp }}/mmp-logs
+        run: node .github/scripts/smoke.js db_connect_failed 60000 -- dist/mmp.exe
       - name: SHA-256 matches build-info
         run: |
           want="$(node -p "require('./dist/build-info-win-x64.json').sha256")"
-          got="$(sha256sum dist/ems.exe | cut -d' ' -f1)"
-          echo "ems.exe sha256 $got"
+          got="$(sha256sum dist/mmp.exe | cut -d' ' -f1)"
+          echo "mmp.exe sha256 $got"
           test "$want" = "$got"
       - name: Site check on real Windows (--diagnose --probe-host; DPAPI round trip both scopes, PowerShell full language)
         env:
-          EMS_DB_SERVER: 127.0.0.1
-          EMS_DB_PORT: '9'
-          EMS_DB_USER: ci
-          EMS_DB_PASSWORD: not-a-secret-ci-placeholder
-          EMS_LOG_DIR: ${{ runner.temp }}/ems-logs
+          MMP_DB_SERVER: 127.0.0.1
+          MMP_DB_PORT: '9'
+          MMP_DB_USER: ci
+          MMP_DB_PASSWORD: not-a-secret-ci-placeholder
+          MMP_LOG_DIR: ${{ runner.temp }}/mmp-logs
         run: |
-          out="$(dist/ems.exe --diagnose --probe-host)"
+          out="$(dist/mmp.exe --diagnose --probe-host)"
           echo "$out" | grep -E '^(verdict|host)\.'
           for want in 'host.platform: windows' 'host.ps.complete: true' 'host.ps.ps_language: FullLanguage' 'host.ps.dpapi_current_user: ok' 'host.ps.dpapi_local_machine: ok' 'host.motw_zone: none' \
                       "host.exe_sha256: $(node -p "require('./dist/build-info-win-x64.json').sha256")"; do
@@ -185,49 +185,49 @@ jobs:
       - name: Secrets file (DPAPI) and a Windows-exported PFX, read by the executable
         shell: powershell
         env:
-          EMS_DB_SERVER: 127.0.0.1
-          EMS_DB_PORT: '9'
-          EMS_DB_USER: ci
-          EMS_LOG_DIR: ${{ runner.temp }}/ems-logs-b5b
+          MMP_DB_SERVER: 127.0.0.1
+          MMP_DB_PORT: '9'
+          MMP_DB_USER: ci
+          MMP_LOG_DIR: ${{ runner.temp }}/mmp-logs-b5b
         run: |
           $ErrorActionPreference = 'Stop'
           function Check($what) { if ($LASTEXITCODE -ne 0) { throw "failed: $what" } }
-          $dir = Join-Path $env:RUNNER_TEMP 'ems-b5b'
+          $dir = Join-Path $env:RUNNER_TEMP 'mmp-b5b'
           New-Item -ItemType Directory -Force -Path $dir | Out-Null
           $secrets = Join-Path $dir 'secrets\secrets.bin'
           $pw = 'ci-pfx-' + [Guid]::NewGuid().ToString('N')
-          $cert = New-SelfSignedCertificate -DnsName 'ems.ci.example' -CertStoreLocation Cert:\CurrentUser\My -KeyExportPolicy Exportable
+          $cert = New-SelfSignedCertificate -DnsName 'mmp.ci.example' -CertStoreLocation Cert:\CurrentUser\My -KeyExportPolicy Exportable
           $sec = ConvertTo-SecureString -String $pw -AsPlainText -Force
           Export-PfxCertificate -Cert $cert -FilePath (Join-Path $dir 'aes.pfx') -Password $sec -CryptoAlgorithmOption AES256_SHA256 | Out-Null
           Export-PfxCertificate -Cert $cert -FilePath (Join-Path $dir 'default.pfx') -Password $sec | Out-Null
           # a standard local account stands for the task's account: it gets the read permission, nobody else does
-          $task = 'emsci' + (Get-Random -Maximum 99999)
+          $task = 'mmpci' + (Get-Random -Maximum 99999)
           New-LocalUser -Name $task -Password (ConvertTo-SecureString -String ('Tk!9' + [Guid]::NewGuid().ToString('N')) -AsPlainText -Force) | Out-Null
           $taskSid = (New-Object Security.Principal.NTAccount "$env:COMPUTERNAME\$task").Translate([Security.Principal.SecurityIdentifier]).Value
-          $pw | & .\ops\set-secret.ps1 -Name EMS_TLS_PFX_PASSWORD -File $secrets -Account "$env:COMPUTERNAME\$task"
-          'ci-db-placeholder-not-a-secret' | & .\ops\set-secret.ps1 -Name EMS_DB_PASSWORD -File $secrets
-          'to-be-removed' | & .\ops\set-secret.ps1 -Name EMS_SRC_CI_TOKEN -File $secrets
-          & .\ops\set-secret.ps1 -Name EMS_SRC_CI_TOKEN -File $secrets -Remove
+          $pw | & .\ops\set-secret.ps1 -Name MMP_TLS_PFX_PASSWORD -File $secrets -Account "$env:COMPUTERNAME\$task"
+          'ci-db-placeholder-not-a-secret' | & .\ops\set-secret.ps1 -Name MMP_DB_PASSWORD -File $secrets
+          'to-be-removed' | & .\ops\set-secret.ps1 -Name MMP_SRC_CI_TOKEN -File $secrets
+          & .\ops\set-secret.ps1 -Name MMP_SRC_CI_TOKEN -File $secrets -Remove
           & .\ops\set-secret.ps1 -List -File $secrets
-          $env:EMS_SECRETS_FILE = $secrets
-          $env:EMS_TLS_PFX = Join-Path $dir 'aes.pfx'
+          $env:MMP_SECRETS_FILE = $secrets
+          $env:MMP_TLS_PFX = Join-Path $dir 'aes.pfx'
           # 1. the file opens, its password opens the PFX: the start reaches the database (which is not there)
-          node .github/scripts/expect.js --or-event db_connect_failed --saw secrets_loaded '--' dist/ems.exe; Check 'start with the secrets file and an AES PFX'
+          node .github/scripts/expect.js --or-event db_connect_failed --saw secrets_loaded '--' dist/mmp.exe; Check 'start with the secrets file and an AES PFX'
           # 2. what --diagnose says (names and values stay out)
-          $out = (& dist/ems.exe --diagnose) -join "`n"
+          $out = (& dist/mmp.exe --diagnose) -join "`n"
           foreach ($want in 'secrets.source: dpapi', 'secrets.count: 2', 'secrets.shadowed: 0', 'tls.mode: https') { if ($out -notmatch "(?m)^$([regex]::Escape($want))\r?$") { throw "missing in --diagnose: $want" } }
           if ($out -match [regex]::Escape($pw) -or $out -match 'ci-db-placeholder') { throw 'a secret in the share text' }
           # 3. the PFX as Windows exports it by default: either it opens, or it is refused as the old encryption (said, not asserted)
-          $env:EMS_TLS_PFX = Join-Path $dir 'default.pfx'
-          node .github/scripts/expect.js --exit 5 --event tls_pfx_unreadable --reason legacy_encryption --or-event db_connect_failed '--' dist/ems.exe; Check 'default PFX export: opens or is named as old encryption'
-          $env:EMS_TLS_PFX = Join-Path $dir 'aes.pfx'
+          $env:MMP_TLS_PFX = Join-Path $dir 'default.pfx'
+          node .github/scripts/expect.js --exit 5 --event tls_pfx_unreadable --reason legacy_encryption --or-event db_connect_failed '--' dist/mmp.exe; Check 'default PFX export: opens or is named as old encryption'
+          $env:MMP_TLS_PFX = Join-Path $dir 'aes.pfx'
           # 4. a wrong PFX password in the file: refused, exit 5
-          'not-the-password' | & .\ops\set-secret.ps1 -Name EMS_TLS_PFX_PASSWORD -File $secrets
-          node .github/scripts/expect.js --exit 5 --event tls_pfx_unreadable --reason password '--' dist/ems.exe; Check 'wrong PFX password'
+          'not-the-password' | & .\ops\set-secret.ps1 -Name MMP_TLS_PFX_PASSWORD -File $secrets
+          node .github/scripts/expect.js --exit 5 --event tls_pfx_unreadable --reason password '--' dist/mmp.exe; Check 'wrong PFX password'
           # 5. a damaged secrets file: refused, exit 5 (never the environment instead)
           $bytes = [IO.File]::ReadAllBytes($secrets); $i = [int]($bytes.Length / 2); $bytes[$i] = $bytes[$i] -bxor 0xFF; [IO.File]::WriteAllBytes($secrets, $bytes)
-          $env:EMS_DB_PASSWORD = 'from-the-environment'
-          node .github/scripts/expect.js --exit 5 --event secrets_unreadable '--' dist/ems.exe; Check 'damaged secrets file'
+          $env:MMP_DB_PASSWORD = 'from-the-environment'
+          node .github/scripts/expect.js --exit 5 --event secrets_unreadable '--' dist/mmp.exe; Check 'damaged secrets file'
           # 6. permissions, after several replacements of the file: the folder is not inherited; folder and file name exactly
           #    Administrators, SYSTEM (full) and the task account (read) — the file through the folder, nothing of its own
           $folder = Split-Path $secrets -Parent
@@ -245,9 +245,9 @@ jobs:
           # an existing folder open to ordinary users is refused without -Account, and put right with it
           $open = Join-Path $dir 'open\secrets.bin'
           New-Item -ItemType Directory -Force -Path (Split-Path $open -Parent) | Out-Null
-          $refused = $false; try { 'x' | & .\ops\set-secret.ps1 -Name EMS_SRC_CI_TOKEN -File $open } catch { $refused = $true }
+          $refused = $false; try { 'x' | & .\ops\set-secret.ps1 -Name MMP_SRC_CI_TOKEN -File $open } catch { $refused = $true }
           if (-not $refused -or (Test-Path $open)) { throw 'a folder that inherits permissions was accepted' }
-          'x' | & .\ops\set-secret.ps1 -Name EMS_SRC_CI_TOKEN -File $open -Account "$env:COMPUTERNAME\$task"
+          'x' | & .\ops\set-secret.ps1 -Name MMP_SRC_CI_TOKEN -File $open -Account "$env:COMPUTERNAME\$task"
           if (-not [IO.Directory]::GetAccessControl((Split-Path $open -Parent), 'Access').AreAccessRulesProtected) { throw '-Account did not set the folder permissions' }
           Remove-LocalUser -Name $task
           Remove-Item -Path ("Cert:\CurrentUser\My\" + $cert.Thumbprint) -ErrorAction SilentlyContinue
@@ -296,7 +296,7 @@ jobs:
           Set-Content -Path db\migrations\002_ci_probe.sql -Encoding ASCII -Value "IF NOT EXISTS (SELECT 1 FROM setting WHERE [key] = 'ci_probe') INSERT setting ([key], value, updated_by) VALUES ('ci_probe', N'1', 'migration');"
           Build 'relB'
           Remove-Item db\migrations\002_ci_probe.sql
-          foreach ($r in 'relA', 'relA2', 'relB') { & (Join-Path $env:RUNNER_TEMP "$r\ems.exe") --version }
+          foreach ($r in 'relA', 'relA2', 'relB') { & (Join-Path $env:RUNNER_TEMP "$r\mmp.exe") --version }
       - name: SQL Server 2022 Express media (Microsoft's download, signature checked; cached)
         id: sqlcache
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
@@ -324,7 +324,7 @@ jobs:
           # Setup takes the SA password as an argument and later steps read them from GITHUB_ENV - nothing of a site's)
           $sa = 'Sa9-' + [Guid]::NewGuid().ToString('N')
           Write-Host "::add-mask::$sa"
-          "EMS_E2E_SA_PASSWORD=$sa" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          "MMP_E2E_SA_PASSWORD=$sa" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
           $setupArgs = @('/Q', '/IACCEPTSQLSERVERLICENSETERMS', '/ACTION=Install', '/FEATURES=SQLEngine', '/INSTANCENAME=MSSQLSERVER', '/SECURITYMODE=SQL', "/SAPWD=$sa",
                     '/SQLSYSADMINACCOUNTS=BUILTIN\Administrators', '/TCPENABLED=1', '/UPDATEENABLED=0')
           $t0 = Get-Date
@@ -339,19 +339,19 @@ jobs:
       - name: The DBA's part (database, schema owner, runtime and reader logins) and a task account
         run: |
           $ErrorActionPreference = 'Stop'
-          foreach ($k in 'SCHEMA', 'RUNTIME', 'READER', 'ADMIN', 'TASK') { $v = "Pw9-$k-" + [Guid]::NewGuid().ToString('N'); Write-Host "::add-mask::$v"; "EMS_E2E_$($k)_PASSWORD=$v" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8; Set-Item "env:EMS_E2E_$($k)_PASSWORD" $v }
+          foreach ($k in 'SCHEMA', 'RUNTIME', 'READER', 'ADMIN', 'TASK') { $v = "Pw9-$k-" + [Guid]::NewGuid().ToString('N'); Write-Host "::add-mask::$v"; "MMP_E2E_$($k)_PASSWORD=$v" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8; Set-Item "env:MMP_E2E_$($k)_PASSWORD" $v }
           wevtutil.exe sl Microsoft-Windows-TaskScheduler/Operational /e:true   # for the diagnostics step below
           node .github\scripts\win-e2e.js provision; if ($LASTEXITCODE) { throw 'provision' }
-          New-LocalUser -Name 'emsci-svc' -Password (ConvertTo-SecureString $env:EMS_E2E_TASK_PASSWORD -AsPlainText -Force) -PasswordNeverExpires | Out-Null
+          New-LocalUser -Name 'mmpci-svc' -Password (ConvertTo-SecureString $env:MMP_E2E_TASK_PASSWORD -AsPlainText -Force) -PasswordNeverExpires | Out-Null
           # (New-LocalUser, unlike "net user /add", puts the account in no group: an ordinary account is one of Users)
-          Add-LocalGroupMember -SID 'S-1-5-32-545' -Member 'emsci-svc'
-      - name: Install from release A (stops at ready until the runtime user is in ems_runtime, then resumes)
+          Add-LocalGroupMember -SID 'S-1-5-32-545' -Member 'mmpci-svc'
+      - name: Install from release A (stops at ready until the runtime user is in mmp_runtime, then resumes)
         run: |
           $ErrorActionPreference = 'Stop'
           $sec = { param($v) ConvertTo-SecureString $v -AsPlainText -Force }
-          $p = @{ Folder = (Join-Path $env:RUNNER_TEMP 'relA'); DbServer = '127.0.0.1'; DbTrustCert = $true; RunAs = 'emsci-svc'; Loopback = $true; GrantBatchLogon = $true
-                  SecretsFile = 'C:\ProgramData\EMS\secrets\secrets.bin'; MigratePassword = (& $sec $env:EMS_E2E_SCHEMA_PASSWORD); AdminPassword = (& $sec $env:EMS_E2E_ADMIN_PASSWORD)
-                  DbPassword = (& $sec $env:EMS_E2E_RUNTIME_PASSWORD); Credential = (New-Object Management.Automation.PSCredential('emsci-svc', (& $sec $env:EMS_E2E_TASK_PASSWORD))) }
+          $p = @{ Folder = (Join-Path $env:RUNNER_TEMP 'relA'); DbServer = '127.0.0.1'; DbTrustCert = $true; RunAs = 'mmpci-svc'; Loopback = $true; GrantBatchLogon = $true
+                  SecretsFile = 'C:\ProgramData\MMP\secrets\secrets.bin'; MigratePassword = (& $sec $env:MMP_E2E_SCHEMA_PASSWORD); AdminPassword = (& $sec $env:MMP_E2E_ADMIN_PASSWORD)
+                  DbPassword = (& $sec $env:MMP_E2E_RUNTIME_PASSWORD); Credential = (New-Object Management.Automation.PSCredential('mmpci-svc', (& $sec $env:MMP_E2E_TASK_PASSWORD))) }
           $out = & (Join-Path $p.Folder 'ops\install.ps1') @p *>&1 | ForEach-Object { "$_" }
           $out | Write-Host
           if ($LASTEXITCODE -ne 1 -or -not ($out -contains 'step ready fail runtime_grants_missing')) { throw 'the first run should stop at ready with runtime_grants_missing' }
@@ -360,108 +360,108 @@ jobs:
           $out | Write-Host
           if ($LASTEXITCODE -ne 0) { throw 'install did not finish' }
           foreach ($want in 'step copy skip same_build', 'step migrate ok', 'step task ok', 'step ready ok', 'step health ok') { if (-not ($out -contains $want)) { throw "missing: $want" } }
-          if ("$out" -match [regex]::Escape($env:EMS_E2E_RUNTIME_PASSWORD) -or "$out" -match [regex]::Escape($env:EMS_E2E_ADMIN_PASSWORD)) { throw 'a password in the output' }
-          foreach ($k in 'EMS_DB_PASSWORD', 'EMS_TLS_PFX_PASSWORD') { if ([Environment]::GetEnvironmentVariable($k, 'Machine')) { throw "$k is in the machine environment" } }
+          if ("$out" -match [regex]::Escape($env:MMP_E2E_RUNTIME_PASSWORD) -or "$out" -match [regex]::Escape($env:MMP_E2E_ADMIN_PASSWORD)) { throw 'a password in the output' }
+          foreach ($k in 'MMP_DB_PASSWORD', 'MMP_TLS_PFX_PASSWORD') { if ([Environment]::GetEnvironmentVariable($k, 'Machine')) { throw "$k is in the machine environment" } }
           node .github\scripts\win-e2e.js capacity 8480; if ($LASTEXITCODE) { throw 'capacity' }
           node .github\scripts\win-e2e.js reader-cannot-write; if ($LASTEXITCODE) { throw 'S-10' }
       - name: Killed, it comes back by itself; stop.ps1 stops it cleanly
         run: |
           $ErrorActionPreference = 'Stop'
           . .\ops\common.ps1
-          $log = 'C:\ProgramData\EMS\logs'
-          $before = @(Get-EmsEvents $log ([datetime]'2000-01-01') | Where-Object { $_.event -eq 'ready' })[-1].restart_count
+          $log = 'C:\ProgramData\MMP\logs'
+          $before = @(Get-MmpEvents $log ([datetime]'2000-01-01') | Where-Object { $_.event -eq 'ready' })[-1].restart_count
           $since = (Get-Date).ToUniversalTime()
           # the process is the task account's: an administrator kills it with the debug privilege (as taskkill does)
           [Diagnostics.Process]::EnterDebugMode()
-          Stop-Process -Name ems -Force
-          $r = Wait-EmsReady $log $since 180 -UntilReady
+          Stop-Process -Name mmp -Force
+          $r = Wait-MmpReady $log $since 180 -UntilReady
           if (-not $r.ok) { throw "not back after a kill: $($r.code)" }
           Write-Host "back after $([int]((Get-Date).ToUniversalTime() - $since).TotalSeconds) s, restart_count $before -> $($r.event.restart_count)"
           if ([int]$r.event.restart_count -ne [int]$before + 1) { throw 'restart_count' }
-          & "$env:ProgramFiles\EMS\ops\stop.ps1" -Disable
+          & "$env:ProgramFiles\MMP\ops\stop.ps1" -Disable
           if ($LASTEXITCODE -ne 0) { throw "stop.ps1 exit $LASTEXITCODE" }
-          if (-not @(Get-EmsEvents $log $since | Where-Object { $_.event -eq 'shutdown_complete' }).Count) { throw 'no shutdown_complete' }
-          $since = (Get-Date).ToUniversalTime(); Enable-ScheduledTask EMS | Out-Null; Start-ScheduledTask EMS
-          if (-not (Wait-EmsReady $log $since 120).ok) { throw 'not ready again' }
+          if (-not @(Get-MmpEvents $log $since | Where-Object { $_.event -eq 'shutdown_complete' }).Count) { throw 'no shutdown_complete' }
+          $since = (Get-Date).ToUniversalTime(); Enable-ScheduledTask MMP | Out-Null; Start-ScheduledTask MMP
+          if (-not (Wait-MmpReady $log $since 120).ok) { throw 'not ready again' }
       - name: Backup by the schema owner, restore check by a DBA login
         run: |
           $ErrorActionPreference = 'Stop'
-          $ops = "$env:ProgramFiles\EMS\ops"
-          $out = & "$ops\backup.ps1" -MigratePassword (ConvertTo-SecureString $env:EMS_E2E_SCHEMA_PASSWORD -AsPlainText -Force) *>&1 | ForEach-Object { "$_" }
+          $ops = "$env:ProgramFiles\MMP\ops"
+          $out = & "$ops\backup.ps1" -MigratePassword (ConvertTo-SecureString $env:MMP_E2E_SCHEMA_PASSWORD -AsPlainText -Force) *>&1 | ForEach-Object { "$_" }
           $out | Write-Host
           if ($LASTEXITCODE) { throw 'backup' }
           $file = ($out | Where-Object { $_ -match '^file: ' } | Select-Object -First 1) -replace '^file: ', ''
           if (-not (($out | Where-Object { $_ -match '^sha256: [0-9a-f]{64}$' }))) { throw 'the backup file is on this machine: its SHA-256 should be printed' }
-          $out = & "$ops\restore-check.ps1" -File $file -DbaUser sa -DbaPassword (ConvertTo-SecureString $env:EMS_E2E_SA_PASSWORD -AsPlainText -Force) *>&1 | ForEach-Object { "$_" }
+          $out = & "$ops\restore-check.ps1" -File $file -DbaUser sa -DbaPassword (ConvertTo-SecureString $env:MMP_E2E_SA_PASSWORD -AsPlainText -Force) *>&1 | ForEach-Object { "$_" }
           $out | Write-Host
           if ($LASTEXITCODE) { throw 'restore check' }
           foreach ($want in 'verify: ok', 'schema: match', 'admins: 1', 'dropped: yes') { if (-not ($out -contains $want)) { throw "missing: $want" } }
       - name: Code-only upgrade A -> A2 (no backup needed) and its rollback
         run: |
           $ErrorActionPreference = 'Stop'
-          $pw = ConvertTo-SecureString $env:EMS_E2E_SCHEMA_PASSWORD -AsPlainText -Force
-          $a = (Get-FileHash "$env:ProgramFiles\EMS\ems.exe").Hash
+          $pw = ConvertTo-SecureString $env:MMP_E2E_SCHEMA_PASSWORD -AsPlainText -Force
+          $a = (Get-FileHash "$env:ProgramFiles\MMP\mmp.exe").Hash
           & (Join-Path $env:RUNNER_TEMP 'relA2\ops\upgrade.ps1') -NoBackup -TrustServerCert -MigratePassword $pw
           if ($LASTEXITCODE) { throw 'upgrade A -> A2' }
-          if ((Get-FileHash "$env:ProgramFiles\EMS\ems.exe").Hash -ne (Get-FileHash (Join-Path $env:RUNNER_TEMP 'relA2\ems.exe')).Hash) { throw 'A2 is not installed' }
-          & "$env:ProgramFiles\EMS\ops\rollback.ps1" -TrustServerCert -MigratePassword $pw
+          if ((Get-FileHash "$env:ProgramFiles\MMP\mmp.exe").Hash -ne (Get-FileHash (Join-Path $env:RUNNER_TEMP 'relA2\mmp.exe')).Hash) { throw 'A2 is not installed' }
+          & "$env:ProgramFiles\MMP\ops\rollback.ps1" -TrustServerCert -MigratePassword $pw
           if ($LASTEXITCODE) { throw 'rollback A2 -> A' }
-          if ((Get-FileHash "$env:ProgramFiles\EMS\ems.exe").Hash -ne $a) { throw 'A is not back' }
+          if ((Get-FileHash "$env:ProgramFiles\MMP\mmp.exe").Hash -ne $a) { throw 'A is not back' }
       - name: Upgrade A -> B with a migration, then rollback through the DBA restore
         run: |
           $ErrorActionPreference = 'Stop'
-          $pw = ConvertTo-SecureString $env:EMS_E2E_SCHEMA_PASSWORD -AsPlainText -Force
+          $pw = ConvertTo-SecureString $env:MMP_E2E_SCHEMA_PASSWORD -AsPlainText -Force
           node .github\scripts\win-e2e.js seed before; if ($LASTEXITCODE) { throw 'seed' }
           # -NoBackup is refused when the new release brings a migration
           $out = & (Join-Path $env:RUNNER_TEMP 'relB\ops\upgrade.ps1') -NoBackup -TrustServerCert -MigratePassword $pw *>&1 | ForEach-Object { "$_" }
           $out | Write-Host
           if ($LASTEXITCODE -ne 1 -or -not ($out -contains 'step backup fail has_migrations')) { throw '-NoBackup with a migration was not refused as has_migrations' }
           # the refused attempt left only its pending record: the record of the A -> A2 -> A history is untouched
-          if ((Get-Content "$env:ProgramFiles\EMS\upgrade.json" -Raw | ConvertFrom-Json).phase -ne 'rolled_back') { throw 'a refused attempt replaced the upgrade record' }
+          if ((Get-Content "$env:ProgramFiles\MMP\upgrade.json" -Raw | ConvertFrom-Json).phase -ne 'rolled_back') { throw 'a refused attempt replaced the upgrade record' }
           & (Join-Path $env:RUNNER_TEMP 'relB\ops\upgrade.ps1') -TrustServerCert -MigratePassword $pw
           if ($LASTEXITCODE) { throw 'upgrade A -> B' }
           node .github\scripts\win-e2e.js schema 2; if ($LASTEXITCODE) { throw 'migration 2 not applied' }
           node .github\scripts\win-e2e.js seed after; if ($LASTEXITCODE) { throw 'seed after' }
           # the old build cannot run on the new schema: rollback asks for the restore first
-          & "$env:ProgramFiles\EMS\ops\rollback.ps1" -TrustServerCert -MigratePassword $pw
+          & "$env:ProgramFiles\MMP\ops\rollback.ps1" -TrustServerCert -MigratePassword $pw
           if ($LASTEXITCODE -ne 6) { throw "rollback without restore: exit $LASTEXITCODE (want 6)" }
           # and the old executable itself refuses to start on the newer schema (its normal start, not only the script's check)
-          $env:EMS_DB_SERVER = '127.0.0.1'; $env:EMS_DB_USER = 'ems_app'; $env:EMS_DB_PASSWORD = $env:EMS_E2E_RUNTIME_PASSWORD; $env:EMS_DB_TRUST_CERT = '1'
-          $env:EMS_LOG_DIR = Join-Path $env:RUNNER_TEMP 'a-on-b-logs'; $env:EMS_RUN_DIR = Join-Path $env:RUNNER_TEMP 'a-on-b-run'
-          node .github\scripts\expect.js --exit 3 --event schema_refused '--' (Join-Path $env:RUNNER_TEMP 'relA\ems.exe')
+          $env:MMP_DB_SERVER = '127.0.0.1'; $env:MMP_DB_USER = 'mmp_app'; $env:MMP_DB_PASSWORD = $env:MMP_E2E_RUNTIME_PASSWORD; $env:MMP_DB_TRUST_CERT = '1'
+          $env:MMP_LOG_DIR = Join-Path $env:RUNNER_TEMP 'a-on-b-logs'; $env:MMP_RUN_DIR = Join-Path $env:RUNNER_TEMP 'a-on-b-run'
+          node .github\scripts\expect.js --exit 3 --event schema_refused '--' (Join-Path $env:RUNNER_TEMP 'relA\mmp.exe')
           if ($LASTEXITCODE) { throw 'build A started on schema 2' }
-          if (-not (Select-String -Path (Join-Path $env:EMS_LOG_DIR 'ems.log') -Pattern '"schema_newer"' -Quiet)) { throw 'the refusal does not name schema_newer' }
-          foreach ($k in 'EMS_DB_SERVER', 'EMS_DB_USER', 'EMS_DB_PASSWORD', 'EMS_DB_TRUST_CERT', 'EMS_LOG_DIR', 'EMS_RUN_DIR') { Remove-Item "env:$k" }
-          node .github\scripts\win-e2e.js dba-restore "$env:ProgramFiles\EMS\upgrade.json"; if ($LASTEXITCODE) { throw 'dba restore' }
-          & "$env:ProgramFiles\EMS\ops\rollback.ps1" -TrustServerCert -MigratePassword $pw -AfterRestore
+          if (-not (Select-String -Path (Join-Path $env:MMP_LOG_DIR 'mmp.log') -Pattern '"schema_newer"' -Quiet)) { throw 'the refusal does not name schema_newer' }
+          foreach ($k in 'MMP_DB_SERVER', 'MMP_DB_USER', 'MMP_DB_PASSWORD', 'MMP_DB_TRUST_CERT', 'MMP_LOG_DIR', 'MMP_RUN_DIR') { Remove-Item "env:$k" }
+          node .github\scripts\win-e2e.js dba-restore "$env:ProgramFiles\MMP\upgrade.json"; if ($LASTEXITCODE) { throw 'dba restore' }
+          & "$env:ProgramFiles\MMP\ops\rollback.ps1" -TrustServerCert -MigratePassword $pw -AfterRestore
           if ($LASTEXITCODE) { throw 'rollback after restore' }
           node .github\scripts\win-e2e.js schema 1; if ($LASTEXITCODE) { throw 'schema after restore' }
           node .github\scripts\win-e2e.js expect-seed before present; if ($LASTEXITCODE) { throw 'seed before' }
           node .github\scripts\win-e2e.js expect-seed after absent; if ($LASTEXITCODE) { throw 'seed after' }
-      - name: Uninstall with -PurgeSecrets leaves no task, secrets file or EMS_* machine variable
+      - name: Uninstall with -PurgeSecrets leaves no task, secrets file or MMP_* machine variable
         run: |
           $ErrorActionPreference = 'Stop'
-          & "$env:ProgramFiles\EMS\ops\install-task.ps1" -Uninstall -PurgeSecrets
+          & "$env:ProgramFiles\MMP\ops\install-task.ps1" -Uninstall -PurgeSecrets
           if ($LASTEXITCODE) { throw 'uninstall' }
-          if (Get-ScheduledTask -TaskName EMS -ErrorAction SilentlyContinue) { throw 'task left' }
-          if (Test-Path 'C:\ProgramData\EMS\secrets\secrets.bin') { throw 'secrets file left' }
-          $left = @([Environment]::GetEnvironmentVariables('Machine').Keys | Where-Object { $_ -like 'EMS_*' })
+          if (Get-ScheduledTask -TaskName MMP -ErrorAction SilentlyContinue) { throw 'task left' }
+          if (Test-Path 'C:\ProgramData\MMP\secrets\secrets.bin') { throw 'secrets file left' }
+          $left = @([Environment]::GetEnvironmentVariables('Machine').Keys | Where-Object { $_ -like 'MMP_*' })
           if ($left.Count) { throw "machine variables left: $($left -join ' ')" }
       - name: What Windows says when a step failed (task state, its last result, Task Scheduler's own events, folder permissions)
         if: failure()
         run: |
-          $t = Get-ScheduledTask -TaskName EMS -ErrorAction SilentlyContinue
-          if ($t) { "task state: $($t.State)"; $i = Get-ScheduledTaskInfo -TaskName EMS; 'last result: 0x{0:X8}  last run: {1}' -f [uint32]$i.LastTaskResult, $i.LastRunTime }
-          Get-Process -Name ems -ErrorAction SilentlyContinue | Format-Table Id, StartTime -AutoSize | Out-String
-          Get-WinEvent -LogName 'Microsoft-Windows-TaskScheduler/Operational' -MaxEvents 40 -ErrorAction SilentlyContinue | Where-Object { $_.Message -match 'EMS' } | Select-Object -First 15 TimeCreated, Id, Message | Format-List | Out-String -Width 300
+          $t = Get-ScheduledTask -TaskName MMP -ErrorAction SilentlyContinue
+          if ($t) { "task state: $($t.State)"; $i = Get-ScheduledTaskInfo -TaskName MMP; 'last result: 0x{0:X8}  last run: {1}' -f [uint32]$i.LastTaskResult, $i.LastRunTime }
+          Get-Process -Name mmp -ErrorAction SilentlyContinue | Format-Table Id, StartTime -AutoSize | Out-String
+          Get-WinEvent -LogName 'Microsoft-Windows-TaskScheduler/Operational' -MaxEvents 40 -ErrorAction SilentlyContinue | Where-Object { $_.Message -match 'MMP' } | Select-Object -First 15 TimeCreated, Id, Message | Format-List | Out-String -Width 300
           Get-WinEvent -FilterHashtable @{ LogName = 'Application'; Level = 2; StartTime = (Get-Date).AddMinutes(-30) } -MaxEvents 10 -ErrorAction SilentlyContinue | Select-Object TimeCreated, ProviderName, Id, Message | Format-List | Out-String -Width 300
-          foreach ($d in 'C:\ProgramData\EMS\logs', 'C:\ProgramData\EMS\run', "$env:ProgramFiles\EMS") { if (Test-Path $d) { icacls $d; Get-ChildItem $d | Format-Table Name, Length, LastWriteTime -AutoSize | Out-String } }
-          [Environment]::GetEnvironmentVariables('Machine').Keys | Where-Object { $_ -like 'EMS_*' } | Sort-Object
+          foreach ($d in 'C:\ProgramData\MMP\logs', 'C:\ProgramData\MMP\run', "$env:ProgramFiles\MMP") { if (Test-Path $d) { icacls $d; Get-ChildItem $d | Format-Table Name, Length, LastWriteTime -AutoSize | Out-String } }
+          [Environment]::GetEnvironmentVariables('Machine').Keys | Where-Object { $_ -like 'MMP_*' } | Sort-Object
       - name: Logs of the run (synthetic data only)
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: windows-e2e-logs
-          path: C:\ProgramData\EMS\logs
+          path: C:\ProgramData\MMP\logs
           retention-days: 14
           if-no-files-found: ignore

@@ -33,7 +33,7 @@ const T_GATE = {
 
 async function setup(name, opts = {}) {
   const pool = await freshDb(name);
-  const logDir = fs.mkdtempSync(path.join(os.tmpdir(), 'ems-gate-'));
+  const logDir = fs.mkdtempSync(path.join(os.tmpdir(), 'mmp-gate-'));
   const events = [];
   const engine = createEngine({ pool, log: o => events.push(o), logDir, budgetMs: 3000, graceMs: 300, ...opts });
   await engine.startup();

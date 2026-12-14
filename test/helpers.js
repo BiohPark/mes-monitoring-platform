@@ -1,6 +1,6 @@
 'use strict';
 // Shared test setup: a fresh database per test file in the local dev MSSQL container (synthetic data only),
-// the API + engine in-process, and a logged-in client. DB tests skip when EMS_SA_PASSWORD is not set.
+// the API + engine in-process, and a logged-in client. DB tests skip when MMP_SA_PASSWORD is not set.
 const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
@@ -12,19 +12,19 @@ const { ensurePresets } = require('../src/server/presets');
 
 const ADMIN_PW = 'test-admin-password-1';
 const dbEnv = () => ({
-  EMS_DB_SERVER: process.env.EMS_TEST_DB_HOST || '127.0.0.1', EMS_DB_PORT: process.env.EMS_TEST_DB_PORT || '14330',
-  EMS_DB_USER: 'sa', EMS_DB_PASSWORD: process.env.EMS_SA_PASSWORD, EMS_DB_TRUST_CERT: '1',
+  MMP_DB_SERVER: process.env.MMP_TEST_DB_HOST || '127.0.0.1', MMP_DB_PORT: process.env.MMP_TEST_DB_PORT || '14330',
+  MMP_DB_USER: 'sa', MMP_DB_PASSWORD: process.env.MMP_SA_PASSWORD, MMP_DB_TRUST_CERT: '1',
 });
-const hasDb = () => !!process.env.EMS_SA_PASSWORD;
-const skipNoDb = hasDb() ? false : 'EMS_SA_PASSWORD not set (dev MSSQL container needed)';
+const hasDb = () => !!process.env.MMP_SA_PASSWORD;
+const skipNoDb = hasDb() ? false : 'MMP_SA_PASSWORD not set (dev MSSQL container needed)';
 
 async function freshDb(name) {
-  const cfg = dbConfig({ ...dbEnv(), EMS_DB_NAME: 'master' });
+  const cfg = dbConfig({ ...dbEnv(), MMP_DB_NAME: 'master' });
   const m = await connect(cfg, { retries: 1 });
-  const db = `ems_t_${name}`;
+  const db = `mmp_t_${name}`;
   await m.request().batch(`IF DB_ID('${db}') IS NOT NULL BEGIN ALTER DATABASE [${db}] SET SINGLE_USER WITH ROLLBACK IMMEDIATE; DROP DATABASE [${db}] END; CREATE DATABASE [${db}]`);
   await m.close();
-  const pool = await connect(dbConfig({ ...dbEnv(), EMS_DB_NAME: db }), { retries: 1 });
+  const pool = await connect(dbConfig({ ...dbEnv(), MMP_DB_NAME: db }), { retries: 1 });
   await migrate(pool, { dir: path.join(__dirname, '../db/migrations') });
   await pool.request().input('h', sql.NVarChar(256), await hashPassword(ADMIN_PW)).query("INSERT app_user (login, pw_hash, role) VALUES ('admin', @h, 'admin')");
   await ensurePresets(pool);
@@ -32,7 +32,7 @@ async function freshDb(name) {
 }
 
 async function startApp(pool, { env = process.env, budgetMs = 4000, graceMs = 500, now, diag, api = {} } = {}) {
-  const logDir = fs.mkdtempSync(path.join(os.tmpdir(), 'ems-log-'));
+  const logDir = fs.mkdtempSync(path.join(os.tmpdir(), 'mmp-log-'));
   const logLines = [];
   const log = o => logLines.push(JSON.stringify(o));
   const engine = createEngine({ pool, log, env, logDir, budgetMs, graceMs, now });
@@ -61,14 +61,14 @@ async function client(base, login = 'admin', password = ADMIN_PW) {
 const catIds = async c => Object.fromEntries((await c.get('/api/v1/admin/categories')).map(x => [x.code, x.id]));
 const stateOf = async (pool, signalId) => (await pool.request().input('s', sql.Int, signalId).query('SELECT * FROM signal_state WHERE signal_id = @s')).recordset[0];
 const transitionsOf = async (pool, signalId) => (await pool.request().input('s', sql.Int, signalId).query('SELECT from_state, to_state, gray_kind, quality, reason_code, value FROM state_transition WHERE signal_id = @s ORDER BY id')).recordset;
-// Read-only login for SQL sources. Each test file creates (or resets) its own login ems_t_rd_<name> with a fresh random
-// password, so nothing depends on logins already in the container and parallel files do not reset each other. Returns an env with the collector variables (EMS_SRC_ prefix).
+// Read-only login for SQL sources. Each test file creates (or resets) its own login mmp_t_rd_<name> with a fresh random
+// password, so nothing depends on logins already in the container and parallel files do not reset each other. Returns an env with the collector variables (MMP_SRC_ prefix).
 let readerPw = null; let READER_LOGIN = null;
 async function ensureReader(name = 'reader') {
   if (!readerPw) {
-    READER_LOGIN = `ems_t_rd_${String(name).replace(/[^a-z0-9_]/gi, '')}`;
+    READER_LOGIN = `mmp_t_rd_${String(name).replace(/[^a-z0-9_]/gi, '')}`;
     readerPw = 'Rd-' + require('node:crypto').randomBytes(18).toString('base64url') + '9a';
-    const m = await connect(dbConfig({ ...dbEnv(), EMS_DB_NAME: 'master' }), { retries: 1 });
+    const m = await connect(dbConfig({ ...dbEnv(), MMP_DB_NAME: 'master' }), { retries: 1 });
     await m.request().input('p', sql.NVarChar(128), readerPw).batch(`
       DECLARE @s nvarchar(max) = CASE WHEN SUSER_ID('${READER_LOGIN}') IS NULL
         THEN N'CREATE LOGIN ${READER_LOGIN} WITH PASSWORD = ' + QUOTENAME(@p, '''') + N', CHECK_POLICY = OFF'
@@ -77,13 +77,13 @@ async function ensureReader(name = 'reader') {
       GRANT VIEW SERVER STATE TO ${READER_LOGIN}; GRANT VIEW ANY DEFINITION TO ${READER_LOGIN};`);
     await m.close();
   }
-  return { ...process.env, EMS_SRC_READER_USER: READER_LOGIN, EMS_SRC_READER_PASSWORD: readerPw };
+  return { ...process.env, MMP_SRC_READER_USER: READER_LOGIN, MMP_SRC_READER_PASSWORD: readerPw };
 }
 const readerPassword = () => readerPw;
 
 // TCP proxy in front of the dev DB: down() simulates "the DB is off", up() brings it back on the same port, hole() keeps
 // the port open but answers nothing (a dead route: connections and requests hang until their own timeouts).
-function dbProxy(targetPort = Number(process.env.EMS_TEST_DB_PORT || 14330)) {
+function dbProxy(targetPort = Number(process.env.MMP_TEST_DB_PORT || 14330)) {
   const net = require('node:net');
   const socks = new Set(); let server = null; let port = 0;
   const stop = () => new Promise(r => { for (const s of socks) s.destroy(); socks.clear(); if (!server) return r(); const sv = server; server = null; sv.close(() => r()); });
@@ -104,32 +104,32 @@ function dbProxy(targetPort = Number(process.env.EMS_TEST_DB_PORT || 14330)) {
 
 const sleep = ms => new Promise(r => setTimeout(r, ms));
 
-// A runtime login for database `db` that is only a member of ems_runtime (S-25), as docs/operations.md sets it up.
-// One per test file (ems_t_rt_<name>), fresh random password. Returns { login, password, env, pool() }.
+// A runtime login for database `db` that is only a member of mmp_runtime (S-25), as docs/operations.md sets it up.
+// One per test file (mmp_t_rt_<name>), fresh random password. Returns { login, password, env, pool() }.
 async function runtimeLogin(name, db) {
-  const login = `ems_t_rt_${String(name).replace(/[^a-z0-9_]/gi, '')}`;
+  const login = `mmp_t_rt_${String(name).replace(/[^a-z0-9_]/gi, '')}`;
   const password = 'Rt-' + require('node:crypto').randomBytes(18).toString('base64url') + '9a';
-  const m = await connect(dbConfig({ ...dbEnv(), EMS_DB_NAME: 'master' }), { retries: 1 });
+  const m = await connect(dbConfig({ ...dbEnv(), MMP_DB_NAME: 'master' }), { retries: 1 });
   await m.request().input('p', sql.NVarChar(128), password).batch(`
     DECLARE @s nvarchar(max) = CASE WHEN SUSER_ID('${login}') IS NULL
       THEN N'CREATE LOGIN ${login} WITH PASSWORD = ' + QUOTENAME(@p, '''') + N', CHECK_POLICY = OFF'
       ELSE N'ALTER LOGIN ${login} WITH PASSWORD = ' + QUOTENAME(@p, '''') + N', CHECK_POLICY = OFF; ALTER LOGIN ${login} ENABLE' END;
     EXEC (@s);`);
   await m.close();
-  const d = await connect(dbConfig({ ...dbEnv(), EMS_DB_NAME: db }), { retries: 1 });
-  await d.request().batch(`IF DATABASE_PRINCIPAL_ID('${login}') IS NULL CREATE USER ${login} FOR LOGIN ${login}; ALTER ROLE ems_runtime ADD MEMBER ${login};`);
+  const d = await connect(dbConfig({ ...dbEnv(), MMP_DB_NAME: db }), { retries: 1 });
+  await d.request().batch(`IF DATABASE_PRINCIPAL_ID('${login}') IS NULL CREATE USER ${login} FOR LOGIN ${login}; ALTER ROLE mmp_runtime ADD MEMBER ${login};`);
   await d.close();
-  const env = { ...dbEnv(), EMS_DB_NAME: db, EMS_DB_USER: login, EMS_DB_PASSWORD: password };
+  const env = { ...dbEnv(), MMP_DB_NAME: db, MMP_DB_USER: login, MMP_DB_PASSWORD: password };
   return { login, password, env, pool: () => connect(dbConfig(env), { retries: 1 }) };
 }
 
 // Run the built server (dist/server.cjs) as a child: JSON log events are collected; wait(event) resolves on the first
-// matching event, exited resolves with the exit code. EMS_LOG_DIR / EMS_RUN_DIR go to a fresh temp folder.
-function spawnEms(env, args = []) {
+// matching event, exited resolves with the exit code. MMP_LOG_DIR / MMP_RUN_DIR go to a fresh temp folder.
+function spawnMmp(env, args = []) {
   const { spawn } = require('node:child_process');
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'ems-run-'));
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'mmp-run-'));
   const child = spawn(process.execPath, [path.join(__dirname, '../dist/server.cjs'), ...args],
-    { env: { EMS_LOG_DIR: path.join(dir, 'logs'), EMS_RUN_DIR: path.join(dir, 'run'), ...env }, stdio: ['ignore', 'pipe', 'pipe'] });
+    { env: { MMP_LOG_DIR: path.join(dir, 'logs'), MMP_RUN_DIR: path.join(dir, 'run'), ...env }, stdio: ['ignore', 'pipe', 'pipe'] });
   const events = []; const waiters = [];
   let buf = '';
   child.stdout.on('data', d => {
@@ -153,4 +153,4 @@ function spawnEms(env, args = []) {
   return { child, events, wait, exited, kill, dir, runDir: path.join(dir, 'run') };
 }
 
-module.exports = { runtimeLogin, spawnEms, ensureReader, readerPassword, dbProxy, hasDb, skipNoDb, freshDb, startApp, client, catIds, stateOf, transitionsOf, sleep, dbEnv, ADMIN_PW, sql };
+module.exports = { runtimeLogin, spawnMmp, ensureReader, readerPassword, dbProxy, hasDb, skipNoDb, freshDb, startApp, client, catIds, stateOf, transitionsOf, sleep, dbEnv, ADMIN_PW, sql };

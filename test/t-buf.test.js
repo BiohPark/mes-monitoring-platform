@@ -20,8 +20,8 @@ const DOWN = () => Object.assign(new Error('socket hang up'), { code: 'ESOCKET' 
 async function setup(name, { engine: opts = {} } = {}) {
   const direct = await freshDb(name);
   const px = dbProxy(); const port = await px.up();
-  const pool = await connect({ ...dbConfig({ ...dbEnv(), EMS_DB_PORT: String(port), EMS_DB_NAME: `ems_t_${name}` }), connectionTimeout: 2000, requestTimeout: 5000 }, { retries: 1 });
-  const logDir = fs.mkdtempSync(path.join(os.tmpdir(), 'ems-buf-'));
+  const pool = await connect({ ...dbConfig({ ...dbEnv(), MMP_DB_PORT: String(port), MMP_DB_NAME: `mmp_t_${name}` }), connectionTimeout: 2000, requestTimeout: 5000 }, { retries: 1 });
+  const logDir = fs.mkdtempSync(path.join(os.tmpdir(), 'mmp-buf-'));
   const events = [];
   const mkEngine = (more = {}) => createEngine({ pool, log: o => events.push(o), logDir, budgetMs: 3000, graceMs: 300, aliveMs: 800, ...opts, ...more });
   const engine = mkEngine();

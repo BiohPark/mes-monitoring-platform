@@ -1,5 +1,5 @@
 'use strict';
-// CI: run a built EMS and say how it must end.
+// CI: run a built MMP and say how it must end.
 // usage: node expect.js [--exit <code> --event <name> [--reason <r>]] [--or-event <name>] [--saw <name>] [--timeout <ms>] -- <command> [args...]
 //   --exit/--event   the process must end by itself with this exit code after logging this event (a start refusal)
 //   --or-event       ... or it is enough that this event is logged (the process is then stopped): either outcome passes

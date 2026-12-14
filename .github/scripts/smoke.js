@@ -1,8 +1,8 @@
 'use strict';
-// CI: start a built EMS (bundle or single executable) and wait for one log event on stdout, then stop it.
+// CI: start a built MMP (bundle or single executable) and wait for one log event on stdout, then stop it.
 // usage: node smoke.js <event> <timeout_ms> [--get URL] -- <command> [args...]
 //   bundle with a DB:   node smoke.js ready 60000 --get http://127.0.0.1:18480/ -- node dist/server.cjs
-//   exe without a DB:   node smoke.js db_connect_failed 30000 -- dist/ems.exe   (proves the executable boots and loads its code)
+//   exe without a DB:   node smoke.js db_connect_failed 30000 -- dist/mmp.exe   (proves the executable boots and loads its code)
 // The platform logs codes only, so the printed lines carry no secrets.
 const { spawn } = require('node:child_process');
 

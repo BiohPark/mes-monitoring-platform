@@ -9,39 +9,39 @@ let sea = null;
 try { sea = require('node:sea'); if (!sea.isSea()) sea = null; } catch { sea = null; }
 
 // The storage connection is always encrypted. Whether the server's certificate is checked:
-//   EMS_DB_CA_FILE=<pem>   checked against that CA (and the name the connection uses) — the way to verify a server whose
+//   MMP_DB_CA_FILE=<pem>   checked against that CA (and the name the connection uses) — the way to verify a server whose
 //                          certificate is not from a public CA
-//   EMS_DB_TRUST_CERT=1    not checked (a stock SQL Server presents a self-made certificate nothing can verify)
+//   MMP_DB_TRUST_CERT=1    not checked (a stock SQL Server presents a self-made certificate nothing can verify)
 // Both together is a mistake (trusting switches the check off): refused. Throws { code } for main to turn into a start
 // refusal: db_cert_config_conflict, db_ca_file_unreadable.
 const LOCAL_DB = /^(localhost|127(\.\d{1,3}){3}|::1|\[::1\]|\.|\(local\))$/i;
 // the machine in a server setting: without a named instance (host\instance) or a port (host,1433)
 const hostOf = s => String(s).split('\\')[0].split(',')[0].trim();
 function dbConfig(env = process.env) {
-  const trust = env.EMS_DB_TRUST_CERT === '1';
+  const trust = env.MMP_DB_TRUST_CERT === '1';
   const options = { encrypt: true, trustServerCertificate: trust };
-  if (env.EMS_DB_CA_FILE) {
-    if (trust) throw Object.assign(new Error('EMS_DB_CA_FILE and EMS_DB_TRUST_CERT=1 are both set'), { code: 'db_cert_config_conflict' });
+  if (env.MMP_DB_CA_FILE) {
+    if (trust) throw Object.assign(new Error('MMP_DB_CA_FILE and MMP_DB_TRUST_CERT=1 are both set'), { code: 'db_cert_config_conflict' });
     let pem;
     try {
-      pem = fs.readFileSync(env.EMS_DB_CA_FILE, 'utf8').replace(/^\uFEFF/, '');
+      pem = fs.readFileSync(env.MMP_DB_CA_FILE, 'utf8').replace(/^\uFEFF/, '');
       const blocks = pem.match(/-----BEGIN CERTIFICATE-----[\s\S]+?-----END CERTIFICATE-----/g) || [];
       if (!blocks.length) throw new Error('no certificate');
       for (const b of blocks) new crypto.X509Certificate(b);   // throws on a damaged one
-    } catch { throw Object.assign(new Error('EMS_DB_CA_FILE cannot be read as PEM certificates'), { code: 'db_ca_file_unreadable' }); }
+    } catch { throw Object.assign(new Error('MMP_DB_CA_FILE cannot be read as PEM certificates'), { code: 'db_ca_file_unreadable' }); }
     options.cryptoCredentialsDetails = { ca: pem };
   }
-  const server = env.EMS_DB_SERVER || '127.0.0.1';
+  const server = env.MMP_DB_SERVER || '127.0.0.1';
   return {
-    server: server.replace(/^(\.|\(local\))(?=\\|$)/i, 'localhost'), port: Number(env.EMS_DB_PORT || 1433), database: env.EMS_DB_NAME || 'ems',
-    user: env.EMS_DB_USER, password: env.EMS_DB_PASSWORD,
+    server: server.replace(/^(\.|\(local\))(?=\\|$)/i, 'localhost'), port: Number(env.MMP_DB_PORT || 1433), database: env.MMP_DB_NAME || 'mmp',
+    user: env.MMP_DB_USER, password: env.MMP_DB_PASSWORD,
     options,
     pool: { max: 10, min: 0 }, connectionTimeout: 8000, requestTimeout: 30000,
   };
 }
 // 'verified' (a CA file, or the default check) | 'local' (this machine: nothing leaves it) | 'not_verified' (another server, certificate not checked)
 // 'conflict' / 'unreadable': certificate settings the platform refuses to start with
-const dbCertState = (env = process.env) => (env.EMS_DB_CA_FILE && env.EMS_DB_TRUST_CERT === '1' ? 'conflict' : env.EMS_DB_CA_FILE ? (() => { try { dbConfig(env); return 'verified'; } catch { return 'unreadable'; } })() : env.EMS_DB_TRUST_CERT !== '1' ? 'verified' : LOCAL_DB.test(hostOf(env.EMS_DB_SERVER || '127.0.0.1')) ? 'local' : 'not_verified');
+const dbCertState = (env = process.env) => (env.MMP_DB_CA_FILE && env.MMP_DB_TRUST_CERT === '1' ? 'conflict' : env.MMP_DB_CA_FILE ? (() => { try { dbConfig(env); return 'verified'; } catch { return 'unreadable'; } })() : env.MMP_DB_TRUST_CERT !== '1' ? 'verified' : LOCAL_DB.test(hostOf(env.MMP_DB_SERVER || '127.0.0.1')) ? 'local' : 'not_verified');
 
 // signal: an AbortSignal that ends the retry loop (a stop request while the database is still unreachable).
 async function connect(cfg, { retries = Infinity, waitMs = 5000, log = () => {}, signal } = {}) {
@@ -68,7 +68,7 @@ function migrationFiles(dir) {
     const names = JSON.parse(Buffer.from(sea.getAsset('migrations/index.json')).toString('utf8'));
     return names.map(n => ({ name: n, text: Buffer.from(sea.getAsset(`migrations/${n}`)).toString('utf8') }));
   }
-  const candidates = [dir, process.env.EMS_MIGRATIONS_DIR, path.join(__dirname, '../db/migrations'), path.join(__dirname, '../../db/migrations')].filter(Boolean);
+  const candidates = [dir, process.env.MMP_MIGRATIONS_DIR, path.join(__dirname, '../db/migrations'), path.join(__dirname, '../../db/migrations')].filter(Boolean);
   const d = candidates.find(c => fs.existsSync(c));
   if (!d) throw new Error('migrations folder not found');
   return fs.readdirSync(d).filter(f => /^\d{3}_.+\.sql$/.test(f)).sort().map(n => ({ name: n, text: fs.readFileSync(path.join(d, n), 'utf8') }));
@@ -77,7 +77,7 @@ function migrationFiles(dir) {
 // db/grants.sql: SEA asset or a file next to the migrations folder.
 function grantsText() {
   if (sea) return Buffer.from(sea.getAsset('grants.sql')).toString('utf8');
-  const candidates = [process.env.EMS_MIGRATIONS_DIR && path.join(process.env.EMS_MIGRATIONS_DIR, '..', 'grants.sql'), path.join(__dirname, '../db/grants.sql'), path.join(__dirname, '../../db/grants.sql')].filter(Boolean);
+  const candidates = [process.env.MMP_MIGRATIONS_DIR && path.join(process.env.MMP_MIGRATIONS_DIR, '..', 'grants.sql'), path.join(__dirname, '../db/grants.sql'), path.join(__dirname, '../../db/grants.sql')].filter(Boolean);
   const f = candidates.find(c => fs.existsSync(c));
   if (!f) throw new Error('grants.sql not found');
   return fs.readFileSync(f, 'utf8');
@@ -87,7 +87,7 @@ function grantsText() {
 // cannot drift apart: [{ table, perm, want: true|false }].
 function grantRules(text = grantsText()) {
   const out = [];
-  for (const m of text.matchAll(/^(GRANT|DENY)\s+([A-Z, ]+?)\s+ON\s+dbo\.(\w+)\s+TO\s+ems_runtime;/gm))
+  for (const m of text.matchAll(/^(GRANT|DENY)\s+([A-Z, ]+?)\s+ON\s+dbo\.(\w+)\s+TO\s+mmp_runtime;/gm))
     for (const perm of m[2].split(',').map(x => x.trim())) out.push({ table: m[3], perm, want: m[1] === 'GRANT' });
   return out;
 }
@@ -200,7 +200,7 @@ async function migrate(pool, { dir, files, log = () => {}, grants = true, admin 
   const applied = [];
   let adminCreated = false;
   try {
-    const lock = await r().input('ms', sql.Int, lockMs).query("DECLARE @rc int; EXEC @rc = sp_getapplock @Resource = 'ems_migrate', @LockMode = 'Exclusive', @LockOwner = 'Transaction', @LockTimeout = @ms; SELECT @rc AS rc");
+    const lock = await r().input('ms', sql.Int, lockMs).query("DECLARE @rc int; EXEC @rc = sp_getapplock @Resource = 'mmp_migrate', @LockMode = 'Exclusive', @LockOwner = 'Transaction', @LockTimeout = @ms; SELECT @rc AS rc");
     if (lock.recordset[0].rc < 0) throw Object.assign(new Error('a platform or another migration is running'), { code: 'migrate_locked' });
     const check = await checkSchema({ request: r }, files || migrationFiles(dir));
     if (check.problems.length) throw Object.assign(new Error('schema check failed'), { code: 'schema_refused', problems: check.problems });
@@ -232,9 +232,9 @@ async function migrate(pool, { dir, files, log = () => {}, grants = true, admin 
   return applied.map(f => f.version);
 }
 
-// S-24: a running platform holds the 'ems_migrate' app lock shared on its own connection, from before its schema check
+// S-24: a running platform holds the 'mmp_migrate' app lock shared on its own connection, from before its schema check
 // until it stops, so --migrate-only (exclusive) cannot change the schema under it, and it cannot start during a migration.
-// The same connection holds 'ems_instance' exclusively: one platform per database (two would collect and alert twice).
+// The same connection holds 'mmp_instance' exclusively: one platform per database (two would collect and alert twice).
 // The server releases both when the process dies, so a crash never leaves them behind.
 // holdRuntimeLock(cfg) -> { check(), close() } | { busy: 'migration' | 'instance' }; a connection error is thrown, not
 // reported as busy.
@@ -246,9 +246,9 @@ async function holdRuntimeLock(cfg) {
   await pool.connect();
   const take = async () => {
     const r = (await pool.request().query(`DECLARE @i int, @m int;
-      EXEC @i = sp_getapplock @Resource = 'ems_instance', @LockMode = 'Exclusive', @LockOwner = 'Session', @LockTimeout = 0;
-      IF @i >= 0 EXEC @m = sp_getapplock @Resource = 'ems_migrate', @LockMode = 'Shared', @LockOwner = 'Session', @LockTimeout = 0;
-      IF @i >= 0 AND @m < 0 EXEC sp_releaseapplock @Resource = 'ems_instance', @LockOwner = 'Session';
+      EXEC @i = sp_getapplock @Resource = 'mmp_instance', @LockMode = 'Exclusive', @LockOwner = 'Session', @LockTimeout = 0;
+      IF @i >= 0 EXEC @m = sp_getapplock @Resource = 'mmp_migrate', @LockMode = 'Shared', @LockOwner = 'Session', @LockTimeout = 0;
+      IF @i >= 0 AND @m < 0 EXEC sp_releaseapplock @Resource = 'mmp_instance', @LockOwner = 'Session';
       SELECT @i AS i, @m AS m`)).recordset[0];
     return r.i < 0 ? 'instance' : r.m < 0 ? 'migration' : null;
   };
@@ -257,7 +257,7 @@ async function holdRuntimeLock(cfg) {
   if (busy) { await pool.close().catch(() => {}); return { busy }; }
   return {
     async check() {
-      const m = await pool.request().query("SELECT APPLOCK_MODE('public', 'ems_migrate', 'Session') AS m, APPLOCK_MODE('public', 'ems_instance', 'Session') AS i")
+      const m = await pool.request().query("SELECT APPLOCK_MODE('public', 'mmp_migrate', 'Session') AS m, APPLOCK_MODE('public', 'mmp_instance', 'Session') AS i")
         .then(r => r.recordset[0], () => undefined);
       if (m === undefined) return 'unreachable';   // database gone: health already says so; try again next time
       if (m.m === 'Shared' && m.i === 'Exclusive') return 'held';

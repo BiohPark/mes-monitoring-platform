@@ -1,4 +1,4 @@
--- EMS v2 schema (20 tables). All times are UTC datetime2; the UI converts to the display time zone.
+-- MMP v2 schema (20 tables). All times are UTC datetime2; the UI converts to the display time zone.
 -- Batches are separated by lines containing only GO.
 -- Before the pilot candidate this file may still change (earlier 001 + 002 were folded into it): a database made from an
 -- earlier version is refused at start (hash_mismatch) and is made again. db/migrations/FROZEN.json lists the files that
@@ -93,10 +93,10 @@ CREATE TABLE rag_policy (
 -- seconds per shown state on the hour's highest-version row. bucket_state says whether an hour is open or final and up
 -- to which receive sequence its summary reflects. A sample for an hour before the closed boundary
 -- (setting finalized_before_utc) goes to late_samples. Raw rows are deleted only when their bucket is final and older
--- than the raw retention. Every storage writer takes the applock 'ems_storage_writer' first (one writer at a time).
+-- than the raw retention. Every storage writer takes the applock 'mmp_storage_writer' first (one writer at a time).
 CREATE TABLE sample_raw (
   signal_id       int           NOT NULL,
-  observed_utc    datetime2(3)  NOT NULL,   -- when the collection finished (EMS clock)
+  observed_utc    datetime2(3)  NOT NULL,   -- when the collection finished (MMP clock)
   ingest_seq      bigint        IDENTITY NOT NULL,
   received_utc    datetime2(3)  NOT NULL CONSTRAINT df_sample_raw_received DEFAULT SYSUTCDATETIME(),
   generation      int           NOT NULL,   -- engine generation: rises on every start, never goes back
@@ -387,4 +387,4 @@ INSERT failure_class_map (source_type, reason_code, default_class, overridable, 
   ('*', 'unclassified', 'collector', 0, NULL, 'reason code missing from this table'),
   ('http_check', 'http_request_error', 'collector', 0, NULL, 'request could not be prepared or sent for an unknown reason'),
   ('sql_scan', 'sql_value_truncated', 'collector', 0, NULL, 'a measured value was longer than the server-side text cap'),
-  ('*', 'secret_env_forbidden', 'collector', 0, NULL, 'variable is outside the collector prefix (EMS_SRC_)');
+  ('*', 'secret_env_forbidden', 'collector', 0, NULL, 'variable is outside the collector prefix (MMP_SRC_)');

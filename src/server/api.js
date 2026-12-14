@@ -86,11 +86,11 @@ const isInt = (v, lo, hi) => Number.isInteger(v) && v >= lo && v <= hi;
 // numeric route ids are checked before the handler: "abc", "-1", "1.5" or out of range is 400, never a SQL type error (500)
 const idParam = (name, max = 2147483647) => ({ params: { type: 'object', required: [name], properties: { [name]: { type: 'integer', minimum: 1, maximum: max } } } });
 
-// hosts: names this server is opened by, besides its addresses, `localhost` and the machine's own name (EMS_HOSTS).
+// hosts: names this server is opened by, besides its addresses, `localhost` and the machine's own name (MMP_HOSTS).
 // owner: whether this process still holds the database (main's runtime lock); changes are refused while it does not.
 // limiter, sourceOf, kdfMax, kdfQueue, auditPerMin: the login limit's numbers (tests make them small).
 // tls: { pfx, passphrase, facts } — HTTPS is spoken (and nothing else on this port); hsts: say so to browsers for a year
-// (the whole host name, every port: only for a name that is EMS's own). proxy: the address of the approved
+// (the whole host name, every port: only for a name that is MMP's own). proxy: the address of the approved
 // TLS-terminating proxy in front (plain HTTP on the network): only it and this machine are answered, the browser's side
 // is HTTPS (Secure cookie), and the last X-Forwarded-For entry — the one the proxy adds — says where a sign-in comes from.
 function createApi({ pool, engine, log = () => {}, cookieSecure: cookieSecureOpt = false, diag = {}, hosts = [], owner = () => true, limiter: limiterOpts = {}, tls = null, hsts = false, proxy = null, sourceOf: sourceOfOpt = null, peerOf = req => req.socket.remoteAddress,
@@ -137,7 +137,7 @@ function createApi({ pool, engine, log = () => {}, cookieSecure: cookieSecureOpt
   const hostOk = h => { const n = nameOf(String(h || '').toLowerCase()); return net.isIP(n) !== 0 || NAMES.has(n); };
   app.addHook('onRequest', async (req, reply) => {
     if (!peerOk(req)) return reply.code(403).send({ error: 'proxy_only' });
-    if (!hostOk(req.headers.host)) return reply.code(421).send({ error: 'unknown_host', hint: 'open EMS by the address or the name of its server; any other name must be listed in EMS_HOSTS' });
+    if (!hostOk(req.headers.host)) return reply.code(421).send({ error: 'unknown_host', hint: 'open MMP by the address or the name of its server; any other name must be listed in MMP_HOSTS' });
     // every request that is not a read, whatever its path looks like (the router decodes a path; this hook does not)
     if (req.method === 'GET' || req.method === 'HEAD') return undefined;
     if (String(req.headers['content-type'] || '').split(';')[0].trim().toLowerCase() !== 'application/json') return reply.code(415).send({ error: 'json_required' });
@@ -161,8 +161,8 @@ function createApi({ pool, engine, log = () => {}, cookieSecure: cookieSecureOpt
   // (an address no route has: answered here, so that the checks above run for it as for any other)
   app.setNotFoundHandler((req, reply) => reply.code(404).send({ error: 'not found' }));
 
-  function cookieOf(req) { const m = /(?:^|;\s*)ems_sid=([A-Za-z0-9_-]+)/.exec(req.headers.cookie || ''); return m && m[1]; }
-  const cookie = (sid, maxAge) => `ems_sid=${sid}; Path=/; HttpOnly; SameSite=Strict; Max-Age=${maxAge}${cookieSecure ? '; Secure' : ''}`;
+  function cookieOf(req) { const m = /(?:^|;\s*)mmp_sid=([A-Za-z0-9_-]+)/.exec(req.headers.cookie || ''); return m && m[1]; }
+  const cookie = (sid, maxAge) => `mmp_sid=${sid}; Path=/; HttpOnly; SameSite=Strict; Max-Age=${maxAge}${cookieSecure ? '; Secure' : ''}`;
   const kindOf = role => (role === 'wall' ? SESSION.wall : SESSION.person);
   // A session row holds who signed in and with which password; role and disabled are read from the account on every
   // request, so a role change applies at once and a disabled account or a changed password ends the session. Only the
@@ -614,7 +614,7 @@ function createApi({ pool, engine, log = () => {}, cookieSecure: cookieSecureOpt
   const actorRole = async (txReq, user, hold = false) => ((await txReq().input('u', sql.Int, user.userId).input('h', sql.VarBinary(32), user.sidHash)
     .query(`SELECT u.role FROM app_user u ${hold ? 'WITH (HOLDLOCK, ROWLOCK)' : ''} JOIN app_session s ON s.user_id = u.id WHERE u.id = @u AND u.disabled = 0 AND s.sid_hash = @h AND s.expires_utc > SYSUTCDATETIME()`)).recordset[0] || {}).role || null;
   const actorOk = async (txReq, user, roles = ['admin']) => roles.includes(await actorRole(txReq, user));
-  const adminLock = async txReq => (await txReq().query("DECLARE @rc int; EXEC @rc = sp_getapplock @Resource = 'ems_admin_save', @LockMode = 'Exclusive', @LockOwner = 'Transaction', @LockTimeout = 10000; SELECT @rc AS rc")).recordset[0].rc >= 0;
+  const adminLock = async txReq => (await txReq().query("DECLARE @rc int; EXEC @rc = sp_getapplock @Resource = 'mmp_admin_save', @LockMode = 'Exclusive', @LockOwner = 'Transaction', @LockTimeout = 10000; SELECT @rc AS rc")).recordset[0].rc >= 0;
   const isBusy = e => e && (e.number === 1205 || e.number === 1222 || e.code === 'ETIMEOUT' || e.code === 'EWRITER_BUSY');
   // administration saves wait for their turn here, holding no database connection (a queue of saves must not take the
   // pool the engine needs); the database lock above stays as the guard across processes
@@ -702,7 +702,7 @@ function createApi({ pool, engine, log = () => {}, cookieSecure: cookieSecureOpt
         if (o.kind === 'log') {   // the alert file: a name inside the log folder, rotated by size
           const c = o.config_json || {};
           if (typeof c !== 'object' || Array.isArray(c)) errs.push('config must be an object');
-          if (c.file != null && !fileNameOk(c.file)) errs.push('config.file must be a file name (letters, digits, . _ -): not a path, not ems.log, not a device name');
+          if (c.file != null && !fileNameOk(c.file)) errs.push('config.file must be a file name (letters, digits, . _ -): not a path, not mmp.log, not a device name');
           if (c.max_bytes != null && !isInt(c.max_bytes, 1048576, 1073741824)) errs.push('config.max_bytes must be 1048576..1073741824');
           if (c.keep != null && !isInt(c.keep, 1, 50)) errs.push('config.keep must be 1..50');
         }

@@ -18,7 +18,7 @@ function addPkg(dir, name, license) {
   fs.writeFileSync(path.join(d, 'index.js'), 'module.exports = 1;');
 }
 function fakeProject(pkgs, metas = ['server', 'web']) {
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'ems-lic-'));
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'mmp-lic-'));
   const inputs = {};
   for (const [name, license] of pkgs) { addPkg(dir, name, license); inputs[`node_modules/${name}/index.js`] = { bytes: 1, imports: [] }; }
   fs.mkdirSync(path.join(dir, 'dist'));
@@ -59,7 +59,7 @@ for (const [label, metas] of [['server metafile missing', ['web']], ['web metafi
 
 // A throwaway copy of the build scripts with a fake package in the bundle; esbuild is linked from this repo.
 function buildProject(license) {
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'ems-build-'));
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'mmp-build-'));
   fs.cpSync(path.join(root, 'build'), path.join(dir, 'build'), { recursive: true });
   fs.mkdirSync(path.join(dir, 'node_modules'));
   for (const p of ['esbuild', '@esbuild']) fs.symlinkSync(path.join(root, 'node_modules', p), path.join(dir, 'node_modules', p));
@@ -97,7 +97,7 @@ for (const target of ['win-x64', 'darwin-arm64']) {
     fs.writeFileSync(path.join(dir, 'dist/meta-web.json'), JSON.stringify({ inputs: {}, outputs: {} }));
     const r = node(dir, 'build/sea.mjs', target);
     assert.strictEqual(r.status, 1, r.stdout + r.stderr);
-    assert.ok(!fs.existsSync(path.join(dir, 'dist', target === 'win-x64' ? 'ems.exe' : 'ems')));
+    assert.ok(!fs.existsSync(path.join(dir, 'dist', target === 'win-x64' ? 'mmp.exe' : 'mmp')));
     assert.ok(!fs.existsSync(path.join(dir, '.cache')), 'stopped before the runtime download');
   });
 }
@@ -107,5 +107,5 @@ test('SEA path: missing metafiles -> exit 1, no executable', () => {
   fs.mkdirSync(path.join(dir, 'dist'), { recursive: true });
   const r = node(dir, 'build/sea.mjs', 'win-x64');
   assert.strictEqual(r.status, 1);
-  assert.ok(!fs.existsSync(path.join(dir, 'dist/ems.exe')));
+  assert.ok(!fs.existsSync(path.join(dir, 'dist/mmp.exe')));
 });

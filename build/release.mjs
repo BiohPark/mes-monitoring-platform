@@ -20,7 +20,7 @@ export function sbom({ rows, node, version, commit, built_utc, exeSha256 }) {
     bomFormat: 'CycloneDX', specVersion: '1.5', version: 1,
     metadata: {
       timestamp: built_utc,
-      component: { type: 'application', name: 'ems', version: `${version}+${commit}`, ...(exeSha256 ? { hashes: [{ alg: 'SHA-256', content: exeSha256 }] } : {}) },
+      component: { type: 'application', name: 'mmp', version: `${version}+${commit}`, ...(exeSha256 ? { hashes: [{ alg: 'SHA-256', content: exeSha256 }] } : {}) },
     },
     components: components.sort((a, b) => a.name.localeCompare(b.name)),
   };
@@ -34,7 +34,7 @@ export function sums(dir, names) {
 export function release({ root, target = 'win-x64' }) {
   const dist = path.join(root, 'dist');
   const out = path.join(dist, 'release');
-  const exe = target === 'win-x64' ? 'ems.exe' : 'ems';
+  const exe = target === 'win-x64' ? 'mmp.exe' : 'mmp';
   const info = JSON.parse(fs.readFileSync(path.join(dist, `build-info-${target}.json`), 'utf8'));
   const stamp = JSON.parse(fs.readFileSync(path.join(dist, 'build-stamp.json'), 'utf8'));   // the stamp the bundle carries (build.mjs)
   if (stamp.dirty) console.warn('release: the build was made from a tree with uncommitted changes');

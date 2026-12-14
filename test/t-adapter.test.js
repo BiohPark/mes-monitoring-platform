@@ -33,31 +33,31 @@ function shape(out, label) {
 test('T-ADAPTER: validators, result shape, reasons, secrets, limits, deadline and cancel — the same for every adapter', { skip: skipNoDb, timeout: 120e3 }, async () => {
   const f = createFakeTarget(); const port = await f.listen();
   const rd = await ensureReader('adapter');
-  const env = { ...rd, EMS_SRC_TOKEN: SECRET, EMS_DB_PASSWORD: SECRET };
+  const env = { ...rd, MMP_SRC_TOKEN: SECRET, MMP_DB_PASSWORD: SECRET };
   const lockDb = await freshDb('adapter_lock');
   const lockTx = new sql.Transaction(lockDb);
   const url = `http://127.0.0.1:${port}/health`;
-  const db = { server: '127.0.0.1', port: Number(process.env.EMS_TEST_DB_PORT || 14330), database: 'master', user_env: 'EMS_SRC_READER_USER', password_env: 'EMS_SRC_READER_PASSWORD', trust_cert: true };
+  const db = { server: '127.0.0.1', port: Number(process.env.MMP_TEST_DB_PORT || 14330), database: 'master', user_env: 'MMP_SRC_READER_USER', password_env: 'MMP_SRC_READER_PASSWORD', trust_cert: true };
   // per adapter: good config, configs that must fail (never throw), one that goes over a limit, one that hangs, a write
   const FIX = {
     http_check: {
-      good: { url, values: { queue: 'body.queue' }, auth: { type: 'bearer', token_env: 'EMS_SRC_TOKEN' } },
-      bad: [{ url: 'http://127.0.0.1:1/' }, { url, auth: { type: 'bearer', token_env: 'EMS_DB_PASSWORD' } }, { url, conditions: [{ field: 'body.status', op: '==', value: 'NOPE' }] }],
+      good: { url, values: { queue: 'body.queue' }, auth: { type: 'bearer', token_env: 'MMP_SRC_TOKEN' } },
+      bad: [{ url: 'http://127.0.0.1:1/' }, { url, auth: { type: 'bearer', token_env: 'MMP_DB_PASSWORD' } }, { url, conditions: [{ field: 'body.status', op: '==', value: 'NOPE' }] }],
       over: () => { f.setMode('big'); return { cfg: { url }, reason: 'http_too_large', after: () => f.setMode('ok') }; },
       hang: () => { f.setMode('hang'); return { cfg: { url }, after: () => f.setMode('ok') }; },
       write: { url, method: 'POST', body: '{}' }, read: [{ url }, { url, method: 'HEAD' }],
     },
     sql_scan: {
       good: { ...db, query: 'SELECT CAST(7 AS float) AS v', values: { v: 'v' } },
-      bad: [{ ...db, query: "SELECT '' AS v", values: { v: 'v' } }, { ...db, query: 'SELECT SYSUTCDATETIME() AS v', values: { v: 'v' } }, { ...db, port: 1, query: 'SELECT 1 AS v' }, { ...db, password_env: 'EMS_DB_PASSWORD', query: 'SELECT 1 AS v' }, { ...db, query: 'SELECT no_such_column FROM sys.objects' }, { ...db, query: 'DELETE FROM t' }, { ...db, query: "SELECT 'x' AS v", values: { v: 'v' } }],
+      bad: [{ ...db, query: "SELECT '' AS v", values: { v: 'v' } }, { ...db, query: 'SELECT SYSUTCDATETIME() AS v', values: { v: 'v' } }, { ...db, port: 1, query: 'SELECT 1 AS v' }, { ...db, password_env: 'MMP_DB_PASSWORD', query: 'SELECT 1 AS v' }, { ...db, query: 'SELECT no_such_column FROM sys.objects' }, { ...db, query: 'DELETE FROM t' }, { ...db, query: "SELECT 'x' AS v", values: { v: 'v' } }],
       over: () => ({ cfg: { ...db, query: 'SELECT TOP 500 name FROM sys.all_objects' }, reason: 'sql_row_limit', after: () => {} }),
-      hang: () => ({ cfg: { ...db, database: 'ems_t_adapter_lock', query: 'SELECT v FROM lockme', values: { v: 'v' } }, after: () => {} }),
+      hang: () => ({ cfg: { ...db, database: 'mmp_t_adapter_lock', query: 'SELECT v FROM lockme', values: { v: 'v' } }, after: () => {} }),
       write: { ...db, query: 'SELECT 1; DELETE FROM t' }, read: [{ ...db, query: 'SELECT 1 AS v' }],
     },
   };
   try {
     await lockDb.request().batch(`CREATE TABLE lockme (v float); INSERT lockme VALUES (1);
-      CREATE USER ${env.EMS_SRC_READER_USER} FOR LOGIN ${env.EMS_SRC_READER_USER}; GRANT SELECT ON lockme TO ${env.EMS_SRC_READER_USER};`);
+      CREATE USER ${env.MMP_SRC_READER_USER} FOR LOGIN ${env.MMP_SRC_READER_USER}; GRANT SELECT ON lockme TO ${env.MMP_SRC_READER_USER};`);
     await lockTx.begin();
     await new sql.Request(lockTx).query('UPDATE lockme SET v = 2');
     assert.deepStrictEqual([...adapters.keys()].sort(), Object.keys(FIX).sort(), 'every registered adapter has a fixture here');
@@ -128,7 +128,7 @@ test('Collect once now (draft): read-only only, refused before anything is sent;
   const app = await startApp(pool, { env: { ...process.env, ...rd } });
   const f = createFakeTarget(); const port = await f.listen();
   const url = `http://127.0.0.1:${port}/health`;
-  const db = { server: '127.0.0.1', port: Number(process.env.EMS_TEST_DB_PORT || 14330), database: 'master', user_env: 'EMS_SRC_READER_USER', password_env: 'EMS_SRC_READER_PASSWORD', trust_cert: true };
+  const db = { server: '127.0.0.1', port: Number(process.env.MMP_TEST_DB_PORT || 14330), database: 'master', user_env: 'MMP_SRC_READER_USER', password_env: 'MMP_SRC_READER_PASSWORD', trust_cert: true };
   const counts = async () => (await pool.request().query('SELECT (SELECT COUNT(*) FROM source) AS s, (SELECT COUNT(*) FROM sample_raw) AS r, (SELECT COUNT(*) FROM signal) AS g, (SELECT COUNT(*) FROM audit_log) AS a')).recordset[0];
   try {
     const c = await client(app.base);
@@ -145,7 +145,7 @@ test('Collect once now (draft): read-only only, refused before anything is sent;
       assert.deepStrictEqual([e.status, e.body.error], [422, 'read_only_required'], q);
     }
     for (const body of [{ source_type: 'nope', config_json: {} }, { source_type: 'http_check' }, { source_type: 'http_check', config_json: [] }, { source_type: 'http_check', config_json: { url, conditions: [null] } }, { source_type: 'http_check', config_json: { url, conditions: [{ field: { toString: 1 }, op: { toString: 1 }, value: 1 }] } }, { source_type: 'sql_scan', config_json: { ...db, query: '' } }, { source_type: 'http_check', config_json: { url, method: { toString: 1 } } },
-      { source_type: 'http_check', config_json: { url }, timeout_ms: 60000 }, { source_type: 'http_check', config_json: { url }, category: 'nope' }, { source_type: 'http_check', config_json: { url, auth: { type: 'bearer', token_env: 'EMS_DB_PASSWORD' } } },
+      { source_type: 'http_check', config_json: { url }, timeout_ms: 60000 }, { source_type: 'http_check', config_json: { url }, category: 'nope' }, { source_type: 'http_check', config_json: { url, auth: { type: 'bearer', token_env: 'MMP_DB_PASSWORD' } } },
       { source_type: 'http_check', config_json: { url }, failure_overrides_json: { http_5xx: 'collector' } }]) {
       e = await fails(body);
       assert.strictEqual(e && e.status, 400, JSON.stringify(body).slice(0, 80));

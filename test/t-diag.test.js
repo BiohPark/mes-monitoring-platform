@@ -1,12 +1,12 @@
 'use strict';
 // D1 diagnostics: the full view, the share text (no site name, address, account, path or secret — checked with canary
 // strings planted where site data lives), one source collected now without saving, collection statistics, the recent
-// events of the real logger, and `ems --diagnose` on a reachable and an unreachable database.
+// events of the real logger, and `mmp --diagnose` on a reachable and an unreachable database.
 const test = require('node:test');
 const assert = require('node:assert');
 const path = require('node:path');
 const { execFile } = require('node:child_process');
-const { sql, skipNoDb, freshDb, startApp, client, catIds, runtimeLogin, spawnEms, ADMIN_PW } = require('./helpers');
+const { sql, skipNoDb, freshDb, startApp, client, catIds, runtimeLogin, spawnMmp, ADMIN_PW } = require('./helpers');
 const { ensureBuilt, ROOT } = require('./browser');
 const { createFakeTarget } = require('../tools/fake-target');
 
@@ -51,7 +51,7 @@ test('Diagnostics: full view, share text without site data, one source collected
     assert.strictEqual(d.sources.find(x => x.id === sUp.id).host, '127.0.0.1', 'the full view (site screen) shows the address');
 
     const text = await (await fetch(`${app.base}/api/v1/admin/diagnostics/share`, { headers: { cookie: await cookieOf(app.base) } })).text();
-    for (const bad of [CANARY, '127.0.0.1', 'ems_t_diag', ...secretsOf(process.env), ADMIN_PW]) assert.ok(!text.includes(bad), `share text must not contain ${bad === CANARY ? 'site names' : 'a secret or address'}`);
+    for (const bad of [CANARY, '127.0.0.1', 'mmp_t_diag', ...secretsOf(process.env), ADMIN_PW]) assert.ok(!text.includes(bad), `share text must not contain ${bad === CANARY ? 'site names' : 'a secret or address'}`);
     assert.match(text, new RegExp(`source#${sDown.id}: http_check host#1 .* fails=1 last=target_fail/http_5xx`));
     assert.match(text, /^db\.version: /m);
     assert.match(text, /table#1(\.col)?:/, 'a site table is counted, not named');
@@ -129,19 +129,19 @@ test('Diagnostics: full view, share text without site data, one source collected
 
 test('Log tail: a log of one line is read whole; a cut first line is dropped', () => {
   const { logTail } = require('../src/server/diagnostics');
-  const dir = require('node:fs').mkdtempSync(path.join(require('node:os').tmpdir(), 'ems-tail-'));
-  const f = path.join(dir, 'ems.log');
+  const dir = require('node:fs').mkdtempSync(path.join(require('node:os').tmpdir(), 'mmp-tail-'));
+  const f = path.join(dir, 'mmp.log');
   require('node:fs').writeFileSync(f, JSON.stringify({ at: 'x', event: 'admin_missing' }) + '\n');
   assert.deepStrictEqual(logTail(f).map(e => e.event), ['admin_missing']);
   require('node:fs').writeFileSync(f, 'x'.repeat(200 * 1024) + '\n' + JSON.stringify({ event: 'last' }) + '\n');
   assert.deepStrictEqual(logTail(f).map(e => e.event), ['last']);
 });
 
-test('Diagnostics of the real process: build stamp and recent events; `ems --diagnose` with and without a database', { skip: skipNoDb, timeout: 120e3 }, async () => {
+test('Diagnostics of the real process: build stamp and recent events; `mmp --diagnose` with and without a database', { skip: skipNoDb, timeout: 120e3 }, async () => {
   ensureBuilt();
   const sa = await freshDb('diag_rt');
-  const rt = await runtimeLogin('diag_rt', 'ems_t_diag_rt');
-  const p = spawnEms({ ...rt.env, EMS_PORT: '0', EMS_SHUTDOWN_MS: '8000', EMS_SRC_READER_USER: 'reader', EMS_SRC_READER_PASSWORD: 'reader-pass-1' });
+  const rt = await runtimeLogin('diag_rt', 'mmp_t_diag_rt');
+  const p = spawnMmp({ ...rt.env, MMP_PORT: '0', MMP_SHUTDOWN_MS: '8000', MMP_SRC_READER_USER: 'reader', MMP_SRC_READER_PASSWORD: 'reader-pass-1' });
   // a SQL server that accepts the connection and never answers: the driver keeps connecting until its own timeout
   const silent = require('node:net').createServer(() => {}); await new Promise(r => silent.listen(0, '127.0.0.1', r));
   let code = null; let t0 = null;
@@ -156,7 +156,7 @@ test('Diagnostics of the real process: build stamp and recent events; `ems --dia
     assert.strictEqual(d.engine.lock.state, 'held');
     // a stop while a test of that SQL source is connecting: a clean exit 0 soon after, not the shutdown deadline (exit 1)
     const src = await c.post('/api/v1/admin/sources', { source_type: 'sql_scan', name: 'silent-db', timeout_ms: 60000,
-      config_json: { server: '127.0.0.1', port: silent.address().port, database: 'master', user_env: 'EMS_SRC_READER_USER', password_env: 'EMS_SRC_READER_PASSWORD', trust_cert: true, query: 'SELECT 1 AS v' } });
+      config_json: { server: '127.0.0.1', port: silent.address().port, database: 'master', user_env: 'MMP_SRC_READER_USER', password_env: 'MMP_SRC_READER_PASSWORD', trust_cert: true, query: 'SELECT 1 AS v' } });
     c.post(`/api/v1/admin/diagnostics/sources/${src.id}/probe`, {}).catch(() => {});
     await new Promise(r => setTimeout(r, 700));
     t0 = Date.now(); p.child.kill('SIGTERM'); code = await p.exited;
@@ -165,28 +165,28 @@ test('Diagnostics of the real process: build stamp and recent events; `ems --dia
   assert.ok(Date.now() - t0 < 6000, `exited ${Date.now() - t0} ms after the stop`);
   assert.ok(!p.events.some(e => e.event === 'shutdown_timeout'));
 
-  const run = env => new Promise(res => execFile(process.execPath, [path.join(ROOT, 'dist/server.cjs'), '--diagnose'], { env: { PATH: process.env.PATH, EMS_LOG_DIR: path.join(p.dir, 'logs'), EMS_RUN_DIR: path.join(p.dir, 'run'), ...env }, timeout: 60000 },
+  const run = env => new Promise(res => execFile(process.execPath, [path.join(ROOT, 'dist/server.cjs'), '--diagnose'], { env: { PATH: process.env.PATH, MMP_LOG_DIR: path.join(p.dir, 'logs'), MMP_RUN_DIR: path.join(p.dir, 'run'), ...env }, timeout: 60000 },
     (err, stdout) => res({ code: err ? err.code : 0, out: stdout })));
   const good = await run(rt.env);
   assert.strictEqual(good.code, 0);
   assert.match(good.out, /^app\.commit: /m); assert.match(good.out, /^db\.schema: .*"problems":\[\]/m);
   assert.match(good.out, /^engine\.lock: \{"platform_running":false,"migration_running":false,"heartbeat_recent":false\}/m, 'a clean stop: nothing running');
   assert.match(good.out, /^event: .*event=shutdown_complete/m, 'the last run\'s events, from its log file');
-  for (const bad of ['ems_t_diag_rt', rt.login, ...secretsOf(rt.env)]) assert.ok(!good.out.includes(bad), 'no database name, login or password');
+  for (const bad of ['mmp_t_diag_rt', rt.login, ...secretsOf(rt.env)]) assert.ok(!good.out.includes(bad), 'no database name, login or password');
   // no active administrator (a start would be refused, exit 4): shown
   await sa.request().query("UPDATE app_user SET disabled = 1 WHERE login = 'admin'");
   assert.match((await run(rt.env)).out, /^db\.admins_active: 0$/m);
   await sa.request().query("UPDATE app_user SET disabled = 0 WHERE login = 'admin'");
   // a log line nested very deep (anything can be in a log file): still printed, still exit 0
-  const logFile = path.join(p.dir, 'logs', 'ems.log');
+  const logFile = path.join(p.dir, 'logs', 'mmp.log');
   require('node:fs').appendFileSync(logFile, `{"event":"deep","code":${'{"a":'.repeat(20000)}1${'}'.repeat(20000)}}\n`);
   const deep = await run(rt.env);
   assert.strictEqual(deep.code, 0); assert.match(deep.out, /^event: event=deep code=/m);
   // --diagnose writes nothing: a missing log folder is reported, not made
   const noDir = path.join(p.dir, 'no-logs');
-  assert.match((await run({ ...rt.env, EMS_LOG_DIR: noDir })).out, /^config\.log_dir_state: exists=false/m);
+  assert.match((await run({ ...rt.env, MMP_LOG_DIR: noDir })).out, /^config\.log_dir_state: exists=false/m);
   assert.ok(!require('node:fs').existsSync(noDir), 'no log folder made by --diagnose');
-  const none = await run({ ...rt.env, EMS_DB_PORT: '9' });
+  const none = await run({ ...rt.env, MMP_DB_PORT: '9' });
   assert.strictEqual(none.code, 0, 'prints even when the database cannot be reached');
   assert.match(none.out, /^db\.error: /m);
   assert.deepStrictEqual(require('node:fs').readdirSync(path.join(p.dir, 'run')), [], 'no run file: --diagnose does not start a platform');

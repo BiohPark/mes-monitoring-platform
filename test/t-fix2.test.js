@@ -31,7 +31,7 @@ const settingsOf = async pool => Object.fromEntries((await pool.request().query(
 
 test('SQL: a measured value cut by TEXTSIZE is a collector failure, not a number', { skip: skipNoDb }, async () => {
   const env = await ensureReader('fix2');
-  const db = { server: '127.0.0.1', port: Number(process.env.EMS_TEST_DB_PORT || 14330), database: 'master', user_env: 'EMS_SRC_READER_USER', password_env: 'EMS_SRC_READER_PASSWORD', trust_cert: true };
+  const db = { server: '127.0.0.1', port: Number(process.env.MMP_TEST_DB_PORT || 14330), database: 'master', user_env: 'MMP_SRC_READER_USER', password_env: 'MMP_SRC_READER_PASSWORD', trust_cert: true };
   // 5000 zeros then 1: the value is 1, but TEXTSIZE (4097 bytes = 2048 characters) keeps only zeros
   const cut = await sqlc.collect({ ...db, query: "SELECT REPLICATE(CAST(N'0' AS nvarchar(max)), 5000) + N'1' AS v", values: { v: 'v' } }, ctx({ env }));
   const v = cut.find(x => x.metric === 'v');
@@ -166,11 +166,11 @@ test('Migrations: 001 holds what 002 added; a database from the earlier 001 is r
   const sha = f => crypto.createHash('sha256').update(fs.readFileSync(path.join(MIGRATIONS, f), 'utf8')).digest('hex');
   for (const [f, h] of Object.entries(frozen)) assert.strictEqual(sha(f), h, `${f} is frozen`);
 
-  const name = 'ems_t_fix2_up';
-  const m = await connect(dbConfig({ ...dbEnv(), EMS_DB_NAME: 'master' }), { retries: 1 });
+  const name = 'mmp_t_fix2_up';
+  const m = await connect(dbConfig({ ...dbEnv(), MMP_DB_NAME: 'master' }), { retries: 1 });
   await m.request().batch(`IF DB_ID('${name}') IS NOT NULL BEGIN ALTER DATABASE [${name}] SET SINGLE_USER WITH ROLLBACK IMMEDIATE; DROP DATABASE [${name}] END; CREATE DATABASE [${name}]`);
   await m.close();
-  const pool = await connect(dbConfig({ ...dbEnv(), EMS_DB_NAME: name }), { retries: 1 });
+  const pool = await connect(dbConfig({ ...dbEnv(), MMP_DB_NAME: name }), { retries: 1 });
   try {
     await migrate(pool, { dir: MIGRATIONS });
     const cols = (await pool.request().query(`SELECT OBJECT_NAME(object_id) + '.' + name AS c FROM sys.columns

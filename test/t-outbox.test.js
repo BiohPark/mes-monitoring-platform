@@ -17,7 +17,7 @@ const DOWN = () => Object.assign(new Error('socket hang up'), { code: 'ESOCKET' 
 
 async function setup(name) {
   const pool = await freshDb(name);
-  const logDir = fs.mkdtempSync(path.join(os.tmpdir(), 'ems-outbox-'));
+  const logDir = fs.mkdtempSync(path.join(os.tmpdir(), 'mmp-outbox-'));
   const events = [];
   const t = { pool, logDir, events, clock: Date.parse('2026-12-01T00:00:00Z'), targets: [], engines: [] };
   t.mkEngine = async () => { const e = createEngine({ pool, log: o => events.push(o), logDir, budgetMs: 3000, graceMs: 300, now: () => new Date(t.clock) }); await e.startup(); t.engines.push(e); return e; };
@@ -284,7 +284,7 @@ test('T-OUTBOX: what a dead process left is sent by the next one; a bare open al
 
 test('T-OUTBOX: done rows are purged after 30 days, pending ones never; the runtime login can do exactly that', { skip: skipNoDb, timeout: 60e3 }, async () => {
   const sa = await freshDb('outbox_rt');
-  const rt = await runtimeLogin('outbox_rt', 'ems_t_outbox_rt');
+  const rt = await runtimeLogin('outbox_rt', 'mmp_t_outbox_rt');
   const pool = await rt.pool();
   try {
     const sig = (await one(sa, 'SELECT TOP 1 id FROM signal')) || (await one(sa, "INSERT target (name) OUTPUT inserted.id VALUES (N'x')"));

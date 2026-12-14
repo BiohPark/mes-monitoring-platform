@@ -156,7 +156,7 @@ test('S-32: a switched-off source closes its alerts; saves refuse to overwrite a
 
 test('Least privilege on the new tables: insert and update, never delete', { skip: skipNoDb }, async () => {
   const sa = await freshDb('b2a_rt');
-  const rt = await runtimeLogin('b2a_rt', 'ems_t_b2a_rt');
+  const rt = await runtimeLogin('b2a_rt', 'mmp_t_b2a_rt');
   const pool = await rt.pool();
   try {
     await pool.request().query("INSERT service_group (name) VALUES ('g'); UPDATE service_group SET enabled = 0");
@@ -204,12 +204,12 @@ test('Review fixes: wall boards, rotations, saves that move forward, settings, r
 
 test('A table the runtime cannot read is a missing grant, not a 500 later', { skip: skipNoDb }, async () => {
   const sa = await freshDb('b2a_sel');
-  const rt = await runtimeLogin('b2a_sel', 'ems_t_b2a_sel');
+  const rt = await runtimeLogin('b2a_sel', 'mmp_t_b2a_sel');
   const pool = await rt.pool();
   try {
     const { runtimeObjectAccess } = require('../src/server/db');
     assert.deepStrictEqual((await runtimeObjectAccess(pool)).missing, []);
-    await sa.request().query('DENY SELECT ON dbo.service_group TO ems_runtime');
+    await sa.request().query('DENY SELECT ON dbo.service_group TO mmp_runtime');
     assert.ok((await runtimeObjectAccess(pool)).missing.includes('service_group:SELECT'));
-  } finally { await sa.request().query('REVOKE SELECT ON dbo.service_group TO ems_runtime').catch(() => {}); await pool.close(); await sa.close(); }
+  } finally { await sa.request().query('REVOKE SELECT ON dbo.service_group TO mmp_runtime').catch(() => {}); await pool.close(); await sa.close(); }
 });

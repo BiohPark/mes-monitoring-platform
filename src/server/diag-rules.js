@@ -1,5 +1,5 @@
 'use strict';
-// Site check verdict (D2): facts from diagnostics -> codes with a level. fail: EMS cannot run as designed here;
+// Site check verdict (D2): facts from diagnostics -> codes with a level. fail: MMP cannot run as designed here;
 // warn: works now, needs a decision or a fix before going live; info: a fact support needs, no action by itself.
 // A rule that needs a measurement decides nothing without enough of it (too few timings, a slow clock read, no probe).
 // Thresholds live here and nowhere else; the screen explains each code (strings.js 'verdict.<code>').

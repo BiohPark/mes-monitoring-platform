@@ -1,7 +1,7 @@
 'use strict';
-// Collector credentials: a source may only name environment variables with the EMS_SRC_ prefix, so it can never
-// reach the platform DB login (EMS_DB_*), the first admin password or anything else in the process environment.
-const ENV_NAME = /^EMS_SRC_[A-Z0-9_]{1,64}$/;
+// Collector credentials: a source may only name environment variables with the MMP_SRC_ prefix, so it can never
+// reach the platform DB login (MMP_DB_*), the first admin password or anything else in the process environment.
+const ENV_NAME = /^MMP_SRC_[A-Z0-9_]{1,64}$/;
 
 const allowedEnv = name => typeof name === 'string' && ENV_NAME.test(name);
 
@@ -11,7 +11,7 @@ function envErrors(cfg, where = 'config') {
   const walk = (o, p) => {
     if (!o || typeof o !== 'object') return;
     for (const [k, v] of Object.entries(o)) {
-      if (/_env$/.test(k) && !allowedEnv(v)) errs.push(`${where}.${p}${k}: must name a collector variable EMS_SRC_<NAME> (A-Z, 0-9, _)`);
+      if (/_env$/.test(k) && !allowedEnv(v)) errs.push(`${where}.${p}${k}: must name a collector variable MMP_SRC_<NAME> (A-Z, 0-9, _)`);
       walk(v, `${p}${k}.`);
     }
   };

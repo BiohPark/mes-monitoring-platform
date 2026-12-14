@@ -30,7 +30,7 @@ test('T-TIMER: no timer, fetch, DOM node, listener or memory left behind by any 
     const gc = async () => { await cdp.send('HeapProfiler.collectGarbage'); await cdp.send('HeapProfiler.collectGarbage'); };
     const heap = async () => { await gc(); return (await cdp.send('Runtime.getHeapUsage')).usedSize; };
     const dom = async () => { await gc(); const d = await cdp.send('Memory.getDOMCounters'); return { nodes: d.nodes, listeners: d.jsEventListeners }; };
-    const counts = () => page.evaluate(() => ({ timers: window.__ems.timers.size, fetches: window.__ems.fetches.size }));
+    const counts = () => page.evaluate(() => ({ timers: window.__mmp.timers.size, fetches: window.__mmp.fetches.size }));
     // the summary polls every 5 s: sample when no request is running (a leaked one never ends, so it still shows)
     const settled = async () => { let x; for (let i = 0; i < 40; i++) { x = await counts(); if (!x.fetches) break; await sleep(50); } return x; };
     // locator waits hold no element handle (page.waitForSelector returns one, which keeps its nodes alive)

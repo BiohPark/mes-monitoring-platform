@@ -3,7 +3,7 @@
 const fs = require('node:fs');
 const path = require('node:path');
 
-function createLogger({ dir, file = 'ems.log', maxBytes = 5 * 1048576, keep = 5, stdout = true } = {}) {
+function createLogger({ dir, file = 'mmp.log', maxBytes = 5 * 1048576, keep = 5, stdout = true } = {}) {
   let size = 0; let p = null;
   if (dir) {
     // a log folder that cannot be made: stdout only (the start goes on; diagnostics report the folder as not writable)

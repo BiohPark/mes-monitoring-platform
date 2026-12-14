@@ -15,10 +15,10 @@ const { settings } = require('../src/server/engine');
 const sha = v => crypto.createHash('sha256').update(v).digest();
 // one request, nothing thrown: { status, body, headers, cookie (the session value the answer set, if any) }
 async function raw(base, method, p, { cookie, body, headers = {} } = {}) {
-  const r = await fetch(base + p, { method, headers: { ...(method === 'GET' ? {} : { 'content-type': 'application/json' }), ...(cookie ? { cookie: `ems_sid=${cookie}` } : {}), ...headers }, body: body === undefined ? (method === 'GET' ? undefined : '{}') : body });
+  const r = await fetch(base + p, { method, headers: { ...(method === 'GET' ? {} : { 'content-type': 'application/json' }), ...(cookie ? { cookie: `mmp_sid=${cookie}` } : {}), ...headers }, body: body === undefined ? (method === 'GET' ? undefined : '{}') : body });
   const text = await r.text(); let j = null; try { j = JSON.parse(text); } catch { /* not JSON */ }
   const sc = r.headers.get('set-cookie');
-  return { status: r.status, body: j, headers: r.headers, setCookie: sc, cookie: sc ? /ems_sid=([^;]*)/.exec(sc)[1] : null };
+  return { status: r.status, body: j, headers: r.headers, setCookie: sc, cookie: sc ? /mmp_sid=([^;]*)/.exec(sc)[1] : null };
 }
 const signIn = async (base, login = 'admin', password = ADMIN_PW) => { const r = await raw(base, 'POST', '/api/v1/login', { body: JSON.stringify({ login, password }) }); assert.strictEqual(r.status, 200, `sign in ${login}`); return r.cookie; };
 const signInWhile = async (base, on, off) => { on(); try { return await signIn(base); } finally { off(); } };
@@ -145,7 +145,7 @@ test('Session: a user save ends sessions in its transaction; a wall account that
     await c.post('/api/v1/admin/users', { login: 'adm2', role: 'admin', password: 'second-admin-pw-1' });
     const a2 = await client(app.base, 'adm2', 'second-admin-pw-1');
     const holder = new sql.Transaction(pool); await holder.begin();
-    await new sql.Request(holder).query("EXEC sp_getapplock @Resource = 'ems_admin_save', @LockMode = 'Exclusive', @LockOwner = 'Transaction', @LockTimeout = 0");
+    await new sql.Request(holder).query("EXEC sp_getapplock @Resource = 'mmp_admin_save', @LockMode = 'Exclusive', @LockOwner = 'Transaction', @LockTimeout = 0");
     const waiting = a2.post('/api/v1/admin/targets', { name: 'made-after-demotion' }).then(() => 200, x => x.status);
     await sleep(300);
     await pool.request().query("UPDATE app_user SET role = 'viewer' WHERE login = 'adm2'");
@@ -158,15 +158,15 @@ test('Session: a user save ends sessions in its transaction; a wall account that
 test('Origin: a changing request is JSON from this origin, sent to a name this server has; ownership lost: nothing is changed', { skip: skipNoDb }, async () => {
   const pool = await freshDb('session_origin');
   let mine = true;
-  const app = await startApp(pool, { api: { hosts: ['ems.plant.example', ' EMS2.plant.example '], owner: () => mine } });
+  const app = await startApp(pool, { api: { hosts: ['mmp.plant.example', ' MMP2.plant.example '], owner: () => mine } });
   try {
     const sid = await signIn(app.base);
     const host = new URL(app.base).host;
-    const post = (headers, body) => fetch(`${app.base}/api/v1/logout`, { method: 'POST', headers: { cookie: 'ems_sid=none', ...headers }, body });
+    const post = (headers, body) => fetch(`${app.base}/api/v1/logout`, { method: 'POST', headers: { cookie: 'mmp_sid=none', ...headers }, body });
     assert.strictEqual((await post({})).status, 415, 'no content type');
     // the path as the router reads it, not as it is spelled: an encoded spelling of the same route is checked the same
-    assert.strictEqual((await fetch(`${app.base}/%61pi/v1/logout`, { method: 'POST', headers: { cookie: `ems_sid=${sid}` } })).status, 415);
-    assert.strictEqual((await fetch(`${app.base}/api/v1/%6cogout`, { method: 'POST', headers: { cookie: `ems_sid=${sid}`, 'content-type': 'application/json', origin: 'http://other.example' }, body: '{}' })).status, 403);
+    assert.strictEqual((await fetch(`${app.base}/%61pi/v1/logout`, { method: 'POST', headers: { cookie: `mmp_sid=${sid}` } })).status, 415);
+    assert.strictEqual((await fetch(`${app.base}/api/v1/%6cogout`, { method: 'POST', headers: { cookie: `mmp_sid=${sid}`, 'content-type': 'application/json', origin: 'http://other.example' }, body: '{}' })).status, 403);
     assert.strictEqual((await post({ 'content-type': 'text/plain' }, '{}')).status, 415, 'what a form of another page can send');
     assert.strictEqual((await post({ 'content-type': 'application/x-www-form-urlencoded' }, 'a=1')).status, 415);
     assert.strictEqual((await post({ 'content-type': 'application/json; charset=utf-8' }, '{}')).status, 200, 'JSON with a parameter');
@@ -186,8 +186,8 @@ test('Origin: a changing request is JSON from this origin, sent to a name this s
     // the name a request is sent to: an address, localhost, the machine's name, or one listed
     const get = hostHeader => new Promise((res, rej) => { const r = http.request(`${app.base}/api/v1/health`, { headers: { host: hostHeader } }, x => { x.resume(); x.on('end', () => res(x.statusCode)); }); r.on('error', rej); r.end(); });
     const port = host.split(':')[1];
-    for (const h of [host, `localhost:${port}`, `[::1]:${port}`, '10.1.2.3', `${require('node:os').hostname()}:${port}`, `EMS.plant.example:${port}`, 'ems2.plant.example']) assert.notStrictEqual(await get(h), 421, h);
-    for (const h of ['rebind.attacker.example', `rebind.attacker.example:${port}`, `127.0.0.1.attacker.example:${port}`, 'ems.plant.example.attacker.example']) assert.strictEqual(await get(h), 421, h);
+    for (const h of [host, `localhost:${port}`, `[::1]:${port}`, '10.1.2.3', `${require('node:os').hostname()}:${port}`, `MMP.plant.example:${port}`, 'mmp2.plant.example']) assert.notStrictEqual(await get(h), 421, h);
+    for (const h of ['rebind.attacker.example', `rebind.attacker.example:${port}`, `127.0.0.1.attacker.example:${port}`, 'mmp.plant.example.attacker.example']) assert.strictEqual(await get(h), 421, h);
 
     // the database is not known to be ours: reads go on, nothing is changed
     mine = false;
@@ -250,7 +250,7 @@ test('Password: the signed-in person changes their own — checked, limited, eve
 test('Storage away: a signed-in screen gets 503, never 401, and goes on when the storage is back; the API pool is not the engine\'s', { skip: skipNoDb, timeout: 120e3 }, async () => {
   const pool = await freshDb('session_away');
   const proxy = dbProxy(); await proxy.up();
-  const env = { EMS_DB_SERVER: '127.0.0.1', EMS_DB_PORT: String(proxy.port), EMS_DB_USER: 'sa', EMS_DB_PASSWORD: process.env.EMS_SA_PASSWORD, EMS_DB_TRUST_CERT: '1', EMS_DB_NAME: 'ems_t_session_away' };
+  const env = { MMP_DB_SERVER: '127.0.0.1', MMP_DB_PORT: String(proxy.port), MMP_DB_USER: 'sa', MMP_DB_PASSWORD: process.env.MMP_SA_PASSWORD, MMP_DB_TRUST_CERT: '1', MMP_DB_NAME: 'mmp_t_session_away' };
   const apiPool = await connect({ ...dbConfig(env), requestTimeout: 3000, connectionTimeout: 2000, pool: { max: 1, min: 0, acquireTimeoutMillis: 700 } }, { retries: 1 });
   const app = await startApp(pool, { api: { pool: apiPool } });
   try {

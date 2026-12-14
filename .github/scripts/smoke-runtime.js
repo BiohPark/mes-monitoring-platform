@@ -1,6 +1,6 @@
 'use strict';
 // CI: start the built bundle the way production does — after `--migrate-only` (schema owner), as a login that is only a
-// member of ems_runtime (S-25). Creates that login with a fresh random password (never printed), then runs smoke.js.
+// member of mmp_runtime (S-25). Creates that login with a fresh random password (never printed), then runs smoke.js.
 // usage: node smoke-runtime.js <database> <smoke.js args...>
 const path = require('node:path');
 const { spawn } = require('node:child_process');

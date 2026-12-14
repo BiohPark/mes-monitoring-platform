@@ -1,51 +1,51 @@
 <#
 .SYNOPSIS
-  Register EMS as a Windows scheduled task (Windows Server 2016 or later, Windows 10/11): start at boot, come back after a
+  Register MMP as a Windows scheduled task (Windows Server 2016 or later, Windows 10/11): start at boot, come back after a
   crash. No extra service wrapper.
 
 .DESCRIPTION
   - Trigger 1: at system startup.
-  - Trigger 2: every minute, forever. With MultipleInstances = IgnoreNew this is a no-op while EMS runs and
-    restarts it within a minute or two if the process died (after a kill EMS waits until two cycles + 10 s have passed
+  - Trigger 2: every minute, forever. With MultipleInstances = IgnoreNew this is a no-op while MMP runs and
+    restarts it within a minute or two if the process died (after a kill MMP waits until two cycles + 10 s have passed
     since the dead one's last heartbeat; Task Scheduler's own "restart on failure" only covers a failed *start*).
   - Runs as a dedicated local/domain account (not SYSTEM, not an administrator) with "run whether user is logged on or
-    not". A bare name (-RunAs ems-svc) means the local account of that name when one exists - also on a domain-joined PC.
+    not". A bare name (-RunAs mmp-svc) means the local account of that name when one exists - also on a domain-joined PC.
   - Order: the account is checked and the task registered (Task Scheduler checks the password) BEFORE any machine
     variable or folder permission is written, so a wrong password or a refused account changes nothing else.
-  - Credentials are machine environment variables (EMS_DB_PASSWORD of the runtime login) entered here as secure input,
+  - Credentials are machine environment variables (MMP_DB_PASSWORD of the runtime login) entered here as secure input,
     or - with -SecretsFile - the DPAPI secrets file (ops/set-secret.ps1); then no password is left in the machine
     environment (one set there before is removed).
-  - The run folder (EMS_RUN_DIR) holds run.json and stop requests (stop.ps1): only the task account, Administrators
+  - The run folder (MMP_RUN_DIR) holds run.json and stop requests (stop.ps1): only the task account, Administrators
     and SYSTEM may write there.
   Exit 0 registered and started - 10 not elevated - 11 account not found - 12 account is an administrator -
   13 Task Scheduler refused the password - 14 the account may not log on as a batch job (a policy; -GrantBatchLogon
   gives the right locally) - 15 the task did not start for another reason, or was never started. The last line printed is "code: <name>".
 
 .EXAMPLE
-  .\install-task.ps1 -ExePath 'C:\Program Files\EMS\ems.exe' -RunAs 'SVR\ems-svc' -DbServer 'db.example.local' -PfxPath 'C:\Program Files\EMS\ems.pfx' -HostNames ems.example.local -SecretsFile C:\ProgramData\EMS\secrets\secrets.bin
-  .\install-task.ps1 -ExePath 'C:\Program Files\EMS\ems.exe' -RunAs ems-svc -DbServer localhost -Loopback
+  .\install-task.ps1 -ExePath 'C:\Program Files\MMP\mmp.exe' -RunAs 'SVR\mmp-svc' -DbServer 'db.example.local' -PfxPath 'C:\Program Files\MMP\mmp.pfx' -HostNames mmp.example.local -SecretsFile C:\ProgramData\MMP\secrets\secrets.bin
+  .\install-task.ps1 -ExePath 'C:\Program Files\MMP\mmp.exe' -RunAs mmp-svc -DbServer localhost -Loopback
   .\install-task.ps1 -Uninstall                 # the task only (variables, folders and the secrets file stay)
-  .\install-task.ps1 -Uninstall -PurgeSecrets   # also the secrets file and every EMS_* machine variable
+  .\install-task.ps1 -Uninstall -PurgeSecrets   # also the secrets file and every MMP_* machine variable
   .\install-task.ps1 ... -DryRun                # print the task XML only
 #>
 [CmdletBinding()]
 param(
-  [string]$TaskName = 'EMS',
+  [string]$TaskName = 'MMP',
   [string]$ExePath,
   [string]$RunAs,
   [string]$DbServer,
   [int]$DbPort = 1433,
-  [string]$DbName = 'ems',
-  [string]$DbUser = 'ems_app',
+  [string]$DbName = 'mmp',
+  [string]$DbUser = 'mmp_app',
   [int]$Port = 8480,
-  [string]$LogDir = 'C:\ProgramData\EMS\logs',
-  [string]$RunDir = 'C:\ProgramData\EMS\run',
+  [string]$LogDir = 'C:\ProgramData\MMP\logs',
+  [string]$RunDir = 'C:\ProgramData\MMP\run',
   [string]$PfxPath,
   [string]$PlainHttpProxy,
   [switch]$Loopback,
   [string[]]$HostNames,
   [string]$SecretsFile,
-  # the storage server's certificate is not checked (EMS_DB_TRUST_CERT=1): a stock SQL Server on this same machine
+  # the storage server's certificate is not checked (MMP_DB_TRUST_CERT=1): a stock SQL Server on this same machine
   [switch]$DbTrustCert,
   # give the task account the right "Log on as a batch job" (local security policy). Without it Task Scheduler cannot
   # start the program for an ordinary account; a site whose policy is managed centrally grants it there instead
@@ -69,12 +69,12 @@ if ($Uninstall) {
     Write-Host "removed task $TaskName"
   } else { Write-Host "task $TaskName not found" }
   if ($PurgeSecrets) {
-    $file = [Environment]::GetEnvironmentVariable('EMS_SECRETS_FILE', 'Machine')
-    if (-not $file) { $file = 'C:\ProgramData\EMS\secrets\secrets.bin' }
+    $file = [Environment]::GetEnvironmentVariable('MMP_SECRETS_FILE', 'Machine')
+    if (-not $file) { $file = 'C:\ProgramData\MMP\secrets\secrets.bin' }
     if (Test-Path -LiteralPath $file) { Remove-Item -LiteralPath $file -Force; Write-Host 'removed the secrets file' }
-    $names = @([Environment]::GetEnvironmentVariables('Machine').Keys | Where-Object { $_ -like 'EMS_*' })
+    $names = @([Environment]::GetEnvironmentVariables('Machine').Keys | Where-Object { $_ -like 'MMP_*' })
     foreach ($k in $names) { [Environment]::SetEnvironmentVariable($k, $null, 'Machine') }
-    Write-Host "removed $($names.Count) EMS_* machine variables"
+    Write-Host "removed $($names.Count) MMP_* machine variables"
     Done 0 'purged'
   }
   Write-Host '(environment variables, folders and the secrets file are left in place: -PurgeSecrets removes the secrets)'
@@ -95,22 +95,22 @@ $settings = New-ScheduledTaskSettingsSet `
   -RestartCount 999 -RestartInterval (New-TimeSpan -Minutes 1) `
   -ExecutionTimeLimit ([TimeSpan]::Zero) `
   -StartWhenAvailable -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -DontStopOnIdleEnd
-$task = New-ScheduledTask -Action $action -Trigger $boot, $watchdog -Settings $settings -Description 'EMS monitoring platform (single executable)'
+$task = New-ScheduledTask -Action $action -Trigger $boot, $watchdog -Settings $settings -Description 'MMP monitoring platform (single executable)'
 
 if ($DryRun) { $task | Export-ScheduledTask -ErrorAction SilentlyContinue; Write-Host '(dry run - nothing registered)'; return }
-if (-not (Test-EmsElevated)) { Write-Host 'run this in an elevated PowerShell (as an administrator)'; Done 10 'not_elevated' }
+if (-not (Test-MmpElevated)) { Write-Host 'run this in an elevated PowerShell (as an administrator)'; Done 10 'not_elevated' }
 
 # 1. the account: a bare name is the local account when there is one (on a domain PC it would otherwise mean the domain's)
-$RunAs = Resolve-EmsAccount $RunAs
+$RunAs = Resolve-MmpAccount $RunAs
 $sid = $null
 try { $sid = (New-Object Security.Principal.NTAccount $RunAs).Translate([Security.Principal.SecurityIdentifier]) } catch { $sid = $null }
 if (-not $sid) { Write-Host "account not found: $RunAs"; Done 11 'account_missing' }
 # a direct member of the local Administrators group (nested domain groups are not evaluated: the site check says more)
 $admins = @(); try { $admins = @(Get-LocalGroupMember -SID 'S-1-5-32-544' -ErrorAction Stop | ForEach-Object { $_.SID.Value }) } catch { $admins = @() }
-if ($admins -contains $sid.Value) { Write-Host "$RunAs is an administrator: give EMS an ordinary account of its own"; Done 12 'account_is_admin' }
+if ($admins -contains $sid.Value) { Write-Host "$RunAs is an administrator: give MMP an ordinary account of its own"; Done 12 'account_is_admin' }
 
 if ($GrantBatchLogon) {
-  if (-not (Grant-EmsBatchLogon $sid.Value)) { Write-Host 'could not write the local security policy (Log on as a batch job)'; Done 14 'batch_right_failed' }
+  if (-not (Grant-MmpBatchLogon $sid.Value)) { Write-Host 'could not write the local security policy (Log on as a batch job)'; Done 14 'batch_right_failed' }
   Write-Host "granted 'Log on as a batch job' to $RunAs"
 }
 
@@ -127,30 +127,30 @@ try {
 Disable-ScheduledTask -TaskName $TaskName | Out-Null
 
 # 3. machine environment: names only in this script, values typed by the operator (or given as SecureString)
-# (a proxy given as an IPv6 address reaches EMS over IPv6: every address of both families then)
+# (a proxy given as an IPv6 address reaches MMP over IPv6: every address of both families then)
 $bind = if ($Loopback) { '127.0.0.1' } elseif ($PlainHttpProxy -match ':') { '::' } else { '0.0.0.0' }
-$vars = @{ EMS_DB_SERVER = $DbServer; EMS_DB_PORT = "$DbPort"; EMS_DB_NAME = $DbName; EMS_DB_USER = $DbUser; EMS_PORT = "$Port"; EMS_HOST = $bind; EMS_LOG_DIR = $LogDir; EMS_RUN_DIR = $RunDir }
+$vars = @{ MMP_DB_SERVER = $DbServer; MMP_DB_PORT = "$DbPort"; MMP_DB_NAME = $DbName; MMP_DB_USER = $DbUser; MMP_PORT = "$Port"; MMP_HOST = $bind; MMP_LOG_DIR = $LogDir; MMP_RUN_DIR = $RunDir }
 # the settings of the other ways are removed (both together is a start refusal)
-$vars.EMS_TLS_PFX = if ($PfxPath) { $PfxPath } else { $null }
-$vars.EMS_PLAIN_HTTP = if ($PlainHttpProxy) { '1' } else { $null }
-$vars.EMS_PROXY = if ($PlainHttpProxy) { $PlainHttpProxy } else { $null }
-if ($HostNames) { $vars.EMS_HOSTS = ($HostNames -join ',') }
-$vars.EMS_DB_TRUST_CERT = if ($DbTrustCert) { '1' } else { $null }
+$vars.MMP_TLS_PFX = if ($PfxPath) { $PfxPath } else { $null }
+$vars.MMP_PLAIN_HTTP = if ($PlainHttpProxy) { '1' } else { $null }
+$vars.MMP_PROXY = if ($PlainHttpProxy) { $PlainHttpProxy } else { $null }
+if ($HostNames) { $vars.MMP_HOSTS = ($HostNames -join ',') }
+$vars.MMP_DB_TRUST_CERT = if ($DbTrustCert) { '1' } else { $null }
 # without -SecretsFile the setting is removed (an installation made with one before would otherwise still demand the file)
-$vars.EMS_SECRETS_FILE = if ($SecretsFile) { $SecretsFile } else { $null }
-if ($SecretsFile) { $vars.EMS_DB_PASSWORD = $null; $vars.EMS_TLS_PFX_PASSWORD = $null }   # the file holds them; none stays in the machine environment
+$vars.MMP_SECRETS_FILE = if ($SecretsFile) { $SecretsFile } else { $null }
+if ($SecretsFile) { $vars.MMP_DB_PASSWORD = $null; $vars.MMP_TLS_PFX_PASSWORD = $null }   # the file holds them; none stays in the machine environment
 foreach ($k in $vars.Keys) { [Environment]::SetEnvironmentVariable($k, $vars[$k], 'Machine') }
 if (-not $SecretsFile) {
-  $given = @{ EMS_DB_PASSWORD = $DbPassword; EMS_TLS_PFX_PASSWORD = $PfxPassword }
-  foreach ($k in @('EMS_DB_PASSWORD') + @(if ($PfxPath) { 'EMS_TLS_PFX_PASSWORD' })) {
+  $given = @{ MMP_DB_PASSWORD = $DbPassword; MMP_TLS_PFX_PASSWORD = $PfxPassword }
+  foreach ($k in @('MMP_DB_PASSWORD') + @(if ($PfxPath) { 'MMP_TLS_PFX_PASSWORD' })) {
     $s = $given[$k]
     if (-not $s -and [Environment]::GetEnvironmentVariable($k, 'Machine')) { continue }   # kept from before
     if (-not $s) { $s = Read-Host "$k" -AsSecureString }
-    [Environment]::SetEnvironmentVariable($k, (ConvertFrom-EmsSecure $s), 'Machine')
+    [Environment]::SetEnvironmentVariable($k, (ConvertFrom-MmpSecure $s), 'Machine')
   }
 }
 # log and run folders: the ACL is replaced, not merged - no inherited or earlier entries; full control for SYSTEM and
-# Administrators, modify for the task account. Anyone else can neither read the logs nor ask EMS to stop.
+# Administrators, modify for the task account. Anyone else can neither read the logs nor ask MMP to stop.
 foreach ($dir in $LogDir, $RunDir) {
   New-Item -ItemType Directory -Force -Path $dir | Out-Null
   $acl = New-Object System.Security.AccessControl.DirectorySecurity
@@ -178,7 +178,7 @@ for ($i = 0; $i -lt 15; $i++) {
   if ($state -eq 'Running') { break }
   if ($result -ne $NOT_YET_RUN -and $result -ne $RUNNING -and $result -ne 0) { break }
 }
-# LastTaskResult is EMS's own exit code once it ran (1, 3, 4, 5: a start refusal, said in ems.log - not this script's
+# LastTaskResult is MMP's own exit code once it ran (1, 3, 4, 5: a start refusal, said in mmp.log - not this script's
 # business); Task Scheduler's own failures to start it are HRESULTs (0x8xxxxxxx)
 if ($state -ne 'Running' -and $result -ge [uint32]2147483648) {
   if ($result -eq $BATCH_DENIED) { Write-Host "the account may not log on as a batch job here (a local or domain policy): ask for 'Log on as a batch job' for $RunAs"; Done 14 'batch_logon_denied' }
@@ -188,5 +188,5 @@ if ($state -ne 'Running' -and $result -ge [uint32]2147483648) {
 # never started at all: Task Scheduler could not log the account on (most often the batch-logon right is missing)
 if ($state -ne 'Running' -and $result -eq $NOT_YET_RUN) { Write-Host "Task Scheduler did not start the program for $RunAs - does the account hold 'Log on as a batch job'? (-GrantBatchLogon)"; Done 15 'task_not_run' }
 Write-Host "registered and started $TaskName -> $(if ($PfxPath) { 'https' } else { 'http' })://localhost:$Port/"
-Write-Host "check: Get-ScheduledTaskInfo -TaskName $TaskName ; kill test: Stop-Process -Name ems -Force, then wait up to 2 minutes"
+Write-Host "check: Get-ScheduledTaskInfo -TaskName $TaskName ; kill test: Stop-Process -Name mmp -Force, then wait up to 2 minutes"
 Done 0 'ok'

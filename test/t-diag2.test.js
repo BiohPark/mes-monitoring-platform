@@ -101,46 +101,46 @@ function fakeSpawn({ stdout = '', exit = 0, hang = false, throwCode = null, erro
   fn.calls = calls;
   return fn;
 }
-const GOOD = ['EMS_LANG=FullLanguage', 'EMS_SYSTEM=0', 'EMS_ADMIN=0', 'EMS_SESSION=0', 'EMS_DPAPI_LOAD=ok', 'EMS_DPAPI_CurrentUser=ok', 'EMS_DPAPI_LocalMachine=ok', 'EMS_ACL_EXE=0', 'EMS_ACL_DIR=1', 'EMS_DONE=1'].join('\r\n') + '\r\n';
+const GOOD = ['MMP_LANG=FullLanguage', 'MMP_SYSTEM=0', 'MMP_ADMIN=0', 'MMP_SESSION=0', 'MMP_DPAPI_LOAD=ok', 'MMP_DPAPI_CurrentUser=ok', 'MMP_DPAPI_LocalMachine=ok', 'MMP_ACL_EXE=0', 'MMP_ACL_DIR=1', 'MMP_DONE=1'].join('\r\n') + '\r\n';
 
 test('host check: PowerShell results in our words; failures of the child are results too', async () => {
-  const env = { SystemRoot: 'C:\\Windows', EMS_DB_PASSWORD: 'never-to-child', TEMP: 'C:\\t', Path: 'C:\\evil' };
+  const env = { SystemRoot: 'C:\\Windows', MMP_DB_PASSWORD: 'never-to-child', TEMP: 'C:\\t', Path: 'C:\\evil' };
   const sp = fakeSpawn({ stdout: GOOD });
-  const r = await runPowerShell({ env, exePath: 'D:\\ems\\ems.exe', spawnFn: sp });
+  const r = await runPowerShell({ env, exePath: 'D:\\mmp\\mmp.exe', spawnFn: sp });
   assert.strictEqual(r.code, 'ok');
   const call = sp.calls[0];
   assert.strictEqual(call.file, 'C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe', 'by its full path, never through Path');
   assert.deepStrictEqual(call.args.slice(0, 4), ['-NoLogo', '-NoProfile', '-NonInteractive', '-Command']);
   assert.strictEqual(call.args.length, 5, 'the script is one argument (no stdin: it stopped after one line on Windows)');
   assert.strictEqual(call.opts.stdio[0], 'ignore');
-  assert.ok(!('EMS_DB_PASSWORD' in call.opts.env), 'no secret of ours reaches the child');
+  assert.ok(!('MMP_DB_PASSWORD' in call.opts.env), 'no secret of ours reaches the child');
   assert.strictEqual(call.opts.env.Path.split(';')[0], 'C:\\Windows\\System32');
-  assert.strictEqual(call.opts.env.EMS_PROBE_EXE, 'D:\\ems\\ems.exe');
+  assert.strictEqual(call.opts.env.MMP_PROBE_EXE, 'D:\\mmp\\mmp.exe');
   assert.ok(!call.opts.shell, 'no shell');
   const script = call.args[4];
   assert.match(script, /ProtectedData\]::Unprotect/);
   assert.ok(!script.includes('"') && !script.includes('\n'), 'no double quote for Windows argument quoting to escape, one line');
   assert.ok(script.length < 8000, 'well inside the Windows command line limit');
   assert.ok(!/\b(Add-Type|New-Object|Get-Item|Split-Path|Get-Acl|Import-Module)\b/.test(script), 'no cmdlet that loads a module (it stopped the run on Windows CI)');
-  assert.ok(script.endsWith("'EMS_DONE=1'; exit 0"));
+  assert.ok(script.endsWith("'MMP_DONE=1'; exit 0"));
   assert.deepStrictEqual(interpret(parse(r.stdout), r), { run: 'ok', exit: 0, ms: r.ms, complete: true, last_step: null, ps_language: 'FullLanguage', integrity: 'standard', session_id: 0, dpapi_load: 'ok',
     dpapi_current_user: 'ok', dpapi_local_machine: 'ok', users_can_write_exe: false, users_can_write_dir: true });
 
   // only our own lines are read: a line with a path or a long value is ignored
-  const t = parse('EMS_LANG=FullLanguage\nWARNING C:\\Users\\x\\profile\nEMS_DPAPI_CurrentUser=C:\\x\nEMS_SESSION=' + '9'.repeat(50) + '\nEMS_DONE=1\n');
+  const t = parse('MMP_LANG=FullLanguage\nWARNING C:\\Users\\x\\profile\nMMP_DPAPI_CurrentUser=C:\\x\nMMP_SESSION=' + '9'.repeat(50) + '\nMMP_DONE=1\n');
   assert.deepStrictEqual(t, { LANG: 'FullLanguage', DONE: '1' });
   // Constrained Language: DPAPI lines fail in PowerShell itself
-  const clm = await runPowerShell({ env, spawnFn: fakeSpawn({ stdout: 'EMS_LANG=ConstrainedLanguage\nEMS_ADMIN=error\nEMS_DPAPI_LOAD=fail\nEMS_DPAPI_CurrentUser=fail_80131500\nEMS_DPAPI_LocalMachine=fail_80131500\nEMS_ACL_EXE=error\nEMS_ACL_DIR=error\nEMS_DONE=1\n' }) });
+  const clm = await runPowerShell({ env, spawnFn: fakeSpawn({ stdout: 'MMP_LANG=ConstrainedLanguage\nMMP_ADMIN=error\nMMP_DPAPI_LOAD=fail\nMMP_DPAPI_CurrentUser=fail_80131500\nMMP_DPAPI_LocalMachine=fail_80131500\nMMP_ACL_EXE=error\nMMP_ACL_DIR=error\nMMP_DONE=1\n' }) });
   const ci = interpret(parse(clm.stdout), clm);
   assert.deepStrictEqual([ci.ps_language, ci.integrity, ci.dpapi_current_user, ci.users_can_write_exe], ['ConstrainedLanguage', 'unknown', 'fail_80131500', null]);
   // blocked, killed, hung, flooding
   const blocked = await runPowerShell({ env, spawnFn: fakeSpawn({ throwCode: 'EACCES' }) });
   assert.strictEqual(blocked.code, 'spawn_failed');
   assert.strictEqual((await runPowerShell({ env, spawnFn: fakeSpawn({ errorEvent: true }) })).code, 'spawn_failed');
-  const killed = await runPowerShell({ env, spawnFn: fakeSpawn({ stdout: 'EMS_LANG=FullLanguage\n', exit: 1 }) });
+  const killed = await runPowerShell({ env, spawnFn: fakeSpawn({ stdout: 'MMP_LANG=FullLanguage\n', exit: 1 }) });
   assert.deepStrictEqual([killed.code, killed.exit], ['exit_nonzero', 1]);
   const ki = interpret(parse(killed.stdout), killed);
-  assert.strictEqual(interpret(parse('EMS_LANG=FullLanguage\nEMS_STEP=2\nEMS_STEP=3\n'), { code: 'timeout' }).last_step, 3, 'where a stopped run was');
+  assert.strictEqual(interpret(parse('MMP_LANG=FullLanguage\nMMP_STEP=2\nMMP_STEP=3\n'), { code: 'timeout' }).last_step, 3, 'where a stopped run was');
   assert.deepStrictEqual([ki.complete, ki.dpapi_current_user], [false, 'exit_nonzero'], 'a run that stopped says so for what it did not reach');
   const hung = await runPowerShell({ env, spawnFn: fakeSpawn({ hang: true }), timeoutMs: 50 });
   assert.strictEqual(hung.code, 'timeout');
@@ -161,7 +161,7 @@ test('host check: PowerShell results in our words; failures of the child are res
 });
 
 test('mark of the web: the zone number only, never the download address', () => {
-  const stream = '[ZoneTransfer]\r\nZoneId=3\r\nReferrerUrl=https://CNRY.example/\r\nHostUrl=https://CNRY.example/ems.exe\r\n';
+  const stream = '[ZoneTransfer]\r\nZoneId=3\r\nReferrerUrl=https://CNRY.example/\r\nHostUrl=https://CNRY.example/mmp.exe\r\n';
   assert.strictEqual(zoneOf('x', () => stream), 3);
   assert.strictEqual(zoneOf('x', () => '[ZoneTransfer]\r\nHostUrl=x\r\n'), 'unknown');
   assert.strictEqual(zoneOf('x', () => { throw Object.assign(new Error(), { code: 'ENOENT' }); }), 'none');
@@ -190,7 +190,7 @@ test('share text: new fields keep only known forms; stored reasons only when the
   const C = 'CNRY9z';
   const d = {
     at_utc: '2026-12-11T00:00:00.000Z', app: { version: '0.1.0', node: 'v24.22.3' }, config: { env: {} },
-    host: { checked_utc: '2026-12-11T00:00:00Z', active: true, platform: 'windows', os_tz: `${C}/Zone`, session: `C:\\${C}`, exe_sha256: `C:\\${C}\\ems.exe`, motw_zone: `${C}.lan`,
+    host: { checked_utc: '2026-12-11T00:00:00Z', active: true, platform: 'windows', os_tz: `${C}/Zone`, session: `C:\\${C}`, exe_sha256: `C:\\${C}\\mmp.exe`, motw_zone: `${C}.lan`,
       ps: { run: 'ok', complete: true, ps_language: `${C}_x.y`, integrity: 'standard', dpapi_current_user: `\\\\${C}\\share`, dpapi_local_machine: 'ok', session_id: 0 } },
     db: { version: 'Microsoft SQL Server 2022', edition: 'Express Edition', product_version: '16.0.1', now_utc: '2026-12-11T00:00:00.000Z',
       ops: { encrypted: 'TRUE', view_server_state: 0, options: { recovery: `${C}.example`, log_reuse_wait: 'NOTHING', auto_close: false, auto_shrink: false }, files: { data: { files: 1, size_mb: 8, max_mb: 'unlimited', growth: 'mb64' } }, volume_free_pct: 'no_permission', backup: 'no_permission' } },
@@ -257,7 +257,7 @@ test('every reason code our code writes is in the allowlist (reasons.js) or the 
 
 test('database facts under the runtime login; the host check route', { skip: skipNoDb, timeout: 120e3 }, async () => {
   const pool = await freshDb('diag2');
-  const rt = await runtimeLogin('diag2', 'ems_t_diag2');
+  const rt = await runtimeLogin('diag2', 'mmp_t_diag2');
   const rp = await rt.pool();
   let release; const gate = new Promise(r => { release = r; });
   const calls = []; let answered = 0; let probeDone = 0;

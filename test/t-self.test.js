@@ -48,13 +48,13 @@ test('T-SELF: stale band, restart count and heartbeat gap', { skip: skipNoDb || 
 
     // (2) kill and respawn the built server
     const lastRc = (await pool.request().query('SELECT TOP (1) restart_count FROM heartbeat ORDER BY id DESC')).recordset[0].restart_count;
-    const logDir = fs.mkdtempSync(path.join(os.tmpdir(), 'ems-self-'));
-    const rt = await runtimeLogin('self', 'ems_t_self');   // the server refuses a privileged login (S-25)
-    const env = { PATH: process.env.PATH, ...rt.env, EMS_LOG_DIR: logDir, EMS_RUN_DIR: path.join(logDir, 'run') };
+    const logDir = fs.mkdtempSync(path.join(os.tmpdir(), 'mmp-self-'));
+    const rt = await runtimeLogin('self', 'mmp_t_self');   // the server refuses a privileged login (S-25)
+    const env = { PATH: process.env.PATH, ...rt.env, MMP_LOG_DIR: logDir, MMP_RUN_DIR: path.join(logDir, 'run') };
     const run = async () => {
       const port = await freePort();
       const t = new Date();
-      child = spawn(process.execPath, [path.join(ROOT, 'dist/server.cjs')], { env: { ...env, EMS_PORT: String(port) }, stdio: 'ignore' });
+      child = spawn(process.execPath, [path.join(ROOT, 'dist/server.cjs')], { env: { ...env, MMP_PORT: String(port) }, stdio: 'ignore' });
       const hb = await until(async () => (await pool.request().input('t', sql.DateTime2(3), t).query('SELECT TOP (1) restart_count, process_start_utc FROM heartbeat WHERE process_start_utc >= @t ORDER BY id DESC')).recordset[0], 30000, 'first heartbeat');
       return { port, t, rc: hb.restart_count };
     };

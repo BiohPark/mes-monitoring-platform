@@ -3,7 +3,7 @@
 // database, reads it and drops it again. Neither ever touches the live database's data or restores over it: putting a
 // backup back over the live database is a DBA step (docs/operations.md, Rollback).
 //
-//   backup        schema owner's login (db_owner may BACKUP DATABASE). Holds 'ems_migrate' shared on its own session for
+//   backup        schema owner's login (db_owner may BACKUP DATABASE). Holds 'mmp_migrate' shared on its own session for
 //                 the whole backup, so a migrate run waits (a running platform holds it shared too: no conflict). Writes a
 //                 new file name each time; the backup is never appended to or written over an existing backup set.
 //   restoreCheck  a server login that may create databases (dbcreator or sysadmin: RESTORE VERIFYONLY / FILELISTONLY /
@@ -45,7 +45,7 @@ async function backup(cfg, { folder = null, lockMs = 10000, log = () => {} } = {
   const pool = await onePool(cfg);
   const messages = [];
   try {
-    const lock = (await pool.request().input('ms', sql.Int, lockMs).query("DECLARE @rc int; EXEC @rc = sp_getapplock @Resource = 'ems_migrate', @LockMode = 'Shared', @LockOwner = 'Session', @LockTimeout = @ms; SELECT @rc AS rc")).recordset[0].rc;
+    const lock = (await pool.request().input('ms', sql.Int, lockMs).query("DECLARE @rc int; EXEC @rc = sp_getapplock @Resource = 'mmp_migrate', @LockMode = 'Shared', @LockOwner = 'Session', @LockTimeout = @ms; SELECT @rc AS rc")).recordset[0].rc;
     if (lock < 0) throw fail('backup_locked', { reason: 'migration_running' });
     const facts = (await pool.request().query(`SELECT DB_NAME() AS db, CAST(SERVERPROPERTY('InstanceDefaultBackupPath') AS nvarchar(4000)) AS dir,
       CAST(SERVERPROPERTY('EngineEdition') AS int) AS edition,
@@ -58,7 +58,7 @@ async function backup(cfg, { folder = null, lockMs = 10000, log = () => {} } = {
     const req = pool.request();
     req.on('info', m => messages.push(String(m.message || '')));
     // NOINIT: if a file of that name existed (it should not: time + random), the set is added to it, never written over
-    await req.input('db', sql.NVarChar(128), facts.db).input('f', sql.NVarChar(4000), file).input('n', sql.NVarChar(128), `EMS copy-only ${stamp()}`)
+    await req.input('db', sql.NVarChar(128), facts.db).input('f', sql.NVarChar(4000), file).input('n', sql.NVarChar(128), `MMP copy-only ${stamp()}`)
       .query(`BACKUP DATABASE @db TO DISK = @f WITH COPY_ONLY, CHECKSUM, NOINIT, NOFORMAT, NAME = @n${compressed ? ', COMPRESSION' : ''}`);
     // the history row of this backup (msdb is readable by default; a site that took it away gets the file only)
     const set = await pool.request().input('f', sql.NVarChar(4000), file).query(`SELECT TOP (1) b.backup_set_id, b.position,

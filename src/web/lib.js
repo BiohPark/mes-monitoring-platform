@@ -3,7 +3,7 @@ import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore
 import { t } from './strings';
 
 // --- every interval and in-flight request is counted so leaks are visible (T-TIMER)
-export const reg = (window.__ems = window.__ems || { timers: new Set(), fetches: new Set() });
+export const reg = (window.__mmp = window.__mmp || { timers: new Set(), fetches: new Set() });
 export function useInterval(fn, ms, deps = []) {
   const saved = useRef(fn);
   saved.current = fn;
@@ -30,8 +30,8 @@ export async function api(path, opts = {}) {
     // raw ('json' | 'blob'): the answer with its headers — { headers, data } — for a request that went well (a refusal is
     // read as always). The body is read here, inside the time limit and the registry.
     const body = opts.raw && r.ok ? { headers: r.headers, data: opts.raw === 'blob' ? await r.blob() : await r.json() } : r.headers.get('content-type')?.includes('json') ? await r.json() : null;
-    if (r.status === 401 && path !== '/api/v1/me' && path !== '/api/v1/login') window.dispatchEvent(new Event('ems-logout'));
-    if (r.status === 403) window.dispatchEvent(new Event('ems-recheck'));
+    if (r.status === 401 && path !== '/api/v1/me' && path !== '/api/v1/login') window.dispatchEvent(new Event('mmp-logout'));
+    if (r.status === 403) window.dispatchEvent(new Event('mmp-recheck'));
     if (!r.ok) throw Object.assign(new Error((body && (body.errors || [body.error]).join('\n')) || `HTTP ${r.status}`), { status: r.status, body });
     return body;
   } finally { clearTimeout(tm); reg.fetches.delete(ctl); }

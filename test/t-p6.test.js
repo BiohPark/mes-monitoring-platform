@@ -12,7 +12,7 @@ const M = 65535;
 
 test('SQL: varchar bytes follow the column code page (single-byte, UTF-8, double-byte)', { skip: skipNoDb }, async () => {
   const env = await ensureReader('p6');
-  const db = { server: '127.0.0.1', port: Number(process.env.EMS_TEST_DB_PORT || 14330), database: 'master', user_env: 'EMS_SRC_READER_USER', password_env: 'EMS_SRC_READER_PASSWORD', trust_cert: true };
+  const db = { server: '127.0.0.1', port: Number(process.env.MMP_TEST_DB_PORT || 14330), database: 'master', user_env: 'MMP_SRC_READER_USER', password_env: 'MMP_SRC_READER_PASSWORD', trust_cert: true };
   const expr = (ch, n, coll) => `CAST(REPLICATE(CAST(${ch} AS nvarchar(max)), ${n}) + N'7' COLLATE ${coll} AS varchar(max))`;
   const cases = [
     // [what, expression, server bytes] — each reads as 7 under the 4096-byte cap
@@ -22,7 +22,7 @@ test('SQL: varchar bytes follow the column code page (single-byte, UTF-8, double
     ['ideographic space x1100, code page 949', expr('NCHAR(12288)', 1100, 'Korean_Wansung_CI_AS'), 2201],
     ['ideographic space x1360, UTF-8 (4081 bytes, under the cap)', expr('NCHAR(12288)', 1360, 'Latin1_General_100_CI_AS_SC_UTF8'), 4081],
   ];
-  const m = await connect(dbConfig({ ...dbEnv(), EMS_DB_NAME: 'master' }), { retries: 1 });
+  const m = await connect(dbConfig({ ...dbEnv(), MMP_DB_NAME: 'master' }), { retries: 1 });
   try {
     for (const [what, e, bytes] of cases) {
       const dl = (await m.request().query(`SELECT DATALENGTH(${e}) AS n`)).recordset[0].n;   // bigint, read as a string
@@ -60,7 +60,7 @@ test('SQL: byte units without a server (column types, code pages, unknown code p
 // Review (rollup v2 ①②, 6): the code-page lookup runs once per result column, and the engine deadline cancels it.
 test('SQL: one code-page lookup per column, cancelled with the engine deadline', { skip: skipNoDb }, async () => {
   const env = await ensureReader('p6');
-  const db = { server: '127.0.0.1', port: Number(process.env.EMS_TEST_DB_PORT || 14330), database: 'master', user_env: 'EMS_SRC_READER_USER', password_env: 'EMS_SRC_READER_PASSWORD', trust_cert: true };
+  const db = { server: '127.0.0.1', port: Number(process.env.MMP_TEST_DB_PORT || 14330), database: 'master', user_env: 'MMP_SRC_READER_USER', password_env: 'MMP_SRC_READER_PASSWORD', trust_cert: true };
   const e = "CAST(REPLICATE(CAST(NCHAR(160) AS nvarchar(max)), 1100) + N'7' COLLATE Latin1_General_100_CI_AS AS varchar(max))";
   const q = sql.Request.prototype.query;
   let lookups = 0, cancelled = 0, hang = false;

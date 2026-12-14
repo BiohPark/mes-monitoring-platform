@@ -14,7 +14,7 @@ const httpc = require('../src/server/collectors/http');
 const sqlc = require('../src/server/collectors/sql');
 const { dbConfig, dbCertState } = require('../src/server/db');
 const { verdict } = require('../src/server/diag-rules');
-const { skipNoDb, freshDb, startApp, client, catIds, spawnEms, dbEnv, sleep } = require('./helpers');
+const { skipNoDb, freshDb, startApp, client, catIds, spawnMmp, dbEnv, sleep } = require('./helpers');
 const { ensureBuilt } = require('./browser');
 const { createFakeTarget } = require('../tools/fake-target');
 
@@ -85,7 +85,7 @@ test('HTTP transport: what the collector did before still holds — encodings, l
     }
     assert.strictEqual(f.lastHeaders['accept-encoding'], 'gzip');
     assert.strictEqual(f.lastHeaders.accept, '*/*');
-    assert.strictEqual(f.lastHeaders['user-agent'], 'ems-monitor');
+    assert.strictEqual(f.lastHeaders['user-agent'], 'mmp-monitor');
     // a few kB on the wire, megabytes after decoding: the limit is on what it decodes to
     f.setMode('gzipbig');
     assert.deepStrictEqual(why(await httpc.collect({ url }, ctx({ max_bytes: 65536 }))), ['collector_fail', 'http_too_large']);
@@ -133,12 +133,12 @@ test('HTTP transport: what the collector did before still holds — encodings, l
     // refused, unknown host, a header Node will not send
     assert.deepStrictEqual(why(await httpc.collect({ url: 'http://127.0.0.1:1/' }, ctx())), ['target_fail', 'http_conn_refused']);
     assert.deepStrictEqual(why(await httpc.collect({ url: 'http://nope.invalid/' }, ctx({ lookup: async () => { throw Object.assign(new Error('x'), { code: 'ENOTFOUND' }); } }))), ['target_fail', 'http_dns']);
-    assert.deepStrictEqual(why(await httpc.collect({ url, auth: { type: 'bearer', token_env: 'EMS_SRC_T' } }, ctx({ env: { EMS_SRC_T: 'line\nbreak' } }))), ['collector_fail', 'http_request_error']);
+    assert.deepStrictEqual(why(await httpc.collect({ url, auth: { type: 'bearer', token_env: 'MMP_SRC_T' } }, ctx({ env: { MMP_SRC_T: 'line\nbreak' } }))), ['collector_fail', 'http_request_error']);
   } finally { await f.close(); }
 });
 
 test('HTTP transport: TLS is verified against the name; an environment proxy is never used', async () => {
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'ems-tls-'));
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'mmp-tls-'));
   execFileSync('openssl', ['req', '-x509', '-newkey', 'rsa:2048', '-nodes', '-keyout', path.join(dir, 'k.pem'), '-out', path.join(dir, 'c.pem'), '-days', '2', '-subj', '/CN=localhost', '-addext', 'subjectAltName=DNS:localhost'], { stdio: 'ignore' });
   const server = https.createServer({ key: fs.readFileSync(path.join(dir, 'k.pem')), cert: fs.readFileSync(path.join(dir, 'c.pem')) }, (req, res) => { res.end('{"status":"UP"}'); });
   await new Promise(r => server.listen(0, '127.0.0.1', r));
@@ -179,10 +179,10 @@ test('SQL collection is always encrypted: switching it off is refused when saved
   const srv = net.createServer(s => { conns++; s.destroy(); });
   await new Promise(r => srv.listen(0, '127.0.0.1', r));
   try {
-    const cfg = { server: '127.0.0.1', port: srv.address().port, database: 'x', user_env: 'EMS_SRC_U', password_env: 'EMS_SRC_P', query: 'SELECT 1 AS v' };
+    const cfg = { server: '127.0.0.1', port: srv.address().port, database: 'x', user_env: 'MMP_SRC_U', password_env: 'MMP_SRC_P', query: 'SELECT 1 AS v' };
     for (const encrypt of [false, 0, 'false', 'no']) {
       assert.ok(sqlc.validate({ ...cfg, encrypt }).some(e => /encrypt cannot be switched off/.test(e)), String(encrypt));
-      assert.deepStrictEqual(why(await sqlc.collect({ ...cfg, encrypt }, ctx({ env: { EMS_SRC_U: 'u', EMS_SRC_P: 'p' }, timeout_ms: 1000 }))), ['collector_fail', 'sql_tls_required']);
+      assert.deepStrictEqual(why(await sqlc.collect({ ...cfg, encrypt }, ctx({ env: { MMP_SRC_U: 'u', MMP_SRC_P: 'p' }, timeout_ms: 1000 }))), ['collector_fail', 'sql_tls_required']);
     }
     assert.strictEqual(conns, 0, 'not connected');
     assert.deepStrictEqual(sqlc.validate({ ...cfg, encrypt: true, trust_cert: true }), []);
@@ -190,38 +190,38 @@ test('SQL collection is always encrypted: switching it off is refused when saved
     // what the driver is told, for a configuration that is accepted (with or without the field)
     const mssql = require('mssql'); const Pool = mssql.ConnectionPool; const seen = [];
     mssql.ConnectionPool = function (c) { seen.push(c.options.encrypt); return new Pool(c); };
-    try { for (const c of [cfg, { ...cfg, encrypt: true }]) await sqlc.collect(c, ctx({ env: { EMS_SRC_U: 'u', EMS_SRC_P: 'p' }, timeout_ms: 1000 })); } finally { mssql.ConnectionPool = Pool; }
+    try { for (const c of [cfg, { ...cfg, encrypt: true }]) await sqlc.collect(c, ctx({ env: { MMP_SRC_U: 'u', MMP_SRC_P: 'p' }, timeout_ms: 1000 })); } finally { mssql.ConnectionPool = Pool; }
     assert.deepStrictEqual(seen, [true, true]);
     assert.strictEqual(conns, 2);
   } finally { await new Promise(r => srv.close(r)); }
 });
 
 test('Storage certificate settings: a CA file is read and handed to the driver; both settings together, or an unreadable file, are refused', () => {
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'ems-ca-'));
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'mmp-ca-'));
   execFileSync('openssl', ['req', '-x509', '-newkey', 'rsa:2048', '-nodes', '-keyout', path.join(dir, 'k.pem'), '-out', path.join(dir, 'ca.pem'), '-days', '2', '-subj', '/CN=test-ca'], { stdio: 'ignore' });
   const ca = path.join(dir, 'ca.pem');
-  const base = { EMS_DB_SERVER: 'db.plant.lan', EMS_DB_USER: 'u', EMS_DB_PASSWORD: 'p' };
-  const c = dbConfig({ ...base, EMS_DB_CA_FILE: ca });
+  const base = { MMP_DB_SERVER: 'db.plant.lan', MMP_DB_USER: 'u', MMP_DB_PASSWORD: 'p' };
+  const c = dbConfig({ ...base, MMP_DB_CA_FILE: ca });
   assert.deepStrictEqual([c.options.encrypt, c.options.trustServerCertificate], [true, false]);
   assert.match(c.options.cryptoCredentialsDetails.ca, /BEGIN CERTIFICATE/);
   assert.strictEqual(dbConfig(base).options.cryptoCredentialsDetails, undefined);
   fs.writeFileSync(path.join(dir, 'bom.pem'), '﻿' + fs.readFileSync(ca, 'utf8'));
-  assert.ok(dbConfig({ ...base, EMS_DB_CA_FILE: path.join(dir, 'bom.pem') }).options.cryptoCredentialsDetails.ca.startsWith('-----BEGIN'));
+  assert.ok(dbConfig({ ...base, MMP_DB_CA_FILE: path.join(dir, 'bom.pem') }).options.cryptoCredentialsDetails.ca.startsWith('-----BEGIN'));
   fs.writeFileSync(path.join(dir, 'text.pem'), 'not a certificate');
   fs.writeFileSync(path.join(dir, 'cut.pem'), fs.readFileSync(ca, 'utf8').split('\n').filter((l, i) => i !== 3 && i !== 4).join('\n'));   // two lines of the certificate are missing
-  for (const f of [path.join(dir, 'missing.pem'), path.join(dir, 'text.pem'), path.join(dir, 'cut.pem'), dir]) assert.throws(() => dbConfig({ ...base, EMS_DB_CA_FILE: f }), e => e.code === 'db_ca_file_unreadable', f);
-  assert.throws(() => dbConfig({ ...base, EMS_DB_CA_FILE: ca, EMS_DB_TRUST_CERT: '1' }), e => e.code === 'db_cert_config_conflict');
+  for (const f of [path.join(dir, 'missing.pem'), path.join(dir, 'text.pem'), path.join(dir, 'cut.pem'), dir]) assert.throws(() => dbConfig({ ...base, MMP_DB_CA_FILE: f }), e => e.code === 'db_ca_file_unreadable', f);
+  assert.throws(() => dbConfig({ ...base, MMP_DB_CA_FILE: ca, MMP_DB_TRUST_CERT: '1' }), e => e.code === 'db_cert_config_conflict');
   // "this machine" spelled the SQL Server way
-  assert.deepStrictEqual(['.', '(local)', '(LOCAL)', 'localhost', 'db1'].map(s => dbConfig({ ...base, EMS_DB_SERVER: s }).server), ['localhost', 'localhost', 'localhost', 'localhost', 'db1']);
+  assert.deepStrictEqual(['.', '(local)', '(LOCAL)', 'localhost', 'db1'].map(s => dbConfig({ ...base, MMP_DB_SERVER: s }).server), ['localhost', 'localhost', 'localhost', 'localhost', 'db1']);
   // what diagnostics says about the certificate
-  const st = (server, extra = {}) => dbCertState({ EMS_DB_SERVER: server, ...extra });
-  assert.deepStrictEqual([st('db1', { EMS_DB_CA_FILE: ca, EMS_DB_TRUST_CERT: '1' }), st('db1', { EMS_DB_CA_FILE: path.join(dir, 'missing.pem') })], ['conflict', 'unreadable']);
+  const st = (server, extra = {}) => dbCertState({ MMP_DB_SERVER: server, ...extra });
+  assert.deepStrictEqual([st('db1', { MMP_DB_CA_FILE: ca, MMP_DB_TRUST_CERT: '1' }), st('db1', { MMP_DB_CA_FILE: path.join(dir, 'missing.pem') })], ['conflict', 'unreadable']);
   assert.ok(verdict({ config: { db_cert: 'conflict' } }).some(x => x.code === 'db_cert_config' && x.level === 'fail'));
-  assert.deepStrictEqual([st('db1'), st('db1', { EMS_DB_TRUST_CERT: '1' }), st('127.0.0.1', { EMS_DB_TRUST_CERT: '1' }), st('LOCALHOST', { EMS_DB_TRUST_CERT: '1' }), st('.', { EMS_DB_TRUST_CERT: '1' }), st(undefined, { EMS_DB_TRUST_CERT: '1' }), st('db1', { EMS_DB_CA_FILE: ca })],
+  assert.deepStrictEqual([st('db1'), st('db1', { MMP_DB_TRUST_CERT: '1' }), st('127.0.0.1', { MMP_DB_TRUST_CERT: '1' }), st('LOCALHOST', { MMP_DB_TRUST_CERT: '1' }), st('.', { MMP_DB_TRUST_CERT: '1' }), st(undefined, { MMP_DB_TRUST_CERT: '1' }), st('db1', { MMP_DB_CA_FILE: ca })],
     ['verified', 'not_verified', 'local', 'local', 'local', 'local', 'verified']);
   // a named instance or a port after the machine name is still this machine
-  assert.deepStrictEqual(['localhost\\SQLEXPRESS', '.\\SQLEXPRESS', '127.0.0.1,1433', 'db1\\X'].map(s => st(s, { EMS_DB_TRUST_CERT: '1' })), ['local', 'local', 'local', 'not_verified']);
-  assert.strictEqual(dbConfig({ ...base, EMS_DB_SERVER: '.\\SQLEXPRESS' }).server, 'localhost\\SQLEXPRESS');
+  assert.deepStrictEqual(['localhost\\SQLEXPRESS', '.\\SQLEXPRESS', '127.0.0.1,1433', 'db1\\X'].map(s => st(s, { MMP_DB_TRUST_CERT: '1' })), ['local', 'local', 'local', 'not_verified']);
+  assert.strictEqual(dbConfig({ ...base, MMP_DB_SERVER: '.\\SQLEXPRESS' }).server, 'localhost\\SQLEXPRESS');
   const v = d => verdict(d).map(x => x.code);
   assert.ok(v({ config: { trust_cert: true, db_cert: 'not_verified' } }).includes('db_cert_not_verified'));
   assert.ok(v({ config: { trust_cert: true, db_cert: 'local' } }).includes('trust_cert'));
@@ -267,18 +267,18 @@ test('http_allow: saved through the settings API (empty allowed, entries checked
     await assert.rejects(c.put('/api/v1/admin/settings/display_tz', { value: '   ' }), e => e.status === 400);
     // a URL that can never be collected is refused when the source is saved
     await assert.rejects(c.post('/api/v1/admin/sources', { source_type: 'http_check', name: 'meta', config_json: { url: 'http://169.254.169.254/' } }), e => e.status === 400);
-    await assert.rejects(c.post('/api/v1/admin/sources', { source_type: 'sql_scan', name: 'plain', config_json: { server: 'x', database: 'y', user_env: 'EMS_SRC_U', password_env: 'EMS_SRC_P', query: 'SELECT 1 AS v', encrypt: false } }), e => e.status === 400);
+    await assert.rejects(c.post('/api/v1/admin/sources', { source_type: 'sql_scan', name: 'plain', config_json: { server: 'x', database: 'y', user_env: 'MMP_SRC_U', password_env: 'MMP_SRC_P', query: 'SELECT 1 AS v', encrypt: false } }), e => e.status === 400);
 
     // start: certificate settings that cannot be used are a refusal (exit 5) before any connection; another server whose
     // certificate is not checked is said, not refused
     ensureBuilt();
-    const bad = spawnEms({ ...dbEnv(), EMS_DB_NAME: 'ems_t_http_allow', EMS_DB_CA_FILE: path.join(os.tmpdir(), 'no-such-ca.pem'), EMS_DB_TRUST_CERT: '' }); children.push(bad);
+    const bad = spawnMmp({ ...dbEnv(), MMP_DB_NAME: 'mmp_t_http_allow', MMP_DB_CA_FILE: path.join(os.tmpdir(), 'no-such-ca.pem'), MMP_DB_TRUST_CERT: '' }); children.push(bad);
     assert.strictEqual(await bad.exited, 5);
     assert.ok(bad.events.some(e => e.event === 'db_ca_file_unreadable') && !bad.events.some(e => e.event === 'db_connect_failed'));
-    const both = spawnEms({ ...dbEnv(), EMS_DB_NAME: 'ems_t_http_allow', EMS_DB_CA_FILE: path.join(os.tmpdir(), 'no-such-ca.pem') }); children.push(both);   // dbEnv has EMS_DB_TRUST_CERT=1
+    const both = spawnMmp({ ...dbEnv(), MMP_DB_NAME: 'mmp_t_http_allow', MMP_DB_CA_FILE: path.join(os.tmpdir(), 'no-such-ca.pem') }); children.push(both);   // dbEnv has MMP_DB_TRUST_CERT=1
     assert.strictEqual(await both.exited, 5);
     assert.ok(both.events.some(e => e.event === 'db_cert_config_conflict'));
-    const far = spawnEms({ ...dbEnv(), EMS_DB_SERVER: 'no-such-db.invalid', EMS_DB_NAME: 'x' }); children.push(far);
+    const far = spawnMmp({ ...dbEnv(), MMP_DB_SERVER: 'no-such-db.invalid', MMP_DB_NAME: 'x' }); children.push(far);
     await far.wait('db_cert_not_verified', 20000);
     await far.wait('db_connect_failed', 30000);
     await far.kill();

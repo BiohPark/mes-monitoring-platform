@@ -1,11 +1,11 @@
 <#
 .SYNOPSIS
-  Put a secret into (or take one out of) the EMS secrets file: a DPAPI-protected file that opens on this machine only,
-  for the account EMS runs as and for administrators.
+  Put a secret into (or take one out of) the MMP secrets file: a DPAPI-protected file that opens on this machine only,
+  for the account MMP runs as and for administrators.
 
 .DESCRIPTION
   Run in an elevated PowerShell (an administrator). The task's account does not have to log on for this.
-    .\set-secret.ps1 -Name EMS_DB_PASSWORD -Account 'SVR\ems-svc'
+    .\set-secret.ps1 -Name MMP_DB_PASSWORD -Account 'SVR\mmp-svc'
   The value is typed (not shown, not on the command line, not in the history), or comes from the pipeline, or
   (-FromStdin) is one line on standard input.
 
@@ -18,22 +18,22 @@
   (A full system image of this server contains the machine key too: whoever can restore such an image can open the file.)
   Each run opens the file, changes one name, protects it again and replaces the file (one run at a time).
 
-  EMS reads the file once at start (machine variable EMS_SECRETS_FILE = this path, set by install-task.ps1
-  -SecretsFile): after a change, stop and start EMS.
-  Names EMS reads from it: EMS_DB_PASSWORD, EMS_TLS_PFX_PASSWORD and the collectors' EMS_SRC_<NAME>.
+  MMP reads the file once at start (machine variable MMP_SECRETS_FILE = this path, set by install-task.ps1
+  -SecretsFile): after a change, stop and start MMP.
+  Names MMP reads from it: MMP_DB_PASSWORD, MMP_TLS_PFX_PASSWORD and the collectors' MMP_SRC_<NAME>.
   Only names are printed, never values.
 
 .EXAMPLE
-  .\set-secret.ps1 -Name EMS_DB_PASSWORD -Account 'SVR\ems-svc'
-  .\set-secret.ps1 -Name EMS_SRC_READER_PASSWORD
-  .\set-secret.ps1 -Name EMS_SRC_OLD_TOKEN -Remove
+  .\set-secret.ps1 -Name MMP_DB_PASSWORD -Account 'SVR\mmp-svc'
+  .\set-secret.ps1 -Name MMP_SRC_READER_PASSWORD
+  .\set-secret.ps1 -Name MMP_SRC_OLD_TOKEN -Remove
   .\set-secret.ps1 -List
   .\set-secret.ps1 -Account 'SVR\new-svc'      # the task account changed: permissions only
 #>
 [CmdletBinding()]
 param(
   [string]$Name,
-  [string]$File = $(if ($f = [Environment]::GetEnvironmentVariable('EMS_SECRETS_FILE', 'Machine')) { $f } else { 'C:\ProgramData\EMS\secrets\secrets.bin' }),
+  [string]$File = $(if ($f = [Environment]::GetEnvironmentVariable('MMP_SECRETS_FILE', 'Machine')) { $f } else { 'C:\ProgramData\MMP\secrets\secrets.bin' }),
   [string]$Account,
   [switch]$Remove,
   [switch]$List,
@@ -49,7 +49,7 @@ end {
   $File = [IO.Path]::GetFullPath($File)
   $dir = [IO.Path]::GetDirectoryName($File)
 
-  $mutex = New-Object Threading.Mutex($false, 'Global\ems-set-secret')
+  $mutex = New-Object Threading.Mutex($false, 'Global\mmp-set-secret')
   [void]$mutex.WaitOne()
   try {
     # The folder's permissions are exactly: Administrators and SYSTEM full control, the task account read - not
@@ -93,7 +93,7 @@ end {
     }
     if ($List) { Write-Host "${File} ($($values.Count) name(s))"; foreach ($k in $values.Keys) { Write-Host "  $k" }; return }
 
-    if ($Name -cnotmatch '^(EMS_DB_PASSWORD|EMS_TLS_PFX_PASSWORD|EMS_SRC_[A-Z0-9_]{1,64})$') { throw '-Name must be EMS_DB_PASSWORD, EMS_TLS_PFX_PASSWORD or EMS_SRC_<NAME> (A-Z, 0-9, _)' }
+    if ($Name -cnotmatch '^(MMP_DB_PASSWORD|MMP_TLS_PFX_PASSWORD|MMP_SRC_[A-Z0-9_]{1,64})$') { throw '-Name must be MMP_DB_PASSWORD, MMP_TLS_PFX_PASSWORD or MMP_SRC_<NAME> (A-Z, 0-9, _)' }
     if ($Remove) {
       if (-not $values.Contains($Name)) { Write-Host "$Name is not in ${File}"; return }
       $values.Remove($Name)
@@ -110,10 +110,10 @@ end {
     }
 
     $json = [ordered]@{ v = 1; values = $values } | ConvertTo-Json -Compress -Depth 3
-    if ($utf8.GetByteCount($json) -gt 262144) { throw 'the secrets file would be larger than EMS reads (256 KB): remove names that are no longer used' }
+    if ($utf8.GetByteCount($json) -gt 262144) { throw 'the secrets file would be larger than MMP reads (256 KB): remove names that are no longer used' }
     $blob = [Security.Cryptography.ProtectedData]::Protect($utf8.GetBytes($json), $null, 'LocalMachine')
     $json = $null
-    # written beside the file (inside the protected folder, so with its permissions) and moved over it: EMS never reads half a file
+    # written beside the file (inside the protected folder, so with its permissions) and moved over it: MMP never reads half a file
     $tmp = "$File.$PID.tmp"
     [IO.File]::WriteAllBytes($tmp, $blob)
     if ([IO.File]::Exists($File)) { [IO.File]::Replace($tmp, $File, [NullString]::Value) } else { [IO.File]::Move($tmp, $File) }
@@ -121,6 +121,6 @@ end {
     $fa = New-Object Security.AccessControl.FileSecurity
     $fa.SetAccessRuleProtection($false, $false)
     [IO.File]::SetAccessControl($File, $fa)
-    Write-Host "${File}: $(if ($Remove) { 'removed' } else { 'set' }) $Name ($($values.Count) name(s) in the file). Stop and start EMS to use it."
+    Write-Host "${File}: $(if ($Remove) { 'removed' } else { 'set' }) $Name ($($values.Count) name(s) in the file). Stop and start MMP to use it."
   } finally { $mutex.ReleaseMutex(); $mutex.Dispose() }
 }

@@ -1,6 +1,6 @@
 'use strict';
 // http_check adapter: status code, response time and body conditions -> samples. Credentials come only from auth
-// references to EMS_SRC_ variables; other headers are limited to a short allow list.
+// references to MMP_SRC_ variables; other headers are limited to a short allow list.
 // Where it may connect is decided on addresses (dest.js, setting http_allow): the name is resolved first, every address
 // must be allowed, and the request goes over a socket opened to the address that was checked — never through a proxy,
 // never over a reused connection, never to a redirect target.
@@ -70,7 +70,7 @@ const pick = (obj, dotted) => dotted.split('.').slice(1).reduce((o, k) => (o == 
 function failReason(e) {
   if (e && (e.name === 'TimeoutError' || e.name === 'AbortError')) return 'http_timeout';
   const c = (e && e.cause && e.cause.code) || (e && e.code) || '';
-  if (c === 'EMS_DEST_DENIED') return 'http_dest_denied';
+  if (c === 'MMP_DEST_DENIED') return 'http_dest_denied';
   if (c === 'ECONNREFUSED' || c === 'ECONNRESET' || c === 'EHOSTUNREACH' || c === 'ENETUNREACH' || c === 'UND_ERR_SOCKET' || c === 'EPIPE' || c === 'ECONNABORTED' || c === 'EADDRNOTAVAIL' || c === 'EAFNOSUPPORT') return 'http_conn_refused';
   if (c === 'UND_ERR_CONNECT_TIMEOUT' || c === 'UND_ERR_HEADERS_TIMEOUT' || c === 'UND_ERR_BODY_TIMEOUT' || c === 'ETIMEDOUT') return 'http_timeout';
   if (c === 'ENOTFOUND' || c === 'EAI_AGAIN') return 'http_dns';
@@ -80,7 +80,7 @@ function failReason(e) {
 
 function headersFor(cfg, env) {
   // (accept-language and sec-fetch-mode: what the collector sent before it had its own transport)
-  const h = { 'user-agent': 'ems-monitor', accept: '*/*', 'accept-language': '*', 'sec-fetch-mode': 'cors', 'accept-encoding': 'gzip' };
+  const h = { 'user-agent': 'mmp-monitor', accept: '*/*', 'accept-language': '*', 'sec-fetch-mode': 'cors', 'accept-encoding': 'gzip' };
   for (const [k, v] of Object.entries(cfg.headers || {})) {   // a row written around the API still only gets allowed headers
     if (HEADERS.includes(k.toLowerCase()) && typeof v === 'string' && v.length <= HEADER_MAX && !/[\r\n]/.test(v)) h[k.toLowerCase()] = v;
   }
@@ -107,7 +107,7 @@ function numberOf(v) {
 
 const err = (code, name = 'Error') => Object.assign(new Error(code), { code, name });
 
-// The addresses a host name stands for, every one of them checked: -> [ip, ...] or throws EMS_DEST_DENIED.
+// The addresses a host name stands for, every one of them checked: -> [ip, ...] or throws MMP_DEST_DENIED.
 // lookup is replaceable for tests.
 // A name lookup of the operating system cannot be cancelled and runs on Node's few worker threads: at most LOOKUPS at a
 // time, the others wait their turn (a caller whose deadline passed meanwhile — wanted() false — starts none). The
@@ -126,7 +126,7 @@ async function addressesOf(host, policy, lookup = dns.promises.lookup, wanted = 
   const literal = net.isIP(host);
   const list = literal ? [host] : (await resolveAll(host, lookup, wanted)).map(x => x.address);
   if (!list.length) throw err('ENOTFOUND');
-  for (const a of list) if (denied(policy, a)) throw err('EMS_DEST_DENIED');
+  for (const a of list) if (denied(policy, a)) throw err('MMP_DEST_DENIED');
   // connect to the address in the form it was judged in (an IPv4 address written inside IPv6 is dialled as IPv4)
   return list.map(a => normalize(a).ip);
 }
@@ -225,7 +225,7 @@ function requestOnce(u, ip, { method, headers, body, maxBytes, connectMs }, stat
 }
 
 // The whole exchange under one deadline (name lookup, connect, TLS, headers, body) and the caller's cancel.
-// -> { status, text | tooLarge | failed } or throws: TimeoutError / AbortError / EMS_DEST_DENIED / a transport error.
+// -> { status, text | tooLarge | failed } or throws: TimeoutError / AbortError / MMP_DEST_DENIED / a transport error.
 async function exchange(cfg, ctx, headers) {
   const u = new URL(cfg.url);
   if (!/^https?:$/.test(u.protocol) || u.username || u.password || u.port === '0') throw err('ERR_REQUEST');   // a row written around the API

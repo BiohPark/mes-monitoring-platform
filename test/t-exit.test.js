@@ -7,7 +7,7 @@ const test = require('node:test');
 const assert = require('node:assert');
 const fs = require('node:fs');
 const path = require('node:path');
-const { sql, skipNoDb, freshDb, runtimeLogin, spawnEms, sleep } = require('./helpers');
+const { sql, skipNoDb, freshDb, runtimeLogin, spawnMmp, sleep } = require('./helpers');
 const { ensureBuilt } = require('./browser');
 const runOf = dir => { const f = fs.readdirSync(dir).filter(x => /^run\.[0-9a-f]{32}\.json$/.test(x)); assert.strictEqual(f.length, 1, f.join(',')); return JSON.parse(fs.readFileSync(path.join(dir, f[0]), 'utf8')); };
 const { createFakeTarget } = require('../tools/fake-target');
@@ -15,7 +15,7 @@ const { createFakeTarget } = require('../tools/fake-target');
 test('Stop file: in-flight collection cancelled, clean exit 0, stale stop files ignored; SIGTERM the same', { skip: skipNoDb, timeout: 120e3 }, async () => {
   ensureBuilt();
   const sa = await freshDb('exit');
-  const rt = await runtimeLogin('exit', 'ems_t_exit');
+  const rt = await runtimeLogin('exit', 'mmp_t_exit');
   const hang = createFakeTarget(); hang.setMode('hang'); const hp = await hang.listen();
   const ok = createFakeTarget(); const op = await ok.listen();
   const children = [];
@@ -33,7 +33,7 @@ test('Stop file: in-flight collection cancelled, clean exit 0, stale stop files 
     const okSig = await mk('exit-ok', op, 2000);
 
     // a stop file left by an earlier run must not stop this one
-    const p = spawnEms({ ...rt.env, EMS_PORT: '0' }); children.push(p);
+    const p = spawnMmp({ ...rt.env, MMP_PORT: '0' }); children.push(p);
     fs.mkdirSync(p.runDir, { recursive: true });
     fs.writeFileSync(path.join(p.runDir, 'stop.0123456789abcdef0123456789abcdef'), '');
     const ready = await p.wait('ready', 30000);
@@ -41,7 +41,7 @@ test('Stop file: in-flight collection cancelled, clean exit 0, stale stop files 
     const run = runOf(p.runDir);
     assert.strictEqual(run.run_id, ready.run_id);
     // a second start in the same run folder is refused by the database and leaves the running one's file alone
-    const twin = spawnEms({ ...rt.env, EMS_PORT: '0', EMS_RUN_DIR: p.runDir }); children.push(twin);
+    const twin = spawnMmp({ ...rt.env, MMP_PORT: '0', MMP_RUN_DIR: p.runDir }); children.push(twin);
     await twin.wait('instance_running', 30000);
     assert.strictEqual(await twin.exited, 3);
     assert.strictEqual(runOf(p.runDir).run_id, run.run_id, 'the running platform keeps its run file');
@@ -72,7 +72,7 @@ test('Stop file: in-flight collection cancelled, clean exit 0, stale stop files 
     assert.strictEqual(last && last.to_state, st.state);
 
     // a stop while the database is still unreachable (connect keeps retrying) ends at once, exit 0
-    const u = spawnEms({ ...rt.env, EMS_DB_PORT: '9', EMS_PORT: '0' }); children.push(u);
+    const u = spawnMmp({ ...rt.env, MMP_DB_PORT: '9', MMP_PORT: '0' }); children.push(u);
     await u.wait('db_connect_failed', 30000);
     const urun = runOf(u.runDir);
     fs.writeFileSync(path.join(u.runDir, `stop.${urun.run_id}`), '');
@@ -80,7 +80,7 @@ test('Stop file: in-flight collection cancelled, clean exit 0, stale stop files 
     assert.ok(u.events.some(e => e.event === 'shutdown_complete'));
 
     // SIGTERM (console, tests, non-Windows) takes the same path
-    const q = spawnEms({ ...rt.env, EMS_PORT: '0' }); children.push(q);
+    const q = spawnMmp({ ...rt.env, MMP_PORT: '0' }); children.push(q);
     await q.wait('ready', 30000);
     q.child.kill('SIGTERM');
     assert.strictEqual(await q.exited, 0);
