@@ -29,7 +29,7 @@ $script:MmpCodes = @(
   'task_not_run', 'batch_right_failed', 'legacy_install_found', 'legacy_check_failed', 'task_name_taken',
   # the trial kit (ops/trial.ps1)
   'sql_unreachable', 'sql_not_sysadmin', 'sql_windows_auth_only', 'sql_tcp_off', 'sql_dynamic_port', 'exists_already', 'no_journal', 'journal_exists', 'left_not_ours', 'nothing_left', 'kept_logs',
-  'not_collected', 'no_ready_since_boot', 'probe_mismatch', 'acl_open', 'not_installed', 'stopped_by_hook', 'import_refused', 'account_failed', 'policy_unreadable', 'upgrade_incomplete', 'resumed', 'backup_file_reused', 'restore_check_copy_left', 'wrong_database', 'prev_changed', 'wrong_recovery_point', 'unlisted_file')
+  'not_collected', 'no_ready_since_boot', 'probe_mismatch', 'acl_open', 'not_installed', 'stopped_by_hook', 'import_refused', 'account_failed', 'policy_unreadable', 'profile_in_use', 'upgrade_incomplete', 'resumed', 'backup_file_reused', 'restore_check_copy_left', 'wrong_database', 'prev_changed', 'wrong_recovery_point', 'unlisted_file')
 
 function New-MmpShare([string]$Script) {
   return @{ script = $Script; version = 'unknown'; lines = New-Object Collections.Generic.List[string]; exit = $null }

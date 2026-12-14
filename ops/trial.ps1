@@ -482,8 +482,16 @@ function Invoke-Remove {
       #  a handle to one of its processes any more: this PowerShell lets go of any it may have)
       [GC]::Collect(); [GC]::WaitForPendingFinalizers()
       $prof = Get-CimInstance -ClassName Win32_UserProfile -Filter "SID = '$sid'" -ErrorAction SilentlyContinue
-      for ($i = 0; $i -lt 45 -and $prof -and $prof.Loaded; $i++) { Start-Sleep -Seconds 2; $prof = Get-CimInstance -ClassName Win32_UserProfile -Filter "SID = '$sid'" -ErrorAction SilentlyContinue }
-      if ($prof) { try { $prof | Remove-CimInstance -ErrorAction Stop } catch { Write-Host 'the account''s profile is in use: restart the PC, then -Remove again'; $left += 'profile' } }
+      for ($i = 0; $i -lt 90 -and $prof -and $prof.Loaded; $i++) { Start-Sleep -Seconds 2; $prof = Get-CimInstance -ClassName Win32_UserProfile -Filter "SID = '$sid'" -ErrorAction SilentlyContinue }
+      if ($prof) {
+        try { $prof | Remove-CimInstance -ErrorAction Stop } catch {
+          # what still runs as the account (program names only), for whoever looks into it
+          $procs = @(Get-CimInstance -ClassName Win32_Process -ErrorAction SilentlyContinue | Where-Object { $o = $null; try { $o = (Invoke-CimMethod -InputObject $_ -MethodName GetOwnerSid -ErrorAction Stop).Sid } catch { $o = $null }; $o -eq $sid } | ForEach-Object { $_.Name })
+          Write-Host "the account's profile is still loaded (reference count $($prof.RefCount); programs running as the account: $(if ($procs.Count) { $procs -join ', ' } else { 'none' }))"
+          Write-Host 'restart the PC, then run -Remove again'
+          $left += 'profile'
+        }
+      }
       # the account goes last and only when its entry and its profile are gone (the next run still finds them by SID)
       if ($acct -and -not ($left -contains 'policy') -and -not ($left -contains 'profile')) { Remove-LocalUser -SID $sid }
     }
@@ -515,7 +523,7 @@ function Invoke-Remove {
   if ($left.Count -or $script:foreign) {
     if ($still.Count) { Write-Host 'still there:'; $still | ForEach-Object { Write-Host "  $_" } }
     Write-Host "the journal is kept ($JournalDir). When the cause is gone - or what was left alone has been dealt with by hand - run -Remove again."
-    Add-MmpStep $share 'remove' 'fail' $(if ($script:foreign) { 'left_not_ours' } else { 'other' })
+    Add-MmpStep $share 'remove' 'fail' $(if ($script:foreign) { 'left_not_ours' } elseif ($left -contains 'profile') { 'profile_in_use' } else { 'other' })
     return
   }
   Remove-Item -LiteralPath $JournalDir -Recurse -Force
