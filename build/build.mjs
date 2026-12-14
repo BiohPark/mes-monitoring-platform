@@ -29,6 +29,7 @@ const web = await esbuild.build({
   define: { 'process.env.NODE_ENV': '"production"' }, logLevel: 'warning',
 });
 for (const f of fs.readdirSync(path.join(root, 'src/web'))) if (/\.(html|css|svg)$/.test(f)) fs.copyFileSync(path.join(root, 'src/web', f), path.join(dist, 'web', f));
+fs.writeFileSync(path.join(dist, 'build-stamp.json'), JSON.stringify(stamp));   // for build/release.mjs
 fs.writeFileSync(path.join(dist, 'meta-server.json'), JSON.stringify(server.metafile));
 fs.writeFileSync(path.join(dist, 'meta-web.json'), JSON.stringify(web.metafile));
 const kb = f => Math.round(fs.statSync(f).size / 1024);

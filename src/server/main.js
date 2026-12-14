@@ -5,6 +5,13 @@
 //   ems --diagnose       print the diagnostics share text (safe fields only) and exit 0 — for a site where EMS will not start
 //   ems --migrate-only   with the schema owner's login: apply pending migrations + grants.sql (+ the first administrator)
 //                        in one transaction, then exit. The runtime never runs DDL.
+//   ems --backup [folder]          with the schema owner's login: a copy-only backup into a new file (B6, backup.js)
+//   ems --restore-check <file>     with a login that may create databases (EMS_DBA_USER): verify the file, restore it into a
+//                                  throwaway copy, read it, drop the copy. Never restores over the live database.
+//   ems --schema-status            with the schema owner's login (or the runtime's): what this executable finds in the
+//                                  database — applied, pending, problems — read only (upgrade.ps1, rollback.ps1)
+//   ems --version                  version, commit and the newest migration this executable ships; no database
+//   ems --diagnose --out <file>    the share text and the last 2 000 log events (safe fields only) into a text file
 // Stop: <run dir>/stop.<run_id> (ops/stop.ps1), SIGINT or SIGTERM — the cycle in progress and a running maintenance
 // finish their writes, collections still in flight are cancelled, then the process ends on its own (exit 0).
 const path = require('node:path');
@@ -37,8 +44,14 @@ const logDir = path.resolve(baseDir, env.EMS_LOG_DIR || 'logs');
 const runDir = path.resolve(baseDir, env.EMS_RUN_DIR || 'run');
 const migrateOnly = process.argv.includes('--migrate-only');
 const diagnoseOnly = process.argv.includes('--diagnose');
+// the value after a flag (not another flag); '' when the flag has none
+const argAfter = flag => { const i = process.argv.indexOf(flag); if (i < 0) return null; const v = process.argv[i + 1]; return v && !v.startsWith('--') ? v : ''; };
+const backupOnly = argAfter('--backup');
+const restoreCheckOnly = argAfter('--restore-check');
+const schemaStatusOnly = process.argv.includes('--schema-status');
+const versionOnly = process.argv.includes('--version');
 // --diagnose writes nothing (no log folder, no log line): its standard output is the share text
-const log = diagnoseOnly ? Object.assign(() => {}, { recent: () => [] }) : createLogger({ dir: logDir });
+const log = diagnoseOnly || versionOnly ? Object.assign(() => {}, { recent: () => [] }) : createLogger({ dir: logDir });
 
 let control = null;   // run folder (S-27); cleared on a clean stop and on a refused start
 let stopDone = null;  // the shutdown in progress, if any: a start-up error during a stop waits for it
@@ -106,6 +119,37 @@ async function runMigrations(stopSignal) {
   } finally { await pool.close().catch(() => {}); }
 }
 
+// --backup / --restore-check: key: value lines on standard output (for the operator and ops/backup.ps1), one log event
+const printKv = o => process.stdout.write(Object.entries(o).map(([k, v]) => `${k}: ${v && typeof v === 'object' ? JSON.stringify(v) : v ?? '-'}`).join('\n') + '\n');
+async function runBackup() {
+  const cfg = storageConfig({ ...env, EMS_DB_USER: env.EMS_MIGRATE_USER || env.EMS_DB_USER, EMS_DB_PASSWORD: env.EMS_MIGRATE_PASSWORD || env.EMS_DB_PASSWORD });
+  try { printKv(await require('./backup').backup(cfg, { folder: backupOnly || null, lockMs: Number(env.EMS_MIGRATE_LOCK_MS || 10000), log })); } catch (e) {
+    if (e.code === 'backup_locked') throw new Refused(EXIT.schema, 'backup_locked', { reason: e.reason, hint: 'a migrate run holds the schema lock: try again when it is done' });
+    throw e;
+  }
+}
+async function runSchemaStatus() {
+  const cfg = storageConfig({ ...env, EMS_DB_USER: env.EMS_MIGRATE_USER || env.EMS_DB_USER, EMS_DB_PASSWORD: env.EMS_MIGRATE_PASSWORD || env.EMS_DB_PASSWORD });
+  const pool = await connect({ ...cfg, requestTimeout: 15000 }, { retries: 1 });
+  try {
+    const s = await checkSchema(pool, migrationFiles());
+    printKv({ applied_max: s.applied.length ? s.applied[s.applied.length - 1] : 0, pending: s.pending.length, problems: s.problems.map(p => p.code).join(' ') || '-' });
+  } finally { await pool.close().catch(() => {}); }
+}
+async function runRestoreCheck() {
+  if (!restoreCheckOnly) throw new Refused(EXIT.fatal, 'restore_check_needs_file', { hint: 'ems --restore-check <backup file on the SQL Server machine>' });
+  const cfg = storageConfig({ ...env, EMS_DB_USER: env.EMS_DBA_USER, EMS_DB_PASSWORD: env.EMS_DBA_PASSWORD });
+  let r;
+  try { r = await require('./backup').restoreCheck(cfg, { file: restoreCheckOnly, files: migrationFiles(), log }); } catch (e) {
+    if (e.code === 'backup_unusable') throw new Refused(2, 'backup_unusable', { number: e.number, hint: 'RESTORE VERIFYONLY failed: the file is damaged, incomplete or not a backup' });
+    if (e.code === 'restore_not_permitted') throw new Refused(EXIT.access, e.code, { number: e.number, hint: 'EMS_DBA_USER must be a login with dbcreator (or sysadmin): reading a backup needs CREATE DATABASE' });
+    if (/^restore_/.test(e.code || '')) throw new Refused(EXIT.fatal, e.code, { need_bytes: e.need_bytes, free_bytes: e.free_bytes });
+    throw e;
+  }
+  printKv(r);
+  if (r.schema === 'foreign') throw new Refused(EXIT.schema, 'restore_check_foreign', { hint: 'the backup holds a schema history this executable does not know' });
+}
+
 // ems --diagnose: what support needs when EMS will not start — no web, no engine, no run file, no DDL, nothing written to
 // the database. Prints the share text (safe fields only) and exits 0 even when the database cannot be reached.
 const DIAGNOSE_MS = 60000;
@@ -113,7 +157,8 @@ async function diagnose() {
   // one deadline for the whole run: what is known by then is printed, and the process ends (a connection left open by a
   // hung server must not keep it up). Exit 0 always: the output is the result
   const finish = text => new Promise(() => process.stdout.write(text, () => process.exit(0)));
-  const safeText = d => { try { return shareText(d); } catch (e) { return `EMS diagnostics ${new Date().toISOString()}\ndiagnose_error: ${e && /^[A-Za-z0-9_]{1,64}$/.test(e.code || e.name) ? e.code || e.name : 'error'}\n`; } };
+  const outFile = argAfter('--out');
+  const safeText = (d, events) => { try { return shareText(d, { events }); } catch (e) { return `EMS diagnostics ${new Date().toISOString()}\ndiagnose_error: ${e && /^[A-Za-z0-9_]{1,64}$/.test(e.code || e.name) ? e.code || e.name : 'error'}\n`; } };
   let partial = null;
   const timer = setTimeout(() => {
     const d = partial || { at_utc: new Date().toISOString(), app: {}, config: { env: {} }, db: {} };
@@ -122,7 +167,51 @@ async function diagnose() {
   }, DIAGNOSE_MS);
   const d = await diagnoseRun(x => { partial = x; });
   clearTimeout(timer);
+  if (outFile !== null) {
+    if (!outFile) { process.stderr.write('--out needs a file name\n'); process.exit(1); }
+    d.events = logTail(path.join(logDir, 'ems.log'), 2000);
+    const text = safeText(d, 2000) + `release.sha256sums: ${releaseCheck()}\n`;
+    // the site's values: a secret found in the text means the filter failed — nothing is written; a name of the site
+    // (host, account, folder) is replaced by "?" wherever it still stands. Only the kind is said, never the value
+    let masked = 0; let body = text;
+    for (const [k, v, secret] of siteValues(env)) {
+      if (!body.includes(v)) continue;
+      if (secret) { process.stderr.write(`bundle_refused: the text would contain the value of ${k}; nothing written\n`); process.exit(2); }
+      masked += body.split(v).length - 1; body = body.split(v).join('?');
+    }
+    body += `masked: ${masked}\n`;
+    try { fs.writeFileSync(outFile, body, { flag: 'wx' }); } catch (e) { process.stderr.write(`cannot write ${e.code || 'error'}\n`); process.exit(1); }
+    process.stdout.write(`written: ${Buffer.byteLength(body)} bytes — read it before it leaves this machine\n`, () => process.exit(0));
+    return;
+  }
   return finish(safeText(d));
+}
+// the release list next to the executable (SHA256SUMS), checked: ok | mismatch | missing (no list) | unreadable
+function releaseCheck() {
+  try {
+    const dir = path.dirname(process.execPath);
+    let list; try { list = fs.readFileSync(path.join(dir, 'SHA256SUMS'), 'utf8'); } catch { return 'missing'; }
+    for (const line of list.split(/\r?\n/)) {
+      const m = /^([0-9a-f]{64}) [ *](.+)$/.exec(line.trim()); if (!m) continue;
+      const f = path.join(dir, ...m[2].split(/[\\/]/));
+      let h; try { h = require('node:crypto').createHash('sha256').update(fs.readFileSync(f)).digest('hex'); } catch { return 'mismatch'; }
+      if (h !== m[1]) return 'mismatch';
+    }
+    return 'ok';
+  } catch { return 'unreadable'; }
+}
+// what of this site must never be in a diagnostics file: secret values and the names that identify the site
+function siteValues(e) {
+  const out = [];
+  for (const [k, v] of Object.entries(e)) {
+    if (!v || typeof v !== 'string') continue;
+    if (/^EMS_/.test(k) && /(PASSWORD|TOKEN|SECRET|_PW$)/.test(k) && v.length >= 6) out.push([k, v, true]);
+    if (['EMS_DB_SERVER', 'EMS_DB_USER', 'EMS_LOG_DIR', 'EMS_RUN_DIR', 'EMS_MIGRATE_USER', 'EMS_DBA_USER', 'COMPUTERNAME', 'USERDOMAIN', 'USERNAME'].includes(k)) out.push([k, v]);
+    if (k === 'EMS_HOSTS') for (const x of v.split(',')) out.push([k, x.trim()]);
+  }
+  out.push(['log folder', logDir], ['run folder', runDir], ['host name', require('node:os').hostname()]);
+  // longest first: a folder before the host name inside it
+  return out.filter(([, v, secret]) => v && (secret || (v.length >= 4 && !/^(localhost|127\.0\.0\.1|::1)$/i.test(v)))).sort((a, b) => b[1].length - a[1].length);
 }
 async function diagnoseRun(progress) {
   let pool = null; let d = null; let host = null;
@@ -188,6 +277,10 @@ async function main() {
   if (diagnoseOnly) return diagnose();
   // --migrate-only keeps the default signal handling: an interrupted run dies and its one transaction rolls back
   if (migrateOnly) return runMigrations(ac.signal);
+  if (versionOnly) { const m = migrationFiles(); printKv({ version: build.version, commit: build.commit, migrations_max: m.length ? Number(m[m.length - 1].name.slice(0, 3)) : 0 }); return; }
+  if (schemaStatusOnly) return runSchemaStatus();
+  if (backupOnly !== null) return runBackup();
+  if (restoreCheckOnly !== null) return runRestoreCheck();
   process.on('SIGINT', onSignal); process.on('SIGTERM', onSignal);
 
   control = createControl({ dir: runDir, log, onStop: shutdown });
@@ -225,6 +318,10 @@ async function main() {
     if (held.busy === 'instance') throw new Refused(EXIT.schema, 'instance_running', { hint: 'another EMS uses this database: stop it first (ops/stop.ps1)' });
     lock = held; lockState = { state: 'held', at_utc: new Date().toISOString() };
     if (stopping) return;
+    // a runtime user the DBA has not yet put into ems_runtime sees none of the tables (not even schema_version): say that,
+    // not "schema behind" (install step "block 2"). Without the role the schema has never been made: schema_behind is right
+    const role = (await pool.request().query("SELECT CASE WHEN DATABASE_PRINCIPAL_ID('ems_runtime') IS NULL THEN NULL ELSE IS_ROLEMEMBER('ems_runtime') END AS m")).recordset[0].m;
+    if (role === 0) throw new Refused(EXIT.access, 'runtime_grants_missing', { missing: ['role:ems_runtime'], hint: 'add the runtime user to ems_runtime: ALTER ROLE ems_runtime ADD MEMBER <user> (install.ps1 -PrintSql, block 2)' });
     const schemaOk = async () => {
       const schema = await checkSchema(pool, migrationFiles());
       if (schema.problems.length) throw new Refused(EXIT.schema, 'schema_refused', { problems: schema.problems });

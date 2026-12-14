@@ -14,7 +14,9 @@
     "sea:win": "node build/sea.mjs win-x64",
     "licenses": "node build/licenses.mjs",
     "pretest": "node -e \"if (process.versions.node.split('.')[0] !== '24') { console.error('Node 24 required (.nvmrc), got ' + process.version); process.exit(1) }\"",
-    "test": "node --test test/*.test.js"
+    "test": "node --test test/*.test.js",
+    "release:win": "node build/release.mjs win-x64",
+    "release:mac": "node build/release.mjs darwin-arm64"
   },
   "dependencies": {
     "fastify": "5.12.8",

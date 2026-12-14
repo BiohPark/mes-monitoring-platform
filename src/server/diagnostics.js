@@ -233,7 +233,7 @@ function siteSafePerm(list, ids) {
     return `${ids.get(name)}:${perm}${grant}`;
   });
 }
-function shareText(d) {
+function shareText(d, { events = 100 } = {}) {
   const tableIds = new Map();
   if (d.db && d.db.access && !d.db.access.error) d = { ...d, db: { ...d.db, access: { missing: siteSafePerm(d.db.access.missing, tableIds), denied: siteSafePerm(d.db.access.denied, tableIds) } } };
   const L = [`EMS diagnostics ${d.at_utc}`];
@@ -296,7 +296,7 @@ function shareText(d) {
     L.push(`alerts.unresolved: ${val(d.alerts.unresolved)}`);
     L.push(`alerts.by_reason: ${JSON.stringify(tally(d.alerts.by_reason, k => { const i = k.indexOf(':'); const r = k.slice(i + 1); return `${code(k.slice(0, i))}:${r === 'none' ? 'none' : reason(r)}`; }))}`);
   } else if (d.alerts) kv('alerts', d.alerts);
-  for (const e of (d.events || []).slice(-100)) {
+  for (const e of (d.events || []).slice(-events)) {
     if (!e || typeof e !== 'object') continue;
     const perms = {}; for (const k of ['checks', 'missing']) if (Array.isArray(e[k])) perms[k] = JSON.stringify(siteSafePerm(e[k], tableIds));
     const one = (k, v) => (perms[k] ? perms[k] : k === 'code' || k === 'reason' ? errCode(v) : k === 'route' ? (ROUTE.test(String(v)) ? v : '?') : k === 'version' ? (VERSION.test(String(v)) ? v : '?') : val(deep(v)));

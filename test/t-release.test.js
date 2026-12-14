@@ -1,0 +1,60 @@
+'use strict';
+// B6 (S-18, RC-5): the release folder — SHA256SUMS matches every file, the SBOM lists exactly what the bundle contains
+// (the THIRD_PARTY_LICENSES list) plus the Node runtime, and no development tool.
+const test = require('node:test');
+const assert = require('node:assert');
+const fs = require('node:fs');
+const os = require('node:os');
+const path = require('node:path');
+const crypto = require('node:crypto');
+
+const root = path.join(__dirname, '..');
+const dist = path.join(root, 'dist');
+const { ensureBuilt } = require('./browser');
+
+test('B6 release folder: checksums, SBOM, no dev tools', { timeout: 120000 }, async () => {
+  ensureBuilt();
+  if (!fs.existsSync(path.join(dist, 'build-stamp.json'))) require('node:child_process').execFileSync(process.execPath, [path.join(root, 'build/build.mjs'), 'main'], { cwd: root, stdio: 'ignore' });
+  const { release, purl } = await import('../build/release.mjs');
+  assert.strictEqual(purl('@azure/core-auth', '1.2.3'), 'pkg:npm/%40azure/core-auth@1.2.3');
+  // a stand-in project: the real bundle's metafiles and packages, a stand-in executable
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'ems-rel-'));
+  fs.mkdirSync(path.join(tmp, 'dist'));
+  for (const f of ['meta-server.json', 'meta-web.json', 'THIRD_PARTY_LICENSES', 'build-stamp.json']) fs.copyFileSync(path.join(dist, f), path.join(tmp, 'dist', f));
+  fs.writeFileSync(path.join(tmp, 'dist', 'NODE_LICENSE'), 'node license text');
+  fs.writeFileSync(path.join(tmp, 'dist', 'ems.exe'), 'not really an executable');
+  const exeSha = crypto.createHash('sha256').update('not really an executable').digest('hex');
+  fs.writeFileSync(path.join(tmp, 'dist', 'build-info-win-x64.json'), JSON.stringify({ node: 'v24.0.0', sha256: exeSha, runtime_sha256: 'r'.repeat(64) }));
+  fs.cpSync(path.join(root, 'ops'), path.join(tmp, 'ops'), { recursive: true });
+  fs.mkdirSync(path.join(tmp, 'docs')); fs.copyFileSync(path.join(root, 'docs', 'operations.md'), path.join(tmp, 'docs', 'operations.md'));
+  fs.copyFileSync(path.join(root, 'CHANGELOG.md'), path.join(tmp, 'CHANGELOG.md'));
+  fs.symlinkSync(path.join(root, 'node_modules'), path.join(tmp, 'node_modules'), 'junction');
+
+  const r = release({ root: tmp, target: 'win-x64' });
+  const out = path.join(tmp, 'dist', 'release');
+  // every file but the list itself is in the list, with its hash; nothing else is in the folder
+  const listed = fs.readFileSync(path.join(out, 'SHA256SUMS'), 'utf8').trim().split('\n').map(l => /^([0-9a-f]{64}) {2}(.+)$/.exec(l));
+  assert.ok(listed.every(Boolean), 'sha256sum format');
+  const names = listed.map(m => m[2]);
+  assert.deepStrictEqual(names, names.slice().sort(), 'sorted');
+  const walk = d => fs.readdirSync(d, { withFileTypes: true }).flatMap(e => (e.isDirectory() ? walk(path.join(d, e.name)).map(x => `${e.name}/${x}`) : [e.name]));
+  assert.deepStrictEqual(walk(out).filter(f => f !== 'SHA256SUMS').sort(), names);
+  for (const m of listed) assert.strictEqual(crypto.createHash('sha256').update(fs.readFileSync(path.join(out, ...m[2].split('/')))).digest('hex'), m[1], m[2]);
+  for (const want of ['ems.exe', 'THIRD_PARTY_LICENSES', 'NODE_LICENSE', 'ops/install-task.ps1', 'ops/migrate.ps1', 'ops/stop.ps1', 'ops/set-secret.ps1', 'docs/operations.md', 'sbom.cdx.json', 'build-info.json']) assert.ok(names.includes(want), want);
+  assert.strictEqual(r.files, names.length + 1);
+
+  // the SBOM: exactly the packages THIRD_PARTY_LICENSES lists (same name, version, license), plus node; no dev tool
+  const bom = JSON.parse(fs.readFileSync(path.join(out, 'sbom.cdx.json'), 'utf8'));
+  assert.strictEqual(bom.bomFormat, 'CycloneDX'); assert.strictEqual(bom.specVersion, '1.5');
+  assert.deepStrictEqual(bom.metadata.component.hashes, [{ alg: 'SHA-256', content: exeSha }]);
+  const lib = bom.components.filter(c => c.type === 'library').map(c => `${c.name}@${c.version} — ${c.licenses[0].expression}`).sort();
+  const third = fs.readFileSync(path.join(dist, 'THIRD_PARTY_LICENSES'), 'utf8').split(/\n={72}\n/)[0].split('\n').filter(l => /^- /.test(l)).map(l => l.slice(2)).filter(l => !/^node \(runtime\)/.test(l)).sort();
+  assert.deepStrictEqual(lib, third);
+  assert.ok(bom.components.every(c => c.purl && c.licenses && c.licenses.length));
+  assert.deepStrictEqual(bom.components.filter(c => c.type === 'platform').map(c => c.name), ['node']);
+  const dev = Object.keys(require('../package.json').devDependencies);
+  assert.deepStrictEqual(bom.components.filter(c => dev.includes(c.name)).map(c => c.name), []);
+  const bi = JSON.parse(fs.readFileSync(path.join(out, 'build-info.json'), 'utf8'));
+  assert.strictEqual(bi.exe_sha256, exeSha); assert.strictEqual(bi.packages, lib.length);
+  fs.rmSync(tmp, { recursive: true, force: true });
+});

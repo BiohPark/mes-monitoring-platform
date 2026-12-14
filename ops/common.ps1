@@ -1,0 +1,197 @@
+<#
+.SYNOPSIS
+  Shared by the EMS scripts (dot-sourced): the share block, reading ems.log, small Windows helpers.
+  Windows PowerShell 5.1 and PowerShell 7.
+
+.DESCRIPTION
+  The share block is what may leave the machine for support: step names, results and codes from the fixed lists below,
+  exit codes and counts. Anything else — a host or account name that looks like a code, a path, an address — is written
+  "other". The scripts' own console output (paths, names) stays on the machine.
+#>
+
+$script:EmsSteps = @('verify', 'motw', 'copy', 'account', 'sleep', 'secrets', 'migrate', 'task', 'start', 'ready', 'health',
+  'backup', 'stop', 'swap', 'scripts', 'grants', 'record', 'restore_check', 'rollback', 'uninstall')
+$script:EmsResults = @('ok', 'skip', 'warn', 'fail')
+$script:EmsCodes = @(
+  # files
+  'sha_mismatch', 'file_missing', 'list_missing', 'motw_blocked', 'installed_other', 'same_build', 'copy_failed',
+  # accounts and the machine
+  'not_elevated', 'account_missing', 'account_is_admin', 'account_ambiguous', 'batch_logon_denied', 'bad_password', 'task_start_failed',
+  'sleep_on_ac', 'no_sleep_info',
+  # the executable's own refusals and events (docs/operations.md, Start refusals)
+  'schema_behind', 'migration_running', 'schema_lock_lost', 'instance_running', 'instance_lock_lost', 'schema_refused',
+  'admin_missing', 'admin_disabled', 'admin_password_short', 'runtime_privileged', 'runtime_grants_missing',
+  'secrets_unreadable', 'plain_http_refused', 'plain_http_needs_proxy', 'tls_config_conflict', 'tls_pfx_unreadable',
+  'db_cert_config_conflict', 'db_ca_file_unreadable', 'db_connect_failed', 'migrate_locked', 'heartbeat_recent',
+  'backup_locked', 'backup_unusable', 'restore_not_permitted', 'restore_check_foreign', 'restore_space_short', 'fatal',
+  # the scripts' own
+  'ready_timeout', 'not_running', 'hard_kill', 'no_record', 'restore_needed', 'no_backup', 'has_migrations', 'old_build_started', 'purged')
+
+function New-EmsShare([string]$Script) {
+  return @{ script = $Script; version = 'unknown'; lines = New-Object Collections.Generic.List[string]; exit = $null }
+}
+# one line: step result [code]; what is not on the lists becomes "other"
+function Add-EmsStep($Share, [string]$Step, [string]$Result, [string]$Code) {
+  $s = if ($script:EmsSteps -contains $Step) { $Step } else { 'other' }
+  $r = if ($script:EmsResults -contains $Result) { $Result } else { 'other' }
+  $line = "step $s $r"
+  if ($Code) {
+    $c = if ($script:EmsCodes -contains $Code) { $Code } elseif ($Code -match '^(exit|http)_\d{1,3}$') { $Code } else { 'other' }
+    $line += " $c"
+  }
+  $Share.lines.Add($line)
+}
+function Set-EmsShareVersion($Share, [string]$Version) {
+  # the build's own form only: 0.1.0+0123456789ab
+  if ($Version -match '^\d{1,3}\.\d{1,3}\.\d{1,3}(\+[0-9a-f]{7,40})?$') { $Share.version = $Version } else { $Share.version = 'other' }
+}
+function Write-EmsShare($Share, [int]$Exit) {
+  $Share.exit = $Exit
+  Write-Host ''
+  Write-Host '----- EMS-SHARE (this block may be sent to support) -----'
+  Write-Host "EMS-SHARE v1 $($Share.script) $($Share.version)"
+  foreach ($l in $Share.lines) { Write-Host $l }
+  Write-Host "exit $Exit"
+  Write-Host '----- end -----'
+}
+
+# the build an executable reports: "<version>+<commit>" from build-info.json next to it (the release folder), else unknown
+function Get-EmsBuild([string]$Folder) {
+  $f = Join-Path $Folder 'build-info.json'
+  if (-not (Test-Path -LiteralPath $f)) { return 'unknown' }
+  try { $b = Get-Content -LiteralPath $f -Raw | ConvertFrom-Json; return "$($b.version)+$($b.commit)" } catch { return 'unknown' }
+}
+
+# events of ems.log written after $Since (UTC), parsed; lines that are not JSON are skipped
+function Get-EmsEvents([string]$LogDir, [datetime]$Since) {
+  $f = Join-Path $LogDir 'ems.log'
+  if (-not (Test-Path -LiteralPath $f)) { return @() }
+  $out = @()
+  foreach ($line in (Get-Content -LiteralPath $f -Tail 2000 -ErrorAction SilentlyContinue)) {
+    try { $e = $line | ConvertFrom-Json } catch { continue }
+    if (-not $e.at) { continue }
+    try { $t = ([datetime]$e.at).ToUniversalTime() } catch { continue }
+    if ($t -ge $Since) { $out += $e }
+  }
+  return $out
+}
+
+# wait for EMS to say ready (after $Since) or refuse to start; returns @{ ok; code; event }
+$script:EmsRefusals = @('schema_behind', 'migration_running', 'schema_lock_lost', 'instance_running', 'instance_lock_lost', 'schema_refused',
+  'admin_missing', 'runtime_privileged', 'runtime_grants_missing', 'secrets_unreadable', 'plain_http_refused', 'plain_http_needs_proxy',
+  'tls_config_conflict', 'tls_pfx_unreadable', 'db_cert_config_conflict', 'db_ca_file_unreadable', 'fatal')
+# -UntilReady: a refusal is not an answer (after a kill the first restarts are refused until the old heartbeat is old enough)
+function Wait-EmsReady([string]$LogDir, [datetime]$Since, [int]$TimeoutSec = 150, [switch]$UntilReady) {
+  $start = Get-Date
+  $deadline = $start.AddSeconds($TimeoutSec)
+  while ((Get-Date) -lt $deadline) {
+    $refusal = $null
+    foreach ($e in (Get-EmsEvents $LogDir $Since)) {
+      if ($e.event -eq 'ready') { return @{ ok = $true; code = $null; event = $e } }
+      if ($script:EmsRefusals -contains $e.event) { $refusal = $e }
+    }
+    # the task retries a refused start every minute; a refusal that is still the last word after 20 s is the answer
+    if ($refusal -and -not $UntilReady -and ((Get-Date) -gt $start.AddSeconds(20))) { return @{ ok = $false; code = [string]$refusal.event; event = $refusal } }
+    Start-Sleep -Seconds 2
+  }
+  return @{ ok = $false; code = 'ready_timeout'; event = $null }
+}
+
+# administrator? (the token's groups, not IsInRole: works the same in every language mode)
+function Test-EmsElevated {
+  $id = [Security.Principal.WindowsIdentity]::GetCurrent()
+  return [bool]($id.Groups | Where-Object { $_.Value -eq 'S-1-5-32-544' }) -and (New-Object Security.Principal.WindowsPrincipal($id)).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
+}
+
+# a SecureString as text, for the one process that needs it (never written anywhere)
+function ConvertFrom-EmsSecure([Security.SecureString]$S) {
+  $b = [Runtime.InteropServices.Marshal]::SecureStringToBSTR($S)
+  try { return [Runtime.InteropServices.Marshal]::PtrToStringBSTR($b) } finally { [Runtime.InteropServices.Marshal]::ZeroFreeBSTR($b) }
+}
+
+# a bare account name means the local account of that name when one exists (on a domain-joined PC it would otherwise
+# mean the domain's); anything with \ or @ is left as it is
+function Resolve-EmsAccount([string]$Name) {
+  if ($Name -match '[\\@]') { return $Name }
+  $local = $null; try { $local = Get-LocalUser -Name $Name -ErrorAction Stop } catch { $local = $null }
+  if ($local) { return "$env:COMPUTERNAME\$Name" }
+  return $Name
+}
+
+# run ems.exe with extra variables for that one process only (passwords included), then take them out again.
+# Returns the exit code; the executable's standard output is passed through to the console unless -Capture.
+function Invoke-EmsExe([string]$ExePath, [string[]]$Arguments, [hashtable]$Env, [switch]$Capture) {
+  $old = @{}
+  foreach ($k in $Env.Keys) { $old[$k] = [Environment]::GetEnvironmentVariable($k, 'Process'); [Environment]::SetEnvironmentVariable($k, $Env[$k], 'Process') }
+  try {
+    if ($Capture) { $out = & $ExePath @Arguments 2>&1 | ForEach-Object { "$_" }; return @{ exit = $LASTEXITCODE; out = @($out) } }
+    & $ExePath @Arguments | Out-Host
+    return @{ exit = $LASTEXITCODE; out = @() }
+  } finally { foreach ($k in $Env.Keys) { [Environment]::SetEnvironmentVariable($k, $old[$k], 'Process') } }
+}
+
+# the machine's sleep timeout on mains power, in seconds (0 = never), read by setting GUID and value position — the labels
+# of powercfg's output are in the language of Windows. $null when it cannot be read.
+function Get-EmsSleepOnAc {
+  try {
+    $q = & powercfg.exe /query SCHEME_CURRENT 238c9fa8-0aad-41ed-83f4-97be242c8f20 29f6c1db-86da-48c5-9fdb-f2b67b1f44da 2>$null
+    $vals = @($q | ForEach-Object { if ("$_" -match ':\s*0x([0-9a-fA-F]{8})\s*$') { [Convert]::ToUInt32($Matches[1], 16) } })
+    if ($vals.Count -lt 2) { return $null }
+    return $vals[$vals.Count - 2]   # the last two are the AC and DC values, in that order
+  } catch { return $null }
+}
+
+# HTTP health of a local EMS (loopback or plain HTTP): 200 within the time, or the last status
+function Wait-EmsHealth([int]$Port, [int]$TimeoutSec = 60) {
+  $deadline = (Get-Date).AddSeconds($TimeoutSec); $last = $null
+  while ((Get-Date) -lt $deadline) {
+    try { $r = Invoke-WebRequest -Uri "http://127.0.0.1:$Port/api/v1/health" -UseBasicParsing -TimeoutSec 5; if ($r.StatusCode -eq 200) { return 200 }; $last = $r.StatusCode }
+    catch { if ($_.Exception.Response) { $last = [int]$_.Exception.Response.StatusCode } }
+    Start-Sleep -Seconds 3
+  }
+  return $last
+}
+
+# exit codes of install-task.ps1 -> share codes
+$script:EmsTaskCodes = @{ 10 = 'not_elevated'; 11 = 'account_missing'; 12 = 'account_is_admin'; 13 = 'bad_password'; 14 = 'batch_logon_denied'; 15 = 'task_start_failed' }
+
+# the log events of a run that ended (migrate, backup): its refusal event if there was one, else exit_<n>
+function Get-EmsRunCode([string]$LogDir, [datetime]$Since, [int]$Exit) {
+  foreach ($e in (Get-EmsEvents $LogDir $Since)) { if ($script:EmsCodes -contains [string]$e.event -and $e.event -ne 'db_connect_failed') { return [string]$e.event } }
+  if (@(Get-EmsEvents $LogDir $Since | Where-Object { $_.event -eq 'db_connect_failed' }).Count) { return 'db_connect_failed' }
+  return "exit_$Exit"
+}
+
+# the storage settings for a tool run of ems.exe: what was given, else the machine variables install-task.ps1 wrote
+function Get-EmsDbEnv([string]$DbServer, [int]$DbPort, [string]$DbName, [switch]$TrustServerCert) {
+  $m = { param($k) [Environment]::GetEnvironmentVariable($k, 'Machine') }
+  $e = @{
+    EMS_DB_SERVER = $(if ($DbServer) { $DbServer } else { & $m 'EMS_DB_SERVER' })
+    EMS_DB_PORT = $(if ($DbPort) { "$DbPort" } elseif (& $m 'EMS_DB_PORT') { & $m 'EMS_DB_PORT' } else { '1433' })
+    EMS_DB_NAME = $(if ($DbName) { $DbName } elseif (& $m 'EMS_DB_NAME') { & $m 'EMS_DB_NAME' } else { 'ems' })
+    EMS_DB_TRUST_CERT = $(if ($TrustServerCert) { '1' } else { & $m 'EMS_DB_TRUST_CERT' })
+    EMS_DB_CA_FILE = (& $m 'EMS_DB_CA_FILE')
+    # a tool run does not open the secrets file (it is the task account's)
+    EMS_SECRETS_FILE = $null
+  }
+  if (-not $e.EMS_DB_SERVER) { throw '-DbServer is required (no EMS_DB_SERVER machine variable)' }
+  return $e
+}
+# "key: value" lines of ems.exe --backup / --restore-check -> hashtable
+function ConvertFrom-EmsKv([string[]]$Lines) {
+  $h = @{}
+  foreach ($l in $Lines) { if ($l -match '^([a-z_0-9]+): (.*)$') { $h[$Matches[1]] = $Matches[2] } }
+  return $h
+}
+# a copy-only backup with the schema owner's login -> @{ exit; kv }
+function Invoke-EmsBackup([string]$ExePath, [hashtable]$DbEnv, [string]$MigrateUser, [Security.SecureString]$MigratePassword, [string]$Folder, [string]$LogDir) {
+  if (-not $MigratePassword) { $MigratePassword = Read-Host "password for $MigrateUser (schema owner)" -AsSecureString }
+  $env2 = @{} + $DbEnv
+  $env2.EMS_MIGRATE_USER = $MigrateUser; $env2.EMS_MIGRATE_PASSWORD = (ConvertFrom-EmsSecure $MigratePassword)
+  if ($LogDir) { $env2.EMS_LOG_DIR = $LogDir }
+  $a = @('--backup'); if ($Folder) { $a += $Folder }
+  $r = Invoke-EmsExe $ExePath $a $env2 -Capture
+  $env2.EMS_MIGRATE_PASSWORD = $null
+  $r.out | Where-Object { $_ -notmatch '^\{' } | ForEach-Object { Write-Host $_ }
+  return @{ exit = $r.exit; kv = (ConvertFrom-EmsKv $r.out) }
+}

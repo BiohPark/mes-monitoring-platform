@@ -257,3 +257,182 @@ jobs:
           name: build-info-win-x64
           path: dist/build-info-win-x64.json
           retention-days: 90
+
+  # B6 (S-36, T-UPGRADE, S-10, S-19): the release folder installed on real Windows against a real SQL Server Express,
+  # with the product scripts (Windows PowerShell 5.1) — install, kill and come back, clean stop, backup and restore check,
+  # a code-only upgrade and its rollback, an upgrade with a migration and its rollback through the DBA restore, uninstall.
+  # Three builds of this tree: A, A2 (same files, another build: a code-only upgrade) and B (A + a CI-only migration
+  # 002_ci_probe.sql that is never committed). The executables are not uploaded (publishing a binary is a release decision).
+  windows-e2e:
+    name: Windows install, upgrade and rollback (SQL Server Express)
+    if: github.event_name != 'pull_request'
+    runs-on: windows-2025
+    timeout-minutes: 45
+    defaults:
+      run:
+        shell: powershell
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version-file: .nvmrc
+          cache: npm
+      - run: npm ci
+      - name: Share block lets only its fixed lists through
+        run: .\.github\scripts\share-check.ps1
+      - name: Three release folders (A, A2 code-only, B with a CI-only migration)
+        run: |
+          $ErrorActionPreference = 'Stop'
+          function Build($name) {
+            npm run build; if ($LASTEXITCODE) { throw 'build' }
+            npm run sea:win; if ($LASTEXITCODE) { throw 'sea' }
+            npm run release:win; if ($LASTEXITCODE) { throw 'release' }
+            Copy-Item -Recurse dist\release (Join-Path $env:RUNNER_TEMP $name)
+          }
+          Build 'relA'
+          Build 'relA2'
+          Set-Content -Path db\migrations\002_ci_probe.sql -Encoding ASCII -Value "IF NOT EXISTS (SELECT 1 FROM setting WHERE [key] = 'ci_probe') INSERT setting ([key], value, updated_by) VALUES ('ci_probe', N'1', 'migration');"
+          Build 'relB'
+          Remove-Item db\migrations\002_ci_probe.sql
+          foreach ($r in 'relA', 'relA2', 'relB') { & (Join-Path $env:RUNNER_TEMP "$r\ems.exe") --version }
+      - name: SQL Server 2022 Express media (Microsoft's download, signature checked; cached)
+        id: sqlcache
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ runner.temp }}\sqlmedia
+          key: sqlexpr-2022-core-v1
+      - name: Install SQL Server Express (default instance, TCP 1433, SQL logins)
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $media = Join-Path $env:RUNNER_TEMP 'sqlmedia'
+          $pkg = Join-Path $media 'SQLEXPR_x64_ENU.exe'
+          if (-not (Test-Path $pkg)) {
+            New-Item -ItemType Directory -Force -Path $media | Out-Null
+            $ssei = Join-Path $env:RUNNER_TEMP 'SQL2022-SSEI-Expr.exe'
+            Invoke-WebRequest -Uri 'https://go.microsoft.com/fwlink/p/?linkid=2216019' -OutFile $ssei -UseBasicParsing
+            $p = Start-Process -FilePath $ssei -ArgumentList '/ACTION=Download', "/MEDIAPATH=$media", '/MEDIATYPE=Core', '/QUIET' -Wait -PassThru
+            if ($p.ExitCode) { throw "media download: $($p.ExitCode)" }
+          }
+          $sig = Get-AuthenticodeSignature $pkg
+          if ($sig.Status -ne 'Valid' -or $sig.SignerCertificate.Subject -notmatch 'O=Microsoft Corporation') { throw "installer signature: $($sig.Status) $($sig.SignerCertificate.Subject)" }
+          $x = Join-Path $env:RUNNER_TEMP 'sqlsetup'
+          $p = Start-Process -FilePath $pkg -ArgumentList '/q', "/x:$x" -Wait -PassThru
+          if ($p.ExitCode) { throw "extract: $($p.ExitCode)" }
+          $sa = 'Sa9-' + [Guid]::NewGuid().ToString('N')
+          Write-Host "::add-mask::$sa"
+          "EMS_E2E_SA_PASSWORD=$sa" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          $setupArgs = @('/Q', '/IACCEPTSQLSERVERLICENSETERMS', '/ACTION=Install', '/FEATURES=SQLEngine', '/INSTANCENAME=MSSQLSERVER', '/SECURITYMODE=SQL', "/SAPWD=$sa",
+                    '/SQLSYSADMINACCOUNTS=BUILTIN\Administrators', '/TCPENABLED=1', '/UPDATEENABLED=0')
+          $t0 = Get-Date
+          $p = Start-Process -FilePath (Join-Path $x 'setup.exe') -ArgumentList $setupArgs -Wait -PassThru
+          Write-Host "setup exit $($p.ExitCode) after $([int]((Get-Date) - $t0).TotalSeconds) s"
+          if ($p.ExitCode -and $p.ExitCode -ne 3010) { Get-ChildItem "$env:ProgramFiles\Microsoft SQL Server\*\Setup Bootstrap\Log\Summary.txt" -ErrorAction SilentlyContinue | Get-Content | Select-Object -Last 40; throw 'SQL Server setup failed' }
+          Restart-Service MSSQLSERVER
+          for ($i = 0; $i -lt 30; $i++) { if (Test-NetConnection -ComputerName 127.0.0.1 -Port 1433 -InformationLevel Quiet -WarningAction SilentlyContinue) { break }; Start-Sleep 2 }
+          Write-Host 'SQL Server listens on 1433'
+      - name: The DBA's part (database, schema owner, runtime and reader logins) and a task account
+        run: |
+          $ErrorActionPreference = 'Stop'
+          foreach ($k in 'SCHEMA', 'RUNTIME', 'READER', 'ADMIN', 'TASK') { $v = "Pw9-$k-" + [Guid]::NewGuid().ToString('N'); Write-Host "::add-mask::$v"; "EMS_E2E_$($k)_PASSWORD=$v" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8; Set-Item "env:EMS_E2E_$($k)_PASSWORD" $v }
+          node .github\scripts\win-e2e.js provision; if ($LASTEXITCODE) { throw 'provision' }
+          New-LocalUser -Name 'emsci-svc' -Password (ConvertTo-SecureString $env:EMS_E2E_TASK_PASSWORD -AsPlainText -Force) -PasswordNeverExpires | Out-Null
+      - name: Install from release A (stops at ready until the runtime user is in ems_runtime, then resumes)
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $sec = { param($v) ConvertTo-SecureString $v -AsPlainText -Force }
+          $p = @{ Folder = (Join-Path $env:RUNNER_TEMP 'relA'); DbServer = '127.0.0.1'; DbTrustCert = $true; RunAs = 'emsci-svc'; Loopback = $true
+                  SecretsFile = 'C:\ProgramData\EMS\secrets\secrets.bin'; MigratePassword = (& $sec $env:EMS_E2E_SCHEMA_PASSWORD); AdminPassword = (& $sec $env:EMS_E2E_ADMIN_PASSWORD)
+                  DbPassword = (& $sec $env:EMS_E2E_RUNTIME_PASSWORD); Credential = (New-Object Management.Automation.PSCredential('emsci-svc', (& $sec $env:EMS_E2E_TASK_PASSWORD))) }
+          $out = & (Join-Path $p.Folder 'ops\install.ps1') @p *>&1 | ForEach-Object { "$_" }
+          $out | Write-Host
+          if ($LASTEXITCODE -ne 1 -or -not ($out -contains 'step ready fail runtime_grants_missing')) { throw 'the first run should stop at ready with runtime_grants_missing' }
+          node .github\scripts\win-e2e.js grant-runtime; if ($LASTEXITCODE) { throw 'grant' }
+          $out = & (Join-Path $p.Folder 'ops\install.ps1') @p *>&1 | ForEach-Object { "$_" }
+          $out | Write-Host
+          if ($LASTEXITCODE -ne 0) { throw 'install did not finish' }
+          foreach ($want in 'step copy skip same_build', 'step migrate ok', 'step task ok', 'step ready ok', 'step health ok') { if (-not ($out -contains $want)) { throw "missing: $want" } }
+          if ("$out" -match [regex]::Escape($env:EMS_E2E_RUNTIME_PASSWORD) -or "$out" -match [regex]::Escape($env:EMS_E2E_ADMIN_PASSWORD)) { throw 'a password in the output' }
+          foreach ($k in 'EMS_DB_PASSWORD', 'EMS_TLS_PFX_PASSWORD') { if ([Environment]::GetEnvironmentVariable($k, 'Machine')) { throw "$k is in the machine environment" } }
+          node .github\scripts\win-e2e.js capacity 8480; if ($LASTEXITCODE) { throw 'capacity' }
+          node .github\scripts\win-e2e.js reader-cannot-write; if ($LASTEXITCODE) { throw 'S-10' }
+      - name: Killed, it comes back by itself; stop.ps1 stops it cleanly
+        run: |
+          $ErrorActionPreference = 'Stop'
+          . .\ops\common.ps1
+          $log = 'C:\ProgramData\EMS\logs'
+          $before = @(Get-EmsEvents $log ([datetime]'2000-01-01') | Where-Object { $_.event -eq 'ready' })[-1].restart_count
+          $since = (Get-Date).ToUniversalTime()
+          Stop-Process -Name ems -Force
+          $r = Wait-EmsReady $log $since 180 -UntilReady
+          if (-not $r.ok) { throw "not back after a kill: $($r.code)" }
+          Write-Host "back after $([int]((Get-Date).ToUniversalTime() - $since).TotalSeconds) s, restart_count $before -> $($r.event.restart_count)"
+          if ([int]$r.event.restart_count -ne [int]$before + 1) { throw 'restart_count' }
+          & "$env:ProgramFiles\EMS\ops\stop.ps1"
+          if ($LASTEXITCODE -ne 0) { throw "stop.ps1 exit $LASTEXITCODE" }
+          if (-not @(Get-EmsEvents $log $since | Where-Object { $_.event -eq 'shutdown_complete' }).Count) { throw 'no shutdown_complete' }
+          $since = (Get-Date).ToUniversalTime(); Start-ScheduledTask EMS
+          if (-not (Wait-EmsReady $log $since 120).ok) { throw 'not ready again' }
+      - name: Backup by the schema owner, restore check by a DBA login
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $ops = "$env:ProgramFiles\EMS\ops"
+          $out = & "$ops\backup.ps1" -MigratePassword (ConvertTo-SecureString $env:EMS_E2E_SCHEMA_PASSWORD -AsPlainText -Force) *>&1 | ForEach-Object { "$_" }
+          $out | Write-Host
+          if ($LASTEXITCODE) { throw 'backup' }
+          $file = ($out | Where-Object { $_ -match '^file: ' } | Select-Object -First 1) -replace '^file: ', ''
+          if (-not (($out | Where-Object { $_ -match '^sha256: [0-9a-f]{64}$' }))) { throw 'the backup file is on this machine: its SHA-256 should be printed' }
+          $out = & "$ops\restore-check.ps1" -File $file -DbaUser sa -DbaPassword (ConvertTo-SecureString $env:EMS_E2E_SA_PASSWORD -AsPlainText -Force) *>&1 | ForEach-Object { "$_" }
+          $out | Write-Host
+          if ($LASTEXITCODE) { throw 'restore check' }
+          foreach ($want in 'verify: ok', 'schema: match', 'admins: 1', 'dropped: yes') { if (-not ($out -contains $want)) { throw "missing: $want" } }
+      - name: Code-only upgrade A -> A2 (no backup needed) and its rollback
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $pw = ConvertTo-SecureString $env:EMS_E2E_SCHEMA_PASSWORD -AsPlainText -Force
+          $a = (Get-FileHash "$env:ProgramFiles\EMS\ems.exe").Hash
+          & (Join-Path $env:RUNNER_TEMP 'relA2\ops\upgrade.ps1') -NoBackup -TrustServerCert -MigratePassword $pw
+          if ($LASTEXITCODE) { throw 'upgrade A -> A2' }
+          if ((Get-FileHash "$env:ProgramFiles\EMS\ems.exe").Hash -ne (Get-FileHash (Join-Path $env:RUNNER_TEMP 'relA2\ems.exe')).Hash) { throw 'A2 is not installed' }
+          & "$env:ProgramFiles\EMS\ops\rollback.ps1" -TrustServerCert -MigratePassword $pw
+          if ($LASTEXITCODE) { throw 'rollback A2 -> A' }
+          if ((Get-FileHash "$env:ProgramFiles\EMS\ems.exe").Hash -ne $a) { throw 'A is not back' }
+      - name: Upgrade A -> B with a migration, then rollback through the DBA restore
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $pw = ConvertTo-SecureString $env:EMS_E2E_SCHEMA_PASSWORD -AsPlainText -Force
+          node .github\scripts\win-e2e.js seed before; if ($LASTEXITCODE) { throw 'seed' }
+          # -NoBackup is refused when the new release brings a migration
+          & (Join-Path $env:RUNNER_TEMP 'relB\ops\upgrade.ps1') -NoBackup -TrustServerCert -MigratePassword $pw
+          if ($LASTEXITCODE -ne 1) { throw '-NoBackup with a migration was accepted' }
+          & (Join-Path $env:RUNNER_TEMP 'relB\ops\upgrade.ps1') -TrustServerCert -MigratePassword $pw
+          if ($LASTEXITCODE) { throw 'upgrade A -> B' }
+          node .github\scripts\win-e2e.js schema 2; if ($LASTEXITCODE) { throw 'migration 2 not applied' }
+          node .github\scripts\win-e2e.js seed after; if ($LASTEXITCODE) { throw 'seed after' }
+          # the old build cannot run on the new schema: rollback asks for the restore first
+          & "$env:ProgramFiles\EMS\ops\rollback.ps1" -TrustServerCert -MigratePassword $pw
+          if ($LASTEXITCODE -ne 6) { throw "rollback without restore: exit $LASTEXITCODE (want 6)" }
+          node .github\scripts\win-e2e.js dba-restore "$env:ProgramFiles\EMS\upgrade.json"; if ($LASTEXITCODE) { throw 'dba restore' }
+          & "$env:ProgramFiles\EMS\ops\rollback.ps1" -TrustServerCert -MigratePassword $pw -AfterRestore
+          if ($LASTEXITCODE) { throw 'rollback after restore' }
+          node .github\scripts\win-e2e.js schema 1; if ($LASTEXITCODE) { throw 'schema after restore' }
+          node .github\scripts\win-e2e.js expect-seed before present; if ($LASTEXITCODE) { throw 'seed before' }
+          node .github\scripts\win-e2e.js expect-seed after absent; if ($LASTEXITCODE) { throw 'seed after' }
+      - name: Uninstall with -PurgeSecrets leaves no task, secrets file or EMS_* machine variable
+        run: |
+          $ErrorActionPreference = 'Stop'
+          & "$env:ProgramFiles\EMS\ops\install-task.ps1" -Uninstall -PurgeSecrets
+          if ($LASTEXITCODE) { throw 'uninstall' }
+          if (Get-ScheduledTask -TaskName EMS -ErrorAction SilentlyContinue) { throw 'task left' }
+          if (Test-Path 'C:\ProgramData\EMS\secrets\secrets.bin') { throw 'secrets file left' }
+          $left = @([Environment]::GetEnvironmentVariables('Machine').Keys | Where-Object { $_ -like 'EMS_*' })
+          if ($left.Count) { throw "machine variables left: $($left -join ' ')" }
+      - name: Logs of the run (synthetic data only)
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: windows-e2e-logs
+          path: C:\ProgramData\EMS\logs
+          retention-days: 14
+          if-no-files-found: ignore

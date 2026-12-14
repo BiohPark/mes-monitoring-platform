@@ -1,0 +1,57 @@
+<#
+.SYNOPSIS
+  Check a release folder before anything is installed from it: every file against SHA256SUMS, and the mark of the web.
+
+.DESCRIPTION
+  Each line of SHA256SUMS ("<sha256>  <name>") is checked with Get-FileHash. A file whose hash differs, a listed file that
+  is missing, or a missing list is a failure. Every file (ems.exe and the scripts) is also checked for the mark of the web
+  (Zone.Identifier): Windows marks what was downloaded, PowerShell refuses to run a marked script under the default policy
+  and a security product may treat a marked executable differently. Nothing is unblocked here: unblock the downloaded zip
+  (Properties → Unblock, or Unblock-File) BEFORE extracting it, so nothing inside is marked.
+  Exit 0 all good · 2 a hash differs · 3 a file or the list is missing · 4 a file carries the mark of the web.
+
+.EXAMPLE
+  .\ops\verify-release.ps1 -Folder D:\ems-0.2.0
+#>
+[CmdletBinding()]
+param(
+  [string]$Folder = (Split-Path -Parent $PSScriptRoot),
+  [switch]$NoShare
+)
+$ErrorActionPreference = 'Stop'
+. (Join-Path $PSScriptRoot 'common.ps1')
+$share = New-EmsShare 'verify'
+Set-EmsShareVersion $share (Get-EmsBuild $Folder)
+$exit = 0
+$list = Join-Path $Folder 'SHA256SUMS'
+if (-not (Test-Path -LiteralPath $list)) {
+  Write-Host "no SHA256SUMS in $Folder"
+  Add-EmsStep $share 'verify' 'fail' 'list_missing'; $exit = 3
+} else {
+  $bad = 0; $missing = 0; $n = 0
+  foreach ($line in (Get-Content -LiteralPath $list)) {
+    if ($line -notmatch '^([0-9a-f]{64}) [ *](.+)$') { continue }
+    $want = $Matches[1]; $name = $Matches[2]; $n++
+    $f = Join-Path $Folder ($name -replace '/', '\')
+    if (-not (Test-Path -LiteralPath $f)) { Write-Host "missing: $name"; $missing++; continue }
+    $got = (Get-FileHash -LiteralPath $f -Algorithm SHA256).Hash.ToLowerInvariant()
+    if ($got -ne $want) { Write-Host "hash differs: $name"; $bad++ }
+  }
+  Write-Host "checked $n files: $bad differ, $missing missing"
+  if ($bad) { Add-EmsStep $share 'verify' 'fail' 'sha_mismatch'; $exit = 2 }
+  elseif ($missing) { Add-EmsStep $share 'verify' 'fail' 'file_missing'; $exit = 3 }
+  else { Add-EmsStep $share 'verify' 'ok' }
+}
+# the mark of the web, on every file of the folder (the stream exists or not; its zone number is printed locally)
+$marked = @()
+foreach ($f in Get-ChildItem -LiteralPath $Folder -Recurse -File) {
+  $z = Get-Item -LiteralPath $f.FullName -Stream 'Zone.Identifier' -ErrorAction SilentlyContinue
+  if ($z) { $marked += $f.FullName.Substring($Folder.Length).TrimStart('\', '/') }
+}
+if ($marked.Count) {
+  Write-Host "marked as downloaded ($($marked.Count)): $($marked -join ', ')"
+  Write-Host 'unblock the zip you downloaded (Properties -> Unblock) and extract it again; this script does not unblock anything'
+  Add-EmsStep $share 'motw' 'fail' 'motw_blocked'; if (-not $exit) { $exit = 4 }
+} else { Add-EmsStep $share 'motw' 'ok' }
+if (-not $NoShare) { Write-EmsShare $share $exit }
+exit $exit
