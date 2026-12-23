@@ -262,7 +262,7 @@ jobs:
   # with the product scripts (Windows PowerShell 5.1) — install, kill and come back, clean stop, backup and restore check,
   # a code-only upgrade and its rollback, an upgrade with a migration and its rollback through the DBA restore, uninstall.
   # Three builds of this tree: A, A2 (same files, another build: a code-only upgrade) and B (A + a CI-only migration
-  # 003_ci_probe.sql that is never committed). The executables are not uploaded (publishing a binary is a release decision).
+  # NNN_ci_probe.sql with the next free number, never committed). The executables are not uploaded (publishing a binary is a release decision).
   windows-e2e:
     name: Windows install, upgrade and rollback (SQL Server Express)
     if: github.event_name != 'pull_request'
@@ -293,9 +293,12 @@ jobs:
           }
           Build 'relA'
           Build 'relA2'
-          Set-Content -Path db\migrations\003_ci_probe.sql -Encoding ASCII -Value "IF NOT EXISTS (SELECT 1 FROM setting WHERE [key] = 'ci_probe') INSERT setting ([key], value, updated_by) VALUES ('ci_probe', N'1', 'migration');"
+          # the number after the last one this tree ships (a fixed one collides with the next real migration)
+          $last = Get-ChildItem db\migrations -Filter '*.sql' | ForEach-Object { [int]$_.Name.Substring(0, 3) } | Sort-Object | Select-Object -Last 1
+          $probe = 'db\migrations\{0:D3}_ci_probe.sql' -f ($last + 1)
+          Set-Content -Path $probe -Encoding ASCII -Value "IF NOT EXISTS (SELECT 1 FROM setting WHERE [key] = 'ci_probe') INSERT setting ([key], value, updated_by) VALUES ('ci_probe', N'1', 'migration');"
           Build 'relB'
-          Remove-Item db\migrations\003_ci_probe.sql
+          Remove-Item $probe
           foreach ($r in 'relA', 'relA2', 'relB') { & (Join-Path $env:RUNNER_TEMP "$r\mmp.exe") --version }
       - name: SQL Server 2022 Express media (Microsoft's download, signature checked; cached)
         id: sqlcache
@@ -516,7 +519,7 @@ jobs:
           if ((Get-Content "$env:ProgramFiles\MMP\upgrade.json" -Raw | ConvertFrom-Json).phase -ne 'rolled_back') { throw 'a refused attempt replaced the upgrade record' }
           & (Join-Path $env:RUNNER_TEMP 'relB\ops\upgrade.ps1') -TrustServerCert -MigratePassword $pw
           if ($LASTEXITCODE) { throw 'upgrade A -> B' }
-          node .github\scripts\win-e2e.js schema 3; if ($LASTEXITCODE) { throw 'migration 3 not applied' }
+          node .github\scripts\win-e2e.js schema shipped+1; if ($LASTEXITCODE) { throw 'the CI-only migration was not applied' }
           node .github\scripts\win-e2e.js seed after; if ($LASTEXITCODE) { throw 'seed after' }
           # the old build cannot run on the new schema: rollback asks for the restore first
           & "$env:ProgramFiles\MMP\ops\rollback.ps1" -TrustServerCert -MigratePassword $pw
@@ -525,13 +528,13 @@ jobs:
           $env:MMP_DB_SERVER = '127.0.0.1'; $env:MMP_DB_USER = 'mmp_app'; $env:MMP_DB_PASSWORD = $env:MMP_E2E_RUNTIME_PASSWORD; $env:MMP_DB_TRUST_CERT = '1'
           $env:MMP_LOG_DIR = Join-Path $env:RUNNER_TEMP 'a-on-b-logs'; $env:MMP_RUN_DIR = Join-Path $env:RUNNER_TEMP 'a-on-b-run'
           node .github\scripts\expect.js --exit 3 --event schema_refused '--' (Join-Path $env:RUNNER_TEMP 'relA\mmp.exe') --no-settings
-          if ($LASTEXITCODE) { throw 'build A started on schema 3' }
+          if ($LASTEXITCODE) { throw 'build A started on the schema of build B' }
           if (-not (Select-String -Path (Join-Path $env:MMP_LOG_DIR 'mmp.log') -Pattern '"schema_newer"' -Quiet)) { throw 'the refusal does not name schema_newer' }
           foreach ($k in 'MMP_DB_SERVER', 'MMP_DB_USER', 'MMP_DB_PASSWORD', 'MMP_DB_TRUST_CERT', 'MMP_LOG_DIR', 'MMP_RUN_DIR') { Remove-Item "env:$k" }
           node .github\scripts\win-e2e.js dba-restore "$env:ProgramFiles\MMP\upgrade.json"; if ($LASTEXITCODE) { throw 'dba restore' }
           & "$env:ProgramFiles\MMP\ops\rollback.ps1" -TrustServerCert -MigratePassword $pw -AfterRestore
           if ($LASTEXITCODE) { throw 'rollback after restore' }
-          node .github\scripts\win-e2e.js schema 2; if ($LASTEXITCODE) { throw 'schema after restore' }
+          node .github\scripts\win-e2e.js schema shipped; if ($LASTEXITCODE) { throw 'schema after restore' }
           node .github\scripts\win-e2e.js expect-seed before present; if ($LASTEXITCODE) { throw 'seed before' }
           node .github\scripts\win-e2e.js expect-seed after absent; if ($LASTEXITCODE) { throw 'seed after' }
       - name: Uninstall with -PurgeSecrets leaves no task, secrets file or MMP_* machine variable

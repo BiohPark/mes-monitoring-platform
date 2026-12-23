@@ -5,7 +5,7 @@
 //   node win-e2e.js grant-runtime     block 2: the runtime user into mmp_runtime (after the first migrate)
 //   node win-e2e.js seed <tag>        a row the restore must bring back (a setting written as SA)
 //   node win-e2e.js expect-seed <tag> <present|absent>
-//   node win-e2e.js schema <n>        schema_version max must be n
+//   node win-e2e.js schema <shipped|shipped+1>   schema_version max must be the last migration of this tree (+1: build B's own)
 //   node win-e2e.js dba-restore <upgrade.json>   the DBA restore rollback.ps1 prints, with the recorded backup file
 //   node win-e2e.js reader-cannot-write          S-10: the collectors' reader login is refused a write
 //   node win-e2e.js alert-open <port> <signal name>   wait for an active alert of that signal; prints its id (trial kit)
@@ -57,9 +57,12 @@ const cmds = {
     if ((n === 1) !== (want === 'present')) fail(`seed ${tag}: ${n}, want ${want}`);
     console.log(`seed ${tag} ${want}`);
   },
-  async schema(n) {
+  async schema(which) {
+    const last = Math.max(...fs.readdirSync(path.join(__dirname, '../../db/migrations')).filter(f => /^\d{3}_.*\.sql$/.test(f)).map(f => Number(f.slice(0, 3))));
+    if (!['shipped', 'shipped+1'].includes(which)) fail(`schema: ${which}?`);
+    const n = last + (which === 'shipped' ? 0 : 1);
     const v = await withPool(cfg(DB), p => p.request().query('SELECT MAX(version) AS v FROM schema_version')).then(r => r.recordset[0].v);
-    if (v !== Number(n)) fail(`schema_version ${v}, want ${n}`);
+    if (v !== n) fail(`schema_version ${v}, want ${n}`);
     console.log(`schema_version ${v}`);
   },
   async 'dba-restore'(record) {
