@@ -1,6 +1,7 @@
 // Shared pieces: the state badge (colour + word + shape, so state never rests on colour alone) and the page frame.
 import { useEffect } from 'react';
-import { t } from './strings';
+import { t, hasKey } from './strings';
+import { fmtVal } from './format.mjs';
 
 export const stateKey = (state, grayKind) => (state === 'gray' && grayKind === 'hold' ? 'hold' : state);
 export const stateCls = (state, grayKind) => `s-${stateKey(state, grayKind)}`;
@@ -21,6 +22,16 @@ export function Shape({ state, grayKind }) {
 export function StateBadge({ state, grayKind }) {
   return <span className={`pill ${stateCls(state, grayKind)}`} data-state={stateKey(state, grayKind)}><Shape state={state} grayKind={grayKind} /> {stateLabel(state, grayKind)}</span>;
 }
+
+// a reason code in words; the code itself (what the log, the API and a share text carry) stays in the title, and beside
+// the words where somebody looks into one thing (full). A code without a text is shown as it is.
+export function Reason({ code, full }) {
+  if (!code) return null;
+  if (!hasKey(`reason.${code}`)) return <code data-reason={code}>{code}</code>;
+  return <span data-reason={code} title={code}>{t(`reason.${code}`)}{full ? <> <code>{code}</code></> : null}</span>;
+}
+// a measured value with its unit; the number as it was stored in the title
+export const Value = ({ v, unit }) => (v == null ? null : <span className="val" title={String(v)}>{fmtVal(v, unit)}</span>);
 
 // every page starts with its h1 (the app moves focus there when the page changes) and sets the window title
 export function Page({ title, children }) {

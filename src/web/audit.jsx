@@ -8,12 +8,12 @@ import { FORMS } from './forms';
 import { TABS, diff, parse, text, clip, nameOf, isVersion } from './changes.mjs';
 
 const FILTERS = ['entity', 'entity_id', 'actor', 'action', 'from', 'to'];
-const ENTITIES = [...Object.keys(TABS), 'alert', 'setting', 'audit_log', 'diagnostics', 'source_draft'];
-const ACTIONS = ['create', 'update', 'revert', 'ack', 'unack', 'ack_expired', 'take', 'release', 'note', 'login', 'login_failed', 'login_throttled', 'login_many_failures', 'password_change', 'export'];
+const ENTITIES = [...Object.keys(TABS), 'alert', 'setting', 'audit_log', 'diagnostics', 'source_draft', 'config', 'engine'];
+const ACTIONS = ['create', 'update', 'revert', 'ack', 'unack', 'ack_expired', 'take', 'release', 'note', 'login', 'login_failed', 'login_throttled', 'login_many_failures', 'password_change', 'password_change_failed', 'export', 'import', 'probe', 'test', 'host_check', 'store_outage'];
 const PAGE = 50;
 const word = (kind, k) => (hasKey(`audit.${kind}.${k}`) ? t(`audit.${kind}.${k}`) : String(k ?? ''));
 // (a board is edited as JSON: its form has no fields to take the names from)
-const LABELS = { board: { title: 'f.board.title', kind: 'f.board.kind', enabled: 'f.enabled' } };
+const LABELS = { app_user: { source: 'audit.f.source' }, board: { title: 'f.board.title', kind: 'f.board.kind', enabled: 'f.enabled' } };
 export const fieldLabel = (entity, path) => { const tab = TABS[entity]; const f = tab && FORMS[tab] && (FORMS[tab].fields || []).find(x => x.key === path); const k = f ? f.label : (LABELS[entity] || {})[path]; return k ? t(k) : null; };
 const shown = v => { const s = text(v); return s == null || s === '' ? t('common.none') : s; };
 
@@ -23,16 +23,17 @@ function Row({ r, board, onRevert, busy }) {
   const d = r.action === 'create' ? diff(null, after).filter(x => x.after != null) : diff(before, after);
   const one = r.action !== 'create' && d.length === 1 ? d[0] : null;
   const label = p => fieldLabel(r.entity, p) || p;
-  const head = <><span className="when">{full(r.at_utc)}</span> · <b>{r.actor}</b> · {word('entity', r.entity)} 「{nameOf(r, before, after)}」 {word('action', r.action)}
+  const name = nameOf(r, before, after);
+  const head = <><span className="when">{full(r.at_utc)}</span> · <b>{r.actor}</b> · {word('entity', r.entity)}{name ? ` 「${name}」` : ''}{r.entity === 'rag_policy' && name !== String(r.entity_id) ? ` #${r.entity_id}` : ''} {word('action', r.action)}
     {one ? <> · {label(one.path)} <span className="was">{clip(shown(one.before), 60)}</span> → <span className="is">{clip(shown(one.after), 60)}</span></> : null}
     {!one && d.length > 0 && r.action !== 'create' ? ` · ${t('audit.n_fields', { n: d.length })}` : ''}{lost ? ` · ${t('audit.unreadable')}` : ''}</>;
   const revert = r.entity === 'board' && board && isVersion(after) && after.version !== board.version
     ? <button type="button" disabled={busy} onClick={() => onRevert(r, after, board)}>{t('audit.revert', { v: after.version ?? '?' })}</button> : null;
   if (!d.length) return <li data-id={r.id}><div className="line">{head} {revert}</div></li>;
   return <li data-id={r.id}><details><summary>{head}</summary>
-    <table className="diff"><thead><tr><th scope="col">{t('audit.col.field')}</th><th scope="col">{t('audit.col.before')}</th><th scope="col">{t('audit.col.after')}</th></tr></thead>
+    <div className="scroll"><table className="diff"><thead><tr><th scope="col">{t('audit.col.field')}</th><th scope="col">{t('audit.col.before')}</th><th scope="col">{t('audit.col.after')}</th></tr></thead>
       <tbody>{d.slice(0, 40).map(x => <tr key={x.path}><th scope="row">{fieldLabel(r.entity, x.path) || <code>{x.path}</code>}</th>
-        <td title={text(x.before) || undefined}>{clip(shown(x.before))}</td><td title={text(x.after) || undefined}>{clip(shown(x.after))}</td></tr>)}</tbody></table>
+        <td title={text(x.before) || undefined}>{clip(shown(x.before))}</td><td title={text(x.after) || undefined}>{clip(shown(x.after))}</td></tr>)}</tbody></table></div>
     {d.length > 40 ? <p className="muted">{t('audit.more_fields', { n: d.length - 40 })}</p> : null}
   </details>{revert}</li>;
 }

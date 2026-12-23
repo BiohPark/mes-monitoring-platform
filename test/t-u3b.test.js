@@ -49,9 +49,9 @@ test('U3b: the audit screen — address filters, sentences, the fields that diff
     await seen('[data-testid=audit-rows] > li >> nth=2');
     let rows = await lines();
     assert.strictEqual(rows.length, 3);
-    assert.match(rows[0], /admin · 임계 정책 「\d+」 고침 · 보이는 변경 3칸/);
-    assert.match(rows[1], /임계 정책 「\d+」 고침 · 위험 기준\S* 90 → 85/);
-    assert.match(rows[2], /임계 정책 「\d+」 만듦/);
+    assert.match(rows[0], /admin · 임계 정책 「cpu」 #\d+ 고침 · 보이는 변경 3칸/);
+    assert.match(rows[1], /임계 정책 「cpu」 #\d+ 고침 · 위험 기준\S* 90 → 85/);
+    assert.match(rows[2], /임계 정책 「cpu」 #\d+ 만듦/);
     assert.strictEqual(await page.inputValue('.filters select >> nth=0'), 'rag_policy');
     assert.strictEqual(await page.inputValue('.filters input >> nth=0'), String(pol.id));
     // opened: the fields that differ, by the names the form gives them — not the version counter, not who and when
@@ -172,7 +172,7 @@ test('U3b: the audit screen — address filters, sentences, the fields that diff
     assert.strictEqual(await page.locator('[data-testid=chart-rule-saved]').count(), 0);
     await page.click('[data-testid=chart-changes] li >> nth=1 >> a');
     await seen('[data-testid=audit-rows] > li');
-    assert.match((await lines())[0], /임계 정책 「\d+」 고침 · 위험 기준\S* 90 → 85/);
+    assert.match((await lines())[0], /임계 정책 「cpu」 #\d+ 고침 · 위험 기준\S* 90 → 85/);
     // a viewer: when and which fields — no values, nobody's name, no way into the trail
     await c.post('/api/v1/admin/users', { login: 'view1', role: 'viewer', password: 'viewer-password-1' });
     const vp = await loggedInPage(browser, app.base, 'view1', 'viewer-password-1');

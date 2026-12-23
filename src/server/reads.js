@@ -42,7 +42,7 @@ async function series(pool, id, q) {
   if (q.step != null && !['raw', 'hour', 'day'].includes(q.step)) throw new Bad(400, { error: 'bad_step', hint: 'step is raw, hour or day' });
   // the signal's meaning, its name and its thresholds in one read: what the values are drawn against (v0.2). The
   // thresholds are today's; a save of the policy (any field) moves policy.updated_utc, it is not "when the line moved"
-  const sig = (await pool.request().input('s', sql.Int, id).query(`SELECT s.config_version, s.name, s.unit, s.enabled, s.stale_after_s, t.name AS target, c.code AS category,
+  const sig = (await pool.request().input('s', sql.Int, id).query(`SELECT s.config_version, s.name, s.unit, s.enabled, s.stale_after_s, t.name AS target, c.code AS category, c.name AS category_name,
       p.id AS policy_id, p.direction, p.amber_on, p.red_on, p.inclusive, p.updated_utc AS policy_updated_utc
     FROM signal s JOIN target t ON t.id = s.target_id JOIN signal_category c ON c.id = s.category_id LEFT JOIN rag_policy p ON p.signal_id = s.id WHERE s.id = @s`)).recordset[0];
   if (!sig) throw new Bad(404, { error: 'not found' });
@@ -97,7 +97,7 @@ async function series(pool, id, q) {
     OR EXISTS (SELECT 1 FROM sample_raw WHERE signal_id = @s AND config_version < @v AND observed_utc >= @f AND observed_utc < @t) THEN 1 ELSE 0 END AS e`)).recordset[0].e === 1;
   return { meta: { step, from: from.toISOString(), to: to.toISOString(), display_tz: tz, config_version: v, closed_before_utc: bnd ? bnd.toISOString() : null, points: points.length,
     earlier_version_in_range: earlier,
-    signal: { name: sig.name, target: sig.target, category: sig.category, unit: sig.unit, enabled: !!sig.enabled, stale_after_s: sig.stale_after_s },
+    signal: { name: sig.name, target: sig.target, category: sig.category, category_name: sig.category_name, unit: sig.unit, enabled: !!sig.enabled, stale_after_s: sig.stale_after_s },
     policy: sig.policy_id == null ? null : { direction: sig.direction, amber_on: sig.amber_on, red_on: sig.red_on, inclusive: !!sig.inclusive, updated_utc: sig.policy_updated_utc } }, points };
 }
 
@@ -296,7 +296,25 @@ async function auditRows(pool, a, n) {
     WHERE (@b IS NULL OR id < @b) AND (@e IS NULL OR entity = @e) AND (@eid IS NULL OR entity_id = @eid) AND (@who IS NULL OR actor = @who) AND (@act IS NULL OR action = @act)
       AND (@from IS NULL OR at_utc >= @from) AND (@to IS NULL OR at_utc < @to) ORDER BY id DESC OPTION (RECOMPILE)`)).recordset;
 }
-async function auditList(pool, reply, q) { const a = auditArgs(q); return paged(reply, await auditRows(pool, a, a.limit + 1), a.limit); }
+// The list also says what a row itself does not name: the signal of a threshold rule, the source that was tested once
+// (entity_name, as it is called today). Asked for the rows of the page only, and only when it has such rows.
+const NAMED = [
+  { of: r => r.entity === 'rag_policy', sql: ids => `SELECT p.id, s.name FROM rag_policy p JOIN signal s ON s.id = p.signal_id WHERE p.id IN (${ids})` },
+  { of: r => r.entity === 'source' && r.action === 'probe', sql: ids => `SELECT id, name FROM source WHERE id IN (${ids})` },
+];
+async function auditList(pool, reply, q) {
+  const a = auditArgs(q);
+  const rows = paged(reply, await auditRows(pool, a, a.limit + 1), a.limit);
+  for (const n of NAMED) {
+    const mine = rows.filter(n.of);
+    // (entity_id is text: only what is an int is put into the statement)
+    const ids = [...new Set(mine.map(r => String(r.entity_id)).filter(x => /^[1-9]\d{0,9}$/.test(x) && Number(x) <= 2147483647))];
+    if (!ids.length) continue;
+    const by = new Map((await pool.request().query(n.sql(ids.join(',')))).recordset.map(x => [String(x.id), x.name]));
+    for (const r of mine) if (by.has(String(r.entity_id))) r.entity_name = by.get(String(r.entity_id));
+  }
+  return rows;
+}
 
 // --- monthly report
 // availability = (green + amber) / (green + amber + red): unknown, hold and off are outside it; no observed time -> null.

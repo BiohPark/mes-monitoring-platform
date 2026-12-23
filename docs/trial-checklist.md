@@ -87,7 +87,7 @@ Answer `alert`: `ok` · `no_alert` (never appeared) · `no_close` (did not close
 
 ## 5. Paper and the wall
 
-- [ ] 보고 opens on **last month, which is empty** in a trial: use 「다음 달」 for the current month. Print it from
+- [ ] 보고 opens on **last month, which is empty** in a trial: use 「이번 달(잠정) 보기」 on the page. Print it from
       Edge (인쇄) to "Microsoft Print to PDF", and to a real printer if there is one. Look at: Korean text is whole
       (no boxes), the table fits the page width, the sign-off box (결재란) is there and goes away when unticked.
       Four signals fit on one page, so page breaks and the repeated table head are **not tested** by the trial.

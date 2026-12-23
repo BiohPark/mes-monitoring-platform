@@ -165,7 +165,7 @@ async function finalize(pool, { selfId = null, maxHours = 24 } = {}) {
     await finalizeHour(pool, b, selfId);
     b = he; hours++;
   }
-  return { hours, boundary: b.toISOString() };
+  return { hours, resumed: !!pending, boundary: b.toISOString() };
 }
 
 // Same lower limits as the settings API, so a value written around the API cannot delete what is still needed or loop.
@@ -261,7 +261,8 @@ function createMaintenance({ pool, log = () => {}, now = () => new Date(), selfI
       const f = await finalize(pool, { selfId: selfId() });
       last.finalize = { at_utc: new Date().toISOString(), ms: Date.now() - t0, rows: rolled, hours: f.hours };
       lastRoll = n.getTime();
-      if (rolled || f.hours) log({ event: 'rollup', rows: rolled, hours: f.hours });
+      // (rows are written every minute; only a closed hour is an event — the memory of the last 300 events would hold nothing else)
+      if (f.hours || f.resumed) log({ event: 'rollup', rows: rolled, hours: f.hours });
     }
     const tz = s.display_tz || 'Asia/Seoul';
     const lp = localParts(n, tz);

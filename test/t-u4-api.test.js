@@ -107,7 +107,7 @@ test('U4: report coverage and alert outcomes as of; kept history; default month;
     await c.put(`/api/v1/admin/users/${user.id}`, { wall_board_uid: 'w-prob' });
     w = await wall.get('/api/v1/summary');
     assert.deepStrictEqual(Object.keys(w).sort(), ['amber', 'generated_utc', 'platform', 'red', 'unknown_gray', 'verdict']);
-    assert.deepStrictEqual(Object.keys(w.red[0]).sort(), ['alert', 'duration_s', 'id', 'metric', 'name', 'reason_code', 'since_utc', 'target', 'value'], 'the fields a row shows, nothing else');
+    assert.deepStrictEqual(Object.keys(w.red[0]).sort(), ['alert', 'duration_s', 'id', 'metric', 'name', 'reason_code', 'since_utc', 'target', 'value'], 'the fields a row shows, nothing else (no unit without a value)');
     assert.deepStrictEqual([...w.red, ...w.amber, ...w.unknown_gray].map(x => x.alert), [{ acked: true }, { acked: true }, { acked: true }], 'acknowledged, every one — never by whom');
     await c.post('/api/v1/admin/boards', { uid: 'w-tiles', kind: 'board', title: 'tiles', definition_json: { widgets: [{ id: 'a', kind: 'category_tiles' }] } });
     await c.put(`/api/v1/admin/users/${user.id}`, { wall_board_uid: 'w-tiles' });

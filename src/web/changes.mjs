@@ -28,9 +28,14 @@ export function parse(text) { if (text == null) return null; try { return JSON.p
 export const text = v => (v == null ? null : typeof v === 'string' ? v : JSON.stringify(v));
 export const clip = (s, n = 120) => (s != null && s.length > n ? `${s.slice(0, n - 1)}…` : s);
 // what the thing is called, out of the row itself
+// ('' : nothing to name. A sign-in or a password is the account's own, already said as who did it; an outage of the store and
+// a whole configuration have an identifier, not a name)
+const OWN = new Set(['login', 'login_failed', 'login_many_failures', 'login_throttled', 'password_change', 'password_change_failed']);
 export function nameOf(row, before, after) {
+  if (OWN.has(row.action) || row.entity === 'engine') return '';
   for (const o of [after, before]) if (isObj(o)) for (const k of ['name', 'title', 'login']) if (typeof o[k] === 'string' && o[k]) return o[k];
-  return row.entity_id == null ? '' : String(row.entity_id);
+  if (row.entity_name) return row.entity_name;
+  return row.entity_id == null || row.entity_id === '-' ? '' : String(row.entity_id);
 }
 // whether an audit row of a board holds a whole version (what the server asks of one before it goes back to it)
 export const isVersion = after => isObj(after) && typeof after.title === 'string' && ['board', 'rotation'].includes(after.kind) && isObj(after.definition_json);

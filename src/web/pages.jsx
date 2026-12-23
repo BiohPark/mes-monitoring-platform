@@ -2,7 +2,7 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { t } from './strings';
 import { api, useApi, go, href, full, dur, until, displayTz } from './lib';
-import { Page, StateBadge, stateKey, Loading } from './ui';
+import { Page, StateBadge, stateKey, Loading, Reason, Value } from './ui';
 import { SignalTable } from './board';
 import { useWindow, useChanges, rangeOf, RangeTabs, SignalChart } from './signal';
 import { AuditPage } from './audit';
@@ -16,7 +16,7 @@ export function Signals({ query }) {
   const s = useApi('/api/v1/signals', 10000);
   const set = (k, v) => go(href(['signals'], { ...query, [k]: v }), { replace: true });   // a filter is not a new page
   const rows = s.data || [];
-  const cats = [...new Set(rows.map(r => r.category))].sort();
+  const cats = [...new Map(rows.map(r => [r.category, r.category_name || r.category])).entries()];   // (in the order of the list: the categories' own)
   const q = (query.q || '').toLowerCase();
   const svcs = [...new Map(rows.filter(r => r.service_group_id != null).map(r => [String(r.service_group_id), r.service_group])).entries()].sort((a, b) => a[1].localeCompare(b[1]));
   const shown = rows.filter(r => (!query.state || stateKey(r.state, r.gray_kind) === query.state) && (!query.cat || r.category === query.cat)
@@ -27,7 +27,7 @@ export function Signals({ query }) {
       <label>{t('signals.state')} <select value={query.state || ''} onChange={e => set('state', e.target.value)}>
         <option value="">{t('common.all')}</option>{STATES.map(x => <option key={x} value={x}>{t(`state.${x}`)}</option>)}</select></label>
       <label>{t('signals.category')} <select value={query.cat || ''} onChange={e => set('cat', e.target.value)}>
-        <option value="">{t('common.all')}</option>{cats.map(c => <option key={c} value={c}>{c}</option>)}</select></label>
+        <option value="">{t('common.all')}</option>{cats.map(([c, name]) => <option key={c} value={c}>{name}</option>)}</select></label>
       <label>{t('signals.service')} <select value={query.svc || ''} onChange={e => set('svc', e.target.value)} data-testid="svc-filter">
         <option value="">{t('common.all')}</option>{svcs.map(([k, n]) => <option key={k} value={k}>{n}</option>)}<option value="none">{t('signals.no_service')}</option></select></label>
       <label>{t('signals.q')} <input type="search" value={query.q || ''} onChange={e => set('q', e.target.value)} /></label>
@@ -42,17 +42,17 @@ export function Signals({ query }) {
 // The state periods of the window the chart shows, newest first — from the same answer as the band above the chart,
 // so the table and the picture say the same thing.
 function Periods({ win, sliding }) {
-  const [n, setN] = useState(100);
+  const [n, setN] = useState(20);
   const band = win.band;
   if (!band) return win.bandError || win.seriesError ? <p className="err" role="alert">{t('common.failed')}</p> : <Loading />;
   const rows = periodsOf(band, sliding).reverse();
   if (!rows.length) return <p data-testid="periods-none">{t('signal.periods_none')}</p>;
-  return <>{band.meta.truncated ? <p className="warn" data-testid="periods-cut">{t('signal.periods_cut')}</p> : null}<table data-testid="periods"><caption>{t('signal.periods_caption')}</caption>
+  return <>{band.meta.truncated ? <p className="warn" data-testid="periods-cut">{t('signal.periods_cut')}</p> : null}<div className="scroll"><table data-testid="periods"><caption>{t('signal.periods_caption')}</caption>
     <thead><tr><th scope="col">{t('col.state')}</th><th scope="col">{t('col.from')}</th><th scope="col">{t('col.to')}</th><th scope="col">{t('col.duration')}</th><th scope="col">{t('col.reason')}</th></tr></thead>
     <tbody>{rows.slice(0, n).map(p => <tr key={p.key} data-cut={p.cut ? 'true' : undefined}>
       <td>{p.cut ? t('signal.history_cut') : p.none ? t('signal.history_start') : <StateBadge state={p.state} grayKind={p.grayKind} />}</td>
-      <td>{p.from ? `${full(p.from)}${p.earlier ? ` ${t('signal.earlier')}` : ''}` : t('common.none')}</td><td>{p.open ? t('signal.now') : full(p.to)}</td>
-      <td>{p.from ? dur((Date.parse(p.to) - Date.parse(p.from)) / 1000) : t('common.none')}</td><td><code>{p.reason || ''}</code></td></tr>)}</tbody></table>
+      <td className="nw">{p.from ? `${full(p.from)}${p.earlier ? ` ${t('signal.earlier')}` : ''}` : t('common.none')}</td><td className="nw">{p.open ? t('signal.now') : full(p.to)}</td>
+      <td className="nw">{p.from ? dur((Date.parse(p.to) - Date.parse(p.from)) / 1000) : t('common.none')}</td><td><Reason code={p.reason} /></td></tr>)}</tbody></table></div>
     {rows.length > n ? <button type="button" data-testid="periods-more" onClick={() => setN(n + 100)}>{t('signal.periods_more', { n: rows.length - n })}</button> : null}</>;
 }
 // the last n days up to the newest row, newest first, with the days that have no row shown as such (not skipped)
@@ -82,10 +82,10 @@ export function Signal({ id, query = {}, me = { role: 'viewer' } }) {
   return <Page title={t('page.signal', { name: r ? r.name : off ? off.name : id })}>
     <p><a href={href(['signals'])}>{t('signal.back')}</a></p>
     {sig.error && !sig.data ? <p className="err" role="alert">{t('common.failed')}</p> : sig.data && !r && off ? <section className="widget" data-testid="signal-head">
-      <p><b>{off.name}</b> · {t('signal.meta', { category: off.category, target: off.target })}</p><p data-testid="signal-off">{t('signal.off')}</p></section>
+      <p><b>{off.name}</b> · {t('signal.meta', { category: off.category_name || off.category, target: off.target })}</p><p data-testid="signal-off">{t('signal.off')}</p></section>
       : sig.data && !r && win.missing ? <p className="err" role="alert">{t('signal.notfound', { id })}</p> : sig.data && !r && win.seriesError ? <p className="err" role="alert">{t('common.failed')}</p> : !r ? <Loading /> : <section className="widget" data-testid="signal-head">
-      <p><StateBadge state={r.state} grayKind={r.gray_kind} /> <b>{r.name}</b> · {t('signal.meta', { category: r.category, target: r.target })}</p>
-      <p>{t('col.value')} {r.last_value ?? t('common.none')} · {t('col.reason')} <code>{r.last_reason_code || t('common.none')}</code> · {t('col.last_sample')} {full(r.last_sample_utc)}</p>
+      <p><StateBadge state={r.state} grayKind={r.gray_kind} /> <b>{r.name}</b> · {t('signal.meta', { category: r.category_name || r.category, target: r.target })}</p>
+      <p data-testid="signal-now">{t(r.value_current || r.last_value == null ? 'col.value' : 'signal.last_good')} {r.last_value == null ? t('common.none') : <Value v={r.last_value} unit={r.unit} />} · {t('col.reason')} {r.last_reason_code ? <Reason code={r.last_reason_code} full /> : t('common.none')} · {t('col.last_sample')} {full(r.last_sample_utc)}</p>
       {r.hold_kind && <p data-testid="signal-hold">{r.hold_kind === 'maintenance' ? t('signal.held_maintenance', { name: r.maintenance_window ? windowName(r.maintenance_window) : '' }) : t('signal.held')}
         {' · '}{t('signal.raw_state')} <StateBadge state={r.raw_state || 'gray'} grayKind={r.raw_state === 'gray' || !r.raw_state ? 'unknown' : null} /></p>}
       {(() => {   // every running window that covers it, as the maintenance snapshot has them: when the cover ends, and ending it when it is one window of this signal alone
@@ -110,13 +110,13 @@ export function Signal({ id, query = {}, me = { role: 'viewer' } }) {
     </section>
     <section className="widget"><h2>{t('signal.daily')}</h2>
       {displayTz() !== 'Asia/Seoul' && <p className="muted">{t('signal.tz_note', { tz: displayTz() })}</p>}
-      {daily.error && !daily.data ? <p className="err" role="alert">{t('common.failed')}</p> : !daily.data ? <Loading /> : !daily.data.length ? <p>{t('signal.daily_none')}</p> : (() => { const rows = dailyRows(daily.data); return <table data-testid="daily">
+      {daily.error && !daily.data ? <p className="err" role="alert">{t('common.failed')}</p> : !daily.data ? <Loading /> : !daily.data.length ? <p>{t('signal.daily_none')}</p> : (() => { const rows = dailyRows(daily.data); return <div className="scroll"><table data-testid="daily">
         <caption>{t('signal.daily_caption', { n: rows.length })}</caption>
         <thead><tr>{['date', 'min', 'avg', 'max', 'count', 'target_fail', 'collector_fail'].map(c => <th key={c} scope="col">{t(`col.${c}`)}</th>)}</tr></thead>
-        <tbody>{rows.map(d => <tr key={d.local_date} data-missing={d.missing ? 'true' : undefined}><th scope="row">{d.local_date}</th>
+        <tbody>{rows.map(d => <tr key={d.local_date} data-missing={d.missing ? 'true' : undefined}><th scope="row" className="nw">{d.local_date}</th>
           {d.missing ? <td colSpan={6}>{t('signal.no_data_day')}</td> : <>
             <td>{num(d.min_value)}</td><td>{d.avg_value == null && d.count ? t('signal.fail_only') : num(d.avg_value)}</td><td>{num(d.max_value)}</td>
-            <td>{d.count}</td><td>{d.target_fail_count}</td><td>{d.collector_fail_count}</td></>}</tr>)}</tbody></table>; })()}
+            <td>{d.count}</td><td>{d.target_fail_count}</td><td>{d.collector_fail_count}</td></>}</tr>)}</tbody></table></div>; })()}
     </section>
   </Page>;
 }
@@ -133,6 +133,16 @@ const num0 = v => (v == null ? t('common.none') : String(v));
 const bytes = v => (v == null ? t('common.none') : `${Math.round(v / 1048576)} MB`);
 function KV({ rows }) {
   return <table className="kv"><tbody>{rows.filter(Boolean).map(([k, v]) => <tr key={k}><th scope="row">{k}</th><td>{v}</td></tr>)}</tbody></table>;
+}
+// the last log events, newest first: fifty, then more; one event name at a time when asked
+function Events({ list }) {
+  const [name, setName] = useState(''); const [n, setN] = useState(50);
+  const names = [...new Set(list.map(e => e.event))].sort();
+  const rows = list.filter(e => !name || e.event === name).reverse();
+  return <><div className="filters"><label>{t('diag.ev.filter')} <select value={name} onChange={e => { setName(e.target.value); setN(50); }} data-testid="diag-ev-filter"><option value="">{t('common.all')}</option>
+    {name && !names.includes(name) ? <option value={name}>{name}</option> : null}{names.map(k => <option key={k} value={k}>{k}</option>)}</select></label><span className="muted">{t('diag.ev.count', { n: rows.length })}</span></div>
+    <div className="scroll"><table data-testid="diag-events"><tbody>{rows.slice(0, n).map((ev, i) => <tr key={i}><td className="nw">{full(ev.at)}</td><td><code>{ev.event}</code></td><td><code>{JSON.stringify(Object.fromEntries(Object.entries(ev).filter(([k]) => k !== 'at' && k !== 'event')))}</code></td></tr>)}</tbody></table></div>
+    {rows.length > n ? <button type="button" data-testid="diag-ev-more" onClick={() => setN(n + 100)}>{t('diag.ev.more', { n: rows.length - n })}</button> : null}</>;
 }
 function Diagnostics() {
   const d = useApi('/api/v1/admin/diagnostics', 0);
@@ -205,6 +215,6 @@ function Diagnostics() {
         <td><button type="button" disabled={busy != null} onClick={() => probe(s.id)}>{t('diag.probe')}</button>
           {p && <div data-testid={`probe-${s.id}`}><ProbeResult r={p} /></div>}</td></tr>; })}
     </tbody></table></div></section>
-    <section className="widget"><h2>{t('diag.events')}</h2><div className="scroll"><table><tbody>{(x.events || []).slice().reverse().map((ev, i) => <tr key={i}><td>{full(ev.at)}</td><td><code>{ev.event}</code></td><td><code>{JSON.stringify(Object.fromEntries(Object.entries(ev).filter(([k]) => k !== 'at' && k !== 'event')))}</code></td></tr>)}</tbody></table></div></section>
+    <section className="widget"><h2>{t('diag.events')}</h2><Events list={x.events || []} /></section>
   </div>;
 }

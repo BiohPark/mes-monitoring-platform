@@ -7,7 +7,7 @@ import { t } from './strings';
 import { api, href, full as fullTz, dur, go, displayTz, setDisplayTz } from './lib';
 import { Loading } from './ui';
 import { useSummary } from './board';
-import { pct as pctOf, span, availRange } from './report.mjs';
+import { pct as pctOf, span, availRange, monthOf } from './report.mjs';
 
 const pct = v => pctOf(v) ?? t('report.na');
 const hours = s => { const x = span(s); return !x ? t('report.na') : x.zero ? '0' : x.lt ? t('report.lt_min') : x.h ? t('report.hm', x) : t('report.m', x); };
@@ -41,6 +41,7 @@ export function MonthlyReport({ query }) {
   const tot = d.total; const range = availRange(d.signals);
   const top = d.signals.filter(r => r.seconds.red > 0).sort((a, b) => b.seconds.red - a.seconds.red).slice(0, 5);
   const none = !d.signals.length;
+  const now = monthOf(d.as_of_utc, d.display_tz);   // (a new installation has nothing in last month, where the report opens)
   return <div className="report" data-testid="report">
     <div className="report-tools no-print">
       {d.prev ? <a href={href(['reports', 'monthly'], { month: d.prev })} data-testid="report-prev">{t('report.prev')}</a> : null}
@@ -58,7 +59,7 @@ export function MonthlyReport({ query }) {
       </div>
       {signoff ? <table className="signoff" data-testid="report-signoff"><thead><tr>{['write', 'review', 'approve'].map(k => <th key={k} scope="col">{t(`report.sign.${k}`)}</th>)}</tr></thead><tbody><tr><td /><td /><td /></tr></tbody></table> : null}
     </header>
-    {none ? <p data-testid="report-none">{t('report.none')}</p> : <>
+    {none ? <p data-testid="report-none">{t('report.none')}{d.month !== now ? <> <a href={reportHref(now)} className="no-print" data-testid="report-this-month">{t('report.this_month')}</a></> : null}</p> : <>
       <section className="report-sum" data-testid="report-sum">
         <h2>{t('report.sum')}</h2>
         <ul>
@@ -69,7 +70,7 @@ export function MonthlyReport({ query }) {
         </ul>
         {top.length ? <><h3>{t('report.top')}</h3><ol data-testid="report-top">{top.map(r => <li key={r.signal_id}>{r.target} / {r.name} · {t('report.top.line', { red: hours(r.seconds.red), obs: hours(r.observed_s), a: pct(r.availability) })}</li>)}</ol></> : <p>{t('report.top.none')}</p>}
       </section>
-      <table className="report-table" data-testid="report-table">
+      <div className="scroll"><table className="report-table" data-testid="report-table">
         <thead><tr>{['signal', 'avail', 'red', 'amber', 'unknown', 'hold', 'off', 'obs', 'cov', 'alerts', 'mttr'].map(c => <th key={c} scope="col">{t(`report.col.${c}`)}</th>)}</tr></thead>
         {bySvc.map(([svc, rows]) => <tbody key={svc || '-'}>
           <tr className="svc"><th scope="rowgroup" colSpan={11}>{svc || t('report.no_service')}</th></tr>
@@ -77,7 +78,7 @@ export function MonthlyReport({ query }) {
             <td>{hours(r.seconds.unknown)}</td><td>{hours(r.seconds.hold)}</td><td>{hours(r.seconds.disabled)}</td><td>{hours(r.observed_s)}</td><td>{pct(r.coverage)}</td>
             <td>{r.new_alerts}{r.carried_open ? ` (+${r.carried_open})` : ''}</td><td>{r.mttr_s == null ? t('report.na') : dur(r.mttr_s)}</td></tr>)}
         </tbody>)}
-      </table>
+      </table></div>
       <p className="muted report-notes" data-testid="report-notes">{t('report.notes')}{d.provisional ? ` ${t('report.notes_provisional')}` : ''}</p>
     </>}
   </div>;

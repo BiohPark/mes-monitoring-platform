@@ -8,7 +8,7 @@ A signal can be Gray because we cannot see it (stale, collector failure, not col
 ## Decision
 - `gray_kind` is `unknown` or `hold`.
 - Roll-up: Red > unknown Gray > Amber > Green. Hold Gray is left out; a group of only held signals is hold Gray. Unknown Gray ranks above Amber: not seeing is worse than a warning.
-- Unknown Gray older than the policy's `gray_escalate_s` escalates to Red for the platform's own signal (a monitor that cannot see is a failure).
+- Unknown Gray older than the policy's `gray_escalate_s` escalates to Red for the platform's own signal (a monitor that cannot see is a failure). A signal that has no source is left out of this: it is unknown because nothing was set to measure it, not because the measuring failed. It stays unknown Gray (`not_collectable`), in the unknown list and in the roll-up; a source attached later starts its clock anew.
 - Leaving Gray to Green needs `exit_n` good samples; Gray to Amber or Red needs `enter_n`.
 
 ## Alternatives

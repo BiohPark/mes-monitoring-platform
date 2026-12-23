@@ -388,17 +388,23 @@ function createApi({ pool, engine, log = () => {}, cookieSecure: cookieSecureOpt
     // the signals the engine works on (engine.js active()): signal, target and its source switched on
     const rs = await pool.request().query(`SELECT s.id, s.name, c.code AS category, c.name AS category_name, s.target_id, t.name AS target, s.metric, s.source_id, s.hold_reason, s.enabled,
         s.unit, s.service_group_id, g.name AS service_group,
-        st.state, st.gray_kind, st.since_utc, st.last_quality, st.last_reason_code, st.last_value, st.last_sample_utc, st.pending_state, st.pending_count,
-        st.hold_kind, CASE WHEN st.hold_kind IS NOT NULL THEN st.raw_state END AS raw_state, st.hold_window_id AS maintenance_window_id, mw.name AS maintenance_window
+        st.state, st.gray_kind, st.since_utc, st.last_quality, st.last_reason_code, v.last_value, st.last_sample_utc, st.pending_state, st.pending_count,
+        st.hold_kind, CASE WHEN st.hold_kind IS NOT NULL THEN st.raw_state END AS raw_state, st.hold_window_id AS maintenance_window_id, mw.name AS maintenance_window,
+        -- whether last_value was read by the last collection. A signal keeps its last good value while its collection fails or its samples
+        -- stopped, or has not been collected since it was switched on again (under a hold the reason of that is in raw_reason_code): history then, and beside the word Red it would read as the cause
+        CASE WHEN v.last_value IS NOT NULL AND st.last_quality = 'ok' AND COALESCE(st.raw_reason_code, st.last_reason_code, '') NOT IN ('stale', 'no_data', 'not_collectable', 'source_unsupported', 'switched_on', 'key_changed') THEN 1 ELSE 0 END AS value_current
       FROM signal s JOIN signal_category c ON c.id = s.category_id JOIN target t ON t.id = s.target_id LEFT JOIN signal_state st ON st.signal_id = s.id
         LEFT JOIN source src ON src.id = s.source_id LEFT JOIN service_group g ON g.id = s.service_group_id LEFT JOIN maintenance_window mw ON mw.id = st.hold_window_id
+        -- a value read before the signal's unit, metric or source was changed is not shown under the new one (until the engine's next
+        -- cycle starts the state over: the version is the end of eval_key, engine.js evalKeyOf)
+        OUTER APPLY (SELECT CASE WHEN st.eval_key IS NULL OR st.eval_key LIKE CONCAT('%#v', s.config_version) THEN st.last_value END AS last_value) v
       WHERE s.enabled = 1 AND t.enabled = 1 AND (s.source_id IS NULL OR src.enabled = 1)
         AND NOT (c.code = 'platform' AND t.name = 'platform' AND s.metric = 'capacity_pct')   -- an alarm shown in the platform block, not a site signal
       ORDER BY c.sort, t.name, s.name;
       ${alerts ? "SELECT id, signal_id, status, ack_by, ack_expires_utc FROM alert WHERE status <> 'resolved'" : ''}`);
     // (the newest of a signal's open alerts wins: ordered here, the set is small)
     const by = alerts ? new Map([...rs.recordsets[1]].sort((x, y) => Number(x.id) - Number(y.id)).map(a => [a.signal_id, { id: a.id, status: a.status, ack_by: a.ack_by, ack_expires_utc: a.ack_expires_utc }])) : null;
-    return rs.recordsets[0].map(({ maintenance_window_id: mwId, maintenance_window: mwName, ...r }) => ({ ...r, maintenance_window: mwId != null ? { id: mwId, name: mwName } : null, state: r.state || 'gray', gray_kind: r.state ? r.gray_kind : 'unknown', last_reason_code: r.state ? r.last_reason_code : 'no_data' , ...(by ? { alert: by.get(r.id) || null } : {}) }));
+    return rs.recordsets[0].map(({ maintenance_window_id: mwId, maintenance_window: mwName, ...r }) => ({ ...r, value_current: !!r.value_current, maintenance_window: mwId != null ? { id: mwId, name: mwName } : null, state: r.state || 'gray', gray_kind: r.state ? r.gray_kind : 'unknown', last_reason_code: r.state ? r.last_reason_code : 'no_data' , ...(by ? { alert: by.get(r.id) || null } : {}) }));
   }
 
   const bothSettled = async ps => { const r = await Promise.allSettled(ps); const bad = r.find(x => x.status === 'rejected'); if (bad) throw bad.reason; return r.map(x => x.value); };
@@ -427,15 +433,16 @@ function createApi({ pool, engine, log = () => {}, cookieSecure: cookieSecureOpt
     const live = sigs.filter(s => !(s.category === 'platform' && s.target === 'platform' && ['self', 'capacity_pct'].includes(s.metric)));
     // a row of a problem list: the signal, since when, and its open alert (whether somebody acknowledged it, and who — the
     // name is for people: a wall's answer leaves it out, forWall)
-    const item = s => ({ id: s.id, name: s.name, target: s.target, metric: s.metric, since_utc: s.since_utc, duration_s: s.since_utc ? Math.round((nowMs - new Date(s.since_utc)) / 1000) : null, reason_code: s.last_reason_code,
+    const nowValue = s => (s.value_current ? s.last_value : null);
+    const item = s => ({ id: s.id, name: s.name, target: s.target, metric: s.metric, unit: s.unit, since_utc: s.since_utc, duration_s: s.since_utc ? Math.round((nowMs - new Date(s.since_utc)) / 1000) : null, reason_code: s.last_reason_code,
       alert: s.alert ? { id: s.alert.id, acked: s.alert.status === 'ack', ack_by: s.alert.status === 'ack' ? s.alert.ack_by : null } : null });
     const self = sys.recordset.find(s => s.metric === 'self'); const cap = sys.recordset.find(s => s.metric === 'capacity_pct');
     const h = hb.recordset[0];
     return {
       generated_utc: new Date(nowMs).toISOString(),
       tiles,
-      red: live.filter(s => s.state === 'red').map(s => ({ ...item(s), value: s.last_value })),
-      amber: live.filter(s => s.state === 'amber').map(s => ({ ...item(s), value: s.last_value })),
+      red: live.filter(s => s.state === 'red').map(s => ({ ...item(s), value: nowValue(s) })),
+      amber: live.filter(s => s.state === 'amber').map(s => ({ ...item(s), value: nowValue(s) })),
       unknown_gray: live.filter(s => s.state === 'gray' && s.gray_kind !== 'hold').map(item),
       // the one line: how many of what, and how long the oldest Red has been so (signals the site watches, not the platform's own)
       verdict: { total: live.length, red: live.filter(s => s.state === 'red').length, amber: live.filter(s => s.state === 'amber').length,
@@ -461,10 +468,10 @@ function createApi({ pool, engine, log = () => {}, cookieSecure: cookieSecureOpt
   const sharedSummary = () => (!sumNow ? startSummary() : (sumNext ||= sumNow.then(() => {}, () => {}).then(() => { sumNext = null; return startSummary(); })));
   // a wall account gets what the widgets of its boards show, and the few fields the "data stopped" band needs
   const WALL_BAND = ['state', 'last_heartbeat_utc', 'self_stale_s', 'display_tz', 'health'];
-  const WALL_SIGNAL = ['id', 'name', 'category', 'target', 'state', 'gray_kind', 'last_value', 'last_reason_code', 'last_sample_utc'];
+  const WALL_SIGNAL = ['id', 'name', 'category', 'category_name', 'target', 'state', 'gray_kind', 'value_current', 'last_value', 'unit', 'last_reason_code', 'last_sample_utc'];
   // a list row as a wall shows it: whether it is acknowledged, not by whom, and no alert number (a wall cannot open one)
   const wallRow = r => ({ id: r.id, name: r.name, target: r.target, metric: r.metric, since_utc: r.since_utc, duration_s: r.duration_s, reason_code: r.reason_code,
-    ...('value' in r ? { value: r.value } : {}), alert: r.alert ? { acked: r.alert.acked } : null });
+    ...('value' in r ? { value: r.value } : {}), ...(r.value != null ? { unit: r.unit } : {}), alert: r.alert ? { acked: r.alert.acked } : null });
   // which counts of the problem line a wall may have: those its boards already show in some form
   const COUNT_KINDS = { red: ['category_tiles', 'red_list', 'problem_list', 'signal_table'], unknown: ['category_tiles', 'unknown_gray_list', 'problem_list', 'signal_table'], amber: ['category_tiles', 'problem_list', 'signal_table'] };
   const VERDICT_KINDS = ['category_tiles', 'red_list', 'unknown_gray_list', 'problem_list', 'signal_table'];
@@ -487,7 +494,7 @@ function createApi({ pool, engine, log = () => {}, cookieSecure: cookieSecureOpt
     const caps = await wallCaps(req.user);
     if (!caps) return signalRows(true);
     if (!caps.kinds.has('signal_table')) return reply.code(403).send({ error: 'not allowed', hint: 'no board of this wall account has a signal table' });
-    return (await signalRows()).map(r => Object.fromEntries(WALL_SIGNAL.map(k => [k, r[k]])));
+    return (await signalRows()).map(r => ({ ...Object.fromEntries(WALL_SIGNAL.map(k => [k, r[k]])), last_value: r.value_current ? r.last_value : null }));   // (what the table shows, no more)
   });
   // query contract v0.1 (reads.js): paged lists keep their array body, paging is in headers (X-Has-More, X-Next-Before-Id)
   const readsRoute = fn => async (req, reply) => { try { return await fn(req, reply); } catch (e) { if (e instanceof reads.Bad) return reply.code(e.status).send(e.body); throw e; } };
@@ -1072,6 +1079,13 @@ function createApi({ pool, engine, log = () => {}, cookieSecure: cookieSecureOpt
       return await diagnose();   // await: one at a time until the answer is built
     } finally { hostChecking = false; }
   });
+  // aborted when the browser leaves. The request's own "close" has already fired once its body was read; the response's
+  // "close" before it finished is the client going away — and that may have been while the route was still checking
+  const goneOf = reply => {
+    const gone = new AbortController(); const raw = reply.raw;
+    if (raw.destroyed) gone.abort(); else raw.on('close', () => { if (!raw.writableFinished) gone.abort(); });
+    return gone;
+  };
   let probing = false;   // this route between its checks and the engine's test; the engine holds a source until its call ends
   app.post('/api/v1/admin/diagnostics/sources/:id/probe', { preValidation: admin, schema: idParam('id') }, async (req, reply) => {
     // a JSON body is required: a page of another origin cannot send one without a preflight this server never answers,
@@ -1090,9 +1104,7 @@ function createApi({ pool, engine, log = () => {}, cookieSecure: cookieSecureOpt
       if (src.source_type === 'http_check' && cfg.method && !['GET', 'HEAD'].includes(cfg.method) && req.body.confirm !== token) return reply.code(409).send({ error: 'confirm_required', method: cfg.method, confirm: token });
       if (!engine.gateFree) return reply.code(429).send({ error: 'busy', hint: 'every collection place is taken; try again in a moment' });   // before the audit row: a test that cannot start leaves none
       // audited (by the engine's `before`, once the test has its place) before the target is touched: a test that ran always has its row, a failed write stops it, and one that found no place leaves none
-      // the browser left: stop the call. The request's own "close" has already fired once its body was read; the
-      // response's "close" before it finished is the client going away
-      const gone = new AbortController(); reply.raw.on('close', () => { if (!reply.raw.writableFinished) gone.abort(); });
+      const gone = goneOf(reply);
       const r = await engine.probe(src, { signal: gone.signal, before: () => audit(req.user.login, 'probe', 'source', src.id, null, { method: cfg.method || null }) });
       if (r.busy) return reply.code(429).send({ error: 'busy', hint: 'this source is still being tested or collected' });
       const out = { source_id: src.id, ms: r.ms, timed_out: !!r.timed_out, samples: await withWould(src.id, r.samples.map(x => ({ metric: x.metric, quality: x.quality, reason_code: x.reason_code || null, value: x.value ?? null }))) };
@@ -1169,7 +1181,7 @@ function createApi({ pool, engine, log = () => {}, cookieSecure: cookieSecureOpt
       if (!a.readOnly) return reply.code(422).send({ error: 'read_only_required', hint: 'this source type has no read-only rule' });
       if (!engine.gateFree) return reply.code(429).send({ error: 'busy', hint: 'every collection place is taken; try again in a moment' });
       // audited the same way; the configuration itself is not copied into the trail
-      const gone = new AbortController(); reply.raw.on('close', () => { if (!reply.raw.writableFinished) gone.abort(); });
+      const gone = goneOf(reply);
       const r = await engine.probe({ id: sid, source_type: b.source_type, config_json: JSON.stringify(cfg), ...lim }, { signal: gone.signal, before: () => audit(req.user.login, 'test', 'source_draft', null, null, { source_type: b.source_type, method: b.source_type === 'http_check' && typeof cfg.method === 'string' ? cfg.method : null }) });
       if (r.busy) return reply.code(429).send({ error: 'busy', hint: 'one source test at a time' });
       const classify = makeClassifier(fcm);

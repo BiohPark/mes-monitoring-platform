@@ -612,7 +612,9 @@ function createEngine({ pool, log = () => {}, now = () => new Date(), env = proc
             notBefore = ts.getTime();
           }
           const src = s.source_id != null ? cfg.sources.get(s.source_id) : null;
-          if (!src || !src.enabled || !adapters.has(src.source_type)) step(rag.forceGray(raw, 'unknown', 'not_collectable', ts));
+          // no source: nothing was ever set to measure it. A source of a type this build has no collector for is another thing: somebody expects values
+          if (!src || !src.enabled) step(rag.forceGray(raw, 'unknown', 'not_collectable', ts));
+          else if (!adapters.has(src.source_type)) step(rag.forceGray(raw, 'unknown', 'source_unsupported', ts));
           else {
             const list = mine;
             if (list && list.length) {
@@ -749,8 +751,10 @@ function createEngine({ pool, log = () => {}, now = () => new Date(), env = proc
       .query('IF NOT EXISTS (SELECT 1 FROM heartbeat WHERE at_utc = @at AND process_start_utc = @ps) INSERT heartbeat (at_utc, cycle_ms, sources_run, target_fail, collector_fail, skipped, process_start_utc, restart_count) VALUES (@at, @ms, @n, @tf, @cf, @sk, @ps, @rc)'))
       .catch(e => { if (e.code === 'ESUPERSEDED') throw e; saveFailed++; if (storeDown(e)) down = true; log({ event: 'heartbeat_save_failed', code: e.code || e.name }); });
 
-    // 4. platform self signal: unknown Gray older than gray_escalate_s -> Red (monitoring failure)
-    const escalated = evalStates.filter(x => x.state.state === 'gray' && x.state.gray_kind === 'unknown' && x.policy.gray_escalate_s > 0
+    // 4. platform self signal: unknown Gray older than gray_escalate_s -> Red (monitoring failure). A signal without a
+    // source is unknown by its configuration, not by a failure of the collection: it stays in the unknown list and does not
+    // count here (or the platform would be Red for as long as somebody leaves the signal unconnected)
+    const escalated = evalStates.filter(x => x.signal.source_id != null && x.state.state === 'gray' && x.state.gray_kind === 'unknown' && x.policy.gray_escalate_s > 0
       && ts.getTime() - new Date(x.state.since_utc).getTime() >= x.policy.gray_escalate_s * 1000).length;
     const selfSig = cfg.signals.find(s => s.id === selfSignalId) || { id: selfSignalId, target_id: null, metric: SELF.metric, name: SELF.name, target_name: SELF.target };
     const selfPrev = cfg.states.get(selfSignalId) || null;

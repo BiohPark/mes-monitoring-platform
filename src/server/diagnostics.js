@@ -137,6 +137,8 @@ async function collect({ pool, engine = null, log = null, env = process.env, log
     host,
   };
   const done = () => { out.finalize = finalizeLag(out); out.verdict = verdict(out); return out; };
+  // what the platform itself remembers needs no database: with the database away it is what tells since when and why
+  out.events = log && log.recent ? log.recent() : [];
   if (!pool || out.db.error || light) return done();
   const setRows = await step(async () => (await pool.request().query('SELECT [key], value, updated_utc FROM setting')).recordset, []);
   const set = Object.fromEntries(setRows.map(r => [r.key, r.value]));
@@ -176,7 +178,6 @@ async function collect({ pool, engine = null, log = null, env = process.env, log
     const r = (await pool.request().query("SELECT status, reason_code, COUNT(*) AS n FROM alert WHERE status <> 'resolved' GROUP BY status, reason_code")).recordset;
     return { unresolved: r.reduce((a, x) => a + x.n, 0), by_reason: Object.fromEntries(r.map(x => [`${x.status}:${x.reason_code || 'none'}`, x.n])) };
   });
-  out.events = log && log.recent ? log.recent() : [];
   return done();
 }
 

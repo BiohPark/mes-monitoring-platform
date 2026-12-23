@@ -465,8 +465,9 @@ test('A changed target starts from nothing: not the old Gray age, not the old sa
     assert.deepStrictEqual([st0.state, st0.since_utc.getTime()], ['gray', clock]);
     assert.ok(st0.last_sample_utc, 'it has samples');
     clock += 2 * 3600e3;
-    await t.direct.request().query(`UPDATE signal SET target_id = ${t2}, source_id = NULL WHERE id = ${sid}`);   // and nothing collects it yet: no fresh sample in the cycle of the change
-    const r = await t.cyc();
+    await t.direct.request().query(`UPDATE signal SET target_id = ${t2} WHERE id = ${sid}; UPDATE source SET interval_s = 86400 WHERE id = ${src.src}`);
+    // its source is not due (and a signal keeps its source: one without is never escalated, which would prove nothing here)
+    const r = await t.engine.runCycle();
     const st1 = await one(t.direct, `SELECT since_utc, last_sample_utc, last_ok_utc FROM signal_state WHERE signal_id = ${sid}`);
     assert.strictEqual(st1.since_utc.getTime(), clock, 'the new target has been unknown since now, not for two hours');
     assert.deepStrictEqual([st1.last_sample_utc, st1.last_ok_utc], [null, null], 'the old target\'s sample times are gone');

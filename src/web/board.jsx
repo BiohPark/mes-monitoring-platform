@@ -2,7 +2,7 @@
 import { Component, createContext, useContext, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { t } from './strings';
 import { reg, useApi, useInterval, setDisplayTz, hhmm, full, dur, href, until, go, displayTz } from './lib';
-import { StateBadge, Shape, stateCls, stateLabel, Loading } from './ui';
+import { StateBadge, Shape, stateCls, stateLabel, Loading, Reason, Value } from './ui';
 
 const SummaryCtx = createContext({ data: null, error: null, receivedMs: null });
 const fmtSec = d => new Intl.DateTimeFormat('ko-KR', { timeZone: displayTz(), hour12: false, hour: '2-digit', minute: '2-digit', second: '2-digit' }).format(new Date(d));
@@ -83,11 +83,14 @@ const since = d => until(d);
 const ackMark = r => (r.alert && r.alert.acked ? <span className="acked"> · {r.alert.ack_by ? t('problems.acked_by', { by: r.alert.ack_by }) : t('problems.acked')}</span> : null);
 // Rows that fit the box they are in (a wall does not scroll): all of them first, then as many as fit once laid out;
 // what is left is counted by state. Elsewhere every row is shown.
-function useFit(n, enabled) {
-  const ref = useRef(null); const [fit, setFit] = useState(n); const [room, setRoom] = useState(0);
+function useFit(n, enabled, answer) {
+  const ref = useRef(null); const [{ fit, lo, hi }, setFit] = useState({ fit: n, lo: 0, hi: n + 1 }); const [room, setRoom] = useState(0);
   // the rows start again from all of them when the number changes or the room does (a resize of the wall's body —
   // observed there, not on the box being cut, which would undo every cut)
-  useEffect(() => { setFit(n); }, [n, room]);
+  useEffect(() => { setFit({ fit: n, lo: 0, hi: n + 1 }); }, [n, room]);
+  // a notice above the rows can go without either changing: with every new answer one row more is tried (and then more)
+  useEffect(() => { setFit(s => (s.fit < n ? { fit: s.fit + 1, lo: s.fit, hi: n + 1 } : s)); }, [answer]);
+  const drawn = n > 0;   // (while loading, and with nothing to list, there is no box yet)
   useEffect(() => {
     if (!enabled || !ref.current) return undefined;
     const body = ref.current.closest('.wall-body'); if (!body) return undefined;
@@ -95,13 +98,15 @@ function useFit(n, enabled) {
     const ro = new ResizeObserver(() => { const now = `${body.clientWidth}x${body.clientHeight}`; if (now !== last) { last = now; setRoom(x => x + 1); } });
     ro.observe(body);
     return () => ro.disconnect();
-  }, [enabled]);
-  // then one row fewer while the box overflows itself or reaches below the wall's body
+  }, [enabled, drawn]);
+  // then halved between what fits (lo) and what does not (hi) — one row at a time would reach React's limit of updates in
+  // one layout with some fifty rows to drop. Too many: while the box overflows itself or reaches below the wall's body
   useLayoutEffect(() => {
-    if (!enabled || !ref.current || fit <= 0) return;
+    if (!enabled || !ref.current) return;
     const box = ref.current.closest('.widget') || ref.current; const body = ref.current.closest('.wall-body');
     const over = box.scrollHeight > box.clientHeight + 1 || (body && box.getBoundingClientRect().bottom > body.getBoundingClientRect().bottom + 1);
-    if (over) setFit(f => Math.max(0, f - 1));
+    if (over && fit > 0) { const l = fit > lo ? lo : 0; setFit({ fit: Math.floor((l + fit) / 2), lo: l, hi: fit }); }
+    else if (!over && fit < hi - 1) setFit({ fit: Math.floor((fit + hi) / 2), lo: fit, hi });
   });
   return [ref, enabled ? Math.min(fit, n) : n];
 }
@@ -110,11 +115,11 @@ const left = rest => [['red', 'problems.left_red'], ['unknown', 'problems.left_u
 function RedList() {
   const d = needSummary(); const wall = useContext(WallCtx);
   const rows = (d && d.red) || [];
-  const [ref, n] = useFit(rows.length, wall);
+  const [ref, n] = useFit(rows.length, wall, d);
   if (!d || !d.red) return null;
   if (!rows.length) return <p>{t('red.none')}</p>;
-  return <div ref={ref}><table><thead><tr><th scope="col">{t('col.signal')}</th><th scope="col">{t('col.target')}</th><th scope="col">{t('col.since')}</th><th scope="col">{t('col.duration')}</th><th scope="col">{t('col.value_reason')}</th></tr></thead><tbody>
-    {rows.slice(0, n).map(r => <tr key={r.id}><td><StateBadge state="red" /> {wall ? r.name : signalLink(r)}{ackMark(r)}</td><td>{r.target}</td><td>{since(r.since_utc)}</td><td>{dur(r.duration_s)}</td><td>{r.value ?? ''} <code>{r.reason_code || ''}</code></td></tr>)}
+  return <div ref={ref} className="scroll"><table><thead><tr><th scope="col">{t('col.signal')}</th><th scope="col">{t('col.target')}</th><th scope="col">{t('col.since')}</th><th scope="col">{t('col.duration')}</th><th scope="col">{t('col.value_reason')}</th></tr></thead><tbody>
+    {rows.slice(0, n).map(r => <tr key={r.id}><td><StateBadge state="red" /> {wall ? r.name : signalLink(r)}{ackMark(r)}</td><td>{r.target}</td><td className="nw">{since(r.since_utc)}</td><td className="nw">{dur(r.duration_s)}</td><td><Value v={r.value} unit={r.unit} /> <Reason code={r.reason_code} /></td></tr>)}
   </tbody></table>{n < rows.length ? <p className="more" data-testid="list-left">{left({ red: rows.length - n })}</p> : null}</div>;
 }
 // Red, then unknown, then Amber; in each the unacknowledged first, then the oldest first. max rows, then what is left.
@@ -124,14 +129,14 @@ function ProblemList({ max = 10 }) {
   const all = d && d.red ? [...ORDER.flatMap(k => ((k === 'unknown' ? d.unknown_gray : d[k]) || []).map(r => ({ ...r, k })))] : [];
   all.sort((a, b) => ORDER.indexOf(a.k) - ORDER.indexOf(b.k) || (a.alert && a.alert.acked ? 1 : 0) - (b.alert && b.alert.acked ? 1 : 0) || new Date(a.since_utc || 0) - new Date(b.since_utc || 0));
   const cap = Math.min(all.length, Number.isInteger(max) && max > 0 ? max : 10);
-  const [ref, n] = useFit(cap, wall);
+  const [ref, n] = useFit(cap, wall, d);
   if (!d || !d.red) return null;
   if (!all.length) return <p data-testid="problems-none">{t('problems.none')}</p>;
   const shown = all.slice(0, n);
   const rest = {}; for (const r of all.slice(n)) rest[r.k] = (rest[r.k] || 0) + 1;
-  return <div ref={ref} data-testid="problems"><table><thead><tr><th scope="col">{t('col.state')}</th><th scope="col">{t('col.signal')}</th><th scope="col">{t('col.target')}</th><th scope="col">{t('col.value_reason')}</th><th scope="col">{t('col.since')}</th><th scope="col">{t('col.duration')}</th></tr></thead><tbody>
+  return <div ref={ref} className="scroll" data-testid="problems"><table><thead><tr><th scope="col">{t('col.state')}</th><th scope="col">{t('col.signal')}</th><th scope="col">{t('col.target')}</th><th scope="col">{t('col.value_reason')}</th><th scope="col">{t('col.since')}</th><th scope="col">{t('col.duration')}</th></tr></thead><tbody>
     {shown.map(r => <tr key={`${r.k}${r.id}`} data-k={r.k} className={r.alert && r.alert.acked ? 'acked' : undefined}><td><StateBadge state={r.k === 'unknown' ? 'gray' : r.k} grayKind={r.k === 'unknown' ? 'unknown' : null} /></td>
-      <td>{wall ? r.name : signalLink(r)}{ackMark(r)}</td><td>{r.target}</td><td>{r.value ?? ''} <code>{r.reason_code || ''}</code></td><td>{since(r.since_utc)}</td><td>{dur(r.duration_s)}</td></tr>)}
+      <td>{wall ? r.name : signalLink(r)}{ackMark(r)}</td><td>{r.target}</td><td><Value v={r.value} unit={r.unit} /> <Reason code={r.reason_code} /></td><td className="nw">{since(r.since_utc)}</td><td className="nw">{dur(r.duration_s)}</td></tr>)}
   </tbody></table>{n < all.length ? <p className="more" data-testid="list-left">{t('problems.left', { list: left(rest) })}</p> : null}</div>;
 }
 // the summary in one line: is anything wrong, and how long the oldest Red has been so
@@ -141,8 +146,9 @@ export function Verdict({ v: given, at }) {
   const word = v.total === 0 ? t('verdict.none') : v.red + v.unknown + v.amber === 0 ? (v.hold === v.total ? t('verdict.all_held', { n: v.total }) : t('verdict.ok', { n: v.total }))
     : [v.red ? t('verdict.red', { n: v.red }) : null, v.unknown ? t('verdict.unknown', { n: v.unknown }) : null, v.amber ? t('verdict.amber', { n: v.amber }) : null].filter(Boolean).join(' · ')
       + (v.oldest_red_since_utc ? ` — ${t('verdict.oldest', { d: dur((Date.now() - new Date(v.oldest_red_since_utc)) / 1000) })}` : '');
-  const bad = v.red + v.unknown > 0;
-  return <p className={`sum-verdict${bad ? ' bad' : ''}`} data-testid="verdict">{word}{at ? <span className="muted"> · {t('verdict.at', { at: fmtSec(at) })}</span> : null}</p>;
+  // coloured by the worst there is, as the tiles are: a line of unknowns or warnings in the colour of Red would be read as Red
+  const worst = v.red ? ' v-red' : v.unknown ? ' v-gray' : v.amber ? ' v-amber' : '';
+  return <p className={`sum-verdict${worst}`} data-testid="verdict">{word}{at ? <span className="muted"> · {t('verdict.at', { at: fmtSec(at) })}</span> : null}</p>;
 }
 export function SummaryVerdict() {
   const { data } = useContext(SummaryCtx);
@@ -151,11 +157,11 @@ export function SummaryVerdict() {
 function GrayList() {
   const d = needSummary(); const wall = useContext(WallCtx);
   const rows = (d && d.unknown_gray) || [];
-  const [ref, n] = useFit(rows.length, wall);
+  const [ref, n] = useFit(rows.length, wall, d);
   if (!d || !d.unknown_gray) return null;
-  return <div ref={ref}>
+  return <div ref={ref} className="scroll">
     {!rows.length ? <p>{t('gray.none')}</p> : <table><thead><tr><th scope="col">{t('col.signal')}</th><th scope="col">{t('col.target')}</th><th scope="col">{t('col.reason')}</th><th scope="col">{t('col.from')}</th></tr></thead><tbody>
-      {rows.slice(0, n).map(r => <tr key={r.id}><td><StateBadge state="gray" /> {wall ? r.name : signalLink(r)}{ackMark(r)}</td><td>{r.target}</td><td><code>{r.reason_code}</code></td><td>{since(r.since_utc)}</td></tr>)}
+      {rows.slice(0, n).map(r => <tr key={r.id}><td><StateBadge state="gray" /> {wall ? r.name : signalLink(r)}{ackMark(r)}</td><td>{r.target}</td><td><Reason code={r.reason_code} /></td><td className="nw">{since(r.since_utc)}</td></tr>)}
     </tbody></table>}
     {n < rows.length ? <p className="more" data-testid="list-left">{left({ unknown: rows.length - n })}</p> : null}
     {d.hold_gray_count > 0 && <p className="muted">{t('gray.hold_folded', { n: d.hold_gray_count })}</p>}
@@ -165,7 +171,7 @@ function PlatformStatus() {
   const d = needSummary();
   if (!d || !('open_alerts' in d)) return null;
   const p = d.platform;
-  return <p>{t('platform.label')} <StateBadge state={p.state} />{p.reason_code ? <code> {p.reason_code}</code> : null}{' · '}
+  return <p>{t('platform.label')} <StateBadge state={p.state} />{p.reason_code ? <> <Reason code={p.reason_code} /></> : null}{' · '}
     {t('platform.line', { at: full(p.last_heartbeat_utc), ms: p.cycle_ms ?? t('common.none'), tr: d.transitions_today, al: d.open_alerts, rc: p.restart_count ?? t('common.none') })}</p>;
 }
 export function SignalTable({ rows }) {
@@ -175,22 +181,24 @@ export function SignalTable({ rows }) {
   const RANK = { red: 0, gray: 1, amber: 2, green: 4 };
   const given = rows || s.data;
   const data = given && wall ? [...given].sort((a, b) => (RANK[a.state] ?? 3) + (a.gray_kind === 'hold' ? 2 : 0) - ((RANK[b.state] ?? 3) + (b.gray_kind === 'hold' ? 2 : 0))) : given;
-  const [ref, n] = useFit(data ? data.length : 0, wall);
+  const [ref, n] = useFit(data ? data.length : 0, wall, given);
   if (s.error && (!data || s.error.status === 403 || s.error.status === 404)) throw s.error;   // (refused: the old rows go)
   if (!data) return null;
   const stale = !rows && !!s.error;   // (a refresh failed: what is shown is from before — said, not hidden)
   const rest = {}; for (const r of data.slice(n)) { const k = r.state === 'gray' ? (r.gray_kind === 'hold' ? null : 'unknown') : r.state; if (k && k !== 'green') rest[k] = (rest[k] || 0) + 1; }
   return <div ref={ref} className="scroll">{stale ? <p className="warn" role="status" data-testid="table-stale">{t('board.stale')}</p> : null}<table><thead><tr><th scope="col">{t('col.state')}</th><th scope="col">{t('col.signal')}</th><th scope="col">{t('col.category')}</th><th scope="col">{t('col.target')}</th><th scope="col">{t('col.value')}</th><th scope="col">{t('col.reason')}</th><th scope="col">{t('col.last_sample')}</th></tr></thead><tbody>
-    {data.slice(0, n).map(r => <tr key={r.id}><td><StateBadge state={r.state} grayKind={r.gray_kind} />{r.hold_kind && r.raw_state ? <span className="raw-state" data-raw={r.raw_state}> · {t('mw.real')} <Shape state={r.raw_state} grayKind={null} /> {stateLabel(r.raw_state, null)}</span> : null}</td><td>{wall ? r.name : signalLink(r)}</td><td>{r.category}</td><td>{r.target}</td><td>{r.last_value ?? ''}</td><td><code>{r.last_reason_code || ''}</code></td><td>{hhmm(r.last_sample_utc)}</td></tr>)}
+    {data.slice(0, n).map(r => <tr key={r.id}><td><StateBadge state={r.state} grayKind={r.gray_kind} />{r.hold_kind && r.raw_state ? <span className="raw-state" data-raw={r.raw_state}> · {t('mw.real')} <Shape state={r.raw_state} grayKind={null} /> {stateLabel(r.raw_state, null)}</span> : null}</td><td>{wall ? r.name : signalLink(r)}</td><td>{r.category_name || r.category}</td><td>{r.target}</td><td className="nw">{r.value_current ? <Value v={r.last_value} unit={r.unit} /> : null}</td><td><Reason code={r.last_reason_code} /></td><td className="nw">{hhmm(r.last_sample_utc)}</td></tr>)}
   </tbody></table>{n < data.length ? <p className="more" data-testid="list-left">{t('problems.left_all', { n: data.length - n, list: left(rest) })}</p> : null}</div>;
 }
 const WIDGETS = { category_tiles: CategoryTiles, red_list: RedList, unknown_gray_list: GrayList, problem_list: ProblemList, platform_status: PlatformStatus, signal_table: () => <SignalTable /> };
 
+// the start page's board carries an English title from its preset; a title somebody gave it is shown as given
+const boardTitle = (uid, title) => (uid === 't1-summary' && title === 'Summary' ? t('page.summary') : title);
 export function Board({ uid, onTitle }) {
   const [failing, setFailing] = useState(false);
   const b = useApi(`/api/v1/boards/${encodeURIComponent(uid)}`, failing ? 15000 : 60000);
   useEffect(() => { setFailing(!!b.error); }, [b.error]);
-  const title = b.data && b.data.title;
+  const title = b.data && boardTitle(uid, b.data.title);
   useEffect(() => { if (title && onTitle) onTitle(title); }, [title, onTitle]);
   // refused or gone (switched off, not this account's): what was read before is not shown any more
   if (b.error && (!b.data || b.error.status === 403 || b.error.status === 404)) return <p className="err" role="alert">{t('board.cannot', { uid })}</p>;

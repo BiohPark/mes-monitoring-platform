@@ -6,7 +6,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { t } from './strings';
 import { api, useApi, href, wallOf, zonedToUtc, displayTz, useLeaveGuard, confirmDiscard } from './lib';
 import { ENTITY_OF } from './changes.mjs';
-import { Loading, StateBadge } from './ui';
+import { Loading, StateBadge, Reason } from './ui';
 import { useMaint } from './maint';
 import { FORMS, NEEDS, REF, WEEKDAY_BITS, OPS, getAt, setAt, emptyOf, stripManaged, activeSignal, systemSignal } from './forms';
 
@@ -39,7 +39,7 @@ export function ProbeResult({ r }) {
   if (r.error) return <p className="err">{r.error}</p>;
   return <div className="probe-result">
     {r.samples.map((q, i) => <div key={i}>
-      <code>{q.metric}</code> {q.quality === 'ok' ? <b>{q.value != null ? String(q.value) : t('probe.ok')}</b> : <><span className="err">{t(`probe.${q.quality}`)}</span> <code>{q.reason_code || ''}</code></>}
+      <code>{q.metric}</code> {q.quality === 'ok' ? <b>{q.value != null ? String(q.value) : t('probe.ok')}</b> : <><span className="err">{t(`probe.${q.quality}`)}</span> <Reason code={q.reason_code} full /></>}
       {(q.would || []).length > 0 && <ul className="would" aria-label={t('probe.would')}>{q.would.map(w => <li key={w.signal_id}>{t('probe.would')} <StateBadge state={w.state} /> {w.name}
         {w.default ? <span className="muted"> {t('probe.default')}</span> : null}{w.held ? <span className="muted"> {t('probe.held')}</span> : null}</li>)}</ul>}
     </div>)}

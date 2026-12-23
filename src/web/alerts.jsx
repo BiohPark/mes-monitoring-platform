@@ -5,7 +5,7 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { t } from './strings';
 import { api, useApi, go, href, full, dur, until, displayTz } from './lib';
-import { Page, StateBadge, stateLabel, Loading } from './ui';
+import { Page, StateBadge, stateLabel, Loading, Reason } from './ui';
 import { useSummary } from './board';
 import { windowName } from './maint';
 import { sortActive, mineOf, alertId, expiryChoices, alertWindow, timeline } from './alerts.mjs';
@@ -75,8 +75,8 @@ function Queue({ act, rows, query, me, here, openId }) {
           <th scope="row"><a href={here({ open: a.id })} aria-current={openId && sameId(a, openId) ? 'true' : undefined} data-testid="alert-open" data-open={a.id}>#{a.id}</a></th>
           <td><StateBadge state={a.state} grayKind={a.gray_kind} /></td>
           <td><a href={href(['signals', String(a.signal_id)])}>{a.signal_name}</a> <span className="muted">{a.target_name}</span></td>
-          <td><code>{a.reason_code || ''}</code></td>
-          <td>{full(a.opened_utc)} <span className="muted">({spanOf(a, now)})</span></td>
+          <td><Reason code={a.reason_code} /></td>
+          <td className="nw">{full(a.opened_utc)} <span className="muted">({spanOf(a, now)})</span></td>
           <td>{ackWord(a, now)}</td><td>{a.assignee || ''}</td>
           <td>{a.note_count || ''}{(drafts.get(String(a.id)) || '').trim() ? <span className="muted"> {t('alerts.draft')}</span> : null}</td></tr>)}</tbody></table></div>}
   </section>;
@@ -181,7 +181,7 @@ function Panel({ id, row, active, listTick, me, can, reload, closeHref }) {
   return <section className="widget alert-panel" data-testid="alert-panel" data-id={id} data-status={a.status} onKeyDown={onKey}>
     <h2 tabIndex={-1} ref={head}>{t('alerts.panel', { id })} · {a.signal_name} <span className="muted">{a.target_name}</span></h2>
     {oneErr && !listed ? <p className="warn" role="alert" data-testid="alert-stale">{t('alerts.one_failed')} <button type="button" onClick={loadOne}>{t('alerts.retry')}</button></p> : null}
-    <p><StateBadge state={a.state} grayKind={a.gray_kind} /> {t('alerts.now_state')} · {t('alerts.opened_at', { at: full(a.opened_utc), d: spanOf(a) })} · <code>{a.reason_code || ''}</code></p>
+    <p><StateBadge state={a.state} grayKind={a.gray_kind} /> {t('alerts.now_state')} · {t('alerts.opened_at', { at: full(a.opened_utc), d: spanOf(a) })} · <Reason code={a.reason_code} full /></p>
     <p data-testid="alert-facts">{closed ? <b>{t('alerts.ended_at', { how: endWord(a), at: full(a.resolved_utc) })}</b> : <b>{ackWord(a)}</b>}
       {!closed ? ` · ${a.assignee ? t('alerts.held_by', { who: a.assignee }) : t('alerts.held_none')}` : ''}</p>
     {newer ? <p className="warn" data-testid="alert-newer">{t('alerts.newer')} <a href={href(['alerts'], { open: newer.id })}>{t('alerts.newer_link', { id: newer.id })}</a></p> : null}
@@ -245,7 +245,7 @@ function History({ here, openId }) {
       <tbody>{rows.map(a => <tr key={a.id} data-id={a.id}>
         <th scope="row"><a href={here({ open: a.id })} aria-current={openId && sameId(a, openId) ? 'true' : undefined} data-open={a.id}>#{a.id}</a></th>
         <td><a href={href(['signals', String(a.signal_id)])}>{a.signal_name}</a> <span className="muted">{a.target_name}</span></td>
-        <td>{full(a.opened_utc)}</td><td>{full(a.resolved_utc)}</td><td>{spanOf(a)}</td><td>{endWord(a)}</td><td>{a.note_count || ''}</td></tr>)}</tbody></table></div>
+        <td className="nw">{full(a.opened_utc)}</td><td className="nw">{full(a.resolved_utc)}</td><td className="nw">{spanOf(a)}</td><td>{endWord(a)}</td><td>{a.note_count || ''}</td></tr>)}</tbody></table></div>
       : st.busy ? <Loading /> : !st.error ? <p data-testid="history-none">{t('alerts.history_none')}</p> : null}
     {st.more ? <button type="button" disabled={st.busy} data-testid="history-more" onClick={() => load(st.next, rows)}>{t('alerts.more')}</button> : null}
   </section>;

@@ -13,6 +13,8 @@ export function span(s) {
   if (s < 60) return { lt: true };
   return { h: Math.floor(s / 3600), m: Math.floor((s % 3600) / 60) };
 }
+// the month ('YYYY-MM') an instant is in, in a zone
+export const monthOf = (at, tz) => new Intl.DateTimeFormat('en-CA', { timeZone: tz, year: 'numeric', month: '2-digit' }).format(new Date(at)).slice(0, 7);
 // the lowest and highest availability among the signals that have one, and how many have one
 export function availRange(rows) {
   const v = rows.map(r => r.availability).filter(x => x != null);

@@ -231,9 +231,9 @@ export function SignalChart({ win, range, changes = null, changesFailed = false 
       {dom && dom.off.map(o => ` · ${t(`chart.off.${o.side}`, { name: t(`state.${o.kind}`), v: num(o.value) })}`)}</p>}
     <ChangeList list={chg} truncated={!!(changes && changes.truncated)} failed={changesFailed && !changes} />
     {points.length > 0 && <details data-testid="chart-samples"><summary>{t('chart.samples', { n: Math.min(100, points.length), total: points.length })}</summary>
-      <table><thead><tr>{(hourly || meta.step === 'day' ? ['time', 'min', 'avg', 'max', 'count', 'target_fail', 'collector_fail'] : ['time', 'value', 'status_q']).map(c => <th key={c} scope="col">{t(`col.${c}`)}</th>)}</tr></thead>
+      <div className="scroll"><table><thead><tr>{(hourly || meta.step === 'day' ? ['time', 'min', 'avg', 'max', 'count', 'target_fail', 'collector_fail'] : ['time', 'value', 'status_q']).map(c => <th key={c} scope="col">{t(`col.${c}`)}</th>)}</tr></thead>
         <tbody>{points.slice(-100).reverse().map((p, i) => <tr key={i}>{meta.step === 'raw'
-          ? <><td>{full(p.t)}</td><td>{num(p.v)}</td><td>{t(`chart.q.${p.q}`)}</td></>
-          : <><td>{meta.step === 'day' ? p.t : full(p.t)}{p.provisional ? ` (${t('chart.prov')})` : ''}</td><td>{num(p.min)}</td><td>{num(p.avg)}</td><td>{num(p.max)}</td><td>{p.ok}</td><td>{p.tf}</td><td>{p.cf}</td></>}</tr>)}</tbody></table></details>}
+          ? <><td className="nw">{full(p.t)}</td><td>{num(p.v)}</td><td>{t(`chart.q.${p.q}`)}</td></>
+          : <><td className="nw">{meta.step === 'day' ? p.t : full(p.t)}{p.provisional ? ` (${t('chart.prov')})` : ''}</td><td>{num(p.min)}</td><td>{num(p.avg)}</td><td>{num(p.max)}</td><td>{p.ok}</td><td>{p.tf}</td><td>{p.cf}</td></>}</tr>)}</tbody></table></div></details>}
   </div>;
 }

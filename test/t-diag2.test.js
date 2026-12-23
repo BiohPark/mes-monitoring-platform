@@ -231,7 +231,7 @@ test('every reason code our code writes is in the allowlist (reasons.js) or the 
   const dir = path.join(__dirname, '../src/server');
   const files = [...fs.readdirSync(dir).map(f => path.join(dir, f)), ...fs.readdirSync(path.join(dir, 'collectors')).map(f => path.join(dir, 'collectors', f))].filter(f => f.endsWith('.js'));
   const migr = fs.readFileSync(path.join(__dirname, '../db/migrations/001_init.sql'), 'utf8');
-  const map = new Set([...migr.matchAll(/\('[a-z_]+', '([a-z0-9_]+)', '(?:target|collector)'/g)].map(m => m[1]));
+  const map = new Set([...migr.matchAll(/\('[a-z_]+', '([a-z0-9_]+)', '(?:target|collector)', [01]\b/g)].map(m => m[1]));
   assert.ok(map.size > 10, 'failure map rows read');
   const found = new Set();
   for (const f of files) {
