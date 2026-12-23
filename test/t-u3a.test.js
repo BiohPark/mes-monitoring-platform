@@ -135,7 +135,7 @@ test('U3a: forms end to end — test collection, save, next cycle; field errors;
     await save(); await saved();
     const copyRow = (await api('/api/v1/admin/sources')).find(x => x.name === 'e2e-http (복사)');
     assert.deepStrictEqual([copyRow.enabled, copyRow.config_json], [false, { url, values: { queue: 'body.queue' } }]);
-    assert.match(await page.locator('[data-testid=admin-sources] tbody tr').last().getAttribute('class'), /off/, 'switched-off rows come last, dimmed');
+    await seen('[data-testid=admin-sources] tbody tr.off:last-child');   // switched-off rows come last, dimmed (once the list has been read again)
     await page.click('nav[aria-label="관리 항목"] a:text-is("대상")'); await seen('[data-testid=admin-targets] table');
     assert.strictEqual(asked, 2, 'nothing unsaved after a save: not asked');
 

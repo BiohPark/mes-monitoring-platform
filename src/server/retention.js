@@ -151,7 +151,7 @@ async function finalizeHour(pool, b, selfId) {
 
 // Close hours up to (database now - accept_hours), one hour at a time, at most maxHours per call. Restartable: an hour
 // is done again in full if the boundary did not move past it.
-async function finalize(pool, { selfId = null, maxHours = 24 } = {}) {
+async function finalize(pool, { selfId = null, maxHours = 24, ready = () => true } = {}) {
   const req = () => pool.request();
   const dbNow = new Date((await req().query('SELECT SYSUTCDATETIME() AS n')).recordset[0].n);
   const target = floorHour(new Date(dbNow.getTime() - acceptHours(await getSetting(req, 'accept_hours')) * HOUR));
@@ -170,11 +170,14 @@ async function finalize(pool, { selfId = null, maxHours = 24 } = {}) {
     const he = new Date(b.getTime() + HOUR);
     // close the hour for writers first (a sample for it from now on is late), then finalize what is in it: nothing can
     // land in it while or after it is finalized. The hour is remembered until it is done (a restart finishes it).
-    await inTx(pool, async tx => {
+    const closed = await inTx(pool, async tx => {
+      if (!ready()) return false;   // asked for every hour, under the lock: the machine can fall asleep at any time
       const cur = dateOr(await getSetting(tx, 'finalized_before_utc'));
       if (!cur || cur < he) await setSetting(tx, 'finalized_before_utc', he.toISOString());
       await setSetting(tx, 'finalize_pending_utc', b.toISOString());
+      return true;
     });
+    if (!closed) break;
     await finalizeHour(pool, b, selfId);
     b = he; hours++;
   }
@@ -254,13 +257,15 @@ async function purge(pool, s, now = new Date()) {
 
 // Called every cycle: roll and finalize at most once a minute; purge once a day at retention_hour_local (display tz).
 // One run at a time: a call while the previous run is still going returns { skipped: 'busy' } and does nothing.
-function createMaintenance({ pool, log = () => {}, now = () => new Date(), selfId = () => null, everyMs = 60000 }) {
+// ready: may hours be closed (engine.settled)? After an absence (a machine that slept) the engine first writes, into hours still open, from when on nobody was looking (U7); closed before that, the hour would stay as it was.
+function createMaintenance({ pool, log = () => {}, now = () => new Date(), selfId = () => null, everyMs = 60000, ready = () => true }) {
   let lastRoll = -Infinity;
   let busy = false;
   // the last run of each step, for diagnostics (D2): when, how long, how much
   const last = { finalize: null, purge: null };
   const tick = async function tick(s) {
     if (busy) return { skipped: 'busy' };
+    if (!ready()) return { skipped: 'no_cycle' };
     busy = true;
     try { return await run(s); } finally { busy = false; }
   };
@@ -271,7 +276,8 @@ function createMaintenance({ pool, log = () => {}, now = () => new Date(), selfI
     if (n.getTime() - lastRoll >= everyMs) {
       const t0 = Date.now();
       const rolled = await roll(pool);
-      const f = await finalize(pool, { selfId: selfId() });
+      if (!ready()) return { skipped: 'no_cycle' };   // the machine slept while the rows were rolled up
+      const f = await finalize(pool, { selfId: selfId(), ready });
       last.finalize = { at_utc: new Date().toISOString(), ms: Date.now() - t0, rows: rolled, hours: f.hours };
       lastRoll = n.getTime();
       // (rows are written every minute; only a closed hour is an event — the memory of the last 300 events would hold nothing else)
@@ -282,6 +288,7 @@ function createMaintenance({ pool, log = () => {}, now = () => new Date(), selfI
     // from retention_hour_local on, once a local day (>=, not ==: a machine that is off every day during that hour would
     // otherwise never purge)
     if (lp.hour >= Number(s.retention_hour_local ?? 3) && s.last_purge_local_date !== lp.date) {
+      if (!ready()) return { skipped: 'no_cycle' };
       const t0 = Date.now();
       const r = await purge(pool, s, n);
       last.purge = { at_utc: new Date().toISOString(), ms: Date.now() - t0, rows: Object.values(r).reduce((a, x) => a + (Number(x) || 0), 0) };

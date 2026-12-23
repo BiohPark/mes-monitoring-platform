@@ -1,6 +1,6 @@
 'use strict';
 // Synthetic target (pack A): a fake application endpoint whose behaviour can be switched for tests and demos.
-// GET /health -> {"status":"UP","queue":n}; POST /__mode {"mode": ok|down500|big500|slow|cond|badjson|big|nullval|textval|auth|hang|
+// GET /health -> {"status":"UP","queue":n}; POST /__mode {"mode": ok|down500|big500|slow|slow500|cond|badjson|big|nullval|textval|auth|hang|
 //   gzip|br|deflate|oddenc|gzipbig|truncated|slowbody|nocontent|redirect|echo}
 const http = require('node:http');
 const zlib = require('node:zlib');
@@ -37,6 +37,7 @@ function createFakeTarget() {
       case 'gzipfit': res.writeHead(200, { 'content-type': 'application/json', 'content-encoding': 'gzip' }); return res.end(zlib.gzipSync(JSON.stringify({ status: 'UP', pad: require('node:crypto').randomBytes(495).toString('hex') }), { level: 0 }));   // ~1 000 bytes decoded, more on the wire
       case 'nocontent': res.writeHead(204); return res.end();
       case 'redirect': if (req.url === '/moved') return send(200, '{"status":"MOVED"}'); res.writeHead(302, { location: '/moved' }); return res.end();
+      case 'slow500': return setTimeout(() => send(500, '{"status":"DOWN"}'), 400);
       case 'slow': return setTimeout(() => send(200, JSON.stringify({ status: 'UP', queue })), 3000);
       default: return send(200, JSON.stringify({ status: 'UP', queue }));
     }

@@ -75,7 +75,9 @@ test('T-BUF: outage and return — nothing missing, own times, in order; an aler
     const hits0 = a.f.hits;
     a.f.setMode('down500');
     const first = await t.cyc();
-    assert.strictEqual(first.store_down, true, 'the cycle only collected');
+    assert.strictEqual(first.store_down, true, 'the cycle only collected'); assert.strictEqual(t.engine.settled(), false, 'no hour is closed before what waits is applied');
+    const later = Date.now() + 61 * 60e3; const seen = t.engine.health.lastCycleMs; t.engine.health.lastCycleMs = later;
+    assert.strictEqual(t.engine.settled(later), false, 'however long the store is away'); t.engine.health.lastCycleMs = seen;
     await t.cyc(); await t.cyc();
     a.f.setMode('ok');
     const t1 = Date.now();
@@ -93,7 +95,7 @@ test('T-BUF: outage and return — nothing missing, own times, in order; an aler
     await t.px.up();
     const tUp = new Date();
     const back = await t.cyc();
-    assert.deepStrictEqual([back.store_down, back.save_failed, back.held], [undefined, 0, 0]);
+    assert.deepStrictEqual([back.store_down, back.save_failed, back.held], [undefined, 0, 0]); assert.strictEqual(t.engine.settled(), true);
     for (const id of [...a.ids, ...b.ids]) {
       const rows = await t.raws(id);
       assert.strictEqual(rows.length, before + 5 + 1, `signal ${id}: one sample for every result, and this cycle's`);
@@ -513,6 +515,23 @@ test('The platform signal does not recover while a signal is still catching up; 
     try { await t.cyc(); } finally { sql.Transaction.prototype.commit = commit; }
     assert.ok(commits >= 3);
     assert.strictEqual(await hb(), n0 + 1);
+  } finally { await t.close(); }
+});
+
+for (const gap of [1, 600]) test(`unknown by a failure the engine saw while the store was away counts from that failure, not from the return (first result after ${gap} s)`, { skip: skipNoDb, timeout: 120e3 }, async () => {
+  let clock = Date.parse('2026-12-01T00:00:00Z');
+  const t = await setup(`buf_own${gap}`, { engine: { now: () => new Date(clock) } });
+  try {
+    const a = await t.mk('a');
+    const self = async () => (await one(t.direct, `SELECT state FROM signal_state WHERE signal_id = ${t.engine.selfSignalId}`)).state;
+    for (let i = 0; i < 3; i++) { clock += 1000; await t.cyc(); }
+    assert.strictEqual((await one(t.direct, `SELECT state FROM signal_state WHERE signal_id = ${a.ids[0]}`)).state, 'green');
+    await t.px.down(); a.f.setMode('auth'); clock += (gap - 1) * 1000;   // 600: too old already when the first failure is in
+    for (let i = 0; i < 25; i++) { clock += 60e3; await t.cyc(); }   // longer than gray_escalate_s (900)
+    await t.px.up(); clock += 1000; await t.cyc();
+    const s = await one(t.direct, `SELECT state, last_reason_code FROM signal_state WHERE signal_id = ${a.ids[0]}`);
+    assert.strictEqual(s.state, 'gray');
+    assert.strictEqual(await self(), 'red');
   } finally { await t.close(); }
 });
 

@@ -19,7 +19,8 @@ function readAsset(name) {
     // bundled: dist/server.cjs next to dist/web; unbundled (tests): src/server -> dist/web
     for (const dir of [path.join(__dirname, 'web'), path.join(__dirname, '..', '..', 'dist', 'web')]) {
       const p = path.join(dir, name);
-      if (p.startsWith(dir + path.sep) && fs.existsSync(p)) { buf = fs.readFileSync(p); break; }
+      // a file, not a folder: GET // asks for the folder itself (the single executable has no folders and answers with the page)
+      if (p.startsWith(dir + path.sep) && fs.statSync(p, { throwIfNoEntry: false })?.isFile()) { buf = fs.readFileSync(p); break; }
     }
   }
   if (buf) cache.set(name, buf);
