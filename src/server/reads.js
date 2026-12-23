@@ -186,7 +186,7 @@ function alertRow({ e_action: act, e_at: at, e_before: before, target_now: _now,
 // The target an alert was about is in its key (signal:target:metric, alerts.js dedupKey). A signal that watches another
 // target by now does not take its old alerts along: they are named after the target they were about.
 async function ofItsTarget(pool, rows) {
-  const was = r => { const m = /^(\d+):(\d{1,9}):/.exec(r.dedup_key); return m && m[1] === String(r.signal_id) && Number(m[2]) !== r.target_now ? Number(m[2]) : null; };
+  const was = r => { const m = /^(\d+):([1-9]\d{0,9}):/.exec(r.dedup_key); const id = m && m[1] === String(r.signal_id) ? Number(m[2]) : null; return id != null && id !== r.target_now && id <= 2147483647 ? id : null; };
   const ids = [...new Set(rows.map(was).filter(x => x != null))];
   if (!ids.length) return rows;
   const by = new Map((await pool.request().query(`SELECT id, name FROM target WHERE id IN (${ids.join(', ')})`)).recordset.map(x => [x.id, x.name]));

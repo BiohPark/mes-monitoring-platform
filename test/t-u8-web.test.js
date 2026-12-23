@@ -86,6 +86,17 @@ test('U8: phone lists, wall lists, the chart line, words for codes, diagnostics,
     await c.put(`/api/v1/admin/signals/${long}`, { unit: 'kbyte', version: was.version });
     await again; assert.match(await caption(), /msg\/s/, 'old values under the old unit until the new ones are here');
     letGo(); await page.waitForFunction(() => !/msg\/s/.test((document.querySelector('[data-testid=daily] caption') || {}).textContent || ''), null, { timeout: 10000 });
+    assert.match(await caption(), /kbyte/);
+    await page.unroute('**/daily');
+    // the first answer, read before the change, comes after the list already has the new unit: read again, once
+    const rows = await c.get(`/api/v1/signals/${long}/daily`); let asks = 0; let late; const held1 = new Promise(r => { late = r; });
+    await page.route('**/daily', async r => { if (++asks > 1) return r.continue(); await held1; return r.fulfill({ json: rows.map(x => ({ ...x, unit: 'msg/s' })) }); });
+    await open(`#/signals/${long}`); await seen('[data-testid=signal-now]:has-text("kbyte")'); late();
+    await page.locator('[data-testid=daily] caption', { hasText: 'kbyte' }).waitFor({ timeout: 8000 }); assert.strictEqual(asks, 2);
+    await page.unroute('**/daily');
+    // an answer that keeps saying the old unit is asked for once more, not for ever
+    asks = 0; await page.route('**/daily', r => { asks++; return r.fulfill({ json: rows.map(x => ({ ...x, unit: 'msg/s' })) }); });
+    await open(`#/signals/${long}`); await seen('[data-testid=daily] caption:has-text("msg/s")'); await seen('[data-testid=signal-now]:has-text("kbyte")'); await page.waitForTimeout(1000); assert.strictEqual(asks, 2);
     await page.unroute('**/daily');
     await c.put(`/api/v1/admin/signals/${long}`, { unit: 'msg/s', version: (await c.get('/api/v1/admin/signals')).find(s => s.id === long).version });
 
@@ -145,6 +156,11 @@ test('U8: phone lists, wall lists, the chart line, words for codes, diagnostics,
     assert.match(await page.inputValue('[data-testid=handover-box]'), /200건 넘음\(번호가 큰 200건만\)[\s\S]*읽은 200건 안에서 셈/);
     const oldId = (await pool.request().query("SELECT MAX(id) AS id FROM alert")).recordset[0].id;
     assert.strictEqual((await c.get(`/api/v1/alerts/${oldId}`)).target_name, '옛 대상');
+    // two more old targets on one page: the largest number a target can have, and one that is gone
+    await pool.request().query(`SET IDENTITY_INSERT target ON; INSERT target (id, name) VALUES (2147483647, N'끝 번호 대상'); SET IDENTITY_INSERT target OFF;
+      INSERT alert (dedup_key, signal_id, status, opened_utc, resolved_utc, resolved_reason, note_count) SELECT x.k, ${big}, 'resolved', SYSUTCDATETIME(), SYSUTCDATETIME(), 'recovered', 0 FROM (VALUES ('${big}:2147483647:m2'), ('${big}:1999999999:m2'), ('${big}:9999999999:m2')) x(k)`);
+    const named = Object.fromEntries((await c.get('/api/v1/alerts?status=resolved&limit=4')).map(a => [a.dedup_key.split(':')[1], a.target_name]));
+    assert.deepStrictEqual([named[2147483647], named[1999999999], named[other.id], named[9999999999]], ['끝 번호 대상', '#1999999999', '옛 대상', '포장 라인 3호기 제어 서버'], 'a number no target can have: not a key of ours');
     const row0 = (await c.get('/api/v1/alerts?status=resolved&limit=1'))[0]; assert.ok(!('target_now' in row0));
 
     // --- the wall at 1920 px, two lists side by side: letters that are read from a distance, and nothing leaves its cell

@@ -80,9 +80,12 @@ export function Signal({ id, query = {}, me = { role: 'viewer' } }) {
   const sig = useApi('/api/v1/signals', 10000);
   const daily = useApi(`/api/v1/signals/${id}/daily`, 0);
   const r = sig.data && sig.data.find(x => String(x.id) === String(id));
-  // the daily values say their own unit; when the signal has another one by now they are read again
-  const unit = daily.data && daily.data.length ? daily.data[0].unit : null; const unitNow = r ? r.unit || null : undefined;
-  useEffect(() => { if (unitNow !== undefined && daily.data && daily.data.length && (unit || null) !== unitNow) daily.reload(); }, [unitNow]);   // eslint-disable-line react-hooks/exhaustive-deps
+  // the daily values say their own unit; when the signal has another one by now they are read again — once for each
+  // unit the signal is seen with, whichever of the two answers came last
+  const unit = daily.data && daily.data.length ? daily.data[0].unit : null; const now = r || off; const unitNow = now ? now.unit || null : undefined;
+  const askedFor = useRef(undefined);
+  useEffect(() => { askedFor.current = undefined; }, [id, unitNow]);
+  useEffect(() => { if (unitNow === undefined || !daily.data || !daily.data.length || (unit || null) === unitNow || askedFor.current === unitNow) return; askedFor.current = unitNow; daily.reload(); }, [id, unitNow, daily.data]);   // eslint-disable-line react-hooks/exhaustive-deps
   return <Page title={t('page.signal', { name: r ? r.name : off ? off.name : id })}>
     <p><a href={href(['signals'])}>{t('signal.back')}</a></p>
     {sig.error && !sig.data ? <p className="err" role="alert">{t('common.failed')}</p> : sig.data && !r && off ? <section className="widget" data-testid="signal-head">

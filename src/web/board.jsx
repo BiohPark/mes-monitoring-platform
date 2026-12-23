@@ -188,7 +188,7 @@ export function SignalTable({ rows }) {
   const stale = !rows && !!s.error;   // (a refresh failed: what is shown is from before — said, not hidden)
   const rest = {}; for (const r of data.slice(n)) { const k = r.state === 'gray' ? (r.gray_kind === 'hold' ? null : 'unknown') : r.state; if (k && k !== 'green') rest[k] = (rest[k] || 0) + 1; }
   return <div ref={ref} className="scroll">{stale ? <p className="warn" role="status" data-testid="table-stale">{t('board.stale')}</p> : null}<table><thead><tr><th scope="col">{t('col.state')}</th><th scope="col">{t('col.signal')}</th><th scope="col">{t('col.value')}</th><th scope="col">{t('col.reason')}</th><th scope="col">{t('col.target')}</th><th scope="col">{t('col.category')}</th><th scope="col">{t('col.last_sample')}</th></tr></thead><tbody>
-    {data.slice(0, n).map(r => <tr key={r.id}><td><StateBadge state={r.state} grayKind={r.gray_kind} />{r.hold_kind && r.raw_state ? <span className="raw-state" data-raw={r.raw_state}> · {t('mw.real')} <Shape state={r.raw_state} grayKind={null} /> {stateLabel(r.raw_state, null)}</span> : null}</td><td className="sig">{wall ? r.name : signalLink(r)}</td><td className="nw">{r.value_current ? <Value v={r.last_value} unit={r.unit} /> : null}</td><td><Reason code={r.last_reason_code} /></td><td>{r.target}</td><td>{r.category_name || r.category}</td><td className="nw">{hhmm(r.last_sample_utc)}</td></tr>)}
+    {data.slice(0, n).map(r => <tr key={r.id}><td><StateBadge state={r.state} grayKind={r.gray_kind} />{r.hold_kind && r.raw_state ? <span className="raw-state" data-raw={r.raw_state}> · {t('mw.real')} <Shape state={r.raw_state} grayKind={null} /> {stateLabel(r.raw_state, null)}</span> : null}</td><td className="sig">{wall ? r.name : signalLink(r)}</td><td>{r.value_current ? <Value v={r.last_value} unit={r.unit} /> : null}</td><td><Reason code={r.last_reason_code} /></td><td>{r.target}</td><td>{r.category_name || r.category}</td><td className="nw">{hhmm(r.last_sample_utc)}</td></tr>)}
   </tbody></table>{n < data.length ? <p className="more" data-testid="list-left">{t('problems.left_all', { n: data.length - n, list: left(rest) })}</p> : null}</div>;
 }
 const WIDGETS = { category_tiles: CategoryTiles, red_list: RedList, unknown_gray_list: GrayList, problem_list: ProblemList, platform_status: PlatformStatus, signal_table: () => <SignalTable /> };
@@ -205,12 +205,13 @@ export function Board({ uid, onTitle }) {
   if (b.error && (!b.data || b.error.status === 403 || b.error.status === 404)) return <p className="err" role="alert">{t('board.cannot', { uid })}</p>;
   if (!b.data) return <Loading />;
   return <>{b.error ? <p className="warn board-stale" role="status" data-testid="board-def-stale">{t('wall.def_stale')}</p> : null}<div className="grid" data-testid={`board-${uid}`}>
-    {(b.data.definition.widgets || []).map(w => {
+    {(b.data.definition.widgets || []).map((w, i) => {
+      const key = `${i}:${w.id ?? ''}`;   // (an id may be missing or there twice)
       const C = WIDGETS[w.kind];
       const title = w.title || t(`w.${w.kind}`);
       const style = { gridColumn: `span ${w.w || 12}` };
-      if (!C) return <section key={w.id} className="widget failed" style={style}>{t('board.unknown_widget', { kind: w.kind })}</section>;
-      return <Boundary key={w.id} title={title} style={style}><section className="widget" style={style} data-widget={w.kind}><h2>{title}</h2><C {...(w.options || {})} /></section></Boundary>;
+      if (!C) return <section key={key} className="widget failed" style={style}>{t('board.unknown_widget', { kind: w.kind })}</section>;
+      return <Boundary key={key} title={title} style={style}><section className="widget" style={style} data-widget={w.kind}><h2>{title}</h2><C {...(w.options || {})} /></section></Boundary>;
     })}
   </div></>;
 }

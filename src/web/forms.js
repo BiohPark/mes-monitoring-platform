@@ -2,11 +2,15 @@
 // starts with. A field's key is a path into the row ("config_json.url"); the form writes only the paths its controls
 // were used on — everything else of the row, known to this file or not, is sent back as it was read.
 //   kind: text | textarea | int | float | bool | select | ref | datetime | weekdays | pairs | conditions | auth | password
+//         | widgets | rotation (the rows of a board: boardform.jsx)
+//   swaps: another choice gives `field` another shape (`blank`); what it held is kept until the draft is replaced
+//   check (of a form): what it can say itself before the server is asked, [{ path, key, n }]
 //   empty: what an emptied control writes — 'null', 'omit' (the key is removed) or '' (default: omit inside a JSON
 //          column, null otherwise)
 //   label / hint: keys of strings.js
 // Weekdays are a bit mask, Monday first: Mon 1, Tue 2, Wed 4, Thu 8, Fri 16, Sat 32, Sun 64 (maintenance.js).
 import { displayTz } from './lib';
+import { blankDefinition, problems } from './boards.mjs';
 
 export const WEEKDAY_BITS = [1, 2, 4, 8, 16, 32, 64];
 export const HTTP_HEADERS = ['accept', 'accept-language', 'cache-control', 'user-agent', 'x-request-id'];
@@ -144,9 +148,18 @@ export const FORMS = {
       { key: 'disabled', kind: 'bool', label: 'f.user.disabled' },
     ],
   },
-  // boards are edited as JSON (their own editor comes with the change history, U3b)
   boards: { name: 'uid', key: 'uid', blank: { uid: '', kind: 'board', title: '', definition_json: { widgets: [] }, enabled: true },
-    cols: [{ key: 'uid', label: 'f.board.uid' }, { key: 'title', label: 'f.board.title' }, { key: 'kind', label: 'f.board.kind', opt: true }, { key: 'enabled', label: 'f.enabled', fmt: 'bool' }], fields: null },
+    cols: [{ key: 'uid', label: 'f.board.uid' }, { key: 'title', label: 'f.board.title' }, { key: 'kind', label: 'f.board.kind', opt: true }, { key: 'enabled', label: 'f.enabled', fmt: 'bool' }],
+    check: problems,
+    fields: [
+      { key: 'uid', kind: 'text', label: 'f.board.uid', hint: 'h.board.uid', required: true, max: 64, empty: '', onlyNew: true },
+      { key: 'title', kind: 'text', label: 'f.board.title', required: true, max: 128, empty: '' },
+      { key: 'enabled', kind: 'bool', label: 'f.enabled' },
+      { key: 'kind', kind: 'select', label: 'f.board.kind', options: [opt('board', 'o.board'), opt('rotation', 'o.rotation')], swaps: { field: 'definition_json', blank: blankDefinition } },
+      { key: 'definition_json.widgets', kind: 'widgets', label: 'f.board.widgets', hint: 'h.board.widgets', required: true, showIf: d => d.kind === 'board' },
+      { key: 'definition_json.boards', kind: 'rotation', label: 'f.board.boards', hint: 'h.board.boards', required: true, showIf: d => d.kind === 'rotation' },
+      { key: 'definition_json.interval_s', kind: 'int', label: 'f.board.interval', hint: 'h.board.interval', required: true, min: 5, max: 3600, showIf: d => d.kind === 'rotation' },
+    ] },
 };
 
 // the lists a tab needs for its references, its "used by" column and the switch-off sentence

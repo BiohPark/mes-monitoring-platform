@@ -8,8 +8,12 @@ import { api, useApi, href, wallOf, zonedToUtc, displayTz, useLeaveGuard, confir
 import { ENTITY_OF } from './changes.mjs';
 import { Loading, StateBadge, Reason } from './ui';
 import { useMaint } from './maint';
+import { Widgets, RotationBoards } from './boardform';
+import { NumberInput } from './number';
+import { word } from './boards.mjs';
 import { FORMS, NEEDS, REF, WEEKDAY_BITS, OPS, getAt, setAt, emptyOf, stripManaged, activeSignal, systemSignal } from './forms';
 
+const NONE = [];   // no paths: what an error of before was about says nothing about a number half typed now
 const LISTS = ['targets', 'sources', 'signals', 'policies', 'service_groups', 'categories', 'boards'];
 const fid = key => `fld-${key.replace(/\./g, '-')}`;
 const same = (a, b) => JSON.stringify(a) === JSON.stringify(b);
@@ -49,7 +53,7 @@ export function ProbeResult({ r }) {
 
 // --- controls that keep rows of their own while they are edited (a key being typed is not yet a key)
 function Pairs({ f, value, write, bad, id, describedBy, labelledBy }) {
-  const [rows, setRows] = useState(() => Object.entries(value && typeof value === 'object' ? value : {}).map(([k, v]) => ({ k, v: String(v ?? '') })));
+  const [rows, setRows] = useState(() => Object.entries(value && typeof value === 'object' ? value : {}).map(([k, v]) => ({ k, v: word(v) })));
   // a row without its name, or the same name twice, is not something to save quietly (one of the two would vanish)
   const check = next => { const ks = next.filter(r => r.k || r.v).map(r => r.k); bad(ks.some(k => !k) || new Set(ks).size !== ks.length ? t('form.pairs_bad') : null); };
   const put = next => { setRows(next); check(next); const o = {}; for (const r of next) if (r.k) o[r.k] = r.v; write(Object.keys(o).length ? o : emptyOf(f)); };
@@ -66,7 +70,7 @@ function Pairs({ f, value, write, bad, id, describedBy, labelledBy }) {
 const typeOfValue = v => (typeof v === 'number' ? 'number' : typeof v === 'boolean' ? 'bool' : 'text');
 const typed = r => (r.type === 'number' && r.value.trim() !== '' && Number.isFinite(Number(r.value)) ? Number(r.value) : r.type === 'bool' ? r.value === 'true' : r.value);
 function Conditions({ f, value, write, bad, id, describedBy, labelledBy }) {
-  const [rows, setRows] = useState(() => (Array.isArray(value) ? value : []).map(c => ({ orig: c, field: String(c.field ?? ''), op: String(c.op ?? '=='), value: String(c.value ?? ''), type: typeOfValue(c.value) })));
+  const [rows, setRows] = useState(() => (Array.isArray(value) ? value : []).map(c => { const o = c || {}; return { orig: c, field: word(o.field), op: word(o.op ?? '=='), value: word(o.value), type: typeOfValue(o.value) }; }));
   // a stored operand is written back as it is (null, a missing value, its type) until that row's value or type is edited
   const put = next => { setRows(next); bad(next.some(r => (r.touched || !r.orig) && r.type === 'number' && !(r.value.trim() !== '' && Number.isFinite(Number(r.value)))) ? t('form.bad_number') : null); write(next.length ? next.map(r => ({ ...(r.orig && typeof r.orig === 'object' ? r.orig : {}), field: r.field, op: r.op, ...(r.touched || !r.orig ? { value: typed(r) } : {}) })) : emptyOf(f)); };
   const up = (i, patch) => put(rows.map((x, j) => (j === i ? { ...x, ...patch, touched: x.touched || 'value' in patch || 'type' in patch } : x)));
@@ -87,7 +91,6 @@ function Conditions({ f, value, write, bad, id, describedBy, labelledBy }) {
 function ZonedTime({ value, write, bad, ...rest }) {
   const [zone] = useState(() => displayTz());
   const [text, setText] = useState(() => wallOf(value, zone));
-  useEffect(() => () => bad(null), []);   // eslint-disable-line react-hooks/exhaustive-deps -- gone from the form: its complaint goes with it
   return <><span className="muted hint" data-zone={zone}>{zone}</span><input {...rest} value={text} placeholder="2026-01-31 22:00" onChange={e => {
     const s = e.target.value; setText(s);
     if (s.trim() === '') { bad(null); write(null); return; }
@@ -96,7 +99,8 @@ function ZonedTime({ value, write, bad, ...rest }) {
   }} /></>;
 }
 
-function Field({ f, draft, set, errors, lists, spec, editing, secret, setSecret, setLocal, bump }) {
+function Field({ f, draft, set, errors, wrong, lists, spec, editing, creating, secret, setSecret, setLocal, bump, swap, forget }) {
+  useEffect(() => () => setLocal(f.key, null), []);   // eslint-disable-line react-hooks/exhaustive-deps -- gone from the form: its complaint goes with it
   const v = getAt(draft, f.key); const id = fid(f.key);
   const errId = `${id}-err`; const hintId = `${id}-hint`;
   const bad = errors && errors.length > 0;
@@ -104,33 +108,32 @@ function Field({ f, draft, set, errors, lists, spec, editing, secret, setSecret,
   const a11y = { id, 'aria-describedby': described, 'aria-invalid': bad || undefined, 'aria-required': f.required || undefined };
   const write = x => set(f.key, x);
   const text = e => write(e.target.value === '' ? emptyOf(f) : e.target.value);
-  const locked = !!f.onlyNew && editing;
+  const locked = !!f.onlyNew && (editing || creating);   // (creating: the row being made has what was sent)
   let control;
   if (f.kind === 'bool') control = <input type="checkbox" {...a11y} checked={!!v} onChange={e => write(e.target.checked)} />;
-  else if (f.kind === 'int' || f.kind === 'float') control = <input type="number" inputMode={f.kind === 'int' ? 'numeric' : 'decimal'} step={f.kind === 'int' ? 1 : 'any'} min={f.min} max={f.max} {...a11y} value={v ?? ''}
-    onChange={e => {   // half a number ("-", "1e") reads as empty: that is not a wish to clear the field
-      if (e.target.validity && e.target.validity.badInput) { setLocal(f.key, t('form.bad_number')); return; }
-      setLocal(f.key, null); write(e.target.value === '' || !Number.isFinite(Number(e.target.value)) ? emptyOf(f) : Number(e.target.value));
-    }} />;
-  else if (f.kind === 'textarea') control = <textarea {...a11y} className="short" spellCheck={false} value={v ?? ''} onChange={text} />;
-  else if (f.kind === 'select') control = <select {...a11y} disabled={locked} value={v ?? ''} onChange={e => { let d = e.target.value === '' ? emptyOf(f) : e.target.value; write(d); for (const k of f.clears || []) set(k, null); if (f.resets) { for (const [k, x] of Object.entries(f.resets(d))) set(k, x); bump(); } }}>
-    {f.none ? <option value="">{t(f.none)}</option> : null}{f.options.map(o => <option key={o.v} value={o.v}>{t(o.label)}</option>)}</select>;
+  else if (f.kind === 'int' || f.kind === 'float') control = <NumberInput inputMode={f.kind === 'int' ? 'numeric' : 'decimal'} step={f.kind === 'int' ? 1 : 'any'} min={f.min} max={f.max} {...a11y} value={v}
+    onHalf={() => setLocal(f.key, t('form.bad_number'))} onNumber={n => { setLocal(f.key, null); write(n === undefined ? emptyOf(f) : n); }} />;   // (half a number is not a wish to clear the field)
+  else if (f.kind === 'textarea') control = <textarea {...a11y} className="short" spellCheck={false} value={word(v)} onChange={text} />;
+  else if (f.kind === 'select') control = <select {...a11y} disabled={locked} value={word(v)} onChange={e => { if (f.swaps) { swap(f, e.target.value); return; } let d = e.target.value === '' ? emptyOf(f) : e.target.value; write(d); for (const k of f.clears || []) set(k, null); if (f.resets) { for (const [k, x] of Object.entries(f.resets(d))) set(k, x); bump(Object.keys(f.resets(d))); } }}>
+    {f.none ? <option value="">{t(f.none)}</option> : null}{(v == null || v === '' ? !f.none : !f.options.some(o => o.v === v)) ? <option value={word(v)}>{word(v) || t('o.choose')}</option> : null}{f.options.map(o => <option key={o.v} value={o.v}>{t(o.label)}</option>)}</select>;
   else if (f.kind === 'ref') {
     const name = typeof f.ref === 'function' ? f.ref(draft) : f.ref; const m = REF[name] || { value: 'id' };
     const rows = refRows(name, lists, spec, f, editing);
-    const known = rows.some(o => String(o.v) === String(v ?? ''));
-    control = <select {...a11y} disabled={locked} value={v ?? ''} onChange={e => write(e.target.value === '' ? emptyOf(f) : m.value === 'id' ? Number(e.target.value) : e.target.value)}>
-      <option value="">{t(f.none || 'o.choose')}</option>{v != null && !known ? <option value={v}>{String(v)}</option> : null}{rows.map(o => <option key={o.v} value={o.v}>{o.label}</option>)}</select>;
-  } else if (f.kind === 'auth') control = <select {...a11y} value={(v && v.type) || ''} onChange={e => write(e.target.value === '' ? undefined : { type: e.target.value })}>
+    const known = rows.some(o => String(o.v) === word(v));
+    control = <select {...a11y} disabled={locked} value={word(v)} onChange={e => write(e.target.value === '' ? emptyOf(f) : m.value === 'id' ? Number(e.target.value) : e.target.value)}>
+      <option value="">{t(f.none || 'o.choose')}</option>{v != null && !known ? <option value={word(v)}>{word(v)}</option> : null}{rows.map(o => <option key={o.v} value={o.v}>{o.label}</option>)}</select>;
+  } else if (f.kind === 'auth') control = <select {...a11y} value={word(v && v.type)} onChange={e => write(e.target.value === '' ? undefined : { type: e.target.value })}>
     <option value="">{t('o.auth_none')}</option><option value="basic">{t('o.auth_basic')}</option><option value="bearer">{t('o.auth_bearer')}</option></select>;
   else if (f.kind === 'datetime') control = <ZonedTime {...a11y} value={v} write={write} bad={m => setLocal(f.key, m)} />;
   else if (f.kind === 'weekdays') control = <span className="days" id={id} role="group" aria-labelledby={`${id}-lbl`} aria-describedby={described}>{WEEKDAY_BITS.map((b, i) => <label key={b}><input type="checkbox" checked={!!((v || 0) & b)}
     onChange={e => { const n = e.target.checked ? (v || 0) | b : (v || 0) & ~b; write(n || null); }} /> {t(`day.${i}`)}</label>)}</span>;
   else if (f.kind === 'pairs') control = <Pairs f={f} value={v} write={write} bad={m => setLocal(f.key, m)} id={id} describedBy={described} labelledBy={`${id}-lbl`} />;
   else if (f.kind === 'conditions') control = <Conditions f={f} value={v} write={write} bad={m => setLocal(f.key, m)} id={id} describedBy={described} labelledBy={`${id}-lbl`} />;
-  else if (f.kind === 'password') control = <input type="password" autoComplete="new-password" {...a11y} value={secret} onChange={e => { bump(false); setSecret(e.target.value); }} />;
-  else control = <input type="text" {...a11y} maxLength={f.max} readOnly={locked} value={v ?? ''} onChange={text} />;
-  const grouped = ['weekdays', 'pairs', 'conditions'].includes(f.kind);
+  else if (f.kind === 'widgets') control = <Widgets value={v} write={write} moved={() => forget(f.key)} wrong={wrong} errId={bad ? errId : undefined} bad={m => setLocal(f.key, m)} id={id} path={f.key} describedBy={described} labelledBy={`${id}-lbl`} />;
+  else if (f.kind === 'rotation') control = <RotationBoards value={v} write={write} moved={() => forget(f.key)} wrong={wrong} errId={bad ? errId : undefined} boards={lists.boards} self={draft.uid} id={id} path={f.key} describedBy={described} labelledBy={`${id}-lbl`} />;
+  else if (f.kind === 'password') control = <input type="password" autoComplete="new-password" {...a11y} value={secret} onChange={e => { bump(); setSecret(e.target.value); }} />;
+  else control = <input type="text" {...a11y} maxLength={f.max} readOnly={locked} value={word(v)} onChange={text} />;
+  const grouped = ['weekdays', 'pairs', 'conditions', 'widgets', 'rotation'].includes(f.kind);
   return <div className={`field${f.kind === 'bool' ? ' check' : ''}`} data-field={f.key}>
     {grouped ? <span className="lbl" id={`${id}-lbl`}>{t(f.label)}{f.required ? ' *' : ''}</span> : <label htmlFor={id}>{t(f.label)}{f.required ? ' *' : ''}</label>}
     {control}
@@ -209,13 +212,16 @@ export function AdminTab({ tab }) {
   const blank = useMemo(() => JSON.parse(JSON.stringify(spec.blank)), [spec]);
   const [base, setBase] = useState(null);            // the row being edited as the server last sent it (identity and tokens live here)
   const [draft, setDraft] = useState(blank); const [clean, setClean] = useState(blank);   // clean: the draft when nothing has been typed (null: a copy)
-  const [epoch, setEpoch] = useState(0);              // a new draft: row controls start over
+  const [epoch, setEpoch] = useState(0); const [again, setAgain] = useState({});   // a new draft: row controls start over (again: those of one field)
   const [jsonText, setJsonText] = useState(null); const [secret, setSecret] = useState('');
-  const [errs, setErrs] = useState({}); const [summary, setSummary] = useState([]); const [local, setLocalState] = useState({});
+  const [errs, setErrs] = useState({}); const [wrong, setWrong] = useState([]);   // (wrong: the paths the last errors were about)
+  const [summary, setSummary] = useState([]); const [local, setLocalState] = useState({});
   const [msg, setMsg] = useState(null); const [busy, setBusy] = useState(false); const [conflict, setConflict] = useState(null);
   const [advOpen, setAdvOpen] = useState(!spec.fields); const [focusTick, setFocusTick] = useState(0);
   const [probe, setProbe] = useState(null); const [probing, setProbing] = useState(false);
   const mounted = useRef(true); const rev = useRef(0); const gen = useRef(0); const probeCtl = useRef(null); const formRef = useRef(null);
+  const saves = useRef(0);   // how often a save was asked for
+  const stash = useRef({});   // (a board: what each kind held when the other was chosen)
   useEffect(() => () => { mounted.current = false; if (probeCtl.current) probeCtl.current.abort(); }, []);
   useEffect(() => { if (r.error) setSummary([r.error.message]); }, [r.error]);
   const editing = base != null;
@@ -223,11 +229,26 @@ export function AdminTab({ tab }) {
   useLeaveGuard(dirty);
   const fieldsFor = useCallback(d => (spec.fields || []).filter(f => !f.showIf || f.showIf(d)), [spec]);
   const fields = useMemo(() => fieldsFor(draft), [fieldsFor, draft]);
-  const bump = useCallback((rows = true) => { rev.current++; if (rows) setEpoch(e => e + 1); }, []);   // rows: the row controls start over from the draft
+  // typing that `set` does not see; keys: settings that were given another value — their fields start over from the draft,
+  // the others keep what is being typed in them
+  const bump = useCallback((keys = []) => {
+    rev.current++;
+    const hit = (spec.fields || []).map(f => f.key).filter(k => keys.some(x => k === x || k.startsWith(`${x}.`)));
+    if (hit.length) setAgain(a => ({ ...a, ...Object.fromEntries(hit.map(k => [k, (a[k] || 0) + 1])) }));
+  }, [spec]);
+  const forget = useCallback(k => setErrs(e => { if (!e[k]) return e; const n = { ...e }; delete n[k]; return n; }), []);
   const set = useCallback((path, v) => { rev.current++; setDraft(d => setAt(d, path, v)); setMsg(null); }, []);
-  const setLocal = useCallback((k, m) => setLocalState(s => { const n = { ...s }; if (m) n[k] = m; else delete n[k]; return n; }), []);
+  // (a text that is not a value counts as typing: the answer of a save in flight must not wipe it)
+  const setLocal = useCallback((k, m) => { if (m) rev.current++; setLocalState(s => { if ((s[k] || null) === (m || null)) return s; const n = { ...s }; if (m) n[k] = m; else delete n[k]; return n; }); }, []);
+  // a choice that gives another field another shape: what that field held is kept, and is back when the choice is
+  const swap = (f, v) => {
+    const { field, blank: empty } = f.swaps; const was = draft[f.key]; if (v === was) return;
+    if (!blankOf(was)) stash.current[word(was)] = draft[field];   // (no kind yet, after JSON without one: what is there belongs to the one chosen now)
+    const d = { ...draft, [f.key]: v, [field]: Object.hasOwn(stash.current, v) ? stash.current[v] : blankOf(was) && draft[field] != null ? draft[field] : empty(v) };
+    rev.current++; setDraft(d); setMsg(null); setErrs({}); setSummary([]);
+  };
   // a new draft: whatever was asked for the one before (a save, a test collection) no longer belongs on the screen
-  const start = (b, d, c) => { gen.current++; if (probeCtl.current) probeCtl.current.abort(); setProbing(false); setBusy(false); setBase(b); setDraft(d); setClean(c); setEpoch(e => e + 1); setJsonText(null); setSecret(''); setErrs({}); setSummary([]); setLocalState({}); setMsg(null); setConflict(null); setProbe(null); setAdvOpen(!spec.fields); };
+  const start = (b, d, c) => { gen.current++; stash.current = {}; if (probeCtl.current) probeCtl.current.abort(); setProbing(false); setBusy(false); setBase(b); setDraft(d); setClean(c); setEpoch(e => e + 1); setJsonText(null); setSecret(''); setErrs({}); setSummary([]); setLocalState({}); setMsg(null); setConflict(null); setProbe(null); setAdvOpen(!spec.fields); };
   const edit = x => { if (confirmDiscard()) { const d = stripManaged(x); start(x, d, d); } };
   const copy = x => {
     if (!confirmDiscard()) return;
@@ -241,10 +262,11 @@ export function AdminTab({ tab }) {
   // (list: the fields of the draft the errors are about — after JSON was applied, not the ones still on the screen)
   const show = (byField, all, list = fields) => {
     const fields = list;   // eslint-disable-line no-shadow
+    setWrong(Object.keys(byField || {}));
     const e = {}; const used = new Set();
     for (const [p, list] of Object.entries(byField || {})) {
       const f = fields.find(q => q.key === p) || fields.filter(q => p.startsWith(`${q.key}.`)).sort((a, b) => b.key.length - a.key.length)[0] || fields.find(q => q.key.startsWith(`${p}.`));
-      if (f) { e[f.key] = [...(e[f.key] || []), ...list]; for (const m of list) used.add(m); }
+      if (f) { e[f.key] = [...new Set([...(e[f.key] || []), ...list])]; for (const m of list) used.add(m); }
     }
     setErrs(e); setSummary((all || []).filter(m => !used.has(m)));
     if (fields.some(f => f.fold && e[f.key])) setAdvOpen(true);
@@ -252,31 +274,50 @@ export function AdminTab({ tab }) {
   };
   useEffect(() => {
     if (!focusTick || !formRef.current) return;
-    const first = fields.find(f => errs[f.key] || local[f.key]);
-    const el = first ? formRef.current.querySelector(`[data-field="${first.key}"] input, [data-field="${first.key}"] select, [data-field="${first.key}"] textarea, [data-field="${first.key}"] button`) : formRef.current.querySelector('.form-errors');
+    const first = fields.find(f => errs[f.key]);
+    // (a field of many rows: the input the error names, when there is one)
+    const paths = first ? wrong.filter(p => p.startsWith(`${first.key}.`)) : [];
+    const inputOf = p => {   // a setting without an input of its own: the row it is in
+      for (let q = p; q.length > first.key.length; q = q.slice(0, q.lastIndexOf('.'))) {
+        const x = [...formRef.current.querySelectorAll('[data-path]')].find(y => y.dataset.path === q);
+        if (x) return x.matches('.row') ? x.querySelector('select, [data-act=drop]') : x;
+      }
+      return null;
+    };
+    const exact = paths.map(inputOf).find(Boolean) || (first && formRef.current.querySelector(`[data-field="${first.key}"] [aria-invalid=true]`));
+    const el = exact || (first ? formRef.current.querySelector(`[data-field="${first.key}"] input, [data-field="${first.key}"] select, [data-field="${first.key}"] textarea, [data-field="${first.key}"] button:not(:disabled)`) : formRef.current.querySelector('.form-errors'));
     if (el) el.focus();
   }, [focusTick]);   // eslint-disable-line react-hooks/exhaustive-deps
 
-  // the draft as it will be sent: typed JSON that was not applied yet is applied first
+  // the draft as it will be sent: typed JSON that was not applied yet is applied first — over the saved row, as the
+  // server does it (a key the JSON leaves out stays what it is)
   const current = () => {
     if (jsonText == null) return draft;
     let o; try { o = JSON.parse(jsonText); } catch { o = null; }
     if (!o || typeof o !== 'object' || Array.isArray(o)) { setSummary([t('admin.bad_json')]); setErrs({}); setAdvOpen(true); setFocusTick(n => n + 1); return null; }
-    const d = stripManaged(o); rev.current++; setDraft(d); setJsonText(null); setEpoch(e => e + 1); setLocalState({});
+    const was = editing ? stripManaged(base) : {}; const d = { ...was, ...stripManaged(o), ...(keyName in was ? { [keyName]: was[keyName] } : {}) };   // (which row it is: not the JSON's to say)
+    rev.current++; stash.current = {}; setDraft(d); setJsonText(null); setEpoch(e => e + 1); setLocalState({});
     return d;
   };
-  const missing = d => {
+  const missing = (d, half = local) => {   // half: texts that are not values, by field
     const e = {};
     for (const f of (spec.fields || []).filter(q => !q.showIf || q.showIf(d))) {
-      if (local[f.key]) e[f.key] = [local[f.key]];
+      if (half[f.key]) e[f.key] = [half[f.key]];
       else if (f.kind === 'password') { if (!editing && !secret) e[f.key] = [t('form.required')]; }
       else if (f.required && blankOf(getAt(d, f.key))) e[f.key] = [t('form.required')];
     }
+    for (const p of spec.check ? spec.check(d) : []) e[p.path] = [t(p.key, { n: p.n })];
     return e;
   };
+  // what the server says about what was sent. Changed meanwhile, the third row may be another one: said above the form,
+  // not at a field
+  const refused = (b, at, d) => (rev.current === at ? show(b.fields, b.errors, fieldsFor(d)) : show({}, [t('form.refused_sent'), ...b.errors]));
+  // (a test collection's: what a save said meanwhile stays, and so does the focus — also when nothing was changed)
+  const testRefused = (b, at, asked, d) => (rev.current === at && saves.current === asked ? show(b.fields, b.errors, fieldsFor(d))
+    : setSummary(s => [...new Set([...s, ...(rev.current === at ? [] : [t('form.refused_sent')]), ...b.errors])]));
   const save = async () => {
-    const d = current(); if (!d) return;
-    const miss = missing(d);
+    saves.current++; const applied = jsonText != null; const d = current(); if (!d) return;
+    const miss = missing(d, applied ? {} : local);   // (what was half typed went with the fields the JSON replaced)
     if (Object.keys(miss).length) { setMsg(null); show(miss, [], fieldsFor(d)); return; }
     // a window that quiets many signals at once: said, with the number, before it is saved
     // (what will be stored: a field the draft does not carry is the stored row's, or the server's default — everything)
@@ -298,12 +339,13 @@ export function AdminTab({ tab }) {
       if (gen.current !== mine) { r.reload(); return; }   // another row was opened meanwhile: this answer is not about it
       const saved = stripManaged(row);
       setBase(row); setClean(saved); setErrs({}); setSummary([]);
-      if (rev.current === at) { setDraft(saved); setEpoch(e => e + 1); setSecret(''); setLocalState({}); }   // typed on while it was saving: that stays, and stays unsaved
+      if (rev.current === at) { stash.current = {}; setDraft(saved); setEpoch(e => e + 1); setSecret(''); setLocalState({}); }
+      else if (keyName in saved) setDraft(d => ({ ...d, [keyName]: saved[keyName] }));   // typed on while it was saving: that stays, and stays unsaved — but the row has its name now
       setMsg(t('admin.saved')); r.reload(); maint.reload();   // (the frame's maintenance line and the lists that count signals follow a save)
     } catch (e) {
       if (!mounted.current || gen.current !== mine) return;
       if (e.status === 409 && e.body && e.body.current) { setErrs({}); setSummary([]); setConflict(e.body.current); setFocusTick(n => n + 1); }
-      else if (e.status === 400 && e.body && e.body.errors) show(e.body.fields, e.body.errors, fieldsFor(d));
+      else if (e.status === 400 && e.body && e.body.errors) refused(e.body, at, d);
       else { setErrs({}); setSummary([e.message]); setFocusTick(n => n + 1); }
     } finally { if (mounted.current && gen.current === mine) setBusy(false); }
   };
@@ -321,7 +363,7 @@ export function AdminTab({ tab }) {
       if (gen.current !== mine) { r.reload(); return; }
       const saved = stripManaged(row);
       setBase(row); setClean(saved); setErrs({}); setSummary([]);
-      if (rev.current === at) { setDraft(saved); setEpoch(e => e + 1); setLocalState({}); }
+      if (rev.current === at) { stash.current = {}; setDraft(saved); setEpoch(e => e + 1); setLocalState({}); }
       setMsg(t('form.reverted', { v: row.version })); r.reload();
     } catch (e) {
       if (!mounted.current || gen.current !== mine) return;
@@ -338,7 +380,7 @@ export function AdminTab({ tab }) {
     const d = current(); if (!d) return;
     if (probeCtl.current) probeCtl.current.abort();
     const c = (probeCtl.current = new AbortController());
-    const limit = Math.min(Number(d.timeout_ms) || 5000, 30000);
+    const limit = Math.min(Number(d.timeout_ms) || 5000, 30000); const at = rev.current; const asked = saves.current;
     setProbing(true); setProbe(null);
     try {
       const out = await api('/api/v1/admin/sources/test', { method: 'POST', signal: c.signal, timeoutMs: limit + 10000,
@@ -346,7 +388,7 @@ export function AdminTab({ tab }) {
       if (!c.signal.aborted) setProbe({ ...out, cut: Number(d.timeout_ms) > 30000 });
     } catch (e) {
       if (c.signal.aborted) return;
-      if (e.status === 400 && e.body && e.body.errors) { show(e.body.fields, e.body.errors, fieldsFor(d)); setProbe({ error: t('form.test_invalid') }); }
+      if (e.status === 400 && e.body && e.body.errors) { testRefused(e.body, at, asked, d); setProbe({ error: t('form.test_invalid') }); }
       else setProbe({ error: e.status === 422 ? (d.source_type === 'sql_scan' && e.body && e.body.hint ? t('form.test_422_sql', { hint: e.body.hint }) : t('form.test_422_http')) : e.status === 429 ? t('form.test_busy') : e.message });
     } finally { if (!c.signal.aborted) setProbing(false); }
   };
@@ -381,17 +423,19 @@ export function AdminTab({ tab }) {
       <h2 id="form-title">{editing ? t('admin.editing', { k: nameOf(base) }) : clean == null ? t('form.copy_title') : t('admin.new')}</h2>
       <p className="muted">{t('form.hint')}</p>
       {editing && ENTITY_OF[tab] ? <p><a data-testid="history-link" href={href(['admin', 'audit'], { entity: ENTITY_OF[tab], entity_id: base[keyName] })}>{t('form.history')}</a></p> : null}
+      {tab === 'boards' && editing && base.enabled ? <p><a data-testid="wall-link" href={href(['wall', base.uid])} target="_blank" rel="noopener noreferrer">{t('board.on_wall')}</a> <span className="muted">{t('board.on_wall_hint')}</span></p> : null}
       <div className="form-errors" role="alert" tabIndex={-1}>
         {summary.length ? <ul className="err">{summary.map((m, i) => <li key={i}>{m}</li>)}</ul> : null}
         {conflict ? <p className="err">{t('form.conflict')} <button type="button" onClick={takeCurrent}>{t('form.load_current')}</button></p> : null}
       </div>
       {jsonText != null ? <p className="warn" data-testid="json-pending">{t('form.json_pending')} <button type="button" onClick={() => setJsonText(null)}>{t('form.json_discard')}</button></p> : null}
       <fieldset className="plain" disabled={jsonText != null}>
-      {fields.filter(f => !f.fold).map(f => <Field key={`${f.key}#${epoch}`} f={f} draft={draft} set={set} errors={errs[f.key] || (local[f.key] ? [local[f.key]] : null)} lists={lists} spec={spec} editing={editing} secret={secret} setSecret={setSecret} setLocal={setLocal} bump={bump} />)}
+      {fields.filter(f => !f.fold).map(f => <Field key={`${f.key}#${epoch}.${again[f.key] || 0}`} f={f} swap={swap} draft={draft} set={set} errors={errs[f.key] || (local[f.key] ? [local[f.key]] : null)} wrong={errs[f.key] ? wrong : NONE} forget={forget} lists={lists} spec={spec} editing={editing} creating={busy && !editing} secret={secret} setSecret={setSecret} setLocal={setLocal} bump={bump} />)}
       </fieldset>
+      {tab === 'boards' && editing && draft.kind !== base.kind ? <p className="warn" data-testid="kind-note">{t('board.kind_note')}</p> : null}
       <OffNote tab={tab} base={base} draft={draft} lists={lists} />
       {spec.json === false && !folded.length ? null : <details className="adv" open={advOpen} onToggle={e => setAdvOpen(e.currentTarget.open)}><summary>{t('form.advanced')}</summary>
-        <fieldset className="plain" disabled={jsonText != null}>{folded.map(f => <Field key={`${f.key}#${epoch}`} f={f} draft={draft} set={set} errors={errs[f.key] || (local[f.key] ? [local[f.key]] : null)} lists={lists} spec={spec} editing={editing} secret={secret} setSecret={setSecret} setLocal={setLocal} bump={bump} />)}</fieldset>
+        <fieldset className="plain" disabled={jsonText != null}>{folded.map(f => <Field key={`${f.key}#${epoch}.${again[f.key] || 0}`} f={f} draft={draft} set={set} errors={errs[f.key] || (local[f.key] ? [local[f.key]] : null)} wrong={errs[f.key] ? wrong : NONE} forget={forget} lists={lists} spec={spec} editing={editing} creating={busy && !editing} secret={secret} setSecret={setSecret} setLocal={setLocal} bump={bump} />)}</fieldset>
         {spec.json === false ? null : <><label className="block">{t('admin.json')}<textarea className="json" value={view} spellCheck={false} onChange={e => { rev.current++; setJsonText(e.target.value); setMsg(null); }} /></label>
           <div className="row"><button type="button" disabled={jsonText == null} onClick={() => { if (current()) { setErrs({}); setSummary([]); } }}>{t('form.apply_json')}</button><span className="muted">{t('form.json_hint')}</span></div></>}
       </details>}
@@ -402,6 +446,6 @@ export function AdminTab({ tab }) {
       <div role="status">{msg ? <p className="ok">{msg}</p> : null}
         {spec.test ? <div data-testid="draft-test">{probe ? <><ProbeResult r={probe} />{probe.cut ? <p className="muted">{t('form.test_cut')}</p> : null}</> : null}</div> : null}</div>
     </section>
-    {spec.preview && lists.ready ? <PolicyPreview key={`${draft.signal_id ?? ''}:${base ? base.version : ''}`} signalId={draft.signal_id ?? null} draft={draft} /> : null}
+    {spec.preview && lists.ready ? <PolicyPreview key={`${word(draft.signal_id)}:${base ? base.version : ''}`} signalId={draft.signal_id ?? null} draft={draft} /> : null}
   </div>;
 }

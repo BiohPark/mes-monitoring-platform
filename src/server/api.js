@@ -54,13 +54,15 @@ class Invalid extends Error { constructor(errors, fields = {}) { super('invalid'
 // left out here (it is still in `errors`).
 const CONFIG_WORDS = { url: 'url', method: 'method', body: 'body', conditions: 'conditions', condition: 'conditions', a: 'conditions', values: 'values', value: 'values',
   headers: 'headers', header: 'headers', auth: 'auth', 'auth.type': 'auth', server: 'server', port: 'port', database: 'database', trust_cert: 'trust_cert', user_env: 'user_env', password_env: 'password_env', 'query:': 'query', encrypt: 'encrypt' };
-const WORDS = { definition: 'definition_json', failure_overrides: 'failure_overrides_json', 'failure_overrides:': 'failure_overrides_json', 'scope_id:': 'scope_id', 'wall_board_uid:': 'wall_board_uid', a: 'start_utc', widget: 'definition_json' };
+const WORDS = { definition: 'definition_json', failure_overrides: 'failure_overrides_json', 'failure_overrides:': 'failure_overrides_json', 'scope_id:': 'scope_id', 'wall_board_uid:': 'wall_board_uid', a: 'start_utc', 'definition:': 'definition_json', rotation: 'kind' };
 function fieldsOf(cols, errs, config = null) {
   const out = {};
   const add = (k, m) => { (out[k] = out[k] || []).push(m); };
   for (const m of errs) {
     const cfg = /^config\.([A-Za-z0-9_.]+)/.exec(m);
     if (cfg) { add(`config_json.${cfg[1].replace(/\.$/, '')}`, m); continue; }
+    const def = 'definition_json' in cols && /^definition\.([A-Za-z0-9_.]+)/.exec(m);   // definition.widgets.1.w: a board's own path, down to the row
+    if (def) { add(`definition_json.${def[1].replace(/\.$/, '')}`, m); continue; }
     const w = m.split(/[\s.]/)[0]; const w2 = m.split(/\s/)[0];
     if (w in cols || w === 'password') add(w, m);
     else if (Object.hasOwn(WORDS, w2) && WORDS[w2] in cols) add(WORDS[w2], m);
@@ -797,34 +799,38 @@ function createApi({ pool, engine, log = () => {}, cookieSecure: cookieSecureOpt
     boards: { table: 'board', key: 'uid', cols: { uid: 'str', kind: 'str', title: 'str', definition_json: 'json', enabled: 'bit', version: 'int', origin: 'str', updated_by: 'str' },
       defaults: { kind: 'board', enabled: true, version: 1, origin: 'user' },
       async check(o, errs, before, actor, { req }) {
-        if (!/^[a-z0-9-]{1,64}$/.test(o.uid || '')) errs.push('uid must be lowercase letters, digits or -');
+        const own = typeof o.uid === 'string' ? o.uid : '';   // (JSON can hold an object there, which is no text)
+        if (!/^[a-z0-9-]{1,64}$/.test(own)) errs.push('uid must be lowercase letters, digits or -');
         if (!o.title || typeof o.title !== 'string') errs.push('title is required'); else if (o.title.length > 128) errs.push('title must be at most 128 characters');
         const d = o.definition_json && typeof o.definition_json === 'object' && !Array.isArray(o.definition_json) ? o.definition_json : {};
         // every signed-in account reads a board: nothing secret-looking belongs in one
-        if (hasSecret(d) || hasSecret(o.title)) errs.push('definition: a board holds no passwords, tokens or keys');
+        // (and nothing more is said about it: the answers below repeat what they refuse)
+        if (hasSecret(d) || hasSecret(o.title)) { errs.push('definition: a board holds no passwords, tokens or keys'); return; }
         if (o.kind === 'board') {
           if (!Array.isArray(d.widgets) || !d.widgets.length) errs.push('definition.widgets must be a non-empty list');
-          for (const w of Array.isArray(d.widgets) ? d.widgets : []) {
-            if (!w || typeof w !== 'object' || Array.isArray(w)) { errs.push('definition.widgets: every widget is an object'); continue; }
-            if (!WIDGETS.includes(w.kind)) errs.push(`widget kind "${w.kind}" is not one of ${WIDGETS.join(', ')}`);
-            if (w.kind === 'problem_list' && w.options != null && (typeof w.options !== 'object' || Array.isArray(w.options) || (w.options.max !== undefined && !isInt(w.options.max, 1, 50)))) errs.push('problem_list: options.max must be 1..50');
-            if (w.w != null && !isInt(w.w, 1, 12)) errs.push('widget w must be 1..12');
-            for (const k of ['id', 'title']) if (w[k] != null && typeof w[k] !== 'string') errs.push(`widget ${k} must be text`);   // (the screen prints them)
+          for (const [i, w] of (Array.isArray(d.widgets) ? d.widgets : []).entries()) {
+            const at = `definition.widgets.${i}`;
+            if (!w || typeof w !== 'object' || Array.isArray(w)) { errs.push(`${at}: every widget is an object`); continue; }
+            if (!WIDGETS.includes(w.kind)) errs.push(`${at}.kind ${typeof w.kind === 'string' ? `${JSON.stringify(w.kind)} ` : ''}is not one of ${WIDGETS.join(', ')}`);
+            if (w.kind === 'problem_list' && w.options != null && (typeof w.options !== 'object' || Array.isArray(w.options) || (w.options.max !== undefined && !isInt(w.options.max, 1, 50)))) errs.push(`${at}.options.max must be 1..50`);
+            if (w.w != null && !isInt(w.w, 1, 12)) errs.push(`${at}.w must be 1..12`);
+            for (const k of ['id', 'title']) if (w[k] != null && typeof w[k] !== 'string') errs.push(`${at}.${k} must be text`);   // (the screen prints them)
           }
         } else if (o.kind === 'rotation') {
           if (!Array.isArray(d.boards) || !d.boards.length) errs.push('definition.boards must list board uids');
           const members = [];
-          for (const u of Array.isArray(d.boards) ? d.boards : []) {
-            if (String(u).toLowerCase() === String(o.uid).toLowerCase()) { errs.push('definition.boards: a rotation cannot show itself'); continue; }
-            const b = (await req().input('u', sql.NVarChar(64), String(u)).query("SELECT uid, kind FROM board WHERE uid = @u")).recordset[0];
-            if (!b || b.kind !== 'board') errs.push(`definition.boards: ${u} is not a board`); else members.push(b.uid);   // stored as the board has it
+          for (const [i, u] of (Array.isArray(d.boards) ? d.boards : []).entries()) {
+            if (typeof u !== 'string') { errs.push(`definition.boards.${i}: not the uid of a board`); continue; }
+            if (own && u.toLowerCase() === own.toLowerCase()) { errs.push(`definition.boards.${i}: a rotation cannot show itself`); continue; }
+            const b = (await req().input('u', sql.NVarChar(64), u).query("SELECT uid, kind FROM board WHERE uid = @u")).recordset[0];
+            if (!b || b.kind !== 'board') errs.push(`definition.boards.${i}: ${u} is not a board`); else members.push(b.uid);   // stored as the board has it
           }
           if (Array.isArray(d.boards)) o.definition_json = { ...d, boards: members };
           // this board, shown by another rotation, would make that rotation show a rotation (saves are one at a time)
-          for (const r of (await req().input('u', sql.NVarChar(64), o.uid).query("SELECT uid, definition_json FROM board WHERE kind = 'rotation' AND uid <> @u")).recordset) {
+          for (const r of (await req().input('u', sql.NVarChar(64), own).query("SELECT uid, definition_json FROM board WHERE kind = 'rotation' AND uid <> @u")).recordset) {
             let list = []; try { list = JSON.parse(r.definition_json).boards; } catch { /* none */ }
             if (!Array.isArray(list)) list = [];
-            if (list.some(x => String(x).toLowerCase() === String(o.uid).toLowerCase())) errs.push(`rotation ${r.uid} shows this board: it must stay a board`);
+            if (list.some(x => typeof x === 'string' && x.toLowerCase() === own.toLowerCase())) errs.push(`rotation ${r.uid} shows this board: it must stay a board`);
           }
           if (!isInt(d.interval_s, 5, 3600)) errs.push('definition.interval_s must be 5..3600');
         } else errs.push('kind must be board or rotation');

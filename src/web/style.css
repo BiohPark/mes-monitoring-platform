@@ -13,6 +13,7 @@ a { color: var(--link); }
 button, input, select, textarea { font: inherit; }
 button { background: #2b3440; color: var(--text); border: 1px solid var(--edge); border-radius: 6px; padding: 6px 12px; cursor: pointer; min-height: 32px; }
 button:hover { background: #354050; }
+button:disabled, button:disabled:hover { background: transparent; color: var(--muted); border-style: dashed; cursor: default; }
 input, select, textarea { background: #0b0f13; color: var(--text); border: 1px solid var(--edge); border-radius: 6px; padding: 6px 8px; min-height: 32px; }
 input[type=checkbox] { width: 16px; height: 16px; min-height: 0; padding: 0; margin: 0; flex: none; }
 label.check { display: inline-flex; align-items: center; gap: 6px; }
@@ -91,6 +92,13 @@ label.block { display: grid; gap: 4px; }
 .field .rows .row { margin-top: 0; margin-bottom: 6px; flex-wrap: wrap; } .field .rows .row input, .field .rows .row select { min-width: 0; flex: 1 1 90px; }
 .field .days { display: flex; flex-wrap: wrap; gap: 4px 12px; } .field .days label { display: inline-flex; align-items: center; gap: 4px; min-height: 24px; }
 .form-errors:focus { outline: 2px solid var(--focus); outline-offset: 2px; } .form-errors ul { margin: 0; padding-left: 18px; }
+/* the rows of a board: what a row is, then its size and its buttons */
+.board-rows .row { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)) auto; align-items: end; gap: 6px 8px; padding-bottom: 8px; border-bottom: 1px solid var(--line); }
+.board-rows .row label { display: grid; gap: 2px; min-width: 0; } .board-rows .row label > span { font-size: 12px; color: var(--muted); }
+.board-rows .row label.n { grid-column: span 2; } .board-rows .row .acts { display: flex; gap: 6px; justify-content: end; grid-column: 3; } .board-rows .row .err { grid-column: span 2; }
+.board-rows .row label.k:first-child:nth-last-child(2) { grid-column: span 2; }
+.board-sketch { display: grid; grid-template-columns: repeat(12, minmax(0, 1fr)); gap: 4px; margin-top: 10px; }
+.board-sketch > span { min-width: 0; padding: 6px 4px; border: 1px solid var(--line); font-size: 12px; color: var(--muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 fieldset.plain { border: 0; margin: 0; padding: 0; min-width: 0; }
 details.adv { margin: 12px 0; } details.adv > summary { cursor: pointer; color: var(--muted); }
 .probe-result ul.would { margin: 2px 0 6px; padding-left: 18px; list-style: none; }

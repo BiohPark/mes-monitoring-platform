@@ -140,6 +140,7 @@ test('U3b: the audit screen — address filters, sentences, the fields that diff
     await seen('[data-testid=admin-boards] table');
     await page.click('[data-testid=admin-boards] button[aria-label="고치기: t1-summary"]');
     await seen('[data-testid=to-preset]');
+    await page.click('details.adv > summary');
     await page.fill('textarea.json', JSON.stringify({ uid: 't1-summary', kind: 'board', title: 'Typing', definition_json: { widgets: [{ id: 'r', kind: 'red_list' }] }, enabled: true }));
     await page.click('[data-testid=to-preset]');
     await seen('.form-errors:has-text("저장하지 않은 내용")');

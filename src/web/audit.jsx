@@ -12,8 +12,8 @@ const ENTITIES = [...Object.keys(TABS), 'alert', 'setting', 'audit_log', 'diagno
 const ACTIONS = ['create', 'update', 'revert', 'ack', 'unack', 'ack_expired', 'take', 'release', 'note', 'login', 'login_failed', 'login_throttled', 'login_many_failures', 'password_change', 'password_change_failed', 'export', 'import', 'probe', 'test', 'host_check', 'store_outage'];
 const PAGE = 50;
 const word = (kind, k) => (hasKey(`audit.${kind}.${k}`) ? t(`audit.${kind}.${k}`) : String(k ?? ''));
-// (a board is edited as JSON: its form has no fields to take the names from)
-const LABELS = { app_user: { source: 'audit.f.source', reason: 'audit.f.reason' }, board: { title: 'f.board.title', kind: 'f.board.kind', enabled: 'f.enabled' } };
+// (names of what is in no form)
+const LABELS = { app_user: { source: 'audit.f.source', reason: 'audit.f.reason' } };
 export const fieldLabel = (entity, path) => { const tab = TABS[entity]; const f = tab && FORMS[tab] && (FORMS[tab].fields || []).find(x => x.key === path); const k = f ? f.label : (LABELS[entity] || {})[path]; return k ? t(k) : null; };
 const shown = v => { if (typeof v === 'string' && /^dir_[a-z_]+$/.test(v)) { const k = `audit.reason.${v}`; const w = t(k); if (w !== k) return w; }   // why a sign-in failed
   const s = text(v); return s == null || s === '' ? t('common.none') : s; };
