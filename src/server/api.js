@@ -41,7 +41,7 @@ const SETTING_LIMITS = {
   ack_expire_h: [0, 168],   // an acknowledgement ends after this many hours; 0: it does not
   accept_hours: [24, 72],   // samples for older hours are late (not summarized); raising it never reopens a closed hour
 };
-const SYSTEM_SETTINGS = ['finalized_before_utc', 'finalize_pending_utc', 'engine_generation', 'last_purge_local_date', 'stopped_utc'];
+const SYSTEM_SETTINGS = ['finalized_before_utc', 'finalize_pending_utc', 'engine_generation', 'last_purge_local_date', 'stopped_utc', 'hourly_purged_before_utc'];
 const { SECRETISH, hasSecret, maskText, changedKeys, csvCell } = require('./redact');
 const { BOARDS: PRESETS } = require('./presets');
 const PRESET_UIDS = new Set(PRESETS.map(b => b.uid.toLowerCase()));
@@ -495,7 +495,7 @@ function createApi({ pool, engine, log = () => {}, cookieSecure: cookieSecureOpt
       SELECT id, code, name, sort FROM signal_category WHERE code <> 'platform' ORDER BY sort;
       SELECT TOP (1) at_utc, cycle_ms, sources_run, target_fail, collector_fail, skipped, process_start_utc, restart_count FROM heartbeat ORDER BY id DESC;
       SELECT [key], value FROM setting WHERE [key] IN ('self_stale_s', 'display_tz', 'ack_expire_h');
-      SELECT COUNT(*) AS n FROM state_transition WHERE kind = 'shown' AND at_utc >= CAST(CAST(CAST((SYSUTCDATETIME() AT TIME ZONE 'UTC') AT TIME ZONE 'Korea Standard Time' AS date) AS datetime2) AT TIME ZONE 'Korea Standard Time' AT TIME ZONE 'UTC' AS datetime2);
+      SELECT COUNT(*) AS n FROM state_transition WHERE kind = 'shown' AND at_utc < DATEADD(minute, 5, SYSUTCDATETIME()) AND at_utc >= CAST(CAST(CAST((SYSUTCDATETIME() AT TIME ZONE 'UTC') AT TIME ZONE 'Korea Standard Time' AS date) AS datetime2) AT TIME ZONE 'Korea Standard Time' AT TIME ZONE 'UTC' AS datetime2);
       SELECT COUNT(*) AS n FROM alert WHERE status <> 'resolved';
       -- the engine's own signals by their fixed key (enabled or not; a site signal in the platform category is not them)
       SELECT s.metric, st.state, st.last_reason_code, st.last_value, st.last_sample_utc FROM signal s JOIN signal_category c ON c.id = s.category_id

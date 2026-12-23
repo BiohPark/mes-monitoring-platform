@@ -4,7 +4,7 @@
 // put into the database by hand (a site host name such as SITEHOST01 passes any shape test) is never repeated outward.
 // test/t-diag2.test.js checks that every reason literal in src/server is listed here or in the migrations' map rows.
 const REASONS = new Set([
-  'no_data', 'awaiting_samples', 'stale', 'not_collectable', 'source_unsupported', 'key_changed', 'switched_on', 'unclassified', 'gray_escalated',
+  'no_data', 'awaiting_samples', 'stale', 'not_collectable', 'source_unsupported', 'key_changed', 'switched_on', 'unclassified', 'gray_escalated', 'plat_clock', 'clock_set_back',
   'signal_disabled', 'target_disabled', 'source_disabled', 'hold', 'maintenance', 'hold_released', 'hold_ended', 'recovered',
   'not_express', 'capacity_query_failed', 'http_body_parse', 'sql_result_shape', 'sql_value_truncated',
   'secret_env_forbidden', 'secret_env_missing',

@@ -57,8 +57,9 @@ for (const how of ['restarted', 'asleep']) {
       const months = [...new Set([t.T0, t.clock].map(x => new Date(x + 9 * HOUR).toISOString().slice(0, 7)))];
       const greenS = async () => { let n = 0; for (const m of months) n += ((await reads.monthly(t.pool, m)).signals.find(x => x.id === sig || x.signal_id === sig) || { seconds: {} }).seconds.green || 0; return n; };
       const before = await greenS(); await finalize(t.pool, { maxHours: 100 }); const after = await greenS();
-      // (the report runs to the real clock's now, where the last state still stands)
-      const want = (stale - green) + (Date.now() - t.T0) / 1000 - (await t.shown(sig)).pop()[0];
+      // (the last sample's hour counts to its end; the hour after it, before the real clock's now, has none — E1: an hour
+      // not closed yet is read by the rule that closes it)
+      const want = (stale - green) + (Math.ceil(t.clock / HOUR) * HOUR - t.T0) / 1000 - (await t.shown(sig)).pop()[0];
       for (const [w, n] of [['before', before], ['after', after]]) assert.ok(Math.abs(n - want) < 20, `${w} the hours are closed: ${n} s Green, not ${want}`);
       const first = (await t.q(`SELECT TOP (1) green_s, unknown_s FROM sample_hourly WHERE signal_id = ${sig} AND is_final = 1 ORDER BY hour_utc`))[0];
       assert.ok(first && Math.abs(first.green_s - (stale - green)) <= 2, `the hour it was switched off in: ${JSON.stringify(first)}`);
@@ -147,7 +148,7 @@ test('the last heartbeat before the absence cannot be read at the return: that c
     const k = (await t.shown(sig)).length; const beats = async () => (await t.q('SELECT COUNT(*) AS n FROM heartbeat'))[0].n;
     t.clock += 60 * HOUR; await t.restart(); const n = await beats();
     const request = t.pool.request; let failed = 0;
-    t.pool.request = function () { const r = request.call(this); const query = r.query; r.query = function (q) { if (typeof q === 'string' && /^SELECT MAX\(at_utc\) AS at FROM heartbeat/.test(q) && !failed++) return Promise.reject(new Error('no')); return query.apply(this, arguments); }; return r; };
+    t.pool.request = function () { const r = request.call(this); const query = r.query; r.query = function (q) { if (typeof q === 'string' && /^SELECT TOP \(1\) at_utc AS at FROM heartbeat/.test(q) && !failed++) return Promise.reject(new Error('no')); return query.apply(this, arguments); }; return r; };
     try { await t.app.engine.runCycle().catch(() => {}); } finally { t.pool.request = request; }
     assert.strictEqual(failed, 1); assert.strictEqual(await beats(), n);
     t.clock += MIN; await t.run(1);
@@ -205,16 +206,19 @@ test('a Red skipped like that hides nothing of the absence after it', { skip: sk
   } finally { await t.close(); }
 });
 
-test('a clock set back behind the closed hours: nothing is added to them', { skip: skipNoDb, timeout: 180e3 }, async () => {
+test('a clock behind the closed hours: judged from now on, nothing before now, no sample in them', { skip: skipNoDb, timeout: 180e3 }, async () => {
   const t = await setup('u7k');
   try {
     const sig = await t.signal(await t.source(), 's', { stale_after_s: 0 });
     await t.run(11); const k = (await t.shown(sig)).length;
     t.clock += 5 * HOUR;
     await t.pool.request().input('v', new Date(t.clock + HOUR).toISOString()).query("UPDATE setting SET value = @v WHERE [key] = 'finalized_before_utc'; IF @@ROWCOUNT = 0 INSERT setting ([key], value) VALUES ('finalized_before_utc', @v)");
-    await t.run(2);
-    assert.strictEqual((await t.shown(sig)).length, k);
-    assert.ok(!t.logs().some(e => e.event === 'absence_recorded'));
+    const from = (t.clock - t.T0) / 1000; const raw = async () => (await t.q('SELECT COUNT(*) AS n FROM sample_raw'))[0].n; const n = await raw();
+    await t.run(3);
+    const h = (await t.shown(sig)).slice(k);
+    assert.deepStrictEqual(h.map(x => x.slice(1, 3)), [['green', 'gray'], ['gray', 'green']]);
+    assert.ok(h.every(x => x[0] >= from), 'the silence is said when it is found, not where it began');
+    assert.deepStrictEqual([await raw(), (await t.q(`SELECT COUNT(*) AS n FROM late_samples WHERE signal_id = ${sig}`))[0].n], [n, 3]);
   } finally { await t.close(); }
 });
 

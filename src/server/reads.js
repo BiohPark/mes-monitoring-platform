@@ -4,7 +4,7 @@
 // here, by the local start of each UTC hour in the validated display_tz (any offset, also 30/45 minutes and DST): an
 // hour belongs to the day/month in which it starts locally, and seconds are never split at local midnight.
 const { sql } = require('./db');
-const { stateSeconds, keyOf, localParts, HOUR, SYSTEM_SIGNAL, LIMITS } = require('./retention');
+const { keyOf, localParts, HOUR, SYSTEM_SIGNAL, LIMITS, SHOWN_COLS, inForce, closedFor, liveSeconds } = require('./retention');
 const { localToUtc } = require('./maintenance');
 const { staleAfterMs, silenceLimitMs } = require('./rag');
 
@@ -107,6 +107,7 @@ async function series(pool, id, q) {
 // "Shown" is what was recorded: while the engine is stopped nothing is recorded, so a reader lays the sample gaps of
 // the series over it. At most STATE_CAP changes: beyond it the latest ones are answered, truncated is true and start
 // is null (the state before the first answered change is not made up). Nothing after the database's now (as_of_utc).
+// Of changes whose times and ids disagree (the clock was set back) the later id holds: inForce in retention.js.
 const STATE_CAP = 2000;
 async function states(pool, id, q) {
   const from = utcParam(q.from, 'from'); const to = utcParam(q.to, 'to');
@@ -117,15 +118,18 @@ async function states(pool, id, q) {
   const asOf = new Date(head.n); const end = asOf < to ? asOf : to;
   const shape = r => ({ id: String(r.id), at_utc: r.at_utc, to_state: r.to_state, gray_kind: r.gray_kind, key: keyOf(r.to_state, r.gray_kind, r.reason_code), reason_code: r.reason_code, value: r.value });
   const bind = r => r.input('s', sql.Int, id).input('f', sql.DateTime2(3), from).input('e', sql.DateTime2(3), end);
-  const rows = end > from ? (await bind(pool.request()).input('n', sql.Int, STATE_CAP + 1).query(`SELECT TOP (@n) id, at_utc, to_state, gray_kind, reason_code, value FROM state_transition
+  const rows = end > from ? (await bind(pool.request()).input('n', sql.Int, STATE_CAP + 1).query(`SELECT TOP (@n) ${SHOWN_COLS} FROM state_transition
     WHERE signal_id = @s AND kind = 'shown' AND at_utc >= @f AND at_utc < @e ORDER BY at_utc DESC, id DESC`)).recordset : [];
-  const truncated = rows.length > STATE_CAP;
-  const changes = rows.slice(0, STATE_CAP).reverse().map(shape);
-  // a range that begins after now has no state yet: nothing is answered ahead of the database's clock
-  const st = truncated || !(end > from) ? null : (await bind(pool.request()).query(`SELECT TOP (1) id, at_utc, to_state, gray_kind, reason_code, value FROM state_transition
-    WHERE signal_id = @s AND kind = 'shown' AND at_utc < @f ORDER BY at_utc DESC, id DESC`)).recordset[0];
+  const truncated = rows.length > STATE_CAP; if (truncated) rows.length = STATE_CAP;
+  // the state before the first of them (of a cut list: only to know which of its rows still hold; it is not answered).
+  // A range that begins after now has no state yet: nothing is answered ahead of the database's clock
+  const before = truncated ? new Date(rows[rows.length - 1].at_utc) : from;
+  const st = !(end > from) ? null : (await pool.request().input('s', sql.Int, id).input('f', sql.DateTime2(3), before).query(`SELECT TOP (1) ${SHOWN_COLS} FROM state_transition
+    WHERE signal_id = @s AND kind = 'shown' AND at_utc < @f ORDER BY id DESC`)).recordset[0] || null;
+  const byId = (a, b) => (BigInt(a.id) < BigInt(b.id) ? -1 : 1);
+  const changes = inForce(rows.sort(byId), st).map(shape);
   return { meta: { from: from.toISOString(), to: to.toISOString(), as_of_utc: asOf.toISOString(), truncated, changes: changes.length },
-    start: st ? { state: st.to_state, gray_kind: st.gray_kind, key: keyOf(st.to_state, st.gray_kind, st.reason_code), reason_code: st.reason_code, since_utc: st.at_utc } : null, changes };
+    start: st && !truncated ? { state: st.to_state, gray_kind: st.gray_kind, key: keyOf(st.to_state, st.gray_kind, st.reason_code), reason_code: st.reason_code, since_utc: st.at_utc } : null, changes };
 }
 
 // --- keyset paging: id DESC, before_id a positive integer (bigint as decimal text), limit 1..500 (default 200)
@@ -354,7 +358,7 @@ const addSec = (a, b) => { for (const k of KEYS) a[k] += b[k] || 0; return a; };
 async function monthly(pool, month) {
   const tz = await displayTz(pool);
   const req = () => pool.request();
-  const head = (await req().query("SELECT SYSUTCDATETIME() AS n, (SELECT value FROM setting WHERE [key] = 'hourly_days') AS hd")).recordset[0];
+  const head = (await req().query("SELECT SYSUTCDATETIME() AS n, (SELECT value FROM setting WHERE [key] = 'hourly_days') AS hd, (SELECT value FROM setting WHERE [key] = 'hourly_purged_before_utc') AS gone")).recordset[0];
   const dbNow = new Date(head.n);
   // no month asked: the last whole month in the display zone (the server's clock and zone, not the browser's)
   if (month == null || month === '') month = shiftMonth(monthOf(dbNow.getTime(), tz), -1);
@@ -366,9 +370,7 @@ async function monthly(pool, month) {
   // the hours that start locally in the month
   const h0 = ceilHour(start); const h1 = ceilHour(next);
   // closed: before the boundary and not the hour being finalized now (its rows are final only signal by signal)
-  const pend = (await req().query("SELECT value FROM setting WHERE [key] = 'finalize_pending_utc'")).recordset.map(r => (r.value ? new Date(r.value) : null))[0] || null;
-  const b0 = await closedBefore(pool);
-  const bnd = b0 && pend && pend < b0 ? pend : b0;
+  const bnd = await closedFor(pool);
   const sigs = (await req().query(`SELECT s.id, s.name, s.unit, c.code AS category, c.name AS category_name, tg.name AS target, s.service_group_id, g.name AS service_group
     FROM signal s JOIN signal_category c ON c.id = s.category_id JOIN target tg ON tg.id = s.target_id LEFT JOIN service_group g ON g.id = s.service_group_id
     WHERE NOT ${SYSTEM_SIGNAL}`)).recordset;
@@ -381,33 +383,17 @@ async function monthly(pool, month) {
       if (sec.has(r.signal_id)) addSec(sec.get(r.signal_id), r);
     }
   }
-  // hours not closed yet: from the shown history, up to now
+  // hours not closed yet: computed now, up to now, by the rule that closes them
   const liveFrom = new Date(Math.max(finalTo.getTime(), h0.getTime())); const liveTo = new Date(Math.min(h1.getTime(), dbNow.getTime()));
   if (liveTo > liveFrom) {
-    const bind = r => r.input('f', sql.DateTime2(3), liveFrom).input('t', sql.DateTime2(3), liveTo);
-    // the state at liveFrom: the latest shown transition by time (then id), one seek per signal
-    const starts = new Map((await bind(req()).query(`SELECT s.id AS signal_id, x.to_state, x.gray_kind, x.reason_code FROM signal s CROSS APPLY (
-        SELECT TOP (1) to_state, gray_kind, reason_code FROM state_transition t WHERE t.signal_id = s.id AND t.kind = 'shown' AND t.at_utc < @f ORDER BY t.at_utc DESC, t.id DESC) x`)).recordset
-      .map(r => [r.signal_id, keyOf(r.to_state, r.gray_kind, r.reason_code)]));
-    const within = new Map();
-    for (const r of (await bind(req()).query(`SELECT s.id AS signal_id, x.to_state, x.gray_kind, x.reason_code, x.at_utc FROM signal s CROSS APPLY (
-        SELECT to_state, gray_kind, reason_code, at_utc, id FROM state_transition t WHERE t.signal_id = s.id AND t.kind = 'shown' AND t.at_utc >= @f AND t.at_utc < @t) x
-        ORDER BY s.id, x.at_utc, x.id`)).recordset) {
-      if (!within.has(r.signal_id)) within.set(r.signal_id, []);
-      within.get(r.signal_id).push({ at_utc: r.at_utc, key: keyOf(r.to_state, r.gray_kind, r.reason_code) });
-    }
-    for (const s of sigs) {
-      const w = within.get(s.id) || []; const k = starts.get(s.id);
-      if (!k && !w.length) continue;   // no state yet in this time
-      addSec(sec.get(s.id), stateSeconds(k || w[0].key, w, k ? liveFrom : new Date(w[0].at_utc), liveTo));
-    }
+    for (const [id, hours] of await liveSeconds(pool, liveFrom, liveTo)) if (sec.has(id)) for (const x of hours) addSec(sec.get(id), x.secs);
   }
   // the alerts opened in the month (by their times, as of the report — not by what their status is by the time it is
   // read again), and those opened before it that were still open when it began
   const al = new Map((await req().input('a', sql.DateTime2(3), start).input('b', sql.DateTime2(3), next).input('n', sql.DateTime2(3), dbNow).query(`SELECT signal_id,
       SUM(CASE WHEN opened_utc >= @a THEN 1 ELSE 0 END) AS n,
       SUM(CASE WHEN opened_utc >= @a AND resolved_utc <= @n AND resolved_reason = 'recovered' THEN 1 ELSE 0 END) AS rec,
-      SUM(CASE WHEN opened_utc >= @a AND resolved_utc <= @n AND resolved_reason = 'recovered' THEN CAST(DATEDIFF_BIG(millisecond, opened_utc, resolved_utc) AS float) ELSE 0 END) AS ms,
+      SUM(CASE WHEN opened_utc >= @a AND resolved_utc <= @n AND resolved_reason = 'recovered' THEN CAST(DATEDIFF_BIG(millisecond, opened_utc, CASE WHEN resolved_utc < opened_utc THEN opened_utc ELSE resolved_utc END) AS float) ELSE 0 END) AS ms,
       SUM(CASE WHEN opened_utc >= @a AND resolved_utc <= @n AND ISNULL(resolved_reason, '') <> 'recovered' THEN 1 ELSE 0 END) AS other,
       SUM(CASE WHEN opened_utc >= @a AND (resolved_utc IS NULL OR resolved_utc > @n) THEN 1 ELSE 0 END) AS [open],
       SUM(CASE WHEN opened_utc < @a THEN 1 ELSE 0 END) AS carried
@@ -427,7 +413,8 @@ async function monthly(pool, month) {
   // (as retention reads the setting, and by the hours that are the month's: [h0, h1))
   const [hlo, hhi, hdef] = LIMITS.hourly_days;
   const hd = /^\d+$/.test(String(head.hd || '')) ? Math.min(hhi, Math.max(hlo, Number(head.hd))) : hdef;
-  const kept = dbNow.getTime() - hd * 86400e3;
+  // (and never earlier than what a purge has already taken: raising the setting brings nothing back)
+  const kept = Math.max(dbNow.getTime() - hd * 86400e3, head.gone ? new Date(head.gone).getTime() || 0 : 0);
   // (judged by today's setting: "gone" only when no hour of the month is left to show — a setting lowered before the
   // daily purge has run leaves them, and they are shown)
   let history = h1.getTime() - HOUR <= kept ? 'gone' : h0.getTime() < kept ? 'partial' : 'complete';

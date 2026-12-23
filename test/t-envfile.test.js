@@ -113,7 +113,7 @@ test('C1 the real process: started from a settings file alone; a bad file is a r
     // (the file named by the variable is one the executable refuses: read at all, and the run would end with exit 5)
     write(['MMP_NOPE=1']);
     const st = spawnMmp({ ...rt.env, MMP_SETTINGS_FILE: file, MMP_DB_NAME: 'mmp_t_envf' }, ['--schema-status', '--no-settings']); let o3 = ''; st.child.stdout.on('data', x => { o3 += x; });
-    assert.strictEqual(await st.exited, 0); assert.match(o3, /^applied_max: 2$/m);
+    assert.strictEqual(await st.exited, 0); assert.match(o3, /^applied_max: \d+$/m); assert.match(o3, /^pending: 0$/m);
     assert.strictEqual(await spawnMmp({ ...rt.env, MMP_SETTINGS_FILE: file, MMP_DB_NAME: 'mmp_t_envf' }, ['--schema-status']).exited, 5, 'without the flag the bad file is a refusal');
     // --version alone answers whatever the file; together with another mode it is that mode, and the refusal stands
     assert.strictEqual(await spawnMmp({ MMP_SETTINGS_FILE: file }, ['--version']).exited, 0);

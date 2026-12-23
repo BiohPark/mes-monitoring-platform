@@ -100,7 +100,7 @@ const ko = {
   'platform.line': '마지막 수집 사이클 {at} ({ms}ms) · 오늘 전이(KST 날짜) {tr} · 열린 알림(확인 포함) {al} · 재기동 {rc}', 'platform.label': '플랫폼',
   // why a state is what it is: one text per reason code (reasons.js and the failure map; t-u5 checks that none is missing)
   'reason.awaiting_samples': '판정에 필요한 연속 표본을 기다리는 중', 'reason.no_data': '아직 자료 없음', 'reason.stale': '새 표본이 오지 않음', 'reason.not_collectable': '수집 원천이 연결되지 않음', 'reason.source_unsupported': '이 판이 지원하지 않는 원천 종류',
-  'reason.key_changed': '대상·지표·원천이 바뀜', 'reason.switched_on': '다시 켜짐', 'reason.unclassified': '분류되지 않은 실패', 'reason.gray_escalated': '모름이 오래 이어져 위험으로 올림', 'reason.signal_disabled': '신호가 꺼짐',
+  'reason.key_changed': '대상·지표·원천이 바뀜', 'reason.switched_on': '다시 켜짐', 'reason.unclassified': '분류되지 않은 실패', 'reason.clock_set_back': '서버 시계가 되돌려져 지금부터 다시 셈', 'reason.plat_clock': '서버 시계가 이미 마감한 시간보다 뒤에 있음', 'reason.gray_escalated': '모름이 오래 이어져 위험으로 올림', 'reason.signal_disabled': '신호가 꺼짐',
   'reason.target_disabled': '대상이 꺼짐', 'reason.source_disabled': '수집 원천이 꺼짐', 'reason.hold': '수동 점검 중', 'reason.maintenance': '점검 시간', 'reason.hold_released': '점검을 풂',
   'reason.hold_ended': '점검이 끝남', 'reason.recovered': '회복됨', 'reason.not_express': 'Express 판이 아니라 해당 없음', 'reason.capacity_query_failed': 'DB 용량을 읽지 못함', 'reason.http_conn_refused': '연결 거부됨',
   'reason.http_timeout': '응답 시간 초과', 'reason.http_5xx': '서버 오류 응답(5xx)', 'reason.http_cond_fail': '응답이 정한 조건과 다름', 'reason.http_tls': '인증서·TLS 오류', 'reason.http_dns': '이름을 찾지 못함(DNS)',

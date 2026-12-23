@@ -170,17 +170,22 @@ async function checkSchema(pool, files) {
 
 // A platform is alive, as far as the database can tell, when its last heartbeat is newer than two cycles + 10 s (at most
 // capS) and no clean stop was recorded after it (markStopped). The schema and instance locks are the real guards; this
-// one covers a platform whose lock connection dropped for a moment while it kept working.
+// one covers a platform whose lock connection dropped for a moment while it kept working. Heartbeats carry the platform
+// machine's time: one a little ahead of the database's is an ordinary clock difference and counts; one further ahead was
+// written before a clock was corrected and says nothing about now (E1: it would refuse every start until that time came).
+const HB = `(SELECT MAX(at_utc) FROM heartbeat WHERE at_utc <= DATEADD(minute, 5, SYSUTCDATETIME()))`;
 async function platformAlive(request, capS = 86400) {
   return (await request().input('cap', sql.Int, capS).query(`IF OBJECT_ID('dbo.heartbeat') IS NULL OR OBJECT_ID('dbo.setting') IS NULL SELECT 0 AS busy ELSE
     SELECT CASE WHEN h.at > DATEADD(second, -w.s, SYSUTCDATETIME()) AND (st.v IS NULL OR st.v < h.at) THEN 1 ELSE 0 END AS busy
-    FROM (SELECT MAX(at_utc) AS at FROM heartbeat) h
+    FROM (SELECT ${HB} AS at) h
     CROSS JOIN (SELECT CASE WHEN q.x > @cap THEN @cap ELSE q.x END AS s FROM (SELECT 2 * ISNULL((SELECT TRY_CAST(value AS int) FROM setting WHERE [key] = 'cycle_s'), 10) + 10 AS x) q) w
     OUTER APPLY (SELECT TRY_CAST(value AS datetime2(3)) AS v FROM setting WHERE [key] = 'stopped_utc') st`)).recordset[0].busy === 1;
 }
-// a clean stop records itself, so an upgrade right after it is not mistaken for a running platform
+// a clean stop records itself, so an upgrade right after it is not mistaken for a running platform: not earlier than the
+// last heartbeat, which the platform's clock may have put a little after the database's now
 async function markStopped(pool) {
-  await pool.request().query(`DECLARE @v nvarchar(30) = CONVERT(nvarchar(30), SYSUTCDATETIME(), 126);
+  await pool.request().query(`DECLARE @n datetime2(3) = SYSUTCDATETIME(), @h datetime2(3) = ${HB};
+    DECLARE @v nvarchar(30) = CONVERT(nvarchar(30), CASE WHEN @h > @n THEN @h ELSE @n END, 126);
     UPDATE setting SET value = @v, updated_utc = SYSUTCDATETIME(), updated_by = 'system' WHERE [key] = 'stopped_utc';
     IF @@ROWCOUNT = 0 INSERT setting ([key], value, updated_by) VALUES ('stopped_utc', @v, 'system')`);
 }

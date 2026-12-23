@@ -114,16 +114,16 @@ test('T-CONTRACT v0.2: states through a range, series meta (signal, thresholds, 
     const c = await client(app.base);
     const sid = await signal(pool, 'band');
     const S = `/api/v1/signals/${sid}/states`;
-    // id order and time order differ (the 01:00 row is inserted last); two changes share 03:00; one raw row; hold and disabled
+    // two changes share 03:00; one raw row; hold and disabled (of rows whose times and ids disagree: t-e1)
     await pool.request().query(`INSERT state_transition (signal_id, from_state, to_state, gray_kind, at_utc, reason_code, kind) VALUES
       (${sid}, 'gray', 'green', NULL, '2026-11-30T23:00:00', NULL, 'shown'),
+      (${sid}, 'green', 'red', NULL, '2026-12-01T01:00:00', 'threshold', 'shown'),
       (${sid}, 'red', 'green', NULL, '2026-12-01T02:00:00', NULL, 'raw'),
       (${sid}, 'red', 'amber', NULL, '2026-12-01T03:00:00', NULL, 'shown'),
       (${sid}, 'amber', 'gray', 'hold', '2026-12-01T03:00:00', 'maintenance', 'shown'),
       (${sid}, 'gray', 'gray', 'unknown', '2026-12-01T04:00:00', 'signal_disabled', 'shown'),
       (${sid}, 'gray', 'gray', 'unknown', '2026-12-01T05:00:00', 'stale', 'shown'),
-      (${sid}, 'gray', 'green', NULL, '2026-12-01T06:00:00', NULL, 'shown'),
-      (${sid}, 'green', 'red', NULL, '2026-12-01T01:00:00', 'threshold', 'shown')`);
+      (${sid}, 'gray', 'green', NULL, '2026-12-01T06:00:00', NULL, 'shown')`);
     const a = await c.get(`${S}?from=2026-12-01T00:00:00Z&to=2026-12-01T06:00:00Z`);
     assert.deepStrictEqual([a.start.key, a.meta.truncated], ['green', false], 'the state at from: the last shown change before it');
     assert.deepStrictEqual(a.changes.map(x => [x.at_utc.slice(11, 13), x.key]), [['01', 'red'], ['03', 'amber'], ['03', 'hold'], ['04', 'disabled'], ['05', 'unknown']],
@@ -208,19 +208,24 @@ test('T-REPORT: monthly report in the display time zone', { skip: skipNoDb, time
     assert.deepStrictEqual([rb.availability, rb.unknown_share, rb.seconds.hold], [null, null, 3600], 'held all month: no ratio, not 0 or 100 %');
     assert.strictEqual(r.total.availability, 0.75);
     assert.strictEqual(r.categories.find(x => x.key === 'app').seconds.hold, 7200);
-    // hours after the closed boundary come from the shown history; the state at the boundary is the latest transition
-    // by time (B's two rows are inserted out of order: the later one has the lower id)
+    // hours after the closed boundary are computed by the rule that closes them: the shown history, and unknown where no
+    // sample was stored (A's last hour). The state at the boundary is the one written last (B's two rows disagree in time
+    // and id, as after a clock that was set back: the Red of 12:00 was overruled by the Green written after it)
     await pool.request().query(`UPDATE setting SET value = '2026-11-25T00:00:00Z' WHERE [key] = 'finalized_before_utc';
       INSERT state_transition (signal_id, from_state, to_state, at_utc, kind) VALUES (${b}, 'gray', 'red', '2026-11-24T12:00:00', 'shown');
       INSERT state_transition (signal_id, from_state, to_state, at_utc, kind) VALUES (${b}, 'gray', 'green', '2026-11-24T00:00:00', 'shown');
-      INSERT state_transition (signal_id, from_state, to_state, at_utc, kind) VALUES (${a}, 'gray', 'green', '2026-11-26T00:00:00', 'shown');`);
+      INSERT state_transition (signal_id, from_state, to_state, at_utc, kind) VALUES (${a}, 'gray', 'green', '2026-11-26T00:00:00', 'shown');
+      WITH h AS (SELECT TOP (135) DATEADD(hour, ROW_NUMBER() OVER (ORDER BY (SELECT 1)) - 1, '2026-11-25T00:00:00') AS h FROM sys.all_columns)
+      INSERT bucket_state (signal_id, hour_utc, config_version, is_final, max_seq) SELECT s.id, h.h, 1, 0, 1 FROM h CROSS JOIN (VALUES (${a}), (${b})) s(id) WHERE s.id = ${b} OR h.h < '2026-11-30T14:00:00'`);
     const open = await c.get('/api/v1/reports/monthly?month=2026-11');
     assert.strictEqual(open.provisional, true, 'hours not closed yet');
-    assert.strictEqual(open.signals.find(x => x.signal_id === a).seconds.green, 5400 + 111 * 3600, 'A: Green from 26 Nov to the end of the local month');
-    assert.strictEqual(open.signals.find(x => x.signal_id === b).seconds.red, 135 * 3600, 'B: Red (latest by time) from the boundary');
+    assert.strictEqual(open.signals.find(x => x.signal_id === a).seconds.green, 5400 + 110 * 3600, 'A: Green from 26 Nov to the last hour of the local month');
+    assert.strictEqual(open.signals.find(x => x.signal_id === a).seconds.unknown, 3600 + 3600, 'A: the hour without a sample');
+    assert.strictEqual(open.signals.find(x => x.signal_id === b).seconds.green, 135 * 3600, 'B: Green (written last) from the boundary');
     await pool.request().query(`UPDATE setting SET value = '2026-12-05T00:00:00Z' WHERE [key] = 'finalized_before_utc'; DELETE FROM state_transition`);
     // the current month is provisional, its open hours come from the shown history
-    await pool.request().query(`INSERT state_transition (signal_id, from_state, to_state, at_utc, kind) VALUES (${a}, 'red', 'green', '2026-12-04T00:00:00', 'shown')`);
+    await pool.request().query(`INSERT state_transition (signal_id, from_state, to_state, at_utc, kind) VALUES (${a}, 'red', 'green', '2026-12-04T00:00:00', 'shown');
+      INSERT bucket_state (signal_id, hour_utc, config_version, is_final, max_seq) VALUES (${a}, '2026-12-05T00:00:00', 1, 0, 1)`);
     const month = new Intl.DateTimeFormat('en-CA', { timeZone: 'Asia/Seoul', year: 'numeric', month: '2-digit' }).format(new Date()).slice(0, 7);
     const cur = await c.get(`/api/v1/reports/monthly?month=${month}`);
     assert.strictEqual(cur.provisional, true);

@@ -25,7 +25,7 @@ function ackWord(a, now = Date.now()) {
   if (a.status === 'open') return a.ack_ended ? t('alerts.again', { by: a.ack_ended.by || t('common.none'), at: until(a.ack_ended.at_utc) }) : t('alerts.unacked');
   return '';
 }
-const spanOf = (a, now = Date.now()) => dur(((a.resolved_utc ? Date.parse(a.resolved_utc) : now) - Date.parse(a.opened_utc)) / 1000);
+const spanOf = (a, now = Date.now()) => dur(Math.max(0, (a.resolved_utc ? Date.parse(a.resolved_utc) : now) - Date.parse(a.opened_utc)) / 1000);
 
 // what is being typed for an alert stays with that alert while this browser tab lives (closing the panel, another
 // alert, back and forward lose nothing); another person signing in starts empty
