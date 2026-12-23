@@ -50,7 +50,8 @@ export function release({ root, target = 'win-x64' }) {
   for (const d of ['operations.md', 'site-guide.md', 'trial-checklist.md']) put(path.join(root, 'docs', d), `docs/${d}`);   // (they link only to each other)
   put(path.join(root, 'CHANGELOG.md'), 'CHANGELOG.md');
   fs.mkdirSync(path.join(out, 'examples'), { recursive: true });
-  for (const f of fs.readdirSync(path.join(root, 'examples')).sort()) put(path.join(root, 'examples', f), `examples/${f}`);
+  // by name: a filled-in settings or values file somebody left there names a site and must not travel with a release
+  for (const f of ['demo.mmp.json', 'demo.values.json', 'mmp.env.example', 'trial.mmp.json']) put(path.join(root, 'examples', f), `examples/${f}`);
   const metas = METAS.map(f => JSON.parse(fs.readFileSync(path.join(dist, f), 'utf8')));
   const rows = collect(packagesFrom(metas, root));
   fs.writeFileSync(path.join(out, 'sbom.cdx.json'), JSON.stringify(sbom({ rows, node: info.node, ...stamp, exeSha256: info.sha256 }), null, 2) + '\n');

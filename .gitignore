@@ -6,4 +6,5 @@ dist/
 # site material never belongs in this checkout; these patterns are a last line of defence (I1)
 *.values.json
 *.site.mmp.json
+*.env
 !examples/demo.values.json

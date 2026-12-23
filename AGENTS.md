@@ -30,7 +30,7 @@ How a site runs it: [docs/operations.md](docs/operations.md), [docs/site-guide.m
 
 ```
 src/server/
-  main.js            entry; CLI modes (--migrate-only, --diagnose[--out], --backup, --restore-check, --schema-status, --version,
+  main.js            entry; CLI modes (--migrate-only, --diagnose[--out], --backup, --restore-check, --schema-status, --version, --check-settings,
                      --config-preview / --config-apply / --config-export);
                      start refusals and exit codes; shutdown
   db.js              connection, migrations runner, schema check, app locks, runtime privilege checks
@@ -46,6 +46,7 @@ src/server/
   classify.js reasons.js             failure classes; the list of reason codes that may be repeated outward
   diagnostics.js diag-rules.js hostcheck.js perf.js    remote-support diagnostics and the site check
   envfile.js         the installation's settings file (mmp.env): parser, where it is found, precedence
+  settingscheck.js   a prepared settings file: is it one an installation can be made from (pure; --check-settings, install.ps1 -Settings)
   secrets.js tlsconf.js auth.js loginlimit.js redact.js    DPAPI secrets file, PFX, scrypt, throttling, masking
   bundle.js configcli.js    configuration bundles: shape, placeholders, the import through the forms' row write; its CLI client
   backup.js          copy-only backup, restore check into a throwaway copy
@@ -59,7 +60,7 @@ test/                node --test; helpers.js (fresh database per file), browser.
 .github/             workflows/ci.yml: tests, license gate, migration paths, Windows executable, Windows install/upgrade end to end
 tools/               fake-target.js, demo-setup.js (synthetic demo)
 examples/            demo.mmp.json + demo.values.json: a synthetic configuration bundle (the only values file that may be tracked);
-                     trial.mmp.json: what the trial kit imports
+                     trial.mmp.json: what the trial kit imports; mmp.env.example: the settings file to fill in (explains every setting)
 docs/                operations.md (reference), site-guide.md, adr/, storage-gate.md, checklist.md
 ```
 
@@ -126,7 +127,7 @@ triggers of its own to the MMP database.
 - *An environment variable*: take it from the `env` object the caller passes (`process.env` only as a parameter's
   default) — `main.js` passes the environment with the secrets file laid over it, and a direct `process.env` read
   would miss that. Name it `MMP_…`, document it in operations.md ("Settings and secrets"), add a *setting* to `SETTINGS` in `envfile.js` (the names the
-  settings file takes — never a secret), list it in `ENV_NAMES` (`diagnostics.js`); if
+  settings file takes — never a secret), a line in `examples/mmp.env.example` and its rule in `settingscheck.js`, list it in `ENV_NAMES` (`diagnostics.js`); if
   its value names the site (a host, an account, a path) add it to `siteValues` in `main.js` so a diagnostics file masks
   it; if it is a secret that may live in the secrets file, to `ALLOWED` in `secrets.js` and `ops/set-secret.ps1`.
 

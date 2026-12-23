@@ -58,6 +58,11 @@ param(
   [Management.Automation.PSCredential]$Credential,
   [Security.SecureString]$DbPassword,
   [Security.SecureString]$PfxPassword,
+  # install.ps1 -Settings: the checked settings, written as they are instead of the parameters above (nothing of an
+  # earlier settings file is kept)
+  $SettingsMap,
+  # install.ps1: .registered is set once the task is this run's (before that, a failure has changed nothing)
+  [hashtable]$Progress = @{},
   [switch]$Uninstall,
   [switch]$PurgeSecrets,
   [switch]$DryRun
@@ -87,17 +92,29 @@ if ($Uninstall) {
   Done 0 'ok'
 }
 
-foreach ($p in 'ExePath', 'RunAs', 'DbServer') { if (-not $PSBoundParameters.ContainsKey($p)) { throw "-$p is required" } }
+if ($SettingsMap) {
+  $DbServer = $SettingsMap['MMP_DB_SERVER']; $PfxPath = $SettingsMap['MMP_TLS_PFX']; $SecretsFile = $SettingsMap['MMP_SECRETS_FILE']
+  $LogDir = $SettingsMap['MMP_LOG_DIR']; $RunDir = $SettingsMap['MMP_RUN_DIR']; $Port = [int]$SettingsMap['MMP_PORT']
+  if (-not $DbServer -or -not $LogDir -or -not $RunDir) { throw 'the settings are not complete' }
+}
+foreach ($p in @('ExePath', 'RunAs') + @(if (-not $SettingsMap) { 'DbServer' })) { if (-not $PSBoundParameters.ContainsKey($p)) { throw "-$p is required" } }
 if (-not $DryRun -and -not (Test-Path $ExePath)) { throw "not found: $ExePath" }
+# (the task starts in another folder than this one: what is written down for it is a full path)
+if (-not $SettingsMap) {
+  if ($DbCaFile) { $DbCaFile = Get-MmpFullPath $DbCaFile }
+  if ($PfxPath) { $PfxPath = Get-MmpFullPath $PfxPath }
+  if ($SecretsFile) { $SecretsFile = Get-MmpFullPath $SecretsFile }
+}
 # the web port - exactly one of: -PfxPath (HTTPS with that certificate file), -PlainHttpProxy <address> (plain HTTP for
 # the approved HTTPS proxy at that address only), -Loopback (this machine only: a proxy or tunnel on this server, or a trial)
-if (@($PfxPath, $PlainHttpProxy, $Loopback.IsPresent | Where-Object { $_ }).Count -ne 1) { throw 'say how the web port is opened: -PfxPath <file>, -PlainHttpProxy <address> or -Loopback' }
+if (-not $SettingsMap -and @($PfxPath, $PlainHttpProxy, $Loopback.IsPresent | Where-Object { $_ }).Count -ne 1) { throw 'say how the web port is opened: -PfxPath <file>, -PlainHttpProxy <address> or -Loopback' }
 
 # the task starts MMP with its settings file named (quoted: a path may have a space in it)
 $action   = New-ScheduledTaskAction -Execute $ExePath -Argument "--settings `"$EnvFile`"" -WorkingDirectory (Split-Path $ExePath -Parent)
 $boot     = New-ScheduledTaskTrigger -AtStartup
 $watchdog = New-ScheduledTaskTrigger -Once -At (Get-Date).AddMinutes(1) -RepetitionInterval (New-TimeSpan -Minutes 1)
-$settings = New-ScheduledTaskSettingsSet `
+# (registered disabled, so that no trigger starts it before its settings are written; enabled at the end)
+$settings = New-ScheduledTaskSettingsSet -Disable `
   -MultipleInstances IgnoreNew `
   -RestartCount 999 -RestartInterval (New-TimeSpan -Minutes 1) `
   -ExecutionTimeLimit ([TimeSpan]::Zero) `
@@ -136,7 +153,7 @@ $vars = [ordered]@{ MMP_DB_SERVER = $DbServer; MMP_DB_PORT = "$DbPort"; MMP_DB_N
 # what the file already has and this script has no parameter for stays (a CA file, HSTS, timings set by hand)
 # (from the file when there is one; from the machine variables when this run switches an older installation over)
 $keep = @('MMP_HSTS', 'MMP_COOKIE_SECURE', 'MMP_SHUTDOWN_MS', 'MMP_LOCK_CHECK_MS', 'MMP_TLS_CHECK_MS', 'MMP_MIGRATE_LOCK_MS') + @(if (-not $DbCaFile -and -not $DbTrustCert) { 'MMP_DB_CA_FILE' })
-foreach ($k in $keep) { $v = Get-MmpSetting $k; if ($v) { $vars[$k] = $v } }
+if ($SettingsMap) { $vars = $SettingsMap } else { foreach ($k in $keep) { $v = Get-MmpSetting $k; if ($v) { $vars[$k] = $v } } }
 if ($DbTrustCert -and $DbCaFile) { throw '-DbTrustCert (do not check the certificate) and -DbCaFile (check it against this CA) cannot go together' }
 Test-MmpEnvValues $vars
 
@@ -150,23 +167,26 @@ try {
   if ("$($_.FullyQualifiedErrorId)" -match '0x8007052e' -or $code -eq 1326) { Write-Host 'Task Scheduler refused the user name or password'; Done 13 'bad_password' }
   throw
 }
-Disable-ScheduledTask -TaskName $TaskName | Out-Null
+$Progress.registered = $true
 
-# 3. the settings file (its content was put together and checked above, before the task was touched)
-Write-MmpEnvFile $EnvFile $vars $sid
-Write-Host "settings: $EnvFile"
-# the two passwords: in the secrets file (set-secret.ps1), or - without one - machine variables as before
+# 3. the two passwords: in the secrets file (set-secret.ps1), or - without one - machine variables as before
 if (-not $SecretsFile) {
+  # a password kept from before belongs to the server and the login it was given for: with another one it is asked for
+  # again (looked at before the new settings are written; a run that stopped half-way asks again too)
+  $moved = @('MMP_DB_SERVER', 'MMP_DB_PORT', 'MMP_DB_USER' | Where-Object { $was = Get-MmpInstalledSetting $_; $was -and $was -ine "$($vars[$_])" }).Count -gt 0
   $given = @{ MMP_DB_PASSWORD = $DbPassword; MMP_TLS_PFX_PASSWORD = $PfxPassword }
   foreach ($k in @('MMP_DB_PASSWORD') + @(if ($PfxPath) { 'MMP_TLS_PFX_PASSWORD' })) {
     $s = $given[$k]
-    if (-not $s -and [Environment]::GetEnvironmentVariable($k, 'Machine')) { continue }   # kept from before
+    if (-not $s -and [Environment]::GetEnvironmentVariable($k, 'Machine') -and -not ($moved -and $k -eq 'MMP_DB_PASSWORD')) { continue }   # kept from before
     if (-not $s) { $s = Read-Host "$k" -AsSecureString }
     [Environment]::SetEnvironmentVariable($k, (ConvertFrom-MmpSecure $s), 'Machine')
   }
 } else { foreach ($k in 'MMP_DB_PASSWORD', 'MMP_TLS_PFX_PASSWORD') { if ([Environment]::GetEnvironmentVariable($k, 'Machine')) { [Environment]::SetEnvironmentVariable($k, $null, 'Machine') } } }
+# the settings file (its content was put together and checked above, before the task was touched)
+Write-MmpEnvFile $EnvFile $vars $sid
+Write-Host "settings: $EnvFile"
 # settings an earlier installation left in the machine environment are not used any more (the file is): said, not removed
-$stale = @([Environment]::GetEnvironmentVariables('Machine').Keys | Where-Object { $vars.Contains("$_".ToUpper()) -or "$_" -ieq 'MMP_DB_CA_FILE' })
+$stale = @([Environment]::GetEnvironmentVariables('Machine').Keys | Where-Object { "$_" -like 'MMP_*' -and "$_" -notmatch '^MMP_(SRC_.*|[A-Z_]*PASSWORD|SETTINGS_FILE)$' })
 if ($stale.Count) { Write-Host "note: $($stale.Count) MMP_* setting(s) are still in the machine environment; MMP ignores them now (remove them when convenient)" }
 # log and run folders: the ACL is replaced, not merged - no inherited or earlier entries; full control for SYSTEM and
 # Administrators, modify for the task account. Anyone else can neither read the logs nor ask MMP to stop.
@@ -180,7 +200,7 @@ foreach ($dir in $LogDir, $RunDir) {
     $acl.AddAccessRule((New-Object System.Security.AccessControl.FileSystemAccessRule((New-Object System.Security.Principal.SecurityIdentifier $who), 'FullControl', $inherit, 'None', 'Allow')))
   }
   $acl.AddAccessRule((New-Object System.Security.AccessControl.FileSystemAccessRule($sid, 'Modify', $inherit, 'None', 'Allow')))
-  Set-Acl -Path $dir -AclObject $acl
+  [IO.Directory]::SetAccessControl($dir, $acl)   # (Set-Acl -Path would read [ ] in a folder's name as a pattern)
 }
 
 # 4. enable and start; Task Scheduler says within a few seconds whether the account could log on

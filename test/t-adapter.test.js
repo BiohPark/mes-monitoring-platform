@@ -106,10 +106,10 @@ test('T-ADAPTER: validators, result shape, reasons, secrets, limits, deadline an
       const classify = makeClassifier((await lockDb.request().query('SELECT * FROM failure_class_map')).recordset);
       for (const r of literals) if (!/_env$/.test(r) && !adapters.has(r)) assert.strictEqual(classify(type, r, null, null).reason_code, r, `${type}: ${r} is classified as itself`);
     }
-    await sleep(300);
-    // the cancelled query is gone from the server
-    const still = (await lockDb.request().query("SELECT COUNT(*) AS n FROM sys.dm_exec_requests r CROSS APPLY sys.dm_exec_sql_text(r.sql_handle) t WHERE t.text LIKE '%FROM lockme%' AND r.session_id <> @@SPID")).recordset[0].n;
-    assert.strictEqual(still, 0, 'no cancelled query is left running');
+    // the cancelled query leaves the server (the lock it waits for is still held: one that was not cancelled stays)
+    const running = async () => (await lockDb.request().query("SELECT COUNT(*) AS n FROM sys.dm_exec_requests r CROSS APPLY sys.dm_exec_sql_text(r.sql_handle) t WHERE t.text LIKE '%FROM lockme%' AND r.session_id <> @@SPID")).recordset[0].n;
+    for (let i = 0; i < 25 && await running(); i++) await sleep(200);
+    assert.strictEqual(await running(), 0, 'no cancelled query is left running');
   } finally { await lockTx.rollback().catch(() => {}); await lockDb.close(); await f.close(); }
 });
 

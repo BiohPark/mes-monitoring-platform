@@ -7,13 +7,11 @@ const assert = require('node:assert');
 const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
-const net = require('node:net');
 const { spawn } = require('node:child_process');
-const { sql, skipNoDb, freshDb, startApp, client, sleep, runtimeLogin, ADMIN_PW } = require('./helpers');
+const { sql, skipNoDb, freshDb, startApp, client, sleep, runtimeLogin, freePort, ADMIN_PW } = require('./helpers');
 const { skipNoBrowser, ensureBuilt, launch, loggedInPage, ROOT } = require('./browser');
 const { markStopped } = require('../src/server/db');
 
-const freePort = () => new Promise(r => { const s = net.createServer().listen(0, '127.0.0.1', () => { const p = s.address().port; s.close(() => r(p)); }); });
 const until = async (fn, ms, what) => { const end = Date.now() + ms; for (;;) { const v = await fn(); if (v) return v; if (Date.now() > end) throw new Error(`timeout: ${what}`); await sleep(200); } };
 
 test('T-SELF: stale band, restart count and heartbeat gap', { skip: skipNoDb || skipNoBrowser, timeout: 120e3 }, async t => {

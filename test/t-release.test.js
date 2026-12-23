@@ -28,6 +28,7 @@ test('B6 release folder: checksums, SBOM, no dev tools', { timeout: 120000 }, as
   fs.mkdirSync(path.join(tmp, 'docs')); for (const d of ['operations.md', 'site-guide.md', 'trial-checklist.md']) fs.copyFileSync(path.join(root, 'docs', d), path.join(tmp, 'docs', d));
   fs.copyFileSync(path.join(root, 'CHANGELOG.md'), path.join(tmp, 'CHANGELOG.md'));
   fs.cpSync(path.join(root, 'examples'), path.join(tmp, 'examples'), { recursive: true });
+  fs.writeFileSync(path.join(tmp, 'examples', 'plant.env'), 'MMP_DB_SERVER=db1.plant.example\n');   // filled in and left there
   fs.symlinkSync(path.join(root, 'node_modules'), path.join(tmp, 'node_modules'), 'junction');
 
   const r = release({ root: tmp, target: 'win-x64' });
@@ -42,6 +43,7 @@ test('B6 release folder: checksums, SBOM, no dev tools', { timeout: 120000 }, as
   for (const m of listed) assert.strictEqual(crypto.createHash('sha256').update(fs.readFileSync(path.join(out, ...m[2].split('/')))).digest('hex'), m[1], m[2]);
   for (const want of ['mmp.exe', 'THIRD_PARTY_LICENSES', 'NODE_LICENSE', 'ops/install-task.ps1', 'ops/migrate.ps1', 'ops/stop.ps1', 'ops/set-secret.ps1', 'docs/operations.md', 'docs/site-guide.md', 'docs/trial-checklist.md', 'examples/trial.mmp.json', 'ops/trial.ps1', 'examples/demo.mmp.json', 'examples/demo.values.json', 'sbom.cdx.json', 'build-info.json']) assert.ok(names.includes(want), want);
   assert.strictEqual(r.files, names.length + 1);
+  assert.ok(names.includes('examples/mmp.env.example') && !names.includes('examples/plant.env'), 'the examples by name');
 
   // the SBOM: exactly the packages THIRD_PARTY_LICENSES lists (same name, version, license), plus node; no dev tool
   const bom = JSON.parse(fs.readFileSync(path.join(out, 'sbom.cdx.json'), 'utf8'));

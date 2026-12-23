@@ -13,6 +13,8 @@
 //   mmp --config-preview <bundle> [--values <file>] [--update]   what importing a configuration bundle would do (I1)
 //   mmp --config-apply <bundle> [--values <file>] --plan <fingerprint> [--update]   do exactly what that preview showed
 //   mmp --config-export <file>     the configuration as a bundle (site-local); all three: --url, --ca-file, --login
+//   mmp --check-settings <file>    is this settings file (mmp.env) one an installation can be made from: reads that one
+//                                  file and nothing else (install.ps1 -Settings asks it; exit 0 or 5)
 //   mmp --version                  version, commit and the newest migration this executable ships; no database
 //   mmp --diagnose --out <file>    the share text and the last 2 000 log events (safe fields only) into a text file
 // Stop: <run dir>/stop.<run_id> (ops/stop.ps1), SIGINT or SIGTERM — the cycle in progress and a running maintenance
@@ -49,7 +51,9 @@ const EXIT = { fatal: 1, schema: 3, admin: 4, access: 5 };
 let env = process.env;
 let envInfo = { source: 'environment', file: null, names: 0, shadowed: [] };
 let envError = null;
-try { const loaded = loadEnvFile({ sea: inSea }); env = loaded.env; envInfo = loaded.info; } catch (e) { envError = e; }
+// (--check-settings judges the file it is given: the installation's own, perhaps the broken one, is not opened)
+const checkOnly = process.argv.includes('--check-settings');
+if (!checkOnly) try { const loaded = loadEnvFile({ sea: inSea }); env = loaded.env; envInfo = loaded.info; } catch (e) { envError = e; }
 const baseDir = inSea ? path.dirname(process.execPath) : process.cwd();
 // (never the environment's folder here: with a settings file in play a machine MMP_LOG_DIR is stale by definition)
 const besideFile = envError ? (envError.file ? path.join(path.dirname(path.dirname(envError.file)), 'logs') : inSea && process.platform === 'win32' ? path.win32.join(process.env.ProgramData || 'C:\\ProgramData', 'MMP', 'logs') : null) : null;
@@ -65,7 +69,7 @@ const schemaStatusOnly = process.argv.includes('--schema-status');
 const versionOnly = process.argv.includes('--version');
 const configMode = ['--config-preview', '--config-apply', '--config-export'].find(f => process.argv.includes(f)) || null;
 // --diagnose writes nothing (no log folder, no log line): its standard output is the share text
-const log = diagnoseOnly || versionOnly || configMode ? Object.assign(() => {}, { recent: () => [] }) : createLogger({ dir: logDir });
+const log = diagnoseOnly || versionOnly || configMode || checkOnly ? Object.assign(() => {}, { recent: () => [] }) : createLogger({ dir: logDir });
 
 let control = null;   // run folder (S-27); cleared on a clean stop and on a refused start
 let stopDone = null;  // the shutdown in progress, if any: a start-up error during a stop waits for it
@@ -117,6 +121,18 @@ function webPort() {
     if (!TLS_HINTS[x.code]) throw x;
     throw new Refused(EXIT.access, x.code, { ...(x.reason ? { reason: x.reason } : {}), hint: typeof TLS_HINTS[x.code] === 'string' ? TLS_HINTS[x.code] : TLS_HINTS[x.code][x.reason] });
   }
+}
+
+// exit 0: ok; 5: refused, or not readable. Only our own words are printed (settingscheck.js)
+function checkSettingsFile() {
+  const { checkSettings, text } = require('./settingscheck');
+  const file = argAfter('--check-settings');
+  let r;
+  try { r = file ? checkSettings(fs.readFileSync(path.resolve(file))) : { ok: false, code: 'env_file_missing', problems: [{ reason: 'no_path' }] }; } catch (e) {
+    r = e.code === 'ENOENT' || e.code === 'ENOTDIR' ? { ok: false, code: 'env_file_missing', problems: [{ reason: 'no_file' }] } : { ok: false, code: 'env_file_unreadable', problems: [{ reason: 'cannot_read' }] };
+  }
+  process.stdout.write(text(r));
+  process.exitCode = r.ok ? 0 : EXIT.access;
 }
 
 async function runMigrations(stopSignal) {
@@ -313,6 +329,7 @@ async function main() {
     setTimeout(() => process.exit(), 2000).unref();   // keeps an exit code set after this (lock lost: 3)
   })());
   const onSignal = s => shutdown(s);
+  if (checkOnly) return checkSettingsFile();
   if (diagnoseOnly) return diagnose();
   // a settings file that was asked for and cannot be used: nothing runs on other settings instead
   if (versionOnly && !migrateOnly && !schemaStatusOnly && backupOnly === null && restoreCheckOnly === null && !configMode) { const m = migrationFiles(); printKv({ version: build.version, commit: build.commit, migrations_max: m.length ? Number(m[m.length - 1].name.slice(0, 3)) : 0 }); return; }

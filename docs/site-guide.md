@@ -48,7 +48,7 @@ is [operations.md](operations.md); this guide is the path through it.
 ## 2. The database part (DBA)  **[changes the SQL Server]**
 
 ```powershell
-.\ops\install.ps1 -PrintSql -DbName mmp
+.\ops\install.ps1 -PrintSql -DbName mmp      # or, with a prepared file (step 3):  -PrintSql -Settings C:\prep\mmp.env
 ```
 prints two blocks of T-SQL. Passwords are typed into the script in SSMS in place of the `<…>` — they are not stored anywhere by MMP's scripts.
 
@@ -68,6 +68,21 @@ stores the runtime password in the DPAPI secrets file; registers the scheduled t
 within about two minutes after a crash). With `-GrantBatchLogon` it also adds the task account to "Log on as a batch
 job" in the local security policy (only that right).
 
+**One file of settings** — the short way, and the one that can be prepared on another PC:
+1. copy `examples\mmp.env.example` **out of the release folder**, for example to `C:\prep\mmp.env`, and fill it in: the
+   SQL Server, the way the web port is opened, the folders. Every line is explained in the file. No passwords. The
+   filled-in file names your servers: it stays at the site.
+2. check it (reads this file only; connects to nothing, changes nothing):
+   ```powershell
+   .\mmp.exe --check-settings C:\prep\mmp.env
+   ```
+   `settings: ok`, or one `problem:` line for each thing to correct, with the setting and its line number.
+3. install:
+   ```powershell
+   .\ops\install.ps1 -Settings C:\prep\mmp.env -RunAs <account>      # add -GrantBatchLogon as below
+   ```
+
+**Or by parameters** — the same installation; the two ways are not mixed:
 ```powershell
 .\ops\install.ps1 -DbServer <sql host> -RunAs <account> -SecretsFile C:\ProgramData\MMP\secrets\secrets.bin `
     -PfxPath C:\ProgramData\MMP\secrets\mmp.pfx -HostNames <the name users type>
@@ -92,8 +107,9 @@ step ready fail runtime_grants_missing
 exit 1
 ```
 Now have the DBA run **block 2**, then run the *same* command again. Expect `step copy skip same_build`, then
-`step ready ok` and `exit 0`. `ready` is MMP's own word in its log that it started; without HTTPS the script also asks
-the health URL once: `step health ok`, or `step health warn http_503` when the first collection cycle has not finished
+`step ready ok` and `exit 0`. `ready` is MMP's own word in its log that it started; without HTTPS — and unless MMP
+listens on one address that answers its proxy only, or on a name (`step health skip`) — the script also asks the health
+URL once: `step health ok`, or `step health warn http_503` when the first collection cycle has not finished
 yet (the exit code is still 0 — look again after a minute, step 6).
 
 | Share block line | Meaning | Do |
@@ -102,9 +118,18 @@ yet (the exit code is still 0 — look again after a minute, step 6).
 | `step legacy fail legacy_check_failed` | Task Scheduler could not be read | fix that, or `-IgnoreLegacy` when you know there is no earlier installation |
 | `step task fail task_name_taken` | a scheduled task named `MMP` exists and runs something else | it is not MMP's: leave it; ask its owner |
 | `step verify fail not_elevated` | the PowerShell is not elevated | open it with "Run as administrator" |
+| `step settings fail settings_conflict` | a value is in the file's care and was also given as a parameter | say it in the file only |
+| `step settings fail settings_in_release` | the settings file lies in the release folder | move it out: that folder must stay as it was shipped |
+| `step settings fail settings_secrets_changed` | this installation keeps its passwords in a secrets file the new settings do not name | write the `MMP_SECRETS_FILE` line the script shows |
+| `step settings fail settings_changed` | the file was saved again while it was being checked | run again |
+| `step settings fail settings_check_failed` | `mmp.exe` gave no answer (a security product may have blocked it) | run `.\mmp.exe --check-settings <file>` by hand and look |
+| `step settings fail` + another word | the file's content; the line above the block names the setting and its line | correct it (operations.md "Settings and secrets") |
+| `step start ok resumed` | the run failed, and the MMP that was running before runs again with its earlier settings | correct the cause given above it, run again |
+| `step start fail not_running` | the run failed after the task was registered anew: MMP is stopped | correct the cause, run the same command again |
+| `step secrets fail not_restored` | the run failed and the secrets file could not be put back as it was | enter the passwords again with `set-secret.ps1` |
 | `step copy fail installed_other` | another build is already installed there | that is an upgrade: `upgrade.ps1` from the new folder (step 7) |
 | `step sleep warn sleep_on_ac` | the machine sleeps on mains power | change the power plan, or accept gaps (a trial) |
-| `step migrate fail db_connect_failed` | cannot reach or log in to the SQL Server | name, port 1433, firewall, TCP enabled, the schema owner's password; `-DbTrustCert` for a self-made certificate |
+| `step migrate fail db_connect_failed` | cannot reach or log in to the SQL Server | name, port 1433, firewall, TCP enabled, the schema owner's password; `-DbTrustCert` for a self-made certificate, `-DbCaFile` / `MMP_DB_CA_FILE` for one from the company's own CA (the CAs of Windows are not looked at) |
 | `step migrate fail admin_password_short` | the first administrator's password is shorter than 12 characters | run again |
 | `step migrate fail schema_refused` | the database's schema history does not fit this build (the log line says which: `hash_mismatch`, `schema_newer`, `gap`) | **never edit it by hand.** Only when the owner and the DBA confirm it is a disposable *trial* database: drop it, create it empty (block 1), run again. Otherwise stop and see operations.md "Start refusals" |
 | `step task fail account_missing` / `account_is_admin` | no such account / it is an administrator | create an ordinary account; a new local account must be in *Users* |
@@ -113,6 +138,7 @@ yet (the exit code is still 0 — look again after a minute, step 6).
 | `step ready fail runtime_grants_missing` | the runtime user is not in `mmp_runtime` | block 2, then run again |
 | `step ready fail runtime_privileged` | the runtime login has too many rights | make it a member of `mmp_runtime` only |
 | `step ready fail secrets_unreadable` | the task account cannot open the secrets file (the log line gives a reason) | reason `file`: `.\ops\set-secret.ps1 -Account <account>` rewrites the folder's permissions for that account. Reason `ps_…` / `load` (PowerShell is restricted for that account): install again without `-SecretsFile` — secrets are then machine variables, see step 5 |
+| `step migrate fail db_ca_file_unreadable`, `step ready fail db_ca_file_unreadable` | the file of `MMP_DB_CA_FILE` / `-DbCaFile` is not there (`migrate`), or the task account cannot read it (`ready`) | a PEM file, readable for the task account |
 | `step ready fail tls_pfx_unreadable` | the PFX or its password | export it again with AES256-SHA256 and its private key |
 | `step ready fail ready_timeout` + `step task warn exit_N` | MMP ended with exit code N before logging | step 6 |
 | `step ready fail ready_timeout` alone | MMP is running but not ready: most often it cannot log in to the database (`db_connect_failed` again and again in `mmp.log` — a mistyped runtime password, or the login is refused) | store the password again (`set-secret.ps1 -Name MMP_DB_PASSWORD`, or the machine variable), restart the task |

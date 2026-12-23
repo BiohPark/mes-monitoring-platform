@@ -9,7 +9,7 @@
   "other". The scripts' own console output (paths, names) stays on the machine.
 #>
 
-$script:MmpSteps = @('prereq', 'collision', 'journal', 'sql', 'probe', 'import', 'collect', 'boot', 'kill', 'clock', 'remove', 'left', 'provoke', 'legacy', 'verify', 'motw', 'copy', 'account', 'sleep', 'secrets', 'migrate', 'task', 'start', 'ready', 'health',
+$script:MmpSteps = @('settings', 'prereq', 'collision', 'journal', 'sql', 'probe', 'import', 'collect', 'boot', 'kill', 'clock', 'remove', 'left', 'provoke', 'legacy', 'verify', 'motw', 'copy', 'account', 'sleep', 'secrets', 'migrate', 'task', 'start', 'ready', 'health',
   'backup', 'stop', 'swap', 'scripts', 'grants', 'record', 'restore_check', 'rollback', 'uninstall')
 $script:MmpResults = @('ok', 'skip', 'warn', 'fail')
 $script:MmpCodes = @(
@@ -24,9 +24,12 @@ $script:MmpCodes = @(
   'secrets_unreadable', 'plain_http_refused', 'plain_http_needs_proxy', 'tls_config_conflict', 'tls_pfx_unreadable',
   'db_cert_config_conflict', 'db_ca_file_unreadable', 'env_file_missing', 'env_file_unreadable', 'env_file_invalid', 'env_file_secret', 'db_connect_failed', 'migrate_locked', 'heartbeat_recent',
   'backup_locked', 'backup_unusable', 'restore_not_permitted', 'restore_check_foreign', 'restore_space_short', 'fatal',
+  # a prepared settings file (mmp.exe --check-settings, install.ps1 -Settings)
+  'settings_invalid', 'required_missing', 'port_invalid', 'number_invalid', 'switch_invalid', 'path_not_full', 'path_collision',
+  'settings_conflict', 'settings_in_release', 'settings_changed', 'settings_secrets_changed', 'settings_check_failed',
   # the scripts' own
   'ready_timeout', 'not_running', 'hard_kill', 'no_record', 'restore_needed', 'no_backup', 'has_migrations', 'old_build_started', 'purged',
-  'task_not_run', 'batch_right_failed', 'legacy_install_found', 'legacy_check_failed', 'task_name_taken',
+  'task_not_run', 'batch_right_failed', 'legacy_install_found', 'legacy_check_failed', 'task_name_taken', 'not_restored',
   # the trial kit (ops/trial.ps1)
   'sql_unreachable', 'sql_not_sysadmin', 'sql_windows_auth_only', 'sql_tcp_off', 'sql_dynamic_port', 'exists_already', 'no_journal', 'journal_exists', 'left_not_ours', 'nothing_left', 'kept_logs',
   'not_collected', 'no_ready_since_boot', 'probe_mismatch', 'acl_open', 'not_installed', 'stopped_by_hook', 'import_refused', 'account_failed', 'policy_unreadable', 'profile_in_use', 'rollback_incompatible', 'wrong_database', 'upgrade_incomplete', 'resumed', 'backup_file_reused', 'restore_check_copy_left', 'wrong_database', 'prev_changed', 'wrong_recovery_point', 'unlisted_file')
@@ -162,14 +165,28 @@ function Get-MmpSleepOnAc {
 }
 
 # HTTP health of a local MMP (loopback or plain HTTP): 200 within the time, or the last status
-function Wait-MmpHealth([int]$Port, [int]$TimeoutSec = 60) {
+function Wait-MmpHealth([int]$Port, [int]$TimeoutSec = 60, [string]$Address = '127.0.0.1') {
   $deadline = (Get-Date).AddSeconds($TimeoutSec); $last = $null
   while ((Get-Date) -lt $deadline) {
-    try { $r = Invoke-WebRequest -Uri "http://127.0.0.1:$Port/api/v1/health" -UseBasicParsing -TimeoutSec 5; if ($r.StatusCode -eq 200) { return 200 }; $last = $r.StatusCode }
+    try { $r = Invoke-WebRequest -Uri "http://${Address}:$Port/api/v1/health" -UseBasicParsing -TimeoutSec 5; if ($r.StatusCode -eq 200) { return 200 }; $last = $r.StatusCode }
     catch { if ($_.Exception.Response) { $last = [int]$_.Exception.Response.StatusCode } }
     Start-Sleep -Seconds 3
   }
   return $last
+}
+
+# where this machine can ask an installation for its health over plain HTTP; $null when it cannot (HTTPS: the certificate
+# is for the users' name; an address that answers its proxy only; a name instead of an address)
+function Get-MmpHealthAddress($Settings) {
+  if ($Settings['MMP_TLS_PFX']) { return $null }
+  $h = "$($Settings['MMP_HOST'])".Trim('[', ']')
+  if (-not $h -or $h -ieq 'localhost') { return '127.0.0.1' }
+  $ip = $null
+  if (-not [Net.IPAddress]::TryParse($h, [ref]$ip)) { return $null }
+  if ($ip.Equals([Net.IPAddress]::Any) -or $ip.Equals([Net.IPAddress]::IPv6Any)) { return '127.0.0.1' }   # (every address: loopback is one of them)
+  if (-not [Net.IPAddress]::IsLoopback($ip) -and $Settings['MMP_PROXY'] -and $Settings['MMP_PROXY'] -ne $h) { return $null }
+  if ($ip.AddressFamily -eq 'InterNetworkV6') { return "[$h]" }
+  return $h
 }
 
 # exit codes of install-task.ps1 -> share codes
@@ -186,12 +203,16 @@ function Get-MmpRunCode([string]$LogDir, [datetime]$Since, [int]$Exit) {
 # --- the settings file (C1): C:\ProgramData\MMP\config\mmp.env, NAME=value lines. The executable has the strict
 # parser (src/server/envfile.js); this reader follows the same rules for what the scripts need to know.
 $script:MmpEnvFile = 'C:\ProgramData\MMP\config\mmp.env'
-# -> hashtable of the settings in the file; $null when there is no file
+# -> the settings in the file, in its order; $null when there is no file
 function Read-MmpEnvFile([string]$Path = $script:MmpEnvFile) {
   if (-not $Path -or -not (Test-Path -LiteralPath $Path)) { return $null }
-  $h = @{}; $seen = @{}; $lineNo = 0
+  return (ConvertFrom-MmpEnvText ([IO.File]::ReadAllText($Path, (New-Object Text.UTF8Encoding($false)))))
+}
+function ConvertFrom-MmpEnvText([string]$Text) {
+  if ($Text.Contains([string][char]0)) { throw 'the settings file is not UTF-8 text: save it as UTF-8' }
+  $h = [ordered]@{}; $seen = @{}; $lineNo = 0
   $trim = { param($t) "$t".Trim().Trim([char]0xFEFF).Trim() }   # (as the executable trims: blanks and a byte-order mark)
-  foreach ($raw in ([IO.File]::ReadAllText($Path, (New-Object Text.UTF8Encoding($false))) -split "`r?`n")) {
+  foreach ($raw in ($Text -split "`r?`n")) {
     $lineNo++
     $line = & $trim $raw
     if (-not $line -or $line.StartsWith('#')) { continue }
@@ -215,6 +236,54 @@ function Get-MmpSetting([string]$Name, [string]$Default = $null, [string]$EnvFil
   if ($v) { return $v }
   return $Default
 }
+# the same for a run that replaces the settings: an installed file the scripts refuse to read must not stop a good one from
+# taking its place, so its one line is looked for
+function Get-MmpInstalledSetting([string]$Name, [string]$Default = $null) {
+  try { return (Get-MmpSetting $Name $Default) } catch {
+    foreach ($l in [IO.File]::ReadAllLines($script:MmpEnvFile)) { if ($l -match "^\s*$Name\s*=\s*(.+?)\s*$") { return $Matches[1] } }
+    return $Default
+  }
+}
+# --- a settings file prepared beforehand (install.ps1 -Settings): once mmp.exe has checked it, its content is the
+# installation's settings as they stand. Nothing of an earlier settings file or of the machine environment is mixed in.
+# the parameters of install.ps1 that say the same thing as a line of the file: together they are refused, also when the
+# file does not have the line (which of the two is meant is for the operator to say, in one place)
+$script:MmpSettingParams = @('DbServer', 'DbPort', 'DbName', 'DbUser', 'Port', 'PfxPath', 'PlainHttpProxy', 'Loopback', 'HostNames', 'SecretsFile', 'DbTrustCert', 'DbCaFile', 'LogDir', 'RunDir')
+function Get-MmpSettingConflicts($Bound) { return @($script:MmpSettingParams | Where-Object { $Bound.ContainsKey($_) }) }
+# a path as this PowerShell means it, in full (.NET has a current folder of its own: often another one)
+function Get-MmpFullPath([string]$Path) { return $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($Path) }
+function Test-MmpInside([string]$Path, [string]$Folder) {
+  $s = [IO.Path]::DirectorySeparatorChar
+  return ([IO.Path]::GetFullPath($Path) + $s).StartsWith([IO.Path]::GetFullPath($Folder).TrimEnd('\', '/') + $s, [StringComparison]::OrdinalIgnoreCase)
+}
+function Get-MmpSha256([byte[]]$Bytes) {
+  $sha = [Security.Cryptography.SHA256]::Create()
+  try { return ([BitConverter]::ToString($sha.ComputeHash($Bytes)) -replace '-', '').ToLowerInvariant() } finally { $sha.Dispose() }
+}
+# the file's bytes -> its settings, with install.ps1's defaults written out where the file says nothing
+function ConvertFrom-MmpSettingsBytes([byte[]]$Bytes) {
+  $s = ConvertFrom-MmpEnvText ((New-Object Text.UTF8Encoding($false, $true)).GetString($Bytes))   # (strict, as the executable: UTF-16 is refused)
+  $defaults = [ordered]@{ MMP_DB_PORT = '1433'; MMP_DB_NAME = 'mmp'; MMP_DB_USER = 'mmp_app'; MMP_PORT = '8480'; MMP_LOG_DIR = 'C:\ProgramData\MMP\logs'; MMP_RUN_DIR = 'C:\ProgramData\MMP\run' }
+  foreach ($k in $defaults.Keys) { if (-not $s[$k]) { $s[$k] = $defaults[$k] } }
+  return $s
+}
+# ask the executable about the file -> @{ ok; codes }. $Bytes is what the caller read and will install: the executable
+# says which bytes it judged, and other ones (the file was saved again in between) are not taken as checked.
+function Test-MmpSettingsFile([string]$ExePath, [string]$Path, [byte[]]$Bytes) {
+  $r = Invoke-MmpExe $ExePath @('--check-settings', $Path) @{} -Capture
+  $kv = ConvertFrom-MmpKv $r.out
+  $codes = @()
+  foreach ($l in $r.out) { if ($l -match '^problem: ([a-z_]+)') { Write-Host "  $l"; $codes += $Matches[1] } }
+  if ($r.exit -eq 0 -and $kv.settings -eq 'ok') {
+    if ($kv.sha256 -ne (Get-MmpSha256 $Bytes)) { return @{ ok = $false; codes = @('settings_changed') } }
+    return @{ ok = $true; codes = @() }
+  }
+  if ($kv.settings -ne 'refused') { return @{ ok = $false; codes = @('settings_check_failed') } }   # (no answer: blocked, or a build that does not know the question)
+  $say = @(if ($kv.code -eq 'settings_invalid') { $codes | Select-Object -Unique } else { $kv.code }) | Where-Object { $_ }
+  if (-not $say) { $say = 'settings_check_failed' }
+  return @{ ok = $false; codes = @($say) }
+}
+
 # write the settings file: only the names given, in the order given, none with a line break in it; into a folder that
 # only Administrators and SYSTEM may change and the task account may read; through a temporary file
 # the values a settings file may be written with: none with a line break or wrapped in quotes (the executable would
@@ -250,15 +319,23 @@ function Write-MmpEnvFile([string]$Path, $Values, [Security.Principal.SecurityId
 
 # the storage settings for a tool run of mmp.exe: what was given, else the installation's settings (its file, or the
 # machine variables of an installation made before the file existed)
-function Get-MmpDbEnv([string]$DbServer, [int]$DbPort, [string]$DbName, [switch]$TrustServerCert) {
+function Get-MmpDbEnv([string]$DbServer, [int]$DbPort, [string]$DbName, [switch]$TrustServerCert, [string]$DbCaFile, $SettingsMap) {
+  # a prepared settings file: exactly what it says (a name it does not have is taken out of the run's environment)
+  if ($SettingsMap) {
+    $e = @{ MMP_SECRETS_FILE = $null }
+    foreach ($k in 'MMP_DB_SERVER', 'MMP_DB_PORT', 'MMP_DB_NAME', 'MMP_DB_TRUST_CERT', 'MMP_DB_CA_FILE', 'MMP_MIGRATE_LOCK_MS') { $e[$k] = $SettingsMap[$k] }
+    if (-not $e.MMP_DB_SERVER) { throw 'the settings have no MMP_DB_SERVER' }
+    return $e
+  }
+  if ($TrustServerCert -and $DbCaFile) { throw 'not checking the certificate and checking it against a CA file cannot go together' }
   $m = { param($k) Get-MmpSetting $k }
   $e = @{
     MMP_DB_SERVER = $(if ($DbServer) { $DbServer } else { & $m 'MMP_DB_SERVER' })
     MMP_DB_PORT = $(if ($DbPort) { "$DbPort" } elseif (& $m 'MMP_DB_PORT') { & $m 'MMP_DB_PORT' } else { '1433' })
     MMP_DB_NAME = $(if ($DbName) { $DbName } elseif (& $m 'MMP_DB_NAME') { & $m 'MMP_DB_NAME' } else { 'mmp' })
-    MMP_DB_TRUST_CERT = $(if ($TrustServerCert) { '1' } else { & $m 'MMP_DB_TRUST_CERT' })
+    MMP_DB_TRUST_CERT = $(if ($TrustServerCert) { '1' } elseif ($DbCaFile) { $null } else { & $m 'MMP_DB_TRUST_CERT' })
     # (asking not to check the certificate and naming a CA to check it against is a refusal: the explicit choice wins)
-    MMP_DB_CA_FILE = $(if ($TrustServerCert) { $null } else { & $m 'MMP_DB_CA_FILE' })
+    MMP_DB_CA_FILE = $(if ($TrustServerCert) { $null } elseif ($DbCaFile) { $DbCaFile } else { & $m 'MMP_DB_CA_FILE' })
     # (not the log folder: each caller adds its own, with '+', and a key given twice stops that)
     MMP_MIGRATE_LOCK_MS = (& $m 'MMP_MIGRATE_LOCK_MS')
     # a tool run does not open the secrets file (it is the task account's)

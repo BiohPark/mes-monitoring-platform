@@ -25,7 +25,7 @@ const MAX_BYTES = 64 * 1024;
 
 const refuse = (code, reason, line) => Object.assign(new Error(code), { code, reason, ...(line ? { line } : {}) });
 
-// text -> { values: { NAME: value }, names: [names with a value] }; throws { code: 'env_file_invalid' | 'env_file_secret', reason, line }
+// text -> { values: { NAME: value }, names: [names with a value], lines: { NAME: line } }; throws { code: 'env_file_invalid' | 'env_file_secret', reason, line }
 function parse(buf) {
   if (buf.length > MAX_BYTES) throw refuse('env_file_invalid', 'too_large');
   if ((buf[0] === 0xff && buf[1] === 0xfe) || (buf[0] === 0xfe && buf[1] === 0xff)) throw refuse('env_file_invalid', 'encoding');   // UTF-16: save it as UTF-8
@@ -34,9 +34,12 @@ function parse(buf) {
   text = text.replace(/^\uFEFF/, '');
   if (text.includes('\0')) throw refuse('env_file_invalid', 'encoding');
   const values = {};
+  const lines = {};
   const seen = new Set();
   text.split(/\r?\n/).forEach((raw, i) => {
     const line = raw.trim();
+    // a control character inside a line (a lone CR of an old Mac file, a NEL): the scripts' reader would end the line there
+    if (/[\x00-\x08\x0a-\x1f\x7f\x85\u2028\u2029]/.test(line)) throw refuse('env_file_invalid', 'encoding', i + 1);
     if (!line || line.startsWith('#')) return;
     const eq = line.indexOf('=');
     if (eq < 1) throw refuse('env_file_invalid', 'not_name_value', i + 1);
@@ -49,9 +52,10 @@ function parse(buf) {
     seen.add(name);
     // (a quoted value is somebody's habit from another tool: here the quotes would be part of the value)
     if (/^(".*"|'.*')$/.test(value)) throw refuse('env_file_invalid', 'quoted_value', i + 1);
+    lines[name] = i + 1;
     if (value) values[name] = value;
   });
-  return { values, names: Object.keys(values) };
+  return { values, names: Object.keys(values), lines };
 }
 
 // (The flag is --settings, not --env-file: Node itself reads a flag of that name wherever it stands on the command line.)
@@ -101,4 +105,4 @@ function load({ argv, env = process.env, sea = false, platform, exists } = {}) {
   return { env: view, info: { source: 'env_file', file: at.file, names: parsed.names.length, shadowed } };
 }
 
-module.exports = { SETTINGS, parse, locate, load, isSecretName: SECRET };
+module.exports = { MAX_BYTES, SETTINGS, parse, locate, load, isSecretName: SECRET };

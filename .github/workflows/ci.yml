@@ -349,8 +349,11 @@ jobs:
         run: |
           $ErrorActionPreference = 'Stop'
           $sec = { param($v) ConvertTo-SecureString $v -AsPlainText -Force }
-          $p = @{ Folder = (Join-Path $env:RUNNER_TEMP 'relA'); DbServer = '127.0.0.1'; DbTrustCert = $true; RunAs = 'mmpci-svc'; Loopback = $true; GrantBatchLogon = $true
-                  SecretsFile = 'C:\ProgramData\MMP\secrets\secrets.bin'; MigratePassword = (& $sec $env:MMP_E2E_SCHEMA_PASSWORD); AdminPassword = (& $sec $env:MMP_E2E_ADMIN_PASSWORD)
+          # C2: from one prepared settings file
+          $prep = Join-Path $env:RUNNER_TEMP 'prep'; New-Item -ItemType Directory -Force -Path $prep | Out-Null
+          Set-Content -Path "$prep\mmp.env" -Encoding ASCII -Value '# prepared', 'MMP_DB_SERVER=127.0.0.1', 'MMP_DB_TRUST_CERT=1', 'MMP_HOST=127.0.0.1', 'MMP_SECRETS_FILE=C:\ProgramData\MMP\secrets\secrets.bin'
+          $p = @{ Folder = (Join-Path $env:RUNNER_TEMP 'relA'); Settings = "$prep\mmp.env"; RunAs = 'mmpci-svc'; GrantBatchLogon = $true
+                  MigratePassword = (& $sec $env:MMP_E2E_SCHEMA_PASSWORD); AdminPassword = (& $sec $env:MMP_E2E_ADMIN_PASSWORD)
                   DbPassword = (& $sec $env:MMP_E2E_RUNTIME_PASSWORD); Credential = (New-Object Management.Automation.PSCredential('mmpci-svc', (& $sec $env:MMP_E2E_TASK_PASSWORD))) }
           $out = & (Join-Path $p.Folder 'ops\install.ps1') @p *>&1 | ForEach-Object { "$_" }
           $out | Write-Host
@@ -359,7 +362,7 @@ jobs:
           $out = & (Join-Path $p.Folder 'ops\install.ps1') @p *>&1 | ForEach-Object { "$_" }
           $out | Write-Host
           if ($LASTEXITCODE -ne 0) { throw 'install did not finish' }
-          foreach ($want in 'step copy skip same_build', 'step migrate ok', 'step task ok', 'step ready ok', 'step health ok') { if (-not ($out -contains $want)) { throw "missing: $want" } }
+          foreach ($want in 'step settings ok', 'step copy skip same_build', 'step migrate ok', 'step task ok', 'step ready ok', 'step health ok') { if (-not ($out -contains $want)) { throw "missing: $want" } }
           if ("$out" -match [regex]::Escape($env:MMP_E2E_RUNTIME_PASSWORD) -or "$out" -match [regex]::Escape($env:MMP_E2E_ADMIN_PASSWORD)) { throw 'a password in the output' }
           # C1: the installation is its folders, its task and its settings file - nothing in the machine environment
           $left = @([Environment]::GetEnvironmentVariables('Machine').Keys | Where-Object { $_ -like 'MMP_*' })
@@ -382,6 +385,71 @@ jobs:
           foreach ($want in 'config.source: env_file', 'config.env_shadowed: 0') { if ($dg -notmatch "(?m)^$([regex]::Escape($want))\r?$") { throw "missing in --diagnose: $want" } }
           node .github\scripts\win-e2e.js capacity 8480; if ($LASTEXITCODE) { throw 'capacity' }
           node .github\scripts\win-e2e.js reader-cannot-write; if ($LASTEXITCODE) { throw 'S-10' }
+      - name: Installed again - a refused or failed run leaves the running MMP as it was, a new file is the whole truth
+        run: |
+          $ErrorActionPreference = 'Stop'
+          . .\ops\common.ps1
+          $sec = { param($v) ConvertTo-SecureString $v -AsPlainText -Force }
+          $relA = Join-Path $env:RUNNER_TEMP 'relA'; $prep = Join-Path $env:RUNNER_TEMP 'prep'
+          $envFile = 'C:\ProgramData\MMP\config\mmp.env'; $secrets = 'C:\ProgramData\MMP\secrets\secrets.bin'; $log = 'C:\ProgramData\MMP\logs'
+          $base = @{ Folder = $relA; RunAs = 'mmpci-svc'; GrantBatchLogon = $true; MigratePassword = (& $sec $env:MMP_E2E_SCHEMA_PASSWORD); AdminPassword = (& $sec $env:MMP_E2E_ADMIN_PASSWORD)
+                     DbPassword = (& $sec $env:MMP_E2E_RUNTIME_PASSWORD); Credential = (New-Object Management.Automation.PSCredential('mmpci-svc', (& $sec $env:MMP_E2E_TASK_PASSWORD))) }
+          function Install([hashtable]$More, [int]$Exit, [string[]]$Want) {
+            $a = $base.Clone(); foreach ($k in $More.Keys) { $a[$k] = $More[$k] }
+            $out = & "$relA\ops\install.ps1" @a *>&1 | ForEach-Object { "$_" }
+            $x = $LASTEXITCODE
+            $out | Write-Host
+            if ($x -ne $Exit) { throw "exit $x, not $Exit" }
+            foreach ($w in $Want) { if (-not ($out -contains $w)) { throw "missing: $w" } }
+          }
+          function State { return "$((Get-FileHash $envFile).Hash) $((Get-FileHash $secrets).Hash) $((Get-Process -Name mmp).Id)" }
+          $lines = @('MMP_DB_SERVER=127.0.0.1', 'MMP_DB_TRUST_CERT=1', 'MMP_HOST=127.0.0.1', "MMP_SECRETS_FILE=$secrets", 'MMP_SHUTDOWN_MS=20000')
+          Set-Content -Path "$prep\second.env" -Encoding ASCII -Value $lines
+          Set-Content -Path "$prep\bad.env" -Encoding ASCII -Value ($lines + 'MMP_PORT=0' + 'MMP_LOG_DIR=logs')
+          Set-Content -Path "$prep\nosecrets.env" -Encoding ASCII -Value ($lines -notlike 'MMP_SECRETS_FILE*')
+          Set-Content -Path "$relA\in.env" -Encoding ASCII -Value $lines
+          # refused before anything is touched: the same process goes on, the files are the same bytes
+          $was = State
+          Install @{ Settings = "$prep\second.env"; DbServer = '127.0.0.1' } 1 'step settings fail settings_conflict'
+          Install @{ Settings = "$relA\in.env" } 1 'step settings fail settings_in_release'
+          Remove-Item "$relA\in.env"
+          Install @{ Settings = "$prep\bad.env" } 1 'step settings fail port_invalid', 'step settings fail path_not_full'
+          Install @{ Settings = "$prep\nosecrets.env" } 1 'step settings fail settings_secrets_changed'
+          Install @{ Settings = "$prep\gone.env" } 1 'step settings fail env_file_missing'
+          if ((State) -ne $was) { throw 'a refused run changed something' }
+          # failed after the stop and after the secrets were written, for another account (both passwords wrong): MMP runs
+          # again as before, and may read its secrets again
+          New-LocalUser -Name 'mmpci-two' -Password (& $sec ('Tk!9' + [Guid]::NewGuid().ToString('N'))) | Out-Null
+          $env1 = (Get-FileHash $envFile).Hash; $sec1 = (Get-FileHash $secrets).Hash
+          $dir = Split-Path $secrets -Parent; $acl1 = [IO.Directory]::GetAccessControl($dir, 'Access').GetSecurityDescriptorSddlForm('Access') -replace 'AI', ''
+          $since = (Get-Date).ToUniversalTime()
+          Install @{ Settings = "$prep\second.env"; RunAs = 'mmpci-two'; DbPassword = (& $sec 'not-the-password'); Credential = (New-Object Management.Automation.PSCredential('mmpci-two', (& $sec 'Not-the-passw0rd'))) } 1 'step secrets ok', 'step task fail bad_password', 'step start ok resumed'
+          if ((Get-FileHash $envFile).Hash -ne $env1) { throw 'the settings changed' }
+          if ((Get-FileHash $secrets).Hash -ne $sec1) { throw 'the secrets file is not back' }
+          if (([IO.Directory]::GetAccessControl($dir, 'Access').GetSecurityDescriptorSddlForm('Access') -replace 'AI', '') -ne $acl1) { throw 'the permissions of the secrets folder are not back' }
+          $r = Wait-MmpReady $log $since 150 -UntilReady; if (-not $r.ok) { throw "not running again: $($r.code)" }
+          Remove-LocalUser -Name 'mmpci-two'
+          # over an installation of before the settings file (its settings are machine variables, there is no file): they
+          # are not mixed in, and the new process does not take them; a path relative to this PowerShell's folder
+          $machine = @{ MMP_DB_SERVER = '127.0.0.1'; MMP_DB_TRUST_CERT = '1'; MMP_SECRETS_FILE = $secrets; MMP_LOG_DIR = $log; MMP_PORT = '9999'; MMP_HSTS = '1' }
+          foreach ($k in $machine.Keys) { [Environment]::SetEnvironmentVariable($k, $machine[$k], 'Machine') }
+          Remove-Item $envFile
+          Push-Location $prep
+          try { Install @{ Settings = '.\second.env' } 0 'step settings ok', 'step ready ok', 'step health ok' } finally { Pop-Location }
+          $have = @(Get-Content $envFile | Where-Object { $_ -and $_ -notlike '#*' } | Sort-Object)
+          $should = @($lines + 'MMP_DB_PORT=1433' + 'MMP_DB_NAME=mmp' + 'MMP_DB_USER=mmp_app' + 'MMP_PORT=8480' + "MMP_LOG_DIR=$log" + 'MMP_RUN_DIR=C:\ProgramData\MMP\run' | Sort-Object)
+          if (($have -join '|') -ne ($should -join '|')) { throw "mmp.env: $($have -join ' ')" }
+          foreach ($k in @($machine.Keys)) { [Environment]::SetEnvironmentVariable($k, $null, 'Machine') }
+          # a line taken out of the file is gone, also when the installed file is one the scripts refuse to read; the
+          # installed file itself may be the input
+          Add-Content -Path $envFile -Encoding ASCII -Value 'MMP_PORT=8480'
+          Install @{ Settings = "$prep\mmp.env" } 0 'step ready ok'
+          if (Select-String -Path $envFile -Pattern 'MMP_SHUTDOWN_MS' -Quiet) { throw 'a setting that is not in the file any more was kept' }
+          $env1 = (Get-FileHash $envFile).Hash
+          Install @{ Settings = $envFile } 0 'step ready ok'
+          if ((Get-FileHash $envFile).Hash -ne $env1) { throw 'the installed file as input came out different' }
+          # and by parameters, as before
+          Install @{ DbServer = '127.0.0.1'; DbTrustCert = $true; Loopback = $true; SecretsFile = $secrets } 0 'step ready ok', 'step health ok'
       - name: Killed, it comes back by itself; stop.ps1 stops it cleanly
         run: |
           $ErrorActionPreference = 'Stop'

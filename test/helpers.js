@@ -2,6 +2,7 @@
 // Shared test setup: a fresh database per test file in the local dev MSSQL container (synthetic data only),
 // the API + engine in-process, and a logged-in client. DB tests skip when MMP_SA_PASSWORD is not set.
 const fs = require('node:fs');
+const net = require('node:net');
 const os = require('node:os');
 const path = require('node:path');
 const { dbConfig, connect, migrate, sql } = require('../src/server/db');
@@ -153,4 +154,14 @@ function spawnMmp(env, args = []) {
   return { child, events, wait, exited, kill, dir, runDir: path.join(dir, 'run') };
 }
 
-module.exports = { runtimeLogin, spawnMmp, ensureReader, readerPassword, dbProxy, hasDb, skipNoDb, freshDb, startApp, client, catIds, stateOf, transitionsOf, sleep, dbEnv, ADMIN_PW, sql };
+// a port for a test that must name one beforehand: free now, and below the range the systems hand out to outgoing
+// connections (Linux from 32768, macOS and Windows from 49152) - a neighbour's connection cannot take it in between
+async function freePort() {
+  for (;;) {
+    const port = 20000 + Math.floor(Math.random() * 12000);
+    const free = await new Promise(r => { const s = net.createServer().once('error', () => r(false)).listen(port, '127.0.0.1', () => s.close(() => r(true))); });
+    if (free) return port;
+  }
+}
+
+module.exports = { freePort, runtimeLogin, spawnMmp, ensureReader, readerPassword, dbProxy, hasDb, skipNoDb, freshDb, startApp, client, catIds, stateOf, transitionsOf, sleep, dbEnv, ADMIN_PW, sql };

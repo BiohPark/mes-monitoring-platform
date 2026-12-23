@@ -7,7 +7,7 @@ const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
 const { parse, locate, load, SETTINGS } = require('../src/server/envfile');
-const { skipNoDb, freshDb, runtimeLogin, spawnMmp, dbEnv } = require('./helpers');
+const { skipNoDb, freshDb, runtimeLogin, spawnMmp, dbEnv, freePort } = require('./helpers');
 const { ensureBuilt } = require('./browser');
 
 const P = text => parse(Buffer.from(text, 'utf8'));
@@ -75,7 +75,7 @@ test('C1 the real process: started from a settings file alone; a bad file is a r
   const cfgDir = path.join(root, 'config'); fs.mkdirSync(cfgDir);
   const file = path.join(cfgDir, 'mmp.env');
   const logs = path.join(root, 'my logs'); const run = path.join(root, 'run');
-  const port = 20000 + Math.floor(Math.random() * 20000);
+  const port = await freePort();
   const d = dbEnv();
   const write = extra => fs.writeFileSync(file, ['# test', `MMP_DB_SERVER=${d.MMP_DB_SERVER}`, `MMP_DB_PORT=${d.MMP_DB_PORT}`, 'MMP_DB_NAME=mmp_t_envf', `MMP_DB_USER=${rt.login}`, 'MMP_DB_TRUST_CERT=1', `MMP_PORT=${port}`, `MMP_LOG_DIR=${logs}`, `MMP_RUN_DIR=${run}`, ...extra].join('\r\n') + '\r\n');
   // the child's environment: the password and what the system needs - no setting. A wrong setting in it is ignored.

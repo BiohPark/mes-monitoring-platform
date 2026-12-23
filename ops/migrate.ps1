@@ -26,17 +26,25 @@ param(
   [switch]$TrustServerCert,
   # non-interactive use (CI, install.ps1, upgrade.ps1): prompted when omitted
   [Security.SecureString]$MigratePassword,
-  [Security.SecureString]$AdminPassword
+  [Security.SecureString]$AdminPassword,
+  # the CA that signed the storage server's certificate (a PEM file): as MMP_DB_CA_FILE; not together with -TrustServerCert
+  [string]$DbCaFile,
+  # install.ps1 -Settings: the checked settings, taken as they are (no other source is asked)
+  $SettingsMap
 )
 $ErrorActionPreference = 'Stop'
 . (Join-Path $PSScriptRoot 'common.ps1')
-$db = Get-MmpDbEnv $DbServer $DbPort $DbName -TrustServerCert:$TrustServerCert
+if ($DbCaFile) { $DbCaFile = Get-MmpFullPath $DbCaFile }
+$db = Get-MmpDbEnv $DbServer $DbPort $DbName -TrustServerCert:$TrustServerCert -DbCaFile $DbCaFile -SettingsMap $SettingsMap
 if (-not $MigratePassword) { $MigratePassword = Read-Host "password for $MigrateUser" -AsSecureString }
+if (-not $MigratePassword.Length) { throw "the password for $MigrateUser is empty" }
 if ($FirstInstall -and -not $AdminPassword) { $AdminPassword = Read-Host 'first administrator password (12+ characters)' -AsSecureString }
 # the run's settings are given to that one process and taken out of this one again (Invoke-MmpExe restores what was
 # there); the first administrator's password only on a first install. A log folder the caller set for this run stays.
 $child = @{} + $db
-$child.MMP_LOG_DIR = $(if ($env:MMP_LOG_DIR) { $env:MMP_LOG_DIR } else { Get-MmpSetting 'MMP_LOG_DIR' })
+$child.MMP_LOG_DIR = $(if ($SettingsMap) { $SettingsMap['MMP_LOG_DIR'] } elseif ($env:MMP_LOG_DIR) { $env:MMP_LOG_DIR } else { Get-MmpSetting 'MMP_LOG_DIR' })
+# (never the runtime login's password in place of the schema owner's)
+$child.MMP_DB_PASSWORD = $null
 $child.MMP_MIGRATE_USER = $MigrateUser
 $child.MMP_MIGRATE_PASSWORD = (ConvertFrom-MmpSecure $MigratePassword)
 $child.MMP_ADMIN_PASSWORD = $(if ($FirstInstall) { ConvertFrom-MmpSecure $AdminPassword } else { $null })
