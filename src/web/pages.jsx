@@ -7,6 +7,7 @@ import { SignalTable } from './board';
 import { useWindow, useChanges, rangeOf, RangeTabs, SignalChart } from './signal';
 import { AuditPage } from './audit';
 import { fixedWindow, periodsOf } from './alerts.mjs';
+import { flat } from './flat.mjs';
 import { useMaint, QuickForm, WindowActions, windowName } from './maint';
 import { AdminTab, ProbeResult } from './admin';
 
@@ -79,6 +80,9 @@ export function Signal({ id, query = {}, me = { role: 'viewer' } }) {
   const sig = useApi('/api/v1/signals', 10000);
   const daily = useApi(`/api/v1/signals/${id}/daily`, 0);
   const r = sig.data && sig.data.find(x => String(x.id) === String(id));
+  // the daily values say their own unit; when the signal has another one by now they are read again
+  const unit = daily.data && daily.data.length ? daily.data[0].unit : null; const unitNow = r ? r.unit || null : undefined;
+  useEffect(() => { if (unitNow !== undefined && daily.data && daily.data.length && (unit || null) !== unitNow) daily.reload(); }, [unitNow]);   // eslint-disable-line react-hooks/exhaustive-deps
   return <Page title={t('page.signal', { name: r ? r.name : off ? off.name : id })}>
     <p><a href={href(['signals'])}>{t('signal.back')}</a></p>
     {sig.error && !sig.data ? <p className="err" role="alert">{t('common.failed')}</p> : sig.data && !r && off ? <section className="widget" data-testid="signal-head">
@@ -111,7 +115,7 @@ export function Signal({ id, query = {}, me = { role: 'viewer' } }) {
     <section className="widget"><h2>{t('signal.daily')}</h2>
       {displayTz() !== 'Asia/Seoul' && <p className="muted">{t('signal.tz_note', { tz: displayTz() })}</p>}
       {daily.error && !daily.data ? <p className="err" role="alert">{t('common.failed')}</p> : !daily.data ? <Loading /> : !daily.data.length ? <p>{t('signal.daily_none')}</p> : (() => { const rows = dailyRows(daily.data); return <div className="scroll"><table data-testid="daily">
-        <caption>{t('signal.daily_caption', { n: rows.length })}</caption>
+        <caption>{t('signal.daily_caption', { n: rows.length })}{unit ? ` · ${t('signal.daily_unit', { unit })}` : ''}</caption>
         <thead><tr>{['date', 'min', 'avg', 'max', 'count', 'target_fail', 'collector_fail'].map(c => <th key={c} scope="col">{t(`col.${c}`)}</th>)}</tr></thead>
         <tbody>{rows.map(d => <tr key={d.local_date} data-missing={d.missing ? 'true' : undefined}><th scope="row" className="nw">{d.local_date}</th>
           {d.missing ? <td colSpan={6}>{t('signal.no_data_day')}</td> : <>
@@ -141,9 +145,10 @@ function Events({ list }) {
   const rows = list.filter(e => !name || e.event === name).reverse();
   return <><div className="filters"><label>{t('diag.ev.filter')} <select value={name} onChange={e => { setName(e.target.value); setN(50); }} data-testid="diag-ev-filter"><option value="">{t('common.all')}</option>
     {name && !names.includes(name) ? <option value={name}>{name}</option> : null}{names.map(k => <option key={k} value={k}>{k}</option>)}</select></label><span className="muted">{t('diag.ev.count', { n: rows.length })}</span></div>
-    <div className="scroll"><table data-testid="diag-events"><tbody>{rows.slice(0, n).map((ev, i) => <tr key={i}><td className="nw">{full(ev.at)}</td><td><code>{ev.event}</code></td><td><code>{JSON.stringify(Object.fromEntries(Object.entries(ev).filter(([k]) => k !== 'at' && k !== 'event')))}</code></td></tr>)}</tbody></table></div>
+    <div className="scroll"><table data-testid="diag-events"><tbody>{rows.slice(0, n).map((ev, i) => <tr key={i}><td className="nw">{full(ev.at)}</td><td><code>{ev.event}</code></td><td className="json"><code>{JSON.stringify(Object.fromEntries(Object.entries(ev).filter(([k]) => k !== 'at' && k !== 'event')))}</code></td></tr>)}</tbody></table></div>
     {rows.length > n ? <button type="button" data-testid="diag-ev-more" onClick={() => setN(n + 100)}>{t('diag.ev.more', { n: rows.length - n })}</button> : null}</>;
 }
+const line = v => flat(v, t('diag.empty'));
 function Diagnostics() {
   const d = useApi('/api/v1/admin/diagnostics', 0);
   const [msg, setMsg] = useState(null); const [probes, setProbes] = useState({}); const [busy, setBusy] = useState(null);
@@ -190,10 +195,10 @@ function Diagnostics() {
         h && h.ps && ['PowerShell', `${h.ps.run} · ${h.ps.ps_language || '-'} · ${h.ps.integrity} · ${h.ps.ms} ms`],
         h && h.ps && ['DPAPI', `CurrentUser ${h.ps.dpapi_current_user} · LocalMachine ${h.ps.dpapi_local_machine}`],
         h && h.exe_sha256 && ['SHA-256', <code key="h">{h.exe_sha256}</code>],
-        db.ops && [t('diag.db_ops'), JSON.stringify(db.ops)],
-        e.perf && [t('diag.write_path'), JSON.stringify(e.perf)],
-        x.perf_db && [t('diag.cycle_24h'), JSON.stringify(x.perf_db)],
-        x.finalize && [t('diag.finalize'), JSON.stringify({ ...x.finalize, ...(x.maintenance || {}) })],
+        db.ops && [t('diag.db_ops'), line(db.ops)],
+        e.perf && [t('diag.write_path'), line(e.perf)],
+        x.perf_db && [t('diag.cycle_24h'), line(x.perf_db)],
+        x.finalize && [t('diag.finalize'), line({ ...x.finalize, ...(x.maintenance || {}) })],
       ]} />
     </section>
     <section className="widget"><h2>{t('diag.app')}</h2><KV rows={[[t('diag.version'), `${x.app.version} · ${x.app.commit}${x.app.dirty ? ' (dirty)' : ''}`], [t('diag.built'), full(x.app.built_utc)],
@@ -206,9 +211,9 @@ function Diagnostics() {
       [t('diag.env_missing'), Object.entries(x.config.env).filter(([, v]) => !v).map(([k]) => k).join(' ') || t('common.none')]]} /></section>
     <section className="widget"><h2>{t('diag.db')}</h2>{db.error ? <p className="err">{db.error}</p> : <KV rows={[[t('diag.db_version'), `${db.version} (${db.edition})`],
       [t('diag.db_rtt'), `${db.rtt_ms} ms`], [t('diag.clock_skew'), `${db.clock_skew_ms} ms`], [t('diag.db_size'), `${bytes(db.data_bytes)}${db.express_used_pct != null ? ` · Express ${db.express_used_pct}%` : ''}`],
-      [t('diag.schema'), JSON.stringify(db.schema)], [t('diag.access'), JSON.stringify({ powers: db.powers, ...db.access })], [t('diag.rows'), JSON.stringify(db.rows)]]} />}</section>
-    {x.engine && <section className="widget"><h2>{t('diag.engine')}</h2><KV rows={[[t('diag.health'), JSON.stringify(e.health)], [t('diag.heartbeat_age'), num0(e.heartbeat_age_s)],
-      [t('diag.queue'), `${num0(e.in_flight)} / ${num0(e.pending)}`], [t('diag.lock'), JSON.stringify(e.lock)], [t('diag.signals'), JSON.stringify(x.signals)], [t('diag.alerts'), JSON.stringify(x.alerts)]]} /></section>}
+      [t('diag.schema'), line(db.schema)], [t('diag.access'), line({ powers: db.powers, ...db.access })], [t('diag.rows'), line(db.rows)]]} />}</section>
+    {x.engine && <section className="widget"><h2>{t('diag.engine')}</h2><KV rows={[[t('diag.health'), line(e.health)], [t('diag.heartbeat_age'), num0(e.heartbeat_age_s)],
+      [t('diag.queue'), `${num0(e.in_flight)} / ${num0(e.pending)}`], [t('diag.lock'), line(e.lock)], [t('diag.signals'), line(x.signals)], [t('diag.alerts'), line(x.alerts)]]} /></section>}
     <section className="widget"><h2>{t('diag.sources')}</h2><div className="scroll"><table data-testid="diag-sources"><thead><tr>
       {['id', 'type', 'name', 'stats', 'probe'].map(c => <th key={c} scope="col">{t(`diag.col.${c}`)}</th>)}</tr></thead><tbody>
       {(x.sources || []).map(s => { const st = s.stats; const p = probes[s.id]; return <tr key={s.id}><td>{s.id}</td><td>{s.type}{s.enabled ? '' : ` (${t('diag.off')})`}</td><td>{s.name}<br /><span className="muted">{s.host || ''}</span></td>

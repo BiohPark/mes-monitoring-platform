@@ -3,7 +3,7 @@
 // asked about before it is left, a source draft can be collected once without saving, and a policy draft is shown
 // against the signal's last 24 hours.
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { t } from './strings';
+import { t, hasKey } from './strings';
 import { api, useApi, href, wallOf, zonedToUtc, displayTz, useLeaveGuard, confirmDiscard } from './lib';
 import { ENTITY_OF } from './changes.mjs';
 import { Loading, StateBadge, Reason } from './ui';
@@ -363,7 +363,7 @@ export function AdminTab({ tab }) {
     if (c.fmt === 'bool') return v ? t('v.on') : t('v.off');
     if (c.fmt === 'yes') return v ? t('v.yes') : '';
     if (c.fmt === 'secs') return t('v.secs', { n: v });
-    if (c.opt) return v == null ? '' : t(`o.${v}`);
+    if (c.opt) return v == null ? '' : hasKey(`o.${v}`) ? t(`o.${v}`) : String(v);   // (a code without a word: the code)
     if (c.ref) { const o = refRows(c.ref, { ...lists, signals: lists.signals || [] }, spec).find(q => q.v === v); return o ? o.label : v == null ? t('common.none') : String(v); }
     return String(v ?? '');
   };

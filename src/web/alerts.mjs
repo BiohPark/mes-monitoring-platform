@@ -72,3 +72,24 @@ export function periodsOf(band, sliding = true) {
   if (out.length) { const last = out[out.length - 1]; if (last.to == null) last.to = new Date(end).toISOString(); last.open = !!sliding && Date.parse(band.meta.as_of_utc) < Date.parse(band.meta.to); }
   return out;
 }
+
+// The handover's closed alerts, the newest end first, with a signal that went Red and came back over and over in one
+// entry. Only what nobody touched and what simply recovered is folded: a note, somebody's name on it (an
+// acknowledgement, an assignee at the end) or another way of ending is what the next shift has to read, line by line.
+// dedup_key is signal + target + metric, so alerts from before a signal was pointed elsewhere are never counted in.
+// An entry is { one } or { many (newest first), total, longest } — in milliseconds.
+export const FOLD_MIN = 3;
+export function foldClosed(list) {
+  const end = a => Date.parse(a.resolved_utc); const long = a => Math.max(0, end(a) - Date.parse(a.opened_utc));
+  const sorted = [...list].sort((a, b) => end(b) - end(a) || Number(b.id) - Number(a.id));
+  const plain = a => a.resolved_reason === 'recovered' && !(a.note_count > 0) && !a.ack_by && !a.assignee;
+  const by = new Map();
+  for (const a of sorted) if (plain(a)) by.set(a.dedup_key, [...(by.get(a.dedup_key) || []), a]);
+  const out = [];
+  for (const a of sorted) {
+    const many = plain(a) ? by.get(a.dedup_key) : null;
+    if (!many || many.length < FOLD_MIN) out.push({ one: a });
+    else if (many[0] === a) out.push({ many, total: many.reduce((s, x) => s + long(x), 0), longest: Math.max(...many.map(long)) });
+  }
+  return out;
+}

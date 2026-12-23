@@ -118,8 +118,8 @@ function RedList() {
   const [ref, n] = useFit(rows.length, wall, d);
   if (!d || !d.red) return null;
   if (!rows.length) return <p>{t('red.none')}</p>;
-  return <div ref={ref} className="scroll"><table><thead><tr><th scope="col">{t('col.signal')}</th><th scope="col">{t('col.target')}</th><th scope="col">{t('col.since')}</th><th scope="col">{t('col.duration')}</th><th scope="col">{t('col.value_reason')}</th></tr></thead><tbody>
-    {rows.slice(0, n).map(r => <tr key={r.id}><td><StateBadge state="red" /> {wall ? r.name : signalLink(r)}{ackMark(r)}</td><td>{r.target}</td><td className="nw">{since(r.since_utc)}</td><td className="nw">{dur(r.duration_s)}</td><td><Value v={r.value} unit={r.unit} /> <Reason code={r.reason_code} /></td></tr>)}
+  return <div ref={ref} className="scroll"><table><thead><tr><th scope="col">{t('col.signal')}</th><th scope="col">{t('col.value_reason')}</th><th scope="col">{t('col.target')}</th><th scope="col">{t('col.since')}</th><th scope="col">{t('col.duration')}</th></tr></thead><tbody>
+    {rows.slice(0, n).map(r => <tr key={r.id}><td className="sig"><StateBadge state="red" /> {wall ? r.name : signalLink(r)}{ackMark(r)}</td><td><Value v={r.value} unit={r.unit} /> <Reason code={r.reason_code} /></td><td>{r.target}</td><td className="nw">{since(r.since_utc)}</td><td className="nw">{dur(r.duration_s)}</td></tr>)}
   </tbody></table>{n < rows.length ? <p className="more" data-testid="list-left">{left({ red: rows.length - n })}</p> : null}</div>;
 }
 // Red, then unknown, then Amber; in each the unacknowledged first, then the oldest first. max rows, then what is left.
@@ -134,9 +134,9 @@ function ProblemList({ max = 10 }) {
   if (!all.length) return <p data-testid="problems-none">{t('problems.none')}</p>;
   const shown = all.slice(0, n);
   const rest = {}; for (const r of all.slice(n)) rest[r.k] = (rest[r.k] || 0) + 1;
-  return <div ref={ref} className="scroll" data-testid="problems"><table><thead><tr><th scope="col">{t('col.state')}</th><th scope="col">{t('col.signal')}</th><th scope="col">{t('col.target')}</th><th scope="col">{t('col.value_reason')}</th><th scope="col">{t('col.since')}</th><th scope="col">{t('col.duration')}</th></tr></thead><tbody>
+  return <div ref={ref} className="scroll" data-testid="problems"><table><thead><tr><th scope="col">{t('col.state')}</th><th scope="col">{t('col.signal')}</th><th scope="col">{t('col.value_reason')}</th><th scope="col">{t('col.target')}</th><th scope="col">{t('col.since')}</th><th scope="col">{t('col.duration')}</th></tr></thead><tbody>
     {shown.map(r => <tr key={`${r.k}${r.id}`} data-k={r.k} className={r.alert && r.alert.acked ? 'acked' : undefined}><td><StateBadge state={r.k === 'unknown' ? 'gray' : r.k} grayKind={r.k === 'unknown' ? 'unknown' : null} /></td>
-      <td>{wall ? r.name : signalLink(r)}{ackMark(r)}</td><td>{r.target}</td><td><Value v={r.value} unit={r.unit} /> <Reason code={r.reason_code} /></td><td className="nw">{since(r.since_utc)}</td><td className="nw">{dur(r.duration_s)}</td></tr>)}
+      <td className="sig">{wall ? r.name : signalLink(r)}{ackMark(r)}</td><td><Value v={r.value} unit={r.unit} /> <Reason code={r.reason_code} /></td><td>{r.target}</td><td className="nw">{since(r.since_utc)}</td><td className="nw">{dur(r.duration_s)}</td></tr>)}
   </tbody></table>{n < all.length ? <p className="more" data-testid="list-left">{t('problems.left', { list: left(rest) })}</p> : null}</div>;
 }
 // the summary in one line: is anything wrong, and how long the oldest Red has been so
@@ -160,8 +160,8 @@ function GrayList() {
   const [ref, n] = useFit(rows.length, wall, d);
   if (!d || !d.unknown_gray) return null;
   return <div ref={ref} className="scroll">
-    {!rows.length ? <p>{t('gray.none')}</p> : <table><thead><tr><th scope="col">{t('col.signal')}</th><th scope="col">{t('col.target')}</th><th scope="col">{t('col.reason')}</th><th scope="col">{t('col.from')}</th></tr></thead><tbody>
-      {rows.slice(0, n).map(r => <tr key={r.id}><td><StateBadge state="gray" /> {wall ? r.name : signalLink(r)}{ackMark(r)}</td><td>{r.target}</td><td><Reason code={r.reason_code} /></td><td className="nw">{since(r.since_utc)}</td></tr>)}
+    {!rows.length ? <p>{t('gray.none')}</p> : <table><thead><tr><th scope="col">{t('col.signal')}</th><th scope="col">{t('col.reason')}</th><th scope="col">{t('col.target')}</th><th scope="col">{t('col.from')}</th></tr></thead><tbody>
+      {rows.slice(0, n).map(r => <tr key={r.id}><td className="sig"><StateBadge state="gray" /> {wall ? r.name : signalLink(r)}{ackMark(r)}</td><td><Reason code={r.reason_code} /></td><td>{r.target}</td><td className="nw">{since(r.since_utc)}</td></tr>)}
     </tbody></table>}
     {n < rows.length ? <p className="more" data-testid="list-left">{left({ unknown: rows.length - n })}</p> : null}
     {d.hold_gray_count > 0 && <p className="muted">{t('gray.hold_folded', { n: d.hold_gray_count })}</p>}
@@ -174,6 +174,7 @@ function PlatformStatus() {
   return <p>{t('platform.label')} <StateBadge state={p.state} />{p.reason_code ? <> <Reason code={p.reason_code} /></> : null}{' · '}
     {t('platform.line', { at: full(p.last_heartbeat_utc), ms: p.cycle_ms ?? t('common.none'), tr: d.transitions_today, al: d.open_alerts, rc: p.restart_count ?? t('common.none') })}</p>;
 }
+// (in every list the value and the reason stand right after the signal: on a narrow screen what comes later is scrolled to)
 export function SignalTable({ rows }) {
   const s = useApi(rows ? null : '/api/v1/signals', 10000);
   const wall = useContext(WallCtx);
@@ -186,8 +187,8 @@ export function SignalTable({ rows }) {
   if (!data) return null;
   const stale = !rows && !!s.error;   // (a refresh failed: what is shown is from before — said, not hidden)
   const rest = {}; for (const r of data.slice(n)) { const k = r.state === 'gray' ? (r.gray_kind === 'hold' ? null : 'unknown') : r.state; if (k && k !== 'green') rest[k] = (rest[k] || 0) + 1; }
-  return <div ref={ref} className="scroll">{stale ? <p className="warn" role="status" data-testid="table-stale">{t('board.stale')}</p> : null}<table><thead><tr><th scope="col">{t('col.state')}</th><th scope="col">{t('col.signal')}</th><th scope="col">{t('col.category')}</th><th scope="col">{t('col.target')}</th><th scope="col">{t('col.value')}</th><th scope="col">{t('col.reason')}</th><th scope="col">{t('col.last_sample')}</th></tr></thead><tbody>
-    {data.slice(0, n).map(r => <tr key={r.id}><td><StateBadge state={r.state} grayKind={r.gray_kind} />{r.hold_kind && r.raw_state ? <span className="raw-state" data-raw={r.raw_state}> · {t('mw.real')} <Shape state={r.raw_state} grayKind={null} /> {stateLabel(r.raw_state, null)}</span> : null}</td><td>{wall ? r.name : signalLink(r)}</td><td>{r.category_name || r.category}</td><td>{r.target}</td><td className="nw">{r.value_current ? <Value v={r.last_value} unit={r.unit} /> : null}</td><td><Reason code={r.last_reason_code} /></td><td className="nw">{hhmm(r.last_sample_utc)}</td></tr>)}
+  return <div ref={ref} className="scroll">{stale ? <p className="warn" role="status" data-testid="table-stale">{t('board.stale')}</p> : null}<table><thead><tr><th scope="col">{t('col.state')}</th><th scope="col">{t('col.signal')}</th><th scope="col">{t('col.value')}</th><th scope="col">{t('col.reason')}</th><th scope="col">{t('col.target')}</th><th scope="col">{t('col.category')}</th><th scope="col">{t('col.last_sample')}</th></tr></thead><tbody>
+    {data.slice(0, n).map(r => <tr key={r.id}><td><StateBadge state={r.state} grayKind={r.gray_kind} />{r.hold_kind && r.raw_state ? <span className="raw-state" data-raw={r.raw_state}> · {t('mw.real')} <Shape state={r.raw_state} grayKind={null} /> {stateLabel(r.raw_state, null)}</span> : null}</td><td className="sig">{wall ? r.name : signalLink(r)}</td><td className="nw">{r.value_current ? <Value v={r.last_value} unit={r.unit} /> : null}</td><td><Reason code={r.last_reason_code} /></td><td>{r.target}</td><td>{r.category_name || r.category}</td><td className="nw">{hhmm(r.last_sample_utc)}</td></tr>)}
   </tbody></table>{n < data.length ? <p className="more" data-testid="list-left">{t('problems.left_all', { n: data.length - n, list: left(rest) })}</p> : null}</div>;
 }
 const WIDGETS = { category_tiles: CategoryTiles, red_list: RedList, unknown_gray_list: GrayList, problem_list: ProblemList, platform_status: PlatformStatus, signal_table: () => <SignalTable /> };

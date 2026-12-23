@@ -234,6 +234,6 @@ export function SignalChart({ win, range, changes = null, changesFailed = false 
       <div className="scroll"><table><thead><tr>{(hourly || meta.step === 'day' ? ['time', 'min', 'avg', 'max', 'count', 'target_fail', 'collector_fail'] : ['time', 'value', 'status_q']).map(c => <th key={c} scope="col">{t(`col.${c}`)}</th>)}</tr></thead>
         <tbody>{points.slice(-100).reverse().map((p, i) => <tr key={i}>{meta.step === 'raw'
           ? <><td className="nw">{full(p.t)}</td><td>{num(p.v)}</td><td>{t(`chart.q.${p.q}`)}</td></>
-          : <><td className="nw">{meta.step === 'day' ? p.t : full(p.t)}{p.provisional ? ` (${t('chart.prov')})` : ''}</td><td>{num(p.min)}</td><td>{num(p.avg)}</td><td>{num(p.max)}</td><td>{p.ok}</td><td>{p.tf}</td><td>{p.cf}</td></>}</tr>)}</tbody></table></div></details>}
+          : <><td className="nw">{meta.step === 'day' ? p.t : full(p.t)}{p.provisional ? ` (${t('chart.prov_short')})` : ''}</td><td>{num(p.min)}</td><td>{num(p.avg)}</td><td>{num(p.max)}</td><td>{p.ok}</td><td>{p.tf}</td><td>{p.cf}</td></>}</tr>)}</tbody></table></div></details>}
   </div>;
 }

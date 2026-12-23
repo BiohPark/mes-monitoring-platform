@@ -306,8 +306,8 @@ function createMaintenance({ pool, log = () => {}, now = () => new Date(), selfI
 // history and the day is marked provisional (days that have hourly rows already).
 async function daily(pool, signalId, tzWindows = 'Korea Standard Time', tz = 'Asia/Seoul') {
   const rows = (await pool.request().input('s', sql.Int, signalId).input('tz', sql.NVarChar(64), tzWindows).query(`
-    DECLARE @cv int = (SELECT config_version FROM signal WHERE id = @s);
-    SELECT CONVERT(char(10), CAST((hour_utc AT TIME ZONE 'UTC') AT TIME ZONE @tz AS date), 23) AS local_date,
+    DECLARE @cv int, @unit nvarchar(max); SELECT @cv = config_version, @unit = unit FROM signal WHERE id = @s;   -- (the unit goes with the values: read together)
+    SELECT @unit AS unit, CONVERT(char(10), CAST((hour_utc AT TIME ZONE 'UTC') AT TIME ZONE @tz AS date), 23) AS local_date,
       MIN(CASE WHEN config_version = @cv THEN value_min END) AS min_value, MAX(CASE WHEN config_version = @cv THEN value_max END) AS max_value,
       SUM(CASE WHEN config_version = @cv THEN value_sum END) / NULLIF(SUM(CASE WHEN config_version = @cv THEN ok_count END), 0) AS avg_value,
       ISNULL(SUM(CASE WHEN config_version = @cv THEN ok_count + target_fail_count + collector_fail_count END), 0) AS [count],

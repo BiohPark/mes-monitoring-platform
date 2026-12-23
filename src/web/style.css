@@ -64,9 +64,16 @@ label.block { display: grid; gap: 4px; }
 .filters label { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; max-width: 100%; }
 .filters input, .filters select { max-width: 100%; }
 .scroll { overflow-x: auto; position: relative; }
+/* more to scroll to: a shade at that edge. The first two layers move with the content and cover the shade at the ends.
+   (High contrast drops gradients by itself.) */
+@media screen { .scroll { --under: var(--bg); background-image: linear-gradient(to right, var(--under) 40%, transparent), linear-gradient(to left, var(--under) 40%, transparent), linear-gradient(to right, rgba(125, 138, 154, .6), transparent), linear-gradient(to left, rgba(125, 138, 154, .6), transparent);
+    background-position: left, right, left, right; background-size: 36px 100%, 36px 100%, 14px 100%, 14px 100%; background-repeat: no-repeat; background-attachment: local, local, scroll, scroll; }
+  .widget .scroll { --under: var(--panel); } .wall .scroll { background-image: none; } }
 /* a narrow screen scrolls the table inside its own box; a Korean name is not broken after every syllable */
 .scroll th, .scroll td { word-break: keep-all; } .nw, .val { white-space: nowrap; }
-@media screen and (max-width: 700px) { main .scroll > table { min-width: 560px; } main .wall .scroll > table { min-width: 0; } }
+@media screen and (max-width: 700px) { main .scroll > table { min-width: 560px; } main .wall .scroll > table { min-width: 0; }
+  main .scroll td.sig { max-width: 130px; overflow-wrap: anywhere; } main .scroll .raw-state { white-space: normal; }
+  main .scroll .val { display: inline-block; width: max-content; max-width: 130px; white-space: normal; overflow-wrap: break-word; } }   /* (neither a long name nor a long value pushes the value out of sight) */
 .kv th { width: 14em; color: var(--muted); } .kv td { overflow-wrap: anywhere; }
 [data-testid=diagnostics] textarea { width: 100%; min-height: 200px; font-family: ui-monospace, Consolas, monospace; font-size: 12px; }
 .err { color: var(--err); white-space: pre-wrap; } .ok { color: var(--ok); } .warn { color: var(--warn); }
@@ -116,9 +123,10 @@ details.adv { margin: 12px 0; } details.adv > summary { cursor: pointer; color: 
 .chart .plot text { fill: currentColor; font-size: 11px; }
 .chart .frame { fill: none; stroke: var(--line); }
 .chart .grid-line { stroke: var(--line); stroke-dasharray: 2 4; }
-.chart .ln { fill: none; stroke: var(--link); stroke-width: 1.6; stroke-linejoin: round; }
-.chart .dot { fill: var(--link); }
-.chart .hb { fill: var(--link); fill-opacity: .65; }
+.chart .ln { fill: none; stroke: var(--text); stroke-width: 1.6; stroke-linejoin: round; }
+/* the average is read on the band and the band on what is under it: 3:1 each, also on the provisional shade (checked by test/t-u8-web.test.js) */
+.chart .dot { fill: var(--text); }
+.chart .hb { fill: var(--link); fill-opacity: .58; }
 .chart .prov { fill: var(--edge); fill-opacity: .18; }
 .chart .th { stroke-width: 1.5; } .chart .th-amber { stroke: var(--st-amber-bg); stroke-dasharray: 6 4; } .chart .th-red { stroke: var(--err); }
 .chart .plot .th-text { fill: var(--text); font-weight: 600; }
@@ -134,7 +142,7 @@ details.adv { margin: 12px 0; } details.adv > summary { cursor: pointer; color: 
 .chart details { margin-top: 8px; } .chart summary { cursor: pointer; }
 @media print { .readout, .chart .cursor { display: none; } .ptf-red, .ptf-unknown, .ptf-hold, .ptf-disabled, .ptf-gap, .ptf-cut { stroke: #000; } .ptf-amber, .ptf-none { fill: #000; }
   .chart .th-amber, .chart .th-red { stroke: #000; } .chart .th-red { stroke-width: 2.5; } .chart [data-testid=chart-band] rect { stroke: #000; stroke-width: .5; } .chart .ln { stroke: #000; } .chart .hb { fill: #000; fill-opacity: .2; } }
-@media (forced-colors: active) { .chart .ln { stroke: CanvasText; } }
+@media (forced-colors: active) { .chart .ln { stroke: CanvasText; } .chart .dot { fill: CanvasText; } }
 .account { max-width: 420px; display: grid; gap: 10px; }
 
 /* U3b: the audit trail, change marks on the chart */
@@ -155,7 +163,9 @@ tr.acked td, tr.acked th { color: var(--muted); }
 .alert-form .row label { display: flex; gap: 6px; align-items: center; } .alert-panel .hint, .handover .hint { font-size: 12px; margin: 2px 0; }
 .alert-story { list-style: none; margin: 0; padding: 0; } .alert-story li { border-top: 1px solid var(--line); padding: 4px 0; } .alert-story .when { color: var(--muted); font-variant-numeric: tabular-nums; }
 .note-text { display: block; white-space: pre-wrap; overflow-wrap: anywhere; padding-left: 1em; }
-.handover ul { margin: 0; padding-left: 1.2em; } .handover li { overflow-wrap: anywhere; }
+.handover ul { margin: 0; padding-left: 1.2em; } .handover li { overflow-wrap: anywhere; } .handover details { margin: 2px 0 6px; } .handover summary { cursor: pointer; color: var(--muted); }
+@media print { .handover details { display: none; } }   /* (paper says what the copied text says, whatever was unfolded) */
+td.json { overflow-wrap: anywhere; word-break: normal; }
 @media print { .no-print { display: none !important; } }
 
 /* maintenance (U2b): the quietest pill; a neutral band */
@@ -182,6 +192,9 @@ tr.acked td, tr.acked th { color: var(--muted); }
 .wall-body { flex: 1; min-height: 0; overflow: hidden; padding: 12px 16px; }
 .wall-body > .grid { height: 100%; grid-auto-rows: minmax(0, auto); align-content: start; }
 .wall .widget { overflow: hidden; } .wall .scroll { overflow: hidden; } .wall table { table-layout: fixed; } .wall td, .wall th { overflow-wrap: anywhere; word-break: normal; white-space: normal; }
+/* read from across the room: a list grows with the screen, and what is in a cell wraps in it */
+@media screen { .wall td, .wall th { font-size: clamp(16px, 1.05vw, 28px); } .wall td .pill, .wall td .raw-state, .wall td .acked { font-size: .86em; } .wall td .val, .wall td .raw-state, .wall td .pill { white-space: normal; } .wall td .shape { width: .9em; height: .9em; flex: none; }
+  .wall .tile .counts { font-size: clamp(14px, 1vw, 26px); } .wall .widget h2 { font-size: clamp(14px, .85vw, 22px); } .wall .more { font-size: clamp(16px, 1.05vw, 28px); } }
 .report-tools { display: flex; flex-wrap: wrap; gap: 8px 16px; align-items: center; margin-bottom: 10px; }
 .report-head { display: flex; justify-content: space-between; gap: 16px; align-items: flex-start; }
 .signoff { width: auto; border: 1px solid var(--line); } .signoff th, .signoff td { border: 1px solid var(--line); text-align: center; width: 72px; } .signoff td { height: 48px; }

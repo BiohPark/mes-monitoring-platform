@@ -30,7 +30,7 @@ export const FORMS = {
   sources: {
     name: 'name', copy: true, test: true,
     blank: { source_type: 'http_check', name: '', enabled: true, interval_s: 60, timeout_ms: 5000, max_rows: 100, max_bytes: 1048576, config_json: { url: '' } },
-    cols: [{ key: 'name', label: 'f.name' }, { key: 'source_type', label: 'f.source.type' }, { key: 'interval_s', label: 'f.source.interval', fmt: 'secs' }, { key: 'enabled', label: 'f.enabled', fmt: 'bool' }, { key: '@signals', label: 'f.used_by' }],
+    cols: [{ key: 'name', label: 'f.name' }, { key: 'source_type', label: 'f.source.type', opt: true }, { key: 'interval_s', label: 'f.source.interval', fmt: 'secs' }, { key: 'enabled', label: 'f.enabled', fmt: 'bool' }, { key: '@signals', label: 'f.used_by' }],
     fields: [
       { key: 'name', kind: 'text', label: 'f.name', required: true, max: 128, empty: '' },
       { key: 'source_type', kind: 'select', label: 'f.source.type', options: [opt('http_check', 'o.http_check'), opt('sql_scan', 'o.sql_scan')], onlyNew: true,
@@ -120,7 +120,7 @@ export const FORMS = {
   },
   channels: {
     name: 'name', copy: true, blank: { name: '', kind: 'log', config_json: {}, enabled: false, group_wait_s: 30, group_interval_s: 300, repeat_interval_s: 14400 },
-    cols: [{ key: 'name', label: 'f.name' }, { key: 'kind', label: 'f.channel.kind' }, { key: 'enabled', label: 'f.enabled', fmt: 'bool' }],
+    cols: [{ key: 'name', label: 'f.name' }, { key: 'kind', label: 'f.channel.kind', opt: true }, { key: 'enabled', label: 'f.enabled', fmt: 'bool' }],
     fields: [
       { key: 'name', kind: 'text', label: 'f.name', required: true, max: 64, empty: '' },
       { key: 'kind', kind: 'select', label: 'f.channel.kind', options: [opt('log', 'o.log')], onlyNew: true },
@@ -146,7 +146,7 @@ export const FORMS = {
   },
   // boards are edited as JSON (their own editor comes with the change history, U3b)
   boards: { name: 'uid', key: 'uid', blank: { uid: '', kind: 'board', title: '', definition_json: { widgets: [] }, enabled: true },
-    cols: [{ key: 'uid', label: 'f.board.uid' }, { key: 'title', label: 'f.board.title' }, { key: 'kind', label: 'f.board.kind' }, { key: 'enabled', label: 'f.enabled', fmt: 'bool' }], fields: null },
+    cols: [{ key: 'uid', label: 'f.board.uid' }, { key: 'title', label: 'f.board.title' }, { key: 'kind', label: 'f.board.kind', opt: true }, { key: 'enabled', label: 'f.enabled', fmt: 'bool' }], fields: null },
 };
 
 // the lists a tab needs for its references, its "used by" column and the switch-off sentence

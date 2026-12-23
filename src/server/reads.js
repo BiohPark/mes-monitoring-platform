@@ -154,7 +154,7 @@ async function transitions(pool, reply, id, q) {
 // ones are paged. status=all: every active alert, then the first page of resolved ones; with before_id, resolved only
 // (the next pages). A list is read again from its first page to see changes.
 const ALERT_COLS = `a.id, a.dedup_key, a.signal_id, a.status, a.reason_code, a.opened_utc, a.ack_utc, a.ack_by, a.ack_expires_utc, a.assignee, a.note_count,
-  a.resolved_utc, a.resolved_reason, a.notify_count, a.repeat_count, a.last_channel_result, s.name AS signal_name, t.name AS target_name,
+  a.resolved_utc, a.resolved_reason, a.notify_count, a.repeat_count, a.last_channel_result, s.name AS signal_name, s.target_id AS target_now, t.name AS target_name,
   s.enabled AS signal_enabled, st.state, st.gray_kind, st.hold_kind, e.action AS e_action, e.at_utc AS e_at, e.before_json AS e_before`;
 // (the signal as it is shown now; and, for an alert that is open, the newest of ack / unack / ack_expired in its trail:
 // one seek on ix_audit_entity per open alert)
@@ -179,9 +179,18 @@ function trail(r, noteMax = NOTE_MAX) {
 }
 // a row as the screens read it: the signal's state as the signal list gives it (no state row yet: gray, unknown);
 // ack_ended when the last thing that happened to its acknowledgement was its end by time
-function alertRow({ e_action: act, e_at: at, e_before: before, ...r }) {
+function alertRow({ e_action: act, e_at: at, e_before: before, target_now: _now, ...r }) {
   const ended = r.status === 'open' && act === 'ack_expired' ? { by: trail({ action: act, before_json: before }).ack_by, at_utc: at } : null;
   return { ...r, state: r.state || 'gray', gray_kind: r.state ? r.gray_kind : 'unknown', ack_ended: ended };
+}
+// The target an alert was about is in its key (signal:target:metric, alerts.js dedupKey). A signal that watches another
+// target by now does not take its old alerts along: they are named after the target they were about.
+async function ofItsTarget(pool, rows) {
+  const was = r => { const m = /^(\d+):(\d{1,9}):/.exec(r.dedup_key); return m && m[1] === String(r.signal_id) && Number(m[2]) !== r.target_now ? Number(m[2]) : null; };
+  const ids = [...new Set(rows.map(was).filter(x => x != null))];
+  if (!ids.length) return rows;
+  const by = new Map((await pool.request().query(`SELECT id, name FROM target WHERE id IN (${ids.join(', ')})`)).recordset.map(x => [x.id, x.name]));
+  return rows.map(r => { const id = was(r); return id == null ? r : { ...r, target_name: by.get(id) ?? `#${id}` }; });
 }
 // the newest note of each alert (a note, or the note that came with an acknowledgement — an acknowledgement without
 // one is not looked at): the newest five such rows of each alert that has notes, the first that reads as a note
@@ -218,12 +227,12 @@ async function alertList(pool, reply, q, notes = false) {
   if (status === 'resolved' || (status === 'all' && before)) rows = await resolved();
   else if (status !== 'all') { reply.header('x-has-more', 'false'); rows = await active(); }
   else { const act = await active(); const res = await resolved(); const seen = new Set(act.map(a => String(a.id))); rows = [...act, ...res.filter(a => !seen.has(String(a.id)))]; }   // resolved between the two reads: listed once
-  rows = rows.map(alertRow);
+  rows = (await ofItsTarget(pool, rows)).map(alertRow);
   return notes && q.include === 'last_note' ? lastNotes(pool, rows) : rows;
 }
 // one alert, as the list gives it (with its last note for those who work the alerts)
 async function alertOne(pool, id, notes = false) {
-  const rows = (await pool.request().input('id', sql.BigInt, id).query(`SELECT ${ALERT_COLS} ${ALERT_FROM} WHERE a.id = @id`)).recordset.map(alertRow);
+  const rows = (await ofItsTarget(pool, (await pool.request().input('id', sql.BigInt, id).query(`SELECT ${ALERT_COLS} ${ALERT_FROM} WHERE a.id = @id`)).recordset)).map(alertRow);
   if (!rows.length) throw new Bad(404, { error: 'not found' });
   return (notes ? await lastNotes(pool, rows) : rows)[0];
 }

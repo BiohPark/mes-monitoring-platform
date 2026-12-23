@@ -8,7 +8,7 @@ import { api, useApi, go, href, full, dur, until, displayTz } from './lib';
 import { Page, StateBadge, stateLabel, Loading, Reason } from './ui';
 import { useSummary } from './board';
 import { windowName } from './maint';
-import { sortActive, mineOf, alertId, expiryChoices, alertWindow, timeline } from './alerts.mjs';
+import { sortActive, mineOf, alertId, expiryChoices, alertWindow, timeline, foldClosed } from './alerts.mjs';
 
 const TABS = ['open', 'history', 'handover'];
 const ENDS = ['recovered', 'signal_disabled', 'target_disabled', 'source_disabled', 'key_changed', 'hold_ended'];
@@ -278,12 +278,15 @@ function Handover({ query, can }) {
   if (!st.at) return <section className="widget">{head}{st.error ? <p className="err" role="alert">{t('common.failed')} <button type="button" onClick={load}>{t('alerts.reload')}</button></p> : <Loading />}</section>;
   const now = st.at.getTime(); const hr = st.h;   // (the hours of what is on the screen — another choice is being read)
   const noteOf = a => (notes && a.last_note ? ` · ${t('handover.note', { by: a.last_note.by, at: until(a.last_note.at_utc), text: oneLine(a.last_note.text) })}` : '');
+  const closedLine = a => `#${a.id} ${a.signal_name} (${a.target_name}) · ${full(a.opened_utc)} ~ ${full(a.resolved_utc)} (${spanOf(a)}) · ${endWord(a)}${a.note_count ? ` · ${t('handover.notes', { n: a.note_count })}` : ''}${a.assignee ? ` · ${t('alerts.held_by', { who: a.assignee })}` : ''}${a.ack_by ? ` · ${t('handover.acked_by', { by: a.ack_by })}` : ''}${noteOf(a)}`;
+  const foldLine = ({ many, total, longest }) => { const last = many[0]; const first = many[many.length - 1];
+    return `${last.signal_name} (${last.target_name}) · ${t('handover.fold', { n: many.length, first: first.id, last: last.id, from: full(first.opened_utc), to: full(last.resolved_utc), total: dur(total / 1000), longest: dur(longest / 1000), end: endWord(last) })}${st.more ? ` · ${t('handover.fold_cut', { n: st.closed.length })}` : ''}`; };
   const p = st.platform;
   const parts = [
     { key: 'open', title: t('handover.open', { n: st.act.length }), none: t('handover.open_none'),
       lines: st.act.map(a => `#${a.id} ${a.signal_name} (${a.target_name}) · ${t('handover.opened', { at: full(a.opened_utc), d: spanOf(a, now) })} · ${ackWord(a, now)}${a.assignee ? ` · ${t('alerts.held_by', { who: a.assignee })}` : ''}${a.note_count ? ` · ${t('handover.notes', { n: a.note_count })}` : ''}${noteOf(a)}`) },
-    { key: 'closed', title: t('handover.closed', { h: hr, n: st.closed.length }), none: t('handover.closed_none'), more: st.more,
-      lines: st.closed.map(a => `#${a.id} ${a.signal_name} (${a.target_name}) · ${full(a.opened_utc)} ~ ${full(a.resolved_utc)} (${spanOf(a)}) · ${endWord(a)}${a.note_count ? ` · ${t('handover.notes', { n: a.note_count })}` : ''}${noteOf(a)}`) },
+    { key: 'closed', title: t(st.more ? 'handover.closed_cut' : 'handover.closed', { h: hr, n: st.closed.length }), none: t('handover.closed_none'), more: st.more,
+      lines: foldClosed(st.closed).map(x => (x.one ? closedLine(x.one) : { key: x.many[0].dedup_key, text: foldLine(x), each: x.many.map(closedLine) })) },
     { key: 'held', title: t('handover.held', { n: st.held.length }), none: t('handover.held_none'),
       lines: st.held.map(s => `${s.name} (${s.target}) · ${s.hold_kind === 'maintenance' ? t('signal.held_maintenance', { name: s.maintenance_window ? windowName(s.maintenance_window) : '' }) : t('signal.held')}`) },
     { key: 'platform', title: t('handover.platform'), none: t('handover.platform_none'),
@@ -291,7 +294,7 @@ function Handover({ query, can }) {
   ];
   const title = t('handover.title', { at: full(st.at), tz: displayTz(), h: hr });
   const fresh = !st.busy && hr === h;
-  const textOut = [title, t('handover.inside'), '', ...parts.flatMap(x => [`■ ${x.title}`, ...(x.lines.length ? x.lines.map(l => `- ${l}`) : [`- ${x.none}`]), ...(x.more ? [`- ${t('handover.more')}`] : []), ''])].join('\n').trimEnd();
+  const textOut = [title, t('handover.inside'), '', ...parts.flatMap(x => [`■ ${x.title}`, ...(x.lines.length ? x.lines.map(l => `- ${l.text || l}`) : [`- ${x.none}`]), ...(x.more ? [`- ${t('handover.more')}`] : []), ''])].join('\n').trimEnd();
   const copy = async () => {
     try { if (!navigator.clipboard || !navigator.clipboard.writeText) throw new Error('no clipboard'); await navigator.clipboard.writeText(textOut); setCopied('ok'); } catch { setCopied('box'); }
   };
@@ -308,7 +311,7 @@ function Handover({ query, can }) {
     <p data-testid="handover-title"><b>{title}</b></p>
     <p className="muted hint">{t('handover.inside')}</p>
     {parts.map(x => <div key={x.key} data-testid={`handover-${x.key}`}><h3>{x.title}</h3>
-      {x.lines.length ? <ul>{x.lines.map((l, i) => <li key={i}>{l}</li>)}</ul> : <p className="muted">{x.none}</p>}
+      {x.lines.length ? <ul>{x.lines.map((l, i) => <li key={l.key || i}>{l.each ? <>{l.text}<details><summary>{t('handover.fold_show')}</summary><ul>{l.each.map((o, j) => <li key={j}>{o}</li>)}</ul></details></> : l}</li>)}</ul> : <p className="muted">{x.none}</p>}
       {x.more ? <p className="warn">{t('handover.more')}</p> : null}</div>)}
   </section>;
 }

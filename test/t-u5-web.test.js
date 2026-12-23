@@ -57,7 +57,7 @@ test('U5: reasons in words, the verdict by the worst, current values, history in
     // --- the signals list and a signal's page
     await set(down, 'red', 12.5, 'target_fail', 'http_conn_refused'); await set(hot, 'red', 95.123456, 'ok');
     await open('#/signals'); await seen('table tbody tr');
-    assert.match(await row('main', '접속 확인').innerText(), new RegExp(`${appName}[\\s\\S]*연결 거부됨`));
+    { const text = await row('main', '접속 확인').innerText(); assert.ok(text.includes('연결 거부됨') && text.includes(appName), text); }
     assert.doesNotMatch(await row('main', '접속 확인').innerText(), /12\.5/);
     assert.match(await row('main', '디스크 사용률').innerText(), /95\.12 %/);
     assert.ok((await page.locator('.filters option').allInnerTexts()).includes(appName), 'a category by its name');
@@ -92,6 +92,8 @@ test('U5: reasons in words, the verdict by the worst, current values, history in
     await page.route('**/api/v1/admin/diagnostics', async r => { const res = await r.fetch(); const j = await res.json(); await r.fulfill({ response: res, json: { ...j, events } }); });
     await open('#/admin/diagnostics'); await seen('[data-testid=diag-events] tr');
     assert.strictEqual(await page.locator('[data-testid=diag-events] tr').count(), 50);
+    const ev = page.locator('[data-testid=diag-events] td.json').first();   // (an event stays the JSON it is in the log, and wraps)
+    assert.strictEqual(typeof JSON.parse(await ev.innerText()), 'object'); assert.strictEqual(await ev.evaluate(e => getComputedStyle(e).overflowWrap), 'anywhere');
     await page.click('[data-testid=diag-ev-more]'); assert.strictEqual(await page.locator('[data-testid=diag-events] tr').count(), 130);
     await page.selectOption('[data-testid=diag-ev-filter]', 'http_error');
     assert.strictEqual(await page.locator('[data-testid=diag-events] tr').count(), 10);
