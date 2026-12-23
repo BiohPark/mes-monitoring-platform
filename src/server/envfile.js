@@ -17,6 +17,7 @@ const path = require('node:path');
 // what an installation is configured with (docs/operations.md, "Settings and secrets")
 const SETTINGS = ['MMP_DB_SERVER', 'MMP_DB_PORT', 'MMP_DB_NAME', 'MMP_DB_USER', 'MMP_DB_TRUST_CERT', 'MMP_DB_CA_FILE',
   'MMP_PORT', 'MMP_HOST', 'MMP_HOSTS', 'MMP_TLS_PFX', 'MMP_PLAIN_HTTP', 'MMP_PROXY', 'MMP_HSTS', 'MMP_COOKIE_SECURE',
+  'MMP_LDAP_URL', 'MMP_LDAP_DOMAIN', 'MMP_LDAP_CA_FILE', 'MMP_LDAP_MAX_FAILURES', 'MMP_LDAP_FAILURE_MINUTES',
   'MMP_SECRETS_FILE', 'MMP_LOG_DIR', 'MMP_RUN_DIR', 'MMP_SHUTDOWN_MS', 'MMP_LOCK_CHECK_MS', 'MMP_TLS_CHECK_MS', 'MMP_MIGRATE_LOCK_MS'];
 const SETTING = new Set(SETTINGS);
 // never in the file: secrets, and what one run of a tool is given

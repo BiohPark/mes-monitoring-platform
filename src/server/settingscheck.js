@@ -8,12 +8,13 @@ const crypto = require('node:crypto');
 const path = require('node:path');
 const { parse, MAX_BYTES } = require('./envfile');
 const { tlsMode } = require('./tlsconf');
+const { settingFaults, NAMES: LDAP } = require('./ldap');
 
 const PORTS = ['MMP_DB_PORT', 'MMP_PORT'];
 const TIMES = ['MMP_SHUTDOWN_MS', 'MMP_LOCK_CHECK_MS', 'MMP_TLS_CHECK_MS', 'MMP_MIGRATE_LOCK_MS'];
 // the server reads '1' as yes and anything else as no: "true" would silently mean no
 const SWITCHES = ['MMP_DB_TRUST_CERT', 'MMP_PLAIN_HTTP', 'MMP_HSTS', 'MMP_COOKIE_SECURE'];
-const PATHS = ['MMP_TLS_PFX', 'MMP_DB_CA_FILE', 'MMP_SECRETS_FILE', 'MMP_LOG_DIR', 'MMP_RUN_DIR'];
+const PATHS = ['MMP_TLS_PFX', 'MMP_DB_CA_FILE', 'MMP_LDAP_CA_FILE', 'MMP_SECRETS_FILE', 'MMP_LOG_DIR', 'MMP_RUN_DIR'];
 // what the installer fills in when the file does not say (ConvertFrom-MmpSettingsBytes in ops/common.ps1)
 const FOLDERS = { MMP_LOG_DIR: 'C:\\ProgramData\\MMP\\logs', MMP_RUN_DIR: 'C:\\ProgramData\\MMP\\run' };
 const CONFIG_DIR = 'C:\\ProgramData\\MMP\\config';
@@ -37,7 +38,11 @@ function problems({ values, lines }, { platform = process.platform } = {}) {
   for (const n of TIMES) if (n in values && !isInt(values[n], 1, 86400000)) add('number_invalid', n);
   for (const n of SWITCHES) if (n in values && !/^[01]$/.test(values[n])) add('switch_invalid', n);
   if (values.MMP_DB_TRUST_CERT === '1' && values.MMP_DB_CA_FILE) add('db_cert_config_conflict', 'MMP_DB_CA_FILE');
-  try { tlsMode(values); } catch (e) { add(e.code, e.code === 'tls_config_conflict' ? 'MMP_PLAIN_HTTP' : e.code === 'plain_http_needs_proxy' ? 'MMP_PROXY' : 'MMP_HOST'); }
+  let web = null;
+  try { web = tlsMode(values); } catch (e) { add(e.code, e.code === 'tls_config_conflict' ? 'MMP_PLAIN_HTTP' : e.code === 'plain_http_needs_proxy' ? 'MMP_PROXY' : 'MMP_HOST'); }
+  // sign-in with the directory's password: the rules of the start (which only closes that sign-in; an installation is refused)
+  for (const p of settingFaults(values)) add(p.reason, p.name);
+  if (web === 'plain_network' && LDAP.some(n => values[n])) add('ldap_needs_https', 'MMP_LDAP_URL');
   const full = new Set(PATHS.filter(n => n in values && isFull(values[n], platform)));
   for (const n of PATHS) if (n in values && !full.has(n)) add('path_not_full', n);
   // the installer replaces the permissions of the log and run folders (the task account may write there, everybody

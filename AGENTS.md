@@ -30,7 +30,7 @@ How a site runs it: [docs/operations.md](docs/operations.md), [docs/site-guide.m
 
 ```
 src/server/
-  main.js            entry; CLI modes (--migrate-only, --diagnose[--out], --backup, --restore-check, --schema-status, --version, --check-settings,
+  main.js            entry; CLI modes (--migrate-only, --diagnose[--out], --backup, --restore-check, --schema-status, --version, --check-settings, --check-directory,
                      --config-preview / --config-apply / --config-export);
                      start refusals and exit codes; shutdown
   db.js              connection, migrations runner, schema check, app locks, runtime privilege checks
@@ -47,6 +47,7 @@ src/server/
   diagnostics.js diag-rules.js hostcheck.js perf.js    remote-support diagnostics and the site check
   envfile.js         the installation's settings file (mmp.env): parser, where it is found, precedence
   settingscheck.js   a prepared settings file: is it one an installation can be made from (pure; --check-settings, install.ps1 -Settings)
+  ldap.js            sign-in with the directory's password: one verified bind, sent at most once (docs/adr/010)
   secrets.js tlsconf.js auth.js loginlimit.js redact.js    DPAPI secrets file, PFX, scrypt, throttling, masking
   bundle.js configcli.js    configuration bundles: shape, placeholders, the import through the forms' row write; its CLI client
   backup.js          copy-only backup, restore check into a throwaway copy

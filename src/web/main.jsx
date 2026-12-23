@@ -10,23 +10,39 @@ import { Alerts, clearDrafts } from './alerts';
 import { MaintProvider, MaintBanner, MaintPage } from './maint';
 import { MonthlyReport } from './report';
 
+// why a sign-in was refused, in the words of the screen (which accounts exist is not told: one sentence for every wrong pair)
+const loginError = x => {
+  const code = x.body && x.body.error;
+  if (['directory_password_expired', 'directory_paused', 'directory_unavailable'].includes(code)) return t(`login.${code}`);
+  if (x.status === 401 || x.status === 400) return t('login.wrong');
+  if (x.status === 429 && code !== 'busy') return t('login.wait');
+  return x.status === 429 || x.status === 503 ? t('login.busy') : t('login.failed');
+};
+
 function Login({ onDone, expired }) {
   const [login, setLogin] = useState(''); const [password, setPassword] = useState(''); const [err, setErr] = useState('');
   const head = useRef(null);
   useEffect(() => { document.title = t('login.title'); if (expired && head.current) head.current.focus(); }, [expired]);
+  // one sign-in at a time: a second press while the directory is slow would spend another of the account's tries there
+  const [busy, setBusy] = useState(false); const sending = useRef(false);
   const submit = async e => {
     e.preventDefault();
-    try { onDone(await api('/api/v1/login', { method: 'POST', body: JSON.stringify({ login, password }) })); } catch (x) { setErr(x.message); }
+    if (sending.current) return;
+    sending.current = true; setBusy(true); setErr('');
+    try { onDone(await api('/api/v1/login', { method: 'POST', body: JSON.stringify({ login, password }), timeoutMs: 15000 })); } catch (x) { setErr(loginError(x)); } finally { sending.current = false; setBusy(false); }
   };
   return <main id="main"><form className="login" onSubmit={submit}><h1 ref={head} tabIndex={-1}>{t('login.title')}</h1>
     {expired && <p className="band-info" role="alert">{t('login.expired')}</p>}
     <label className="block">{t('login.login')}<input value={login} onChange={e => setLogin(e.target.value)} autoComplete="username" /></label>
     <label className="block">{t('login.password')}<input type="password" value={password} onChange={e => setPassword(e.target.value)} autoComplete="current-password" /></label>
-    <button type="submit">{t('login.submit')}</button><div role="alert">{err && <p className="err">{err}</p>}</div></form></main>;
+    <button type="submit" disabled={busy}>{busy ? t('login.checking') : t('login.submit')}</button><div role="alert">{err && <p className="err">{err}</p>}</div></form></main>;
 }
 
 // the signed-in person's own password
-function Account() {
+function Account({ me }) {
+  return me.auth === 'ldap' ? <Page title={t('account.title')}><p>{t('account.directory')}</p></Page> : <OwnPassword />;
+}
+function OwnPassword() {
   const [v, setV] = useState({ cur: '', nw: '', again: '' }); const [err, setErr] = useState({}); const [done, setDone] = useState(false); const [busy, setBusy] = useState(false);
   const set = k => e => { const x = e.target.value; setV(o => ({ ...o, [k]: x })); };
   const submit = async e => {
@@ -80,7 +96,7 @@ function resolve({ parts, query }, me) {
   if (a === 'alerts' && !b) return { key: 'alerts', page: <Alerts key={`${me.login}:${me.role}`} query={query} me={me} /> };
   if (a === 'reports' && b === 'monthly' && !rest.length) return { key: 'report', page: <MonthlyReport query={query} /> };
   if (a === 'maintenance' && !b) return { key: 'maintenance', page: <MaintPage key={`${me.login}:${me.role}`} me={me} /> };
-  if (a === 'account' && !b) return { key: 'account', page: <Account /> };
+  if (a === 'account' && !b) return { key: 'account', page: <Account key={`${me.login}:${me.auth}`} me={me} /> };
   if (a === 'admin') {
     if (me.role !== 'admin') return { key: 'forbidden', page: <NotFound text={t('common.forbidden')} /> };
     if (!b) return { redirect: href(['admin', 'signals']) };

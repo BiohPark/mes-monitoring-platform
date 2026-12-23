@@ -45,6 +45,11 @@ function verdict(d, { now = Date.now() } = {}) {
     if (pct != null && pct >= T.expressFailPct) add('fail', 'express_over_90'); else if (pct != null && pct >= T.expressWarnPct) add('warn', 'express_over_70');
     if (num(db.rtt_ms) != null && db.rtt_ms < T.clockRttMaxMs && Math.abs(num(db.clock_skew_ms) || 0) > T.clockSkewMs) add('warn', 'clock_skew');
   }
+  // sign-in with the directory's password: the settings, and with --diagnose each server (connection and certificate)
+  const dir = (d.config || {}).directory;
+  if (dir && dir.state === 'invalid') add('fail', 'directory_config');
+  else if (dir && dir.probe && dir.probe.length && dir.probe.every(p => p !== 'ok')) add('fail', 'directory_unreachable');
+  else if (dir && dir.probe && dir.probe.some(p => p !== 'ok')) add('warn', 'directory_server_down');
   // the saving engine (same rule as /api/v1/health: 2 cycles + 10 s without a full save)
   const cycleS = num(set.cycle_s) || 10;
   if (h && eng.running) {

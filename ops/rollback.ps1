@@ -58,6 +58,20 @@ function Invoke-Steps {
     Write-Host 'Install that release again from its own folder if it is needed (its install-task.ps1 writes the machine variables it reads).'
     Add-MmpStep $share 'record' 'fail' 'rollback_incompatible'; return
   }
+  # a setting the old build does not know: it would refuse to start on it (env_file_invalid). Its own documentation names
+  # every setting it reads. Said here, before anything is stopped.
+  $oldDoc = Join-Path $prevDir 'docs\operations.md'
+  if ($knows -and (Test-Path -LiteralPath $script:MmpEnvFile) -and (Test-Path -LiteralPath $oldDoc)) {
+    $doc = [IO.File]::ReadAllText($oldDoc)
+    # (every name of the file, one without a value too: the executable refuses it by its name)
+    $names = @([IO.File]::ReadAllLines($script:MmpEnvFile) | Where-Object { $_ -match '^\s*([A-Z][A-Z0-9_]*)\s*=' } | ForEach-Object { $Matches[1] })
+    $newer = @($names | Where-Object { $doc -notmatch "\b$_\b" })
+    if ($newer.Count) {
+      Write-Host "the old build does not know these settings and would not start: $($newer -join ', ')"
+      Write-Host "take their lines out of $script:MmpEnvFile (keep a copy), then run this again"
+      Add-MmpStep $share 'record' 'fail' 'settings_newer'; return
+    }
+  }
   Add-MmpStep $share 'record' 'ok'
 
   & (Join-Path $InstallDir 'ops\stop.ps1') -TaskName $TaskName -Disable

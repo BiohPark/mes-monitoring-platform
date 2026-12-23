@@ -17,7 +17,12 @@ const EVENT_WORDS = new Set(['stop_file', 'schema_lock_lost', 'instance_lock_los
   // the settings file (envfile.js): refusals and their reasons
   'env_file_missing', 'env_file_unreadable', 'env_file_invalid', 'env_file_secret', 'no_file', 'no_path', 'cannot_read', 'encoding', 'too_large', 'not_name_value', 'unknown_name', 'repeated_name', 'quoted_value', 'secret_name', 'env_file', 'environment',
   // a prepared settings file (settingscheck.js)
-  'settings_invalid', 'required_missing', 'port_invalid', 'number_invalid', 'switch_invalid', 'path_not_full', 'path_collision']);
+  'settings_invalid', 'required_missing', 'port_invalid', 'number_invalid', 'switch_invalid', 'path_not_full', 'path_collision',
+  // sign-in with the directory's password (ldap.js)
+  'ldap_url_invalid', 'ldap_domain_invalid', 'ldap_needs_https', 'ldap_ca_file_unreadable', 'ldap_not_configured', 'ldap_config_invalid', 'ldap_unreachable', 'ldap_tls_failed', 'ldap_starttls_failed',
+  'ldap_timeout', 'ldap_closed', 'ldap_busy', 'ldap_result', 'ldap_answer_invalid', 'ok', 'timeout', 'handshake', 'cert_name', 'cert_expired', 'cert_untrusted', 'name', 'connect', 'refused', 'answer', 'closed']);
+// a result of the directory by its number (RFC 4511)
+const RESULT_SHAPE = /^result_\d{1,5}$/;
 // the secrets file could not be opened: PowerShell's run code, or the Windows error number of DPAPI
 const SECRET_SHAPE = /^(ps_[a-z_]{1,24}|dpapi_[0-9A-F]{8})$/;
 // an error code from a driver or Node (ESOCKET, ELOGIN, ECONNREFUSED), an error name (ConnectionError), a number
@@ -33,5 +38,5 @@ function mapReasons() {
 }
 const isReason = v => v != null && (REASONS.has(String(v)) || mapReasons().has(String(v)));
 // a value of an event's code or reason, or a database error: ours, or the shape of a driver's error code
-const isEventCode = v => v != null && (isReason(v) || EVENT_WORDS.has(String(v)) || ERROR_SHAPE.test(String(v)) || SECRET_SHAPE.test(String(v)));
+const isEventCode = v => v != null && (isReason(v) || EVENT_WORDS.has(String(v)) || ERROR_SHAPE.test(String(v)) || SECRET_SHAPE.test(String(v)) || RESULT_SHAPE.test(String(v)));
 module.exports = { REASONS, EVENT_WORDS, isReason, isEventCode, mapReasons };

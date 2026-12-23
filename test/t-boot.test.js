@@ -90,16 +90,17 @@ test('Start refusals and --migrate-only', { skip: skipNoDb, timeout: 180e3 }, as
     assert.deepStrictEqual(p2.events.find(e => e.event === 'schema_refused').problems, [{ code: 'schema_newer', version: 999 }]);
     await pool.request().query('DELETE FROM schema_version WHERE version = 999');
 
-    await pool.request().query('DELETE FROM schema_version WHERE version = 1');
+    // the last migration not applied yet: a release put over a database of the one before
+    const last = (await pool.request().query('DELETE FROM schema_version OUTPUT deleted.version, deleted.script_hash WHERE version = (SELECT MAX(version) FROM schema_version)')).recordset[0];
     const p3 = await refused(rt.env, 'schema_behind', 3);
-    assert.deepStrictEqual(p3.events.find(e => e.event === 'schema_behind').pending, [1]);
+    assert.deepStrictEqual(p3.events.find(e => e.event === 'schema_behind').pending, [last.version]);
     // a platform that lost its lock connection for a moment still writes heartbeats: a schema change is refused then too
     await pool.request().query('INSERT heartbeat (at_utc, cycle_ms, sources_run, target_fail, collector_fail, process_start_utc, restart_count) VALUES (SYSUTCDATETIME(), 1, 0, 0, 0, SYSUTCDATETIME(), 0)');
     const p3m = await refused(saEnv(db), 'migrate_locked', 3, ['--migrate-only']);
     assert.strictEqual(p3m.events.find(e => e.event === 'migrate_locked').reason, 'heartbeat_recent');
-    assert.strictEqual((await pool.request().query('SELECT COUNT(*) AS n FROM schema_version WHERE version = 1')).recordset[0].n, 0, 'nothing applied');
+    assert.strictEqual((await pool.request().input('v', sql.Int, last.version).query('SELECT COUNT(*) AS n FROM schema_version WHERE version = @v')).recordset[0].n, 0, 'nothing applied');
     await pool.request().query('DELETE FROM heartbeat');
-    await pool.request().input('h', sql.Char(64), hash).query('INSERT schema_version (version, script_hash) VALUES (1, @h)');
+    await pool.request().input('v', sql.Int, last.version).input('h', sql.Char(64), last.script_hash).query('INSERT schema_version (version, script_hash) VALUES (@v, @h)');
 
     await pool.request().query("UPDATE app_user SET disabled = 1 WHERE login = 'admin'");
     await refused(rt.env, 'admin_missing', 4);
@@ -213,7 +214,7 @@ test('Route ids, last administrator, health', { skip: skipNoDb, timeout: 90e3 },
     for (const change of [{ disabled: true }, { role: 'viewer' }]) {
       const e = await c.put(`/api/v1/admin/users/${me.id}`, change).then(() => null, x => x);
       assert.strictEqual(e && e.status, 400, JSON.stringify(change));
-      assert.ok(e.body.errors.includes('this is the last active administrator'));
+      assert.ok(e.body.errors.includes('this is the last active administrator with a local password'));
     }
     const two = await c.post('/api/v1/admin/users', { login: 'admin2', role: 'admin', password: 'second-admin-pass-1' });
     await c.put(`/api/v1/admin/users/${two.id}`, { disabled: true });
@@ -286,8 +287,8 @@ test('--migrate-only is all or nothing, and one at a time', { skip: skipNoDb }, 
   const pool = await connect(dbConfig(saEnv(db)), { retries: 1 });
   const { migrate, migrationFiles } = require('../src/server/db');
   try {
-    // a failing later file: 001 (already run inside the transaction) is rolled back with it
-    const files = [...migrationFiles(), { name: '002_bad.sql', text: 'CREATE TABLE probe (x int);\nGO\nSELECT 1/0;' }];
+    // a failing later file: the ones before it (already run inside the transaction) is rolled back with it
+    const files = [...migrationFiles(), { name: '900_bad.sql', text: 'CREATE TABLE probe (x int);\nGO\nSELECT 1/0;' }];
     await assert.rejects(migrate(pool, { files, admin: { login: 'admin', pwHash: 'x' } }));
     const left = (await pool.request().query("SELECT COUNT(*) AS n FROM sys.tables")).recordset[0].n;
     assert.strictEqual(left, 0, 'no table left behind');
@@ -298,6 +299,6 @@ test('--migrate-only is all or nothing, and one at a time', { skip: skipNoDb }, 
       await new sql.Request(holder).query("EXEC sp_getapplock @Resource = 'mmp_migrate', @LockMode = 'Exclusive', @LockOwner = 'Transaction'");
       await assert.rejects(migrate(pool, { lockMs: 300 }), e => e.code === 'migrate_locked');
     } finally { await holder.rollback(); }
-    assert.deepStrictEqual(await migrate(pool, {}), [1], 'applies once the lock is free');
+    assert.deepStrictEqual(await migrate(pool, {}), migrationFiles().map(f => Number(f.name.slice(0, 3))), 'applies once the lock is free');
   } finally { await pool.close(); }
 });

@@ -5,7 +5,7 @@
 //   mmp --config-export  <new file>
 //   common: --url <base> (default: this machine's MMP, from MMP_PORT / MMP_TLS_PFX / MMP_HOSTS)
 //           --ca-file <pem> (the CA of the server's certificate, when Windows' own store is not what Node trusts)
-//           --login <name> (default admin); the password is typed (not shown), or MMP_ADMIN_PASSWORD for this process
+//           --login <name> (default admin); the password is typed (not shown), or - for `admin` only - MMP_ADMIN_PASSWORD of this process
 // It is a client of the running MMP's API: it signs in as an administrator, calls preview / apply / export and signs
 // out. Nothing is read from or written to the database here, no log file is made.
 // Exit 0: done (preview without errors, applied, exported) · 2: refused (errors in the bundle, the plan changed, not an
@@ -92,6 +92,13 @@ function printPlan(r, out) {
 }
 
 // -> exit code. io: { out(line), err(line), password() } for tests
+// what a directory account is told in words (the rest is a number: the screen says no more either)
+const REFUSED = {
+  directory_paused: 'sign-in refused: MMP has stopped asking the directory about this account for a while (docs/operations.md, "When an account is paused")',
+  directory_password_expired: 'sign-in refused: the directory password has expired or must be changed, in Windows',
+  directory_unavailable: 'sign-in refused: the directory cannot be asked (mmp.exe --check-directory)',
+};
+
 async function run(argv, env, io = {}) {
   const out = io.out || (l => process.stdout.write(l + '\n'));
   const err = io.err || (l => process.stderr.write(l + '\n'));
@@ -115,13 +122,15 @@ async function run(argv, env, io = {}) {
   const badUrl = checkUrl(base, !!ca);
   if (badUrl) { err(badUrl); return 1; }
   const login = argOf(argv, '--login') || 'admin';
-  const password = env.MMP_ADMIN_PASSWORD || await (io.password || (() => readSecret(`password for ${login}: `)))();
+  // MMP_ADMIN_PASSWORD is the password of `admin`: another account's is asked for (a directory account's belongs in no variable)
+  const kept = login.toLowerCase() === 'admin' && env.MMP_ADMIN_PASSWORD;
+  const password = kept || await (io.password || (() => readSecret(`password for ${login}: `)))();
   let cookie = null;
   const call = (method, path, b, onCookie) => request(base, { method, path, body: b, cookie, ca, onCookie });
   const keep = list => { cookie = list.map(c => c.split(';')[0]).join('; '); };
   try {
-    const li = await call('POST', '/api/v1/login', { login, password }, keep);
-    if (li.status !== 200) { cookie = null; err(li.status === 429 ? 'sign-in refused: too many attempts, wait a minute' : `sign-in refused (${li.status})`); return 3; }
+    const li = await call('POST', '/api/v1/login', { login, password, ...(kept ? { auth: 'local' } : {}) }, keep);
+    if (li.status !== 200) { cookie = null; err(REFUSED[li.json && li.json.error] || (li.status === 429 ? 'sign-in refused: too many attempts, wait a minute' : `sign-in refused (${li.status})`)); return 3; }
     if (mode === '--config-export') {
       const r = await call('POST', '/api/v1/admin/config/export', {});
       if (r.status !== 200 || !r.json) { err(`export refused (${r.status})`); return r.status >= 500 ? 3 : 2; }

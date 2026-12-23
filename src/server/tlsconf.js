@@ -60,4 +60,13 @@ function openPfx(pfx, passphrase = '') {
 // what a file holds, as one value to compare (its content, not its date: a copy can keep the date)
 const stampOfBytes = b => crypto.createHash('sha256').update(b).digest('hex');
 
-module.exports = { tlsMode, readPfx, openPfx, certFacts, validity, usable, stampOfBytes, LOOPBACK };
+// a PEM file with the certificates of a CA -> its text; throws when it cannot be read, holds none, or one is damaged
+function readCaFile(file) {
+  const pem = fs.readFileSync(file, 'utf8').replace(/^\uFEFF/, '');
+  const blocks = pem.match(/-----BEGIN CERTIFICATE-----[\s\S]+?-----END CERTIFICATE-----/g) || [];
+  if (!blocks.length) throw refuse('no_certificate');
+  for (const b of blocks) new crypto.X509Certificate(b);
+  return pem;
+}
+
+module.exports = { readCaFile, tlsMode, readPfx, openPfx, certFacts, validity, usable, stampOfBytes, LOOPBACK };

@@ -25,14 +25,14 @@ $script:MmpCodes = @(
   'db_cert_config_conflict', 'db_ca_file_unreadable', 'env_file_missing', 'env_file_unreadable', 'env_file_invalid', 'env_file_secret', 'db_connect_failed', 'migrate_locked', 'heartbeat_recent',
   'backup_locked', 'backup_unusable', 'restore_not_permitted', 'restore_check_foreign', 'restore_space_short', 'fatal',
   # a prepared settings file (mmp.exe --check-settings, install.ps1 -Settings)
-  'settings_invalid', 'required_missing', 'port_invalid', 'number_invalid', 'switch_invalid', 'path_not_full', 'path_collision',
+  'settings_invalid', 'required_missing', 'port_invalid', 'number_invalid', 'switch_invalid', 'path_not_full', 'path_collision', 'ldap_url_invalid', 'ldap_domain_invalid', 'ldap_needs_https',
   'settings_conflict', 'settings_in_release', 'settings_changed', 'settings_secrets_changed', 'settings_check_failed',
   # the scripts' own
   'ready_timeout', 'not_running', 'hard_kill', 'no_record', 'restore_needed', 'no_backup', 'has_migrations', 'old_build_started', 'purged',
   'task_not_run', 'batch_right_failed', 'legacy_install_found', 'legacy_check_failed', 'task_name_taken', 'not_restored',
   # the trial kit (ops/trial.ps1)
   'sql_unreachable', 'sql_not_sysadmin', 'sql_windows_auth_only', 'sql_tcp_off', 'sql_dynamic_port', 'exists_already', 'no_journal', 'journal_exists', 'left_not_ours', 'nothing_left', 'kept_logs',
-  'not_collected', 'no_ready_since_boot', 'probe_mismatch', 'acl_open', 'not_installed', 'stopped_by_hook', 'import_refused', 'account_failed', 'policy_unreadable', 'profile_in_use', 'rollback_incompatible', 'wrong_database', 'upgrade_incomplete', 'resumed', 'backup_file_reused', 'restore_check_copy_left', 'wrong_database', 'prev_changed', 'wrong_recovery_point', 'unlisted_file')
+  'not_collected', 'no_ready_since_boot', 'probe_mismatch', 'acl_open', 'not_installed', 'stopped_by_hook', 'import_refused', 'account_failed', 'policy_unreadable', 'profile_in_use', 'rollback_incompatible', 'settings_newer', 'wrong_database', 'upgrade_incomplete', 'resumed', 'backup_file_reused', 'restore_check_copy_left', 'wrong_database', 'prev_changed', 'wrong_recovery_point', 'unlisted_file')
 
 function New-MmpShare([string]$Script) {
   return @{ script = $Script; version = 'unknown'; lines = New-Object Collections.Generic.List[string]; exit = $null }

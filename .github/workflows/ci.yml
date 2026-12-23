@@ -262,7 +262,7 @@ jobs:
   # with the product scripts (Windows PowerShell 5.1) — install, kill and come back, clean stop, backup and restore check,
   # a code-only upgrade and its rollback, an upgrade with a migration and its rollback through the DBA restore, uninstall.
   # Three builds of this tree: A, A2 (same files, another build: a code-only upgrade) and B (A + a CI-only migration
-  # 002_ci_probe.sql that is never committed). The executables are not uploaded (publishing a binary is a release decision).
+  # 003_ci_probe.sql that is never committed). The executables are not uploaded (publishing a binary is a release decision).
   windows-e2e:
     name: Windows install, upgrade and rollback (SQL Server Express)
     if: github.event_name != 'pull_request'
@@ -293,9 +293,9 @@ jobs:
           }
           Build 'relA'
           Build 'relA2'
-          Set-Content -Path db\migrations\002_ci_probe.sql -Encoding ASCII -Value "IF NOT EXISTS (SELECT 1 FROM setting WHERE [key] = 'ci_probe') INSERT setting ([key], value, updated_by) VALUES ('ci_probe', N'1', 'migration');"
+          Set-Content -Path db\migrations\003_ci_probe.sql -Encoding ASCII -Value "IF NOT EXISTS (SELECT 1 FROM setting WHERE [key] = 'ci_probe') INSERT setting ([key], value, updated_by) VALUES ('ci_probe', N'1', 'migration');"
           Build 'relB'
-          Remove-Item db\migrations\002_ci_probe.sql
+          Remove-Item db\migrations\003_ci_probe.sql
           foreach ($r in 'relA', 'relA2', 'relB') { & (Join-Path $env:RUNNER_TEMP "$r\mmp.exe") --version }
       - name: SQL Server 2022 Express media (Microsoft's download, signature checked; cached)
         id: sqlcache
@@ -490,6 +490,16 @@ jobs:
           & (Join-Path $env:RUNNER_TEMP 'relA2\ops\upgrade.ps1') -NoBackup -TrustServerCert -MigratePassword $pw
           if ($LASTEXITCODE) { throw 'upgrade A -> A2' }
           if ((Get-FileHash "$env:ProgramFiles\MMP\mmp.exe").Hash -ne (Get-FileHash (Join-Path $env:RUNNER_TEMP 'relA2\mmp.exe')).Hash) { throw 'A2 is not installed' }
+          # a setting the old release's documentation does not name: refused before anything is stopped
+          $doc = "$env:ProgramFiles\MMP\prev\docs\operations.md"; $envFile = 'C:\ProgramData\MMP\config\mmp.env'
+          $docWas = [IO.File]::ReadAllBytes($doc); $envWas = [IO.File]::ReadAllBytes($envFile)
+          [IO.File]::WriteAllText($doc, ([IO.File]::ReadAllText($doc) -replace 'MMP_LDAP_DOMAIN', 'MMP_LDAP_OTHER'))
+          [IO.File]::AppendAllText($envFile, "`r`nMMP_LDAP_DOMAIN=`r`n")
+          $out = & "$env:ProgramFiles\MMP\ops\rollback.ps1" -TrustServerCert -MigratePassword $pw *>&1 | ForEach-Object { "$_" }
+          $out | Write-Host
+          if ($LASTEXITCODE -ne 1 -or -not ($out -contains 'step record fail settings_newer')) { throw 'a setting the old build does not know was not refused' }
+          if ((Get-ScheduledTask -TaskName MMP).State -ne 'Running') { throw 'the refusal stopped MMP' }
+          [IO.File]::WriteAllBytes($doc, $docWas); [IO.File]::WriteAllBytes($envFile, $envWas)
           & "$env:ProgramFiles\MMP\ops\rollback.ps1" -TrustServerCert -MigratePassword $pw
           if ($LASTEXITCODE) { throw 'rollback A2 -> A' }
           if ((Get-FileHash "$env:ProgramFiles\MMP\mmp.exe").Hash -ne $a) { throw 'A is not back' }
@@ -506,7 +516,7 @@ jobs:
           if ((Get-Content "$env:ProgramFiles\MMP\upgrade.json" -Raw | ConvertFrom-Json).phase -ne 'rolled_back') { throw 'a refused attempt replaced the upgrade record' }
           & (Join-Path $env:RUNNER_TEMP 'relB\ops\upgrade.ps1') -TrustServerCert -MigratePassword $pw
           if ($LASTEXITCODE) { throw 'upgrade A -> B' }
-          node .github\scripts\win-e2e.js schema 2; if ($LASTEXITCODE) { throw 'migration 2 not applied' }
+          node .github\scripts\win-e2e.js schema 3; if ($LASTEXITCODE) { throw 'migration 3 not applied' }
           node .github\scripts\win-e2e.js seed after; if ($LASTEXITCODE) { throw 'seed after' }
           # the old build cannot run on the new schema: rollback asks for the restore first
           & "$env:ProgramFiles\MMP\ops\rollback.ps1" -TrustServerCert -MigratePassword $pw
@@ -515,13 +525,13 @@ jobs:
           $env:MMP_DB_SERVER = '127.0.0.1'; $env:MMP_DB_USER = 'mmp_app'; $env:MMP_DB_PASSWORD = $env:MMP_E2E_RUNTIME_PASSWORD; $env:MMP_DB_TRUST_CERT = '1'
           $env:MMP_LOG_DIR = Join-Path $env:RUNNER_TEMP 'a-on-b-logs'; $env:MMP_RUN_DIR = Join-Path $env:RUNNER_TEMP 'a-on-b-run'
           node .github\scripts\expect.js --exit 3 --event schema_refused '--' (Join-Path $env:RUNNER_TEMP 'relA\mmp.exe') --no-settings
-          if ($LASTEXITCODE) { throw 'build A started on schema 2' }
+          if ($LASTEXITCODE) { throw 'build A started on schema 3' }
           if (-not (Select-String -Path (Join-Path $env:MMP_LOG_DIR 'mmp.log') -Pattern '"schema_newer"' -Quiet)) { throw 'the refusal does not name schema_newer' }
           foreach ($k in 'MMP_DB_SERVER', 'MMP_DB_USER', 'MMP_DB_PASSWORD', 'MMP_DB_TRUST_CERT', 'MMP_LOG_DIR', 'MMP_RUN_DIR') { Remove-Item "env:$k" }
           node .github\scripts\win-e2e.js dba-restore "$env:ProgramFiles\MMP\upgrade.json"; if ($LASTEXITCODE) { throw 'dba restore' }
           & "$env:ProgramFiles\MMP\ops\rollback.ps1" -TrustServerCert -MigratePassword $pw -AfterRestore
           if ($LASTEXITCODE) { throw 'rollback after restore' }
-          node .github\scripts\win-e2e.js schema 1; if ($LASTEXITCODE) { throw 'schema after restore' }
+          node .github\scripts\win-e2e.js schema 2; if ($LASTEXITCODE) { throw 'schema after restore' }
           node .github\scripts\win-e2e.js expect-seed before present; if ($LASTEXITCODE) { throw 'seed before' }
           node .github\scripts\win-e2e.js expect-seed after absent; if ($LASTEXITCODE) { throw 'seed after' }
       - name: Uninstall with -PurgeSecrets leaves no task, secrets file or MMP_* machine variable

@@ -68,7 +68,8 @@ $Names = @{
 $Names.Secrets = Join-Path $Names.DataDir 'secrets\secrets.bin'
 $Names.LogDir = Join-Path $Names.DataDir 'logs'; $Names.RunDir = Join-Path $Names.DataDir 'run'
 $VarNames = @('MMP_DB_SERVER', 'MMP_DB_PORT', 'MMP_DB_NAME', 'MMP_DB_USER', 'MMP_PORT', 'MMP_HOST', 'MMP_LOG_DIR', 'MMP_RUN_DIR', 'MMP_SECRETS_FILE', 'MMP_DB_TRUST_CERT',
-  'MMP_TLS_PFX', 'MMP_PLAIN_HTTP', 'MMP_PROXY', 'MMP_HOSTS', 'MMP_DB_PASSWORD', 'MMP_TLS_PFX_PASSWORD', 'MMP_DB_CA_FILE')
+  'MMP_TLS_PFX', 'MMP_PLAIN_HTTP', 'MMP_PROXY', 'MMP_HOSTS', 'MMP_DB_PASSWORD', 'MMP_TLS_PFX_PASSWORD', 'MMP_DB_CA_FILE',
+  'MMP_LDAP_URL', 'MMP_LDAP_DOMAIN', 'MMP_LDAP_CA_FILE', 'MMP_LDAP_MAX_FAILURES', 'MMP_LDAP_FAILURE_MINUTES')
 $journalFile = Join-Path $JournalDir 'journal.json'
 $Levels = @{ red = @(95, 20, 30); amber = @(60, 20, 30); clear = @(20, 20, 30) }   # line_a, line_b, queue
 

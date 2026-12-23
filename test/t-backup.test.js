@@ -12,12 +12,14 @@ const { dbConfig, connect, migrationFiles } = require('../src/server/db');
 const { backup, restoreCheck, compareHistory, joinServer } = require('../src/server/backup');
 const { ensureBuilt } = require('./browser');
 
+const LAST = Number(migrationFiles().at(-1).name.slice(0, 3));   // the newest migration of this tree
+
 test('B6 compareHistory and joinServer (no database)', () => {
   const files = migrationFiles(path.join(__dirname, '../db/migrations'));
   const h = f => crypto.createHash('sha256').update(f.text).digest('hex');
   const all = files.map(f => ({ version: Number(f.name.slice(0, 3)), script_hash: h(f) }));
   assert.strictEqual(compareHistory(all, files), 'match');
-  const more = [...files, { name: '002_next.sql', text: 'SELECT 1' }];
+  const more = [...files, { name: '900_next.sql', text: 'SELECT 1' }];
   assert.strictEqual(compareHistory(all, more), 'prefix', 'an older release of this one');
   assert.strictEqual(compareHistory([{ version: 1, script_hash: '0'.repeat(64) }], files), 'foreign', 'a rewritten 001');
   assert.strictEqual(compareHistory([...all, { version: 9, script_hash: 'x' }], files), 'foreign', 'a version this executable does not know');
@@ -62,7 +64,7 @@ test('B6 backup and restore check', { skip: skipNoDb, timeout: 240000 }, async (
     assert.notStrictEqual(b1.file, b2.file, 'a fresh file name every time');
     assert.match(b1.file, /mmp_t_bk_\d{8}T\d{6}Z_[0-9a-f]{6}\.bak$/);
     assert.strictEqual(b1.database, db);
-    assert.strictEqual(b1.schema_version, 1);
+    assert.strictEqual(b1.schema_version, LAST);
     assert.ok(b1.pages > 0, `pages from the server's message: ${b1.pages}`);
     assert.strictEqual(b1.sha256, 'not_local', 'the file is on the SQL Server machine (a container here)');
     assert.ok(Number(b1.backup_set_id) > 0, `msdb history is readable by default: ${b1.backup_set_id}`);
@@ -85,7 +87,7 @@ test('B6 backup and restore check', { skip: skipNoDb, timeout: 240000 }, async (
     assert.strictEqual(r.database_in_backup, db);
     assert.match(r.copy, /^mmp_t_bk_rc_\d{8}T\d{6}Z_[0-9a-f]{6}$/);
     assert.strictEqual(r.schema, 'match');
-    assert.strictEqual(r.schema_version, 1);
+    assert.strictEqual(r.schema_version, LAST);
     assert.strictEqual(r.admins, 1);
     assert.strictEqual(Number(r.rows.audit_log), before.audit, 'the copy holds what the backup held');
     assert.strictEqual(r.dropped, 'yes');
@@ -115,9 +117,9 @@ test('B6 backup and restore check', { skip: skipNoDb, timeout: 240000 }, async (
     assert.deepStrictEqual(await copies(master), []);
 
     // 5. a history this executable does not know: 'foreign', and the copy is still dropped
-    await pool.request().query("INSERT schema_version (version, script_hash) VALUES (2, REPLICATE('0', 64))");
+    await pool.request().query("INSERT schema_version (version, script_hash) VALUES (900, REPLICATE('0', 64))");
     const b3 = await backup(dbConfig(ownerEnv));
-    await pool.request().query('DELETE schema_version WHERE version = 2');
+    await pool.request().query('DELETE schema_version WHERE version = 900');
     const r3 = await restoreCheck(dbConfig({ ...dbEnv(), MMP_DB_NAME: db }), { file: b3.file, files: migrationFiles() });
     assert.strictEqual(r3.schema, 'foreign');
     assert.strictEqual(r3.dropped, 'yes');
@@ -127,7 +129,7 @@ test('B6 backup and restore check', { skip: skipNoDb, timeout: 240000 }, async (
     const cb = await run({ ...ownerEnv, MMP_DB_USER: 'nobody', MMP_DB_PASSWORD: 'x', MMP_MIGRATE_USER: ownerEnv.MMP_DB_USER, MMP_MIGRATE_PASSWORD: ownerEnv.MMP_DB_PASSWORD }, ['--backup']);
     assert.strictEqual(cb.code, 0, cb.out);
     assert.match(cb.out, /^file: .*\.bak$/m);
-    assert.match(cb.out, /^schema_version: 1$/m);
+    assert.match(cb.out, new RegExp(`^schema_version: ${LAST}$`, 'm'));
     assert.ok(cb.events.some(e => e.event === 'backup_done'));
     const dba = { ...dbEnv(), MMP_DB_NAME: db, MMP_DBA_USER: 'sa', MMP_DBA_PASSWORD: dbEnv().MMP_DB_PASSWORD, MMP_DB_USER: 'nobody', MMP_DB_PASSWORD: 'x' };
     const ok = await run(dba, ['--restore-check', /^file: (.*)$/m.exec(cb.out)[1]]);

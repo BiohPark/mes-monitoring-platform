@@ -288,7 +288,7 @@ export function AdminTab({ tab }) {
       }
     }
     const body = { ...d };
-    if (secret) body.password = secret;
+    if (secret && fieldsFor(d).some(f => f.kind === 'password')) body.password = secret;   // (typed before the account was made a directory one: not sent)
     if (editing) { body.expected_updated_utc = base.updated_utc; if (base.version != null) body.expected_version = base.version; }
     const at = rev.current; const mine = gen.current;
     setBusy(true); setMsg(null); setConflict(null);

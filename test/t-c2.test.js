@@ -36,6 +36,17 @@ test('C2 what a settings file may say: numbers, switches, paths, the certificate
   for (const ok of [['MMP_HOST=0.0.0.0', 'MMP_TLS_PFX=C:\\x\\m.pfx'], ['MMP_HOST=0.0.0.0', 'MMP_PLAIN_HTTP=1', 'MMP_PROXY=192.0.2.10'], ['MMP_HOST=127.0.0.1']]) assert.deepStrictEqual(said(ok), []);
 });
 
+test('A1 the directory settings of a prepared file: refused here, though MMP would start and only close that sign-in', () => {
+  const ok = ['MMP_LDAP_URL=ldaps://dc1.plant.example', 'MMP_LDAP_DOMAIN=PLANT'];
+  assert.deepStrictEqual(said(ok), []);
+  assert.deepStrictEqual(said([...ok, 'MMP_LDAP_CA_FILE=C:\\ProgramData\\MMP\\config\\dc.pem', 'MMP_LDAP_MAX_FAILURES=5', 'MMP_LDAP_FAILURE_MINUTES=60']), []);
+  assert.deepStrictEqual(said(['MMP_LDAP_DOMAIN=PLANT']), ['required_missing MMP_LDAP_URL null']);
+  assert.deepStrictEqual(said(['MMP_LDAP_URL=dc1.plant.example', 'MMP_LDAP_DOMAIN=plant.example']), ['ldap_url_invalid MMP_LDAP_URL 2', 'ldap_domain_invalid MMP_LDAP_DOMAIN 3']);
+  assert.deepStrictEqual(said([...ok, 'MMP_LDAP_MAX_FAILURES=0', 'MMP_LDAP_FAILURE_MINUTES=30m']), ['number_invalid MMP_LDAP_MAX_FAILURES 4', 'number_invalid MMP_LDAP_FAILURE_MINUTES 5']);
+  assert.deepStrictEqual(said([...ok, 'MMP_LDAP_CA_FILE=dc.pem']), ['path_not_full MMP_LDAP_CA_FILE 4']);
+  assert.deepStrictEqual(said([...ok, 'MMP_HOST=0.0.0.0', 'MMP_PLAIN_HTTP=1', 'MMP_PROXY=192.0.2.10']), ['ldap_needs_https MMP_LDAP_URL 2']);
+});
+
 test('C2 paths are full, and the folders whose permissions are replaced hold nothing else', () => {
   for (const n of ['MMP_TLS_PFX', 'MMP_DB_CA_FILE', 'MMP_SECRETS_FILE', 'MMP_LOG_DIR', 'MMP_RUN_DIR']) {
     for (const v of ['data\\x', 'C:data\\x', '\\data\\x', '.\\x', '%ProgramData%\\x', '\\\\srv\\share\\x', '/data/x']) assert.deepStrictEqual(said([`${n}=${v}`]), [`path_not_full ${n} 2`], `${n}=${v}`);

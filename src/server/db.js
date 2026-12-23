@@ -4,6 +4,7 @@ const fs = require('node:fs');
 const path = require('node:path');
 const crypto = require('node:crypto');
 const sql = require('mssql');
+const { readCaFile } = require('./tlsconf');
 
 let sea = null;
 try { sea = require('node:sea'); if (!sea.isSea()) sea = null; } catch { sea = null; }
@@ -23,12 +24,7 @@ function dbConfig(env = process.env) {
   if (env.MMP_DB_CA_FILE) {
     if (trust) throw Object.assign(new Error('MMP_DB_CA_FILE and MMP_DB_TRUST_CERT=1 are both set'), { code: 'db_cert_config_conflict' });
     let pem;
-    try {
-      pem = fs.readFileSync(env.MMP_DB_CA_FILE, 'utf8').replace(/^\uFEFF/, '');
-      const blocks = pem.match(/-----BEGIN CERTIFICATE-----[\s\S]+?-----END CERTIFICATE-----/g) || [];
-      if (!blocks.length) throw new Error('no certificate');
-      for (const b of blocks) new crypto.X509Certificate(b);   // throws on a damaged one
-    } catch { throw Object.assign(new Error('MMP_DB_CA_FILE cannot be read as PEM certificates'), { code: 'db_ca_file_unreadable' }); }
+    try { pem = readCaFile(env.MMP_DB_CA_FILE); } catch { throw Object.assign(new Error('MMP_DB_CA_FILE cannot be read as PEM certificates'), { code: 'db_ca_file_unreadable' }); }
     options.cryptoCredentialsDetails = { ca: pem };
   }
   const server = env.MMP_DB_SERVER || '127.0.0.1';
@@ -215,7 +211,7 @@ async function migrate(pool, { dir, files, log = () => {}, grants = true, admin 
     }
     if (grants) for (const b of batches(grantsText())) await r().batch(b);
     if (admin) {   // { login, pwHash }: only when there is no active administrator; a disabled one is never replaced silently
-      const n = (await r().query("SELECT COUNT(*) AS n FROM app_user WHERE role = 'admin' AND disabled = 0")).recordset[0].n;
+      const n = (await r().query("SELECT COUNT(*) AS n FROM app_user WHERE role = 'admin' AND disabled = 0 AND auth = 'local'")).recordset[0].n;
       const taken = (await r().input('l', sql.NVarChar(64), admin.login).query('SELECT COUNT(*) AS n FROM app_user WHERE login = @l')).recordset[0].n;
       if (!n && taken) throw Object.assign(new Error('the admin login exists but is disabled'), { code: 'admin_disabled' });
       if (!n) {

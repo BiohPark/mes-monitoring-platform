@@ -15,6 +15,8 @@
 //   mmp --config-export <file>     the configuration as a bundle (site-local); all three: --url, --ca-file, --login
 //   mmp --check-settings <file>    is this settings file (mmp.env) one an installation can be made from: reads that one
 //                                  file and nothing else (install.ps1 -Settings asks it; exit 0 or 5)
+//   mmp --check-directory          can the directory servers of MMP_LDAP_URL be reached and is each certificate right: no
+//                                  name and no password is sent (a sign-in in the browser is the test of those); exit 0 or 5
 //   mmp --version                  version, commit and the newest migration this executable ships; no database
 //   mmp --diagnose --out <file>    the share text and the last 2 000 log events (safe fields only) into a text file
 // Stop: <run dir>/stop.<run_id> (ops/stop.ps1), SIGINT or SIGTERM — the cycle in progress and a running maintenance
@@ -38,6 +40,7 @@ const { loadSecrets } = require('./secrets');
 const { load: loadEnvFile } = require('./envfile');
 const fs = require('node:fs');
 const { tlsMode, readPfx, openPfx, validity, usable, stampOfBytes } = require('./tlsconf');
+const { createDirectory, ldapConfig, sessionDomain, stateOf } = require('./ldap');
 
 // exit codes: 0 stopped cleanly or migrated · 1 fatal / shutdown timeout · 3 schema refused or locked (migration, another instance) · 4 no administrator · 5 login too privileged or missing grants,
 // or a setting MMP will not run with (storage certificate, secrets file, web port without HTTPS)
@@ -67,9 +70,10 @@ const backupOnly = argAfter('--backup');
 const restoreCheckOnly = argAfter('--restore-check');
 const schemaStatusOnly = process.argv.includes('--schema-status');
 const versionOnly = process.argv.includes('--version');
+const directoryOnly = process.argv.includes('--check-directory');
 const configMode = ['--config-preview', '--config-apply', '--config-export'].find(f => process.argv.includes(f)) || null;
 // --diagnose writes nothing (no log folder, no log line): its standard output is the share text
-const log = diagnoseOnly || versionOnly || configMode || checkOnly ? Object.assign(() => {}, { recent: () => [] }) : createLogger({ dir: logDir });
+const log = diagnoseOnly || versionOnly || configMode || checkOnly || directoryOnly ? Object.assign(() => {}, { recent: () => [] }) : createLogger({ dir: logDir });
 
 let control = null;   // run folder (S-27); cleared on a clean stop and on a refused start
 let stopDone = null;  // the shutdown in progress, if any: a start-up error during a stop waits for it
@@ -77,10 +81,11 @@ let stopDone = null;  // the shutdown in progress, if any: a start-up error duri
 class Refused extends Error { constructor(exit, event, detail) { super(event); this.exit = exit; this.event = event; this.detail = detail; } }
 
 // S-26: running needs an active administrator. The first one is created by --migrate-only, never by the runtime,
-// so the administrator password never has to stay in the machine environment.
+// so the administrator password never has to stay in the machine environment. One whose password is kept here: a
+// directory account cannot sign in while the directory is away.
 async function checkAdmin(pool) {
-  const n = (await pool.request().query("SELECT COUNT(*) AS n FROM app_user WHERE role = 'admin' AND disabled = 0")).recordset[0].n;
-  if (!n) throw new Refused(EXIT.admin, 'admin_missing', { hint: 'run --migrate-only with MMP_ADMIN_PASSWORD, or re-enable an administrator (docs/operations.md)' });
+  const n = (await pool.request().query("SELECT COUNT(*) AS n FROM app_user WHERE role = 'admin' AND disabled = 0 AND auth = 'local'")).recordset[0].n;
+  if (!n) throw new Refused(EXIT.admin, 'admin_missing', { hint: 'run --migrate-only with MMP_ADMIN_PASSWORD, or re-enable an administrator with a local password (docs/operations.md)' });
   if (env.MMP_ADMIN_PASSWORD) log({ event: 'admin_password_env_left', hint: 'remove MMP_ADMIN_PASSWORD from the machine environment' });
 }
 
@@ -133,6 +138,21 @@ function checkSettingsFile() {
   }
   process.stdout.write(text(r));
   process.exitCode = r.ok ? 0 : EXIT.access;
+}
+
+// A1: sign-in with the directory's password. The settings are looked at again for every attempt: a CA file put right needs
+// no restart. Settings that cannot be used close this one way in, not the platform (a local administrator still signs in)
+const plainHttp = () => { try { return tlsMode(env) === 'plain_network'; } catch { return false; } };
+const directorySignIn = () => createDirectory({ config: () => ldapConfig(env, { plainHttp: plainHttp() }), domain: () => sessionDomain(env, { plainHttp: plainHttp() }) });
+// { state, reason?, servers?, probe? }: probe has one word per server, in the order of the setting
+async function directoryFacts() {
+  const d = directorySignIn(); const s = stateOf(d);
+  try { return s.state === 'on' ? { ...s, probe: await d.probe(d.config()) } : s; } finally { d.close(); }
+}
+async function checkDirectory() {
+  const s = await directoryFacts();
+  printKv({ directory: s.state, ...(s.reason ? { reason: s.reason } : {}), ...Object.fromEntries((s.probe || []).map((p, i) => [`server_${i + 1}`, p])) });
+  process.exitCode = s.state === 'off' || (s.probe && s.probe.every(p => p === 'ok')) ? 0 : EXIT.access;
 }
 
 async function runMigrations(stopSignal) {
@@ -255,9 +275,9 @@ function siteValues(e, secretNames = []) {
     const k = key.toUpperCase();   // (Windows names its variables in any case)
     // every value the secrets file gave, and anything named like a secret (MMP_SRC_APIKEY, MMP_SRC_X_CREDENTIAL, ...)
     if (fromFile.has(key) || fromFile.has(k) || (/^MMP_/.test(k) && !/_ENV$/.test(k) && /(PASS|PWD|_PW$|TOKEN|SECRET|KEY|CRED|AUTH)/.test(k))) { if (v.length >= 4) out.push([k, v, true]); continue; }
-    if (['MMP_DB_USER', 'MMP_LOG_DIR', 'MMP_RUN_DIR', 'MMP_MIGRATE_USER', 'MMP_DBA_USER', 'MMP_DB_NAME', 'MMP_PROXY', 'MMP_TLS_PFX', 'MMP_DB_CA_FILE', 'MMP_SECRETS_FILE', 'COMPUTERNAME', 'USERDOMAIN', 'USERNAME', 'USERDNSDOMAIN', 'LOGONSERVER'].includes(k)) out.push([k, v.replace(/^\\\\/, '')]);
+    if (['MMP_DB_USER', 'MMP_LOG_DIR', 'MMP_RUN_DIR', 'MMP_MIGRATE_USER', 'MMP_DBA_USER', 'MMP_DB_NAME', 'MMP_PROXY', 'MMP_TLS_PFX', 'MMP_DB_CA_FILE', 'MMP_LDAP_CA_FILE', 'MMP_LDAP_DOMAIN', 'MMP_SECRETS_FILE', 'COMPUTERNAME', 'USERDOMAIN', 'USERNAME', 'USERDNSDOMAIN', 'LOGONSERVER'].includes(k)) out.push([k, v.replace(/^\\\\/, '')]);
     // a server setting is host\instance,port: each part on its own, and the first label of a dotted name
-    if (k === 'MMP_DB_SERVER' || k === 'MMP_HOSTS') for (const x of v.split(/[\\,]/)) { const h = x.trim(); out.push([k, h]); if (/[A-Za-z]/.test(h)) out.push([k, h.split('.')[0]]); }
+    if (k === 'MMP_DB_SERVER' || k === 'MMP_HOSTS' || k === 'MMP_LDAP_URL') for (const x of v.split(/[\\,]/)) { const h = k === 'MMP_LDAP_URL' ? x.trim().replace(/^[a-z]+:\/\//i, '').replace(/(:\d+)?\/?$/, '') : x.trim(); out.push([k, h]); if (/[A-Za-z]/.test(h)) out.push([k, h.split('.')[0]]); }
   }
   const host = require('node:os').hostname();
   const sf = envInfo.file || (envError && envError.file);
@@ -274,12 +294,14 @@ async function diagnoseRun(progress) {
   // goes on with the environment alone
   let secrets; try { const s = await loadSecrets({ env }); env = s.env; secrets = s.info; secretNamesSeen = s.info.names || []; } catch (x) { secrets = { error: x.reason || 'error' }; }
   let tls = null; try { const w = webPort(); tls = { mode: w.mode, cert: w.tls ? w.tls.facts : null }; } catch (x) { tls = { mode: x.event || 'error', reason: (x.detail && x.detail.reason) || null, cert: null }; }
-  const collectDiagnostics = o => collectAll({ ...o, tls, secrets, envFile: envError ? { error: envError.code, reason: envError.reason, line: envError.line || null } : envInfo });
+  let directory = null;
+  const collectDiagnostics = o => collectAll({ ...o, tls, secrets, directory, envFile: envError ? { error: envError.code, reason: envError.reason, line: envError.line || null } : envInfo });
   try {
     // the host first, without the database: what Windows says is known even when the database is not (D2).
     // --probe-host also starts the PowerShell check (DPAPI, language mode, elevation, ACL)
     host = await probeHost({ active: process.argv.includes('--probe-host'), env, sea: inSea }).catch(() => null);
     progress(await collectDiagnostics({ pool: null, env, logDir, runDir, host }));
+    directory = await directoryFacts().catch(() => null);
     try { pool = await connect({ ...dbConfig(env), requestTimeout: 5000 }, { retries: 1 }); } catch (e) { d = await collectDiagnostics({ pool: null, env, logDir, runDir, host }); d.db = { error: e.code || e.name || 'error', number: e.number }; }
     if (pool) {
       // first, tested and not taken: is a platform or a migration running? (a platform holds mmp_instance and mmp_migrate
@@ -332,16 +354,17 @@ async function main() {
   if (checkOnly) return checkSettingsFile();
   if (diagnoseOnly) return diagnose();
   // a settings file that was asked for and cannot be used: nothing runs on other settings instead
-  if (versionOnly && !migrateOnly && !schemaStatusOnly && backupOnly === null && restoreCheckOnly === null && !configMode) { const m = migrationFiles(); printKv({ version: build.version, commit: build.commit, migrations_max: m.length ? Number(m[m.length - 1].name.slice(0, 3)) : 0 }); return; }
+  if (versionOnly && !migrateOnly && !schemaStatusOnly && backupOnly === null && restoreCheckOnly === null && !configMode && !directoryOnly) { const m = migrationFiles(); printKv({ version: build.version, commit: build.commit, migrations_max: m.length ? Number(m[m.length - 1].name.slice(0, 3)) : 0 }); return; }
   // (--version alone says what the executable is and reads no setting; with any other mode it is that mode that counts)
-  const justVersion = versionOnly && !migrateOnly && !schemaStatusOnly && backupOnly === null && restoreCheckOnly === null && !configMode;
+  const justVersion = versionOnly && !migrateOnly && !schemaStatusOnly && backupOnly === null && restoreCheckOnly === null && !configMode && !directoryOnly;
   if (envError && !justVersion) {
-    if (configMode) { process.stderr.write(`the settings file cannot be used (${envError.code}${envError.line ? `, line ${envError.line}` : ''}: ${envError.reason})\n`); process.exitCode = EXIT.access; return; }
+    if (configMode || directoryOnly) { process.stderr.write(`the settings file cannot be used (${envError.code}${envError.line ? `, line ${envError.line}` : ''}: ${envError.reason})\n`); process.exitCode = EXIT.access; return; }
     throw new Refused(EXIT.access, envError.code, { reason: envError.reason, ...(envError.line ? { line: envError.line } : {}), hint: ENV_HINTS[envError.reason] || 'see docs/operations.md, "Settings and secrets"' });
   }
   if (envInfo.shadowed.length) log({ event: 'env_shadowed', count: envInfo.shadowed.length, hint: 'settings in the machine environment are ignored: the settings file is used' });
   // --migrate-only keeps the default signal handling: an interrupted run dies and its one transaction rolls back
   if (migrateOnly) return runMigrations(ac.signal);
+  if (directoryOnly) return checkDirectory();
   // a client of the running MMP's API (configcli.js): no database, no log file
   if (configMode) { process.exitCode = await require('./configcli').run(process.argv.slice(2), env); return; }
   if (schemaStatusOnly) return runSchemaStatus();
@@ -364,6 +387,9 @@ async function main() {
     // a certificate that is over (or not valid yet) does not stop the start — the engine must run; it is said, and so is one about to end
     const expired = f => { if (!f) return; if (f.days_left < 0) log({ event: 'tls_cert_expired', days: -f.days_left }); else if (f.not_yet_valid) log({ event: 'tls_cert_not_yet_valid' }); else if (f.days_left < 30) log({ event: 'tls_cert_expiring', days_left: f.days_left }); };
     if (web.tls) expired(web.tls.facts);
+    const directory = directorySignIn(); const ds = stateOf(directory);
+    if (ds.state === 'on') log({ event: 'directory_sign_in', servers: ds.servers });
+    else if (ds.state === 'invalid') log({ event: 'ldap_config_invalid', reason: ds.reason, hint: 'accounts of the directory cannot sign in until the MMP_LDAP_ settings are right; local accounts can (docs/operations.md)' });
     const dbCfg = storageConfig();
     // another server whose certificate is not checked: allowed (a stock SQL Server has nothing a CA file could verify),
     // but said at every start and in diagnostics
@@ -459,7 +485,7 @@ async function main() {
     // changes are accepted only while the database locks are known to be ours (as the engine's writes are)
     const owner = () => !!lockState && (lockState.state === 'held' || lockState.state === 'retaken') && !needSchema;
     let reloadTls;
-    ({ app, reloadTls } = createApi({ pool: apiPool, engine, log, cookieSecure: env.MMP_COOKIE_SECURE === '1', hosts: String(env.MMP_HOSTS || '').split(','), owner,
+    ({ app, reloadTls } = createApi({ pool: apiPool, engine, log, cookieSecure: env.MMP_COOKIE_SECURE === '1', hosts: String(env.MMP_HOSTS || '').split(','), owner, directory,
       tls: web.tls, hsts: env.MMP_HSTS === '1', proxy: web.mode !== 'https' && env.MMP_PROXY ? env.MMP_PROXY : null, diag: { tlsMode: web.mode, secrets: secrets.info, envFile: envInfo, env, logDir, runDir, lock: () => lockState, maintenance: () => (maintenance ? maintenance.last : null), startedMs: Date.now() - Math.round(process.uptime() * 1000) } }));
     const port = Number(env.MMP_PORT || 8480);
     // ("localhost" would make one listener per address it resolves to; one listener, so a renewed certificate reaches every connection)

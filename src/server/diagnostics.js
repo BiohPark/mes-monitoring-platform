@@ -13,7 +13,7 @@ const { verdict, finalizeLag } = require('./diag-rules');
 const { isReason, isEventCode } = require('./reasons');
 
 const { LOOPBACK, validity } = require('./tlsconf');
-const ENV_NAMES = ['MMP_DB_CA_FILE', 'MMP_DB_SERVER', 'MMP_DB_PORT', 'MMP_DB_NAME', 'MMP_DB_USER', 'MMP_DB_PASSWORD', 'MMP_DB_TRUST_CERT', 'MMP_PORT', 'MMP_HOST', 'MMP_HOSTS', 'MMP_TLS_PFX', 'MMP_TLS_PFX_PASSWORD', 'MMP_PLAIN_HTTP', 'MMP_PROXY', 'MMP_HSTS', 'MMP_SECRETS_FILE', 'MMP_SETTINGS_FILE', 'MMP_LOG_DIR', 'MMP_RUN_DIR',
+const ENV_NAMES = ['MMP_DB_CA_FILE', 'MMP_DB_SERVER', 'MMP_DB_PORT', 'MMP_DB_NAME', 'MMP_DB_USER', 'MMP_DB_PASSWORD', 'MMP_DB_TRUST_CERT', 'MMP_PORT', 'MMP_HOST', 'MMP_HOSTS', 'MMP_TLS_PFX', 'MMP_TLS_PFX_PASSWORD', 'MMP_PLAIN_HTTP', 'MMP_PROXY', 'MMP_HSTS', 'MMP_LDAP_URL', 'MMP_LDAP_DOMAIN', 'MMP_LDAP_CA_FILE', 'MMP_LDAP_MAX_FAILURES', 'MMP_LDAP_FAILURE_MINUTES', 'MMP_SECRETS_FILE', 'MMP_SETTINGS_FILE', 'MMP_LOG_DIR', 'MMP_RUN_DIR',
   'MMP_COOKIE_SECURE', 'MMP_SHUTDOWN_MS', 'MMP_LOCK_CHECK_MS', 'MMP_ADMIN_PASSWORD', 'MMP_MIGRATE_USER', 'MMP_MIGRATE_PASSWORD', 'HTTP_PROXY', 'HTTPS_PROXY', 'NO_PROXY'];
 
 const step = async (fn, fallback = null) => { try { return await fn(); } catch (e) { return fallback === null ? { error: e.code || e.name || 'error', number: e.number } : fallback; } };
@@ -44,7 +44,11 @@ async function dbFacts(pool, { light = false } = {}) {
     now_utc: new Date(info.now_utc).toISOString(), ops: await opsFacts(pool) };
   if (light) return base;   // a migration holds the schema: table reads would wait on its locks
   const schema = await step(async () => { const c = await checkSchema(pool, migrationFiles()); return { applied: c.applied, pending: c.pending.map(f => f.version), problems: c.problems }; });
-  const admins_active = await step(async () => (await pool.request().query("SELECT COUNT(*) AS n FROM app_user WHERE role = 'admin' AND disabled = 0")).recordset[0].n);
+  // (asked before an upgrade too: a database of the release before 002 has no directory accounts, all are local)
+  const admins_active = await step(async () => {
+    const auth = (await pool.request().query("SELECT COL_LENGTH('dbo.app_user', 'auth') AS n")).recordset[0].n != null;
+    return (await pool.request().query(`SELECT COUNT(*) AS n FROM app_user WHERE role = 'admin' AND disabled = 0${auth ? " AND auth = 'local'" : ''}`)).recordset[0].n;
+  });
   const powers = await step(() => runtimePrivileges(pool));
   const access = await step(() => runtimeObjectAccess(pool));
   const rows = await step(async () => Object.fromEntries((await pool.request().query(`SELECT t.name, SUM(p.rows) AS n FROM sys.tables t JOIN sys.partitions p ON p.object_id = t.object_id AND p.index_id IN (0, 1)
@@ -119,7 +123,7 @@ async function perfFacts(pool) {
 
 // the full picture (site screen). lock: () => { state, at } from the running platform; engine, log: may be absent (--diagnose)
 // tls: { mode, cert } and secrets: { source, count, ignored, shadowed } | { error } as main knows them
-async function collect({ pool, engine = null, log = null, env = process.env, logDir = null, runDir = null, lock = null, startedMs = null, light = false, host = null, maintenance = null, tls = null, secrets = null, envFile = null }) {
+async function collect({ pool, engine = null, log = null, env = process.env, logDir = null, runDir = null, lock = null, startedMs = null, light = false, host = null, maintenance = null, tls = null, secrets = null, envFile = null, directory = null }) {
   const out = {
     at_utc: new Date().toISOString(),
     app: { ...build, sea: inSea, node: process.version, os: `${os.type()} ${os.release()} ${os.arch()}`, pid: process.pid,
@@ -130,6 +134,7 @@ async function collect({ pool, engine = null, log = null, env = process.env, log
       cookie_secure: env.MMP_COOKIE_SECURE === '1', trust_cert: env.MMP_DB_TRUST_CERT === '1', db_cert: dbCertState(env),
       tls: tls ? { mode: tls.mode, ...(tls.reason ? { reason: tls.reason } : {}), cert: tls.cert ? { ...tls.cert, ...validity(tls.cert) } : null } : null, secrets,
       // where the settings come from (C1): the settings file, or the environment
+      directory: directory || null,
       env_file: envFile ? (envFile.error ? { error: envFile.error, reason: envFile.reason, line: envFile.line } : { source: envFile.source, names: envFile.names, shadowed: envFile.shadowed || [] }) : null,
       log_dir: logDir, log_dir_state: logDir ? dirState(logDir) : null, run_dir: runDir, run_dir_state: runDir ? dirState(runDir) : null,
     },
@@ -183,7 +188,7 @@ async function collect({ pool, engine = null, log = null, env = process.env, log
 
 // --- share text: only safe fields; names become numbers
 const SAFE_EVENT_KEYS = new Set(['at', 'event', 'line', 'code', 'kind', 'attempts', 'number', 'attempt', 'count', 'ms', 'reason', 'exit', 'version', 'signal_id', 'alert_id', 'restart_count', 'startup_ms', 'sea',
-  'pending_dropped', 'abandoned', 'route', 'applied', 'pending', 'checks', 'missing', 'problems', 'hours', 'rows', 'deleted', 'local_date', 'port']);
+  'pending_dropped', 'abandoned', 'route', 'applied', 'pending', 'checks', 'missing', 'problems', 'hours', 'rows', 'deleted', 'local_date', 'port', 'servers', 'sent']);
 const SAFE_SETTINGS = new Set(['cycle_s', 'self_stale_s', 'raw_days', 'hourly_days', 'heartbeat_days', 'retention_hour_local', 'retention_batch', 'display_tz', 'buffer_max', 'collect_max',
   'accept_hours', 'finalized_before_utc', 'finalize_pending_utc', 'engine_generation', 'last_purge_local_date', 'stopped_utc']);
 const val = v => (v == null ? '-' : typeof v === 'object' ? JSON.stringify(v) : String(v));
@@ -255,6 +260,8 @@ function shareText(d, { events = 100 } = {}) {
   if (d.config.tls) { const c = d.config.tls.cert; L.push(`tls.mode: ${code(d.config.tls.mode)}`); if (d.config.tls.reason) L.push(`tls.reason: ${errCode(d.config.tls.reason)}`); if (c) L.push(`tls.cert: days_left=${val(c.days_left)} self_signed=${!!c.self_signed} names=${(c.dns || []).length + (c.ips || []).length}`); }
   if (d.config.secrets) { const s = d.config.secrets; L.push(s.error ? `secrets.error: ${code(s.error)}` : `secrets.source: ${code(s.source)}`); if (!s.error) { L.push(`secrets.count: ${val(s.count)}`); L.push(`secrets.ignored: ${val(s.ignored)}`); L.push(`secrets.shadowed: ${(s.shadowed || []).length}`); } }
   if (d.config.env_file) { const f = d.config.env_file; L.push(f.error ? `config.env_file_error: ${code(f.error)} ${code(f.reason)}${f.line ? ` line=${val(f.line)}` : ''}` : `config.source: ${code(f.source)}`); if (!f.error) { L.push(`config.env_file_names: ${val(f.names)}`); L.push(`config.env_shadowed: ${(f.shadowed || []).length}`); } }
+  // the directory's servers by their place in the setting: our words only
+  if (d.config.directory) { const x = d.config.directory; L.push(`directory: ${code(x.state)}${x.reason ? ` ${errCode(x.reason)}` : ''}${x.servers ? ` servers=${val(x.servers)}` : ''}`); (x.probe || []).forEach((p, i) => L.push(`directory.server_${i + 1}: ${String(p).split(' ').map(errCode).join(' ')}`)); }
   L.push(`config.env_set: ${Object.entries(d.config.env).filter(([, v]) => v).map(([k]) => k).join(' ') || '-'}`);
   L.push(`config.env_missing: ${Object.entries(d.config.env).filter(([, v]) => !v).map(([k]) => k).join(' ') || '-'}`);
   for (const k of ['log_dir_state', 'run_dir_state']) if (d.config[k]) L.push(`config.${k}: exists=${d.config[k].exists} writable=${d.config[k].writable} free_bytes=${val(d.config[k].free_bytes)}`);

@@ -152,7 +152,8 @@ $vars = [ordered]@{ MMP_DB_SERVER = $DbServer; MMP_DB_PORT = "$DbPort"; MMP_DB_N
   MMP_SECRETS_FILE = "$SecretsFile"; MMP_LOG_DIR = $LogDir; MMP_RUN_DIR = $RunDir }
 # what the file already has and this script has no parameter for stays (a CA file, HSTS, timings set by hand)
 # (from the file when there is one; from the machine variables when this run switches an older installation over)
-$keep = @('MMP_HSTS', 'MMP_COOKIE_SECURE', 'MMP_SHUTDOWN_MS', 'MMP_LOCK_CHECK_MS', 'MMP_TLS_CHECK_MS', 'MMP_MIGRATE_LOCK_MS') + @(if (-not $DbCaFile -and -not $DbTrustCert) { 'MMP_DB_CA_FILE' })
+$keep = @('MMP_HSTS', 'MMP_COOKIE_SECURE', 'MMP_SHUTDOWN_MS', 'MMP_LOCK_CHECK_MS', 'MMP_TLS_CHECK_MS', 'MMP_MIGRATE_LOCK_MS',
+  'MMP_LDAP_URL', 'MMP_LDAP_DOMAIN', 'MMP_LDAP_CA_FILE', 'MMP_LDAP_MAX_FAILURES', 'MMP_LDAP_FAILURE_MINUTES') + @(if (-not $DbCaFile -and -not $DbTrustCert) { 'MMP_DB_CA_FILE' })
 if ($SettingsMap) { $vars = $SettingsMap } else { foreach ($k in $keep) { $v = Get-MmpSetting $k; if ($v) { $vars[$k] = $v } } }
 if ($DbTrustCert -and $DbCaFile) { throw '-DbTrustCert (do not check the certificate) and -DbCaFile (check it against this CA) cannot go together' }
 Test-MmpEnvValues $vars

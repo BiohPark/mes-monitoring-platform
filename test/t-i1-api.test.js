@@ -296,6 +296,8 @@ test('I1 the command line client: preview, apply with the plan, export; exit cod
     assert.strictEqual(few.code, 2); assert.match(few.text, /placeholder_without_value/);
     const wrongPw = await cli(['--config-preview', bundleFile, '--values', valuesFile], {});
     assert.strictEqual(wrongPw.code, 3); assert.match(wrongPw.text, /sign-in refused/);
+    // the variable is admin's password: for another account it is asked for
+    const other = []; assert.strictEqual(await run(['--config-preview', bundleFile, '--values', valuesFile, '--url', base, '--login', 'kim'], { MMP_ADMIN_PASSWORD: ADMIN_PW }, { out: () => {}, err: () => {}, password: async () => { other.push(1); return 'typed-wrong-password'; } }), 3); assert.strictEqual(other.length, 1);
     const lines = []; assert.strictEqual(await run(['--config-preview', bundleFile, '--values', valuesFile, '--url', 'http://127.0.0.1:9'], { MMP_ADMIN_PASSWORD: ADMIN_PW }, { out: l => lines.push(l), err: l => lines.push(l) }), 3);
     assert.strictEqual((await cli(['--config-preview', path.join(dir, 'nope.json')])).code, 1);
     // plain http to another machine is refused before the password is asked for; so is --ca-file with http

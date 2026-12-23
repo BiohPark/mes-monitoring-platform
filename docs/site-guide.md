@@ -163,6 +163,10 @@ Sign in as `admin` with the password from step 3. Change it on the account page 
 (`operator` for the shift, `viewer` for readers, `wall` for a display) — the last active administrator cannot be
 removed.
 
+People can sign in with their Windows password instead of one of MMP's: operations.md "Sign-in with the company
+directory". Do this after everything else works; `admin` keeps its own password. Read there first how
+`MMP_LDAP_MAX_FAILURES` relates to the domain's lockout policy — ask the directory's owner for those two numbers.
+
 `localhost`, the machine's own name and its addresses are always accepted; any other name (a DNS alias, the proxy's public name) must be one of `-HostNames`, or the answer is 421 (`MMP_HOSTS`, operations.md "Accounts").
 
 ## 5. Configure what to watch  **[changes MMP's configuration; reads the targets]**

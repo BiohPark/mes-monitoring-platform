@@ -142,7 +142,9 @@ async function restoreCheck(cfg, { file, files, log = () => {} }) {
     const rows = (await pool.request().query(`SELECT version, script_hash FROM ${q(copy)}.dbo.schema_version`)).recordset;
     out.schema = compareHistory(rows, files);
     out.schema_version = rows.reduce((m, r) => Math.max(m, Number(r.version)), 0);
-    out.admins = (await pool.request().query(`SELECT COUNT(*) AS n FROM ${q(copy)}.dbo.app_user WHERE role = 'admin' AND disabled = 0`)).recordset[0].n;
+    // (who can sign in without the directory; a backup from before migration 002 has no such difference)
+    const auth = (await pool.request().input('t', sql.NVarChar(300), `${q(copy)}.dbo.app_user`).query("SELECT COL_LENGTH(@t, 'auth') AS n")).recordset[0].n != null;
+    out.admins = (await pool.request().query(`SELECT COUNT(*) AS n FROM ${q(copy)}.dbo.app_user WHERE role = 'admin' AND disabled = 0${auth ? " AND auth = 'local'" : ''}`)).recordset[0].n;
     out.rows = {};
     for (const t of ['signal', 'state_transition', 'alert', 'audit_log', 'sample_hourly']) out.rows[t] = (await pool.request().query(`SELECT COUNT_BIG(*) AS n FROM ${q(copy)}.dbo.${q(t)}`)).recordset[0].n;
     log({ event: 'restore_check_done', schema: out.schema, schema_version: out.schema_version, admins: out.admins });

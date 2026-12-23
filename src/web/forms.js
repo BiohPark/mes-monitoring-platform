@@ -133,13 +133,14 @@ export const FORMS = {
     ],
   },
   users: {
-    name: 'login', json: false, blank: { login: '', role: 'viewer', disabled: false, wall_board_uid: null },
-    cols: [{ key: 'login', label: 'f.user.login' }, { key: 'role', label: 'f.user.role', opt: true }, { key: 'disabled', label: 'f.user.disabled', fmt: 'yes' }],
+    name: 'login', json: false, blank: { login: '', auth: 'local', role: 'viewer', disabled: false, wall_board_uid: null },
+    cols: [{ key: 'login', label: 'f.user.login' }, { key: 'role', label: 'f.user.role', opt: true }, { key: 'auth', label: 'f.user.auth', opt: true }, { key: 'disabled', label: 'f.user.disabled', fmt: 'yes' }],
     fields: [
       { key: 'login', kind: 'text', label: 'f.user.login', required: true, max: 64, empty: '' },
+      { key: 'auth', kind: 'select', label: 'f.user.auth', hint: 'h.user.auth', options: [opt('local', 'o.local'), opt('ldap', 'o.ldap')] },
       { key: 'role', kind: 'select', label: 'f.user.role', options: [opt('admin', 'role.admin'), opt('operator', 'role.operator'), opt('viewer', 'role.viewer'), opt('wall', 'role.wall')] },
       { key: 'wall_board_uid', kind: 'ref', label: 'f.user.wall_board', ref: 'boards', none: 'o.wall_default', showIf: d => d.role === 'wall' },
-      { key: 'password', kind: 'password', label: 'f.user.password', hint: 'h.user.password' },
+      { key: 'password', kind: 'password', label: 'f.user.password', hint: 'h.user.password', showIf: d => d.auth !== 'ldap' },
       { key: 'disabled', kind: 'bool', label: 'f.user.disabled' },
     ],
   },

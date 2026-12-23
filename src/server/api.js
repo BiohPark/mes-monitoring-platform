@@ -9,6 +9,7 @@ const { sql, storeDown } = require('./db');
 const { createLimiter, sourceKey, addrKey, isLoopback } = require('./loginlimit');
 const { collect: collectDiagnostics, shareText } = require('./diagnostics');
 const { hashPassword, verifyPassword } = require('./auth');
+const { PASSWORD_OLD, LIMITS, stateOf } = require('./ldap');
 const { adapters } = require('./collectors');
 const { makeClassifier } = require('./classify');
 const { fileNameOk } = require('./alertlog');
@@ -24,10 +25,12 @@ const { inWindow, applies: mwApplies } = require('./maintenance');
 const POLICY_DEFAULT = { direction: 'high', amber_on: null, red_on: null, inclusive: true, enter_n: 3, exit_n: 2, target_fail_state: 'red', gray_escalate_s: 900 };   // as the engine's (engine.js DEFAULT_POLICY)
 
 // Sessions (B5a), in seconds: a person's ends 12 h after its last use and at most 7 days after the login; a wall
-// account's ends 30 days after its last use (a wall screen must not fall to the login by itself). `renew`: the end is
+// account's ends 30 days after its last use (a wall screen must not fall to the login by itself); a directory account's
+// ends 14 h after the login, used or not (MMP does not hear that the directory switched somebody off: a working day is
+// how long that may go unnoticed). `renew`: the end is
 // moved only when it would move by more than this — one write per session per 5 minutes. The end is also the order
 // of last use: at an account's number of sessions the one with the earliest end goes.
-const SESSION = { person: { idle: 12 * 3600, max: 7 * 86400, renew: 300, cap: 20, cookie: 7 * 86400 }, wall: { idle: 30 * 86400, max: 0, renew: 300, cap: 100, cookie: 400 * 86400 } };
+const SESSION = { person: { idle: 12 * 3600, max: 7 * 86400, renew: 300, cap: 20, cookie: 7 * 86400 }, directory: { idle: 14 * 3600, max: 14 * 3600, renew: 300, cap: 20, cookie: 14 * 3600 }, wall: { idle: 30 * 86400, max: 0, renew: 300, cap: 100, cookie: 400 * 86400 } };
 const sha = v => crypto.createHash('sha256').update(v).digest();
 const WIDGETS = ['category_tiles', 'red_list', 'unknown_gray_list', 'problem_list', 'platform_status', 'signal_table'];
 // whole-number settings: [min, max]. Lower limits keep retention from deleting unrolled data or looping on DELETE TOP (0).
@@ -96,7 +99,7 @@ const idParam = (name, max = 2147483647) => ({ params: { type: 'object', require
 // TLS-terminating proxy in front (plain HTTP on the network): only it and this machine are answered, the browser's side
 // is HTTPS (Secure cookie), and the last X-Forwarded-For entry — the one the proxy adds — says where a sign-in comes from.
 function createApi({ pool, engine, log = () => {}, cookieSecure: cookieSecureOpt = false, diag = {}, hosts = [], owner = () => true, limiter: limiterOpts = {}, tls = null, hsts = false, proxy = null, sourceOf: sourceOfOpt = null, peerOf = req => req.socket.remoteAddress,
-  exportMax = 5000, exportBytes = 16 * 1048576, exportSendMs = 120e3, kdfMax = 2, kdfQueue = 16, kdfPerSource = 4, auditPerMin = 60, verify = verifyPassword, requestTimeoutMs = 30000 }) {
+  exportMax = 5000, exportBytes = 16 * 1048576, exportSendMs = 120e3, kdfMax = 2, kdfQueue = 16, kdfPerSource = 4, auditPerMin = 60, verify = verifyPassword, requestTimeoutMs = 30000, directory = null, directoryTurnMs = 4000 }) {
   // a request must arrive (headers and body) within 30 s; Node looks for late ones every 5 s. No limit on the answer: a
   // source test may take as long as the source's own time limit.
   const limits = { requestTimeout: requestTimeoutMs, headersTimeout: requestTimeoutMs, connectionsCheckingInterval: Math.min(5000, requestTimeoutMs) };
@@ -165,20 +168,23 @@ function createApi({ pool, engine, log = () => {}, cookieSecure: cookieSecureOpt
 
   function cookieOf(req) { const m = /(?:^|;\s*)mmp_sid=([A-Za-z0-9_-]+)/.exec(req.headers.cookie || ''); return m && m[1]; }
   const cookie = (sid, maxAge) => `mmp_sid=${sid}; Path=/; HttpOnly; SameSite=Strict; Max-Age=${maxAge}${cookieSecure ? '; Secure' : ''}`;
-  const kindOf = role => (role === 'wall' ? SESSION.wall : SESSION.person);
+  const kindOf = u => (u.role === 'wall' ? SESSION.wall : u.auth === 'ldap' ? SESSION.directory : SESSION.person);
+  // what a session was opened with: the password MMP keeps, or the directory's name of the account — another password,
+  // another domain or no directory any more ends it
+  const markOf = u => sha(u.auth === 'ldap' ? `ldap\0${directory ? directory.domain() : ''}\0${u.login}` : u.pw_hash);
   // A session row holds who signed in and with which password; role and disabled are read from the account on every
   // request, so a role change applies at once and a disabled account or a changed password ends the session. Only the
   // database clock decides whether it has ended.
   async function session(req, reply) {
     const sid = cookieOf(req); if (!sid) return null;
     const h = sha(sid);
-    const r = (await pool.request().input('h', sql.VarBinary(32), h).query(`SELECT u.id, u.login, u.role, u.disabled, u.pw_hash, u.wall_board_uid, s.pw_mark,
+    const r = (await pool.request().input('h', sql.VarBinary(32), h).query(`SELECT u.id, u.login, u.role, u.auth, u.disabled, u.pw_hash, u.wall_board_uid, s.pw_mark,
         DATEDIFF(second, SYSUTCDATETIME(), s.expires_utc) AS left_s, DATEDIFF(second, s.created_utc, SYSUTCDATETIME()) AS age_s
       FROM app_session s JOIN app_user u ON u.id = s.user_id WHERE s.sid_hash = @h AND s.expires_utc > SYSUTCDATETIME()`)).recordset[0];
     if (!r) return null;
-    const k = kindOf(r.role);
+    const k = kindOf(r);
     const mine = !engine.superseded && owner();   // rows are written (removed, moved) only while the database is known to be ours
-    if (r.disabled || !sha(r.pw_hash).equals(r.pw_mark) || (k.max && r.age_s >= k.max)) {
+    if (r.disabled || !markOf(r).equals(r.pw_mark) || (k.max && r.age_s >= k.max)) {
       if (mine) await pool.request().input('h', sql.VarBinary(32), h).query('DELETE FROM app_session WHERE sid_hash = @h').catch(() => {});
       return null;
     }
@@ -193,13 +199,13 @@ function createApi({ pool, engine, log = () => {}, cookieSecure: cookieSecureOpt
       // a wall screen's cookie is sent again with it, so the browser keeps it; a person's lasts as long as the session can
       if (moved && r.role === 'wall' && reply) reply.header('set-cookie', cookie(sid, k.cookie));
     }
-    return { login: r.login, role: r.role, userId: r.id, wallBoard: r.wall_board_uid, sidHash: h };
+    return { login: r.login, role: r.role, auth: r.auth, userId: r.id, wallBoard: r.wall_board_uid, sidHash: h };
   }
   // a new session row for an account (inside the caller's transaction, after it has locked the account row): ended rows
   // of the account go, then the least recently used ones beyond the account's number
-  async function openSession(txReq, userId, role, pwHash) {
-    const sid = crypto.randomBytes(32).toString('base64url'); const k = kindOf(role);
-    await txReq().input('u', sql.Int, userId).input('cap', sql.Int, k.cap).input('h', sql.VarBinary(32), sha(sid)).input('m', sql.VarBinary(32), sha(pwHash)).input('idle', sql.Int, k.idle)
+  async function openSession(txReq, u) {
+    const sid = crypto.randomBytes(32).toString('base64url'); const k = kindOf(u);
+    await txReq().input('u', sql.Int, u.id).input('cap', sql.Int, k.cap).input('h', sql.VarBinary(32), sha(sid)).input('m', sql.VarBinary(32), markOf(u)).input('idle', sql.Int, k.idle)
       .query(`DELETE FROM app_session WHERE user_id = @u AND expires_utc <= SYSUTCDATETIME();
         WITH x AS (SELECT ROW_NUMBER() OVER (ORDER BY expires_utc DESC, created_utc DESC) AS rn FROM app_session WHERE user_id = @u) DELETE FROM x WHERE rn >= @cap;
         INSERT app_session (sid_hash, user_id, pw_mark, expires_utc) VALUES (@h, @u, @m, DATEADD(second, @idle, SYSUTCDATETIME()))`);
@@ -236,7 +242,7 @@ function createApi({ pool, engine, log = () => {}, cookieSecure: cookieSecureOpt
     return 'ok';
   };
   let closing = false;
-  app.addHook('preClose', async () => { closing = true; });
+  app.addHook('preClose', async () => { closing = true; if (directory) directory.close(); });
   // a request still running when the stop began (a source test waits up to its grace) answers on a connection that would
   // then stay open, idle, and hold up the close until its keep-alive ends: answer and close it
   app.addHook('onSend', async (req, reply) => { if (closing) reply.header('connection', 'close'); });
@@ -269,13 +275,69 @@ function createApi({ pool, engine, log = () => {}, cookieSecure: cookieSecureOpt
     if (b.first && auditRoom()) await audit(actor, 'login_throttled', 'app_user', null, null, { source, by: b.refused }).catch(() => {});
     return reply.code(429).header('retry-after', String(b.retryAfterS)).send({ error: 'too many attempts, wait a minute' });
   };
-  const failed = async (token, actor, account, source, action = 'login_failed') => {
+  const failed = async (token, actor, account, source, action = 'login_failed', reason = null) => {
     const f = limiter.fail(token, account);
     if (f.many) { log({ event: 'login_many_failures' }); if (auditRoom()) await audit(actor, 'login_many_failures', 'app_user', account, null, null).catch(() => {}); }
-    if (f.audit && auditRoom()) await audit(actor, action, 'app_user', account, null, { source });
+    if (f.audit && auditRoom()) await audit(actor, action, 'app_user', account, null, { source, ...(reason ? { reason } : {}) });
   };
+  // A directory account's password is asked of the directory (ldap.js) -> { right: true } | { right: false, reason } |
+  // { status, error, reason } when there is no answer to give about the password.
+  // A wrong one counts toward the account's lockout there, so MMP sends only so many (MMP_LDAP_MAX_FAILURES) within
+  // MMP_LDAP_FAILURE_MINUTES of the last: the place is taken in the database before the password is sent — attempts
+  // together, or on both sides of a restart, share it — and given back only when it is known not to have counted.
+  // One sign-in at a time for an account, until its session is made: only then does "right: the count starts over" say
+  // something about every password sent before, and giving a place back is putting the row as it was. The others wait a
+  // little for their turn.
+  const DIRECTORY_DOWN = { status: 503, error: 'directory_unavailable' };
+  const BUSY = { status: 503, error: 'busy' };
+  const turns = new Map();
+  async function turnOf(id) {   // -> what ends the turn, or null when it did not come in time
+    const before = turns.get(id); let end; const mine = new Promise(r => { end = r; });
+    // over when this one AND everybody before it is: one that stopped waiting must not open the way past the one still asking
+    const all = before ? before.then(() => mine) : mine; turns.set(id, all);
+    all.then(() => { if (turns.get(id) === all) turns.delete(id); });
+    if (!before) return end;
+    let timer; const came = await Promise.race([before.then(() => true), new Promise(r => { timer = setTimeout(r, directoryTurnMs, false); })]);
+    clearTimeout(timer);
+    if (came) return end;
+    end(); return null;
+  }
+  // the place is taken before the connection is made, and the directory counts from when the password arrives there: MMP's
+  // time is longer than the setting by more than one attempt can take (ldap.js, totalMs)
+  const ATTEMPT_S = 10;
+  async function askDirectory(u, password, source) {   // in its turn only
+    if (!password || password.includes('\0')) return { right: false, reason: 'dir_refused' };   // (never sent: takes no place)
+    let cfg = null; const began = Date.now();
+    try { cfg = directory && directory.config(); } catch (e) { log({ event: 'ldap_config_invalid', reason: e.reason || 'other' }); return DIRECTORY_DOWN; }
+    if (!cfg) { log({ event: 'directory_unavailable', code: 'ldap_not_configured' }); return DIRECTORY_DOWN; }
+    const place = (await pool.request().input('id', sql.Int, u.id).input('l', sql.NVarChar(64), u.login).input('max', sql.Int, cfg.failures).input('s', sql.Int, cfg.minutes * 60 + ATTEMPT_S)
+      .query(`UPDATE app_user SET dir_tries = CASE WHEN dir_tried_utc > DATEADD(second, -@s, SYSUTCDATETIME()) THEN dir_tries + 1 ELSE 1 END, dir_tried_utc = SYSUTCDATETIME()
+        OUTPUT inserted.dir_tries, inserted.dir_tried_utc AS at, deleted.dir_tries AS had, deleted.dir_tried_utc AS had_at WHERE id = @id AND login = @l AND auth = 'ldap' AND disabled = 0
+          AND (dir_tries < @max OR dir_tried_utc IS NULL OR dir_tried_utc <= DATEADD(second, -@s, SYSUTCDATETIME()))`)).recordset[0];
+    if (!place) return { status: 429, error: 'directory_paused', reason: 'dir_paused', retryAfterS: cfg.minutes * 60 };
+    // only while the row is as this attempt left it: an administrator who changed the account meanwhile (another name,
+    // another way in, off and on) also started the count over
+    const giveBack = () => pool.request().input('id', sql.Int, u.id).input('mine', sql.DateTime2(3), place.at).input('n', sql.Int, place.had).input('at', sql.DateTime2(3), place.had_at)
+      .query('UPDATE app_user SET dir_tries = @n, dir_tried_utc = @at WHERE id = @id AND dir_tried_utc = @mine').catch(() => {});   // (not written: the place stays taken — the safe side)
+    // (the database took so long that the time the place stands for no longer covers the attempt)
+    if (Date.now() - began > ATTEMPT_S * 1000 - LIMITS.totalMs) { await giveBack(); return BUSY; }
+    // the last place is used up: from here nothing more is sent. Its own row — a failure row is written once a minute, so
+    // the first wrong password would otherwise hide why the right one is refused afterwards
+    const usedUp = async () => { if (place.dir_tries >= cfg.failures && auditRoom()) await audit(u.login, 'login_throttled', 'app_user', u.id, null, { source, reason: 'dir_paused' }).catch(() => {}); };
+    try {
+      const a = await directory.check(cfg, u.login, password);
+      if (a.ok) return { right: true, at: place.at };   // (the count is cleared with the session, below)
+      if (a.spent) await usedUp(); else await giveBack();
+      return { right: false, reason: a.reason };
+    } catch (e) {
+      if (typeof e.sent !== 'boolean') throw e;
+      if (e.sent) await usedUp(); else await giveBack();
+      log({ event: 'directory_unavailable', code: e.code, ...(e.reason ? { reason: e.reason } : {}), sent: e.sent });
+      return e.code === 'ldap_busy' ? BUSY : DIRECTORY_DOWN;
+    }
+  }
   app.post('/api/v1/login', async (req, reply) => {
-    const { login, password } = req.body || {};
+    const { login, password, auth } = req.body || {};
     if (typeof login !== 'string' || typeof password !== 'string') return reply.code(400).send({ error: 'login and password required' });
     // a login name is at most 64 characters (the column): anything longer is not an account and is not remembered
     if (!login || login.length > 64 || password.length > 1024) return reply.code(401).send({ error: 'wrong login or password' });
@@ -285,11 +347,20 @@ function createApi({ pool, engine, log = () => {}, cookieSecure: cookieSecureOpt
     // counted before anything else is done (no database, no password check for a refused attempt)
     const b = limiter.begin({ name: who, source });
     if (b.refused) return refuse(reply, b, login, source);
-    let settled = false;
+    let settled = false; let turn = null;
     try {
-      const u = (await pool.request().input('l', sql.NVarChar(64), login).query('SELECT id, login, pw_hash, role, disabled, wall_board_uid FROM app_user WHERE login = @l')).recordset[0];
+      const u = (await pool.request().input('l', sql.NVarChar(64), login).query('SELECT id, login, auth, pw_hash, role, disabled, wall_board_uid FROM app_user WHERE login = @l')).recordset[0];
       const real = u && !u.disabled;
-      const checked = await inLine(source, async () => verify(password, real ? u.pw_hash : (dummy ||= await hashPassword(crypto.randomBytes(18).toString('base64')))));
+      // (a directory account takes no place in the scrypt line: which accounts are the directory's can be told from the
+      // answers and their time anyway — docs/adr/010)
+      // (auth 'local': a caller whose password can only be one MMP keeps — a variable of the config tool — never has it sent on)
+      let dir = null;
+      if (real && u.auth === 'ldap') dir = auth === 'local' ? { right: false, reason: 'dir_refused' } : (turn = await turnOf(u.id)) ? await askDirectory(u, password, source) : BUSY;
+      if (dir && dir.status) {
+        if (dir.reason === 'dir_paused') { settled = true; await failed(b.token, login, u.id, source, 'login_failed', dir.reason); }
+        return reply.code(dir.status).header('retry-after', String(dir.retryAfterS || 5)).send({ error: dir.error });
+      }
+      const checked = dir ? dir.right : await inLine(source, async () => verify(password, real ? u.pw_hash : (dummy ||= await hashPassword(crypto.randomBytes(18).toString('base64')))));
       if (checked === undefined) return reply.code(429).header('retry-after', '2').send({ error: 'busy', hint: 'too many sign-ins at once; try again' });   // (the place in the limiter is given back below)
       const right = checked && real;
       let set = null;
@@ -300,10 +371,13 @@ function createApi({ pool, engine, log = () => {}, cookieSecure: cookieSecureOpt
         await tx.begin();
         try {
           const txReq = () => new sql.Request(tx);
-          const now = (await txReq().input('id', sql.Int, u.id).query('SELECT login, pw_hash, disabled, role, wall_board_uid FROM app_user WITH (UPDLOCK, HOLDLOCK) WHERE id = @id')).recordset[0];
-          if (now && !now.disabled && now.pw_hash === u.pw_hash) {
+          const now = (await txReq().input('id', sql.Int, u.id).query('SELECT login, auth, pw_hash, disabled, role, wall_board_uid, dir_tried_utc FROM app_user WITH (UPDLOCK, HOLDLOCK) WHERE id = @id')).recordset[0];
+          // (the directory answered for the name that was asked: under another name it is another person's account; and
+          // an account an administrator touched since — off and on too — no longer has the time this attempt put there)
+          if (now && !now.disabled && now.auth === u.auth && now.pw_hash === u.pw_hash && (!dir || (now.login === u.login && +now.dir_tried_utc === +dir.at))) {
+            if (dir) await txReq().input('id', sql.Int, u.id).query('UPDATE app_user SET dir_tries = 0 WHERE id = @id');
             u.role = now.role; u.login = now.login; u.wall_board_uid = now.wall_board_uid;
-            set = await openSession(txReq, u.id, u.role, u.pw_hash);
+            set = await openSession(txReq, u);
             await audit(u.login, 'login', 'app_user', u.id, null, { source }, txReq);
           }
           await tx.commit();
@@ -311,7 +385,9 @@ function createApi({ pool, engine, log = () => {}, cookieSecure: cookieSecureOpt
       }
       if (!set) {
         settled = true;
-        await failed(b.token, login, u ? u.id : null, source);
+        await failed(b.token, login, u ? u.id : null, source, 'login_failed', dir && !dir.right ? dir.reason : null);
+        // why is in the audit trail; the screen says it only when the password was right but too old — the person can do something about it
+        if (dir && PASSWORD_OLD.has(dir.reason)) return reply.code(401).send({ error: 'directory_password_expired' });
         return reply.code(401).send({ error: 'wrong login or password' });
       }
       settled = true; limiter.ok(b.token);
@@ -320,8 +396,8 @@ function createApi({ pool, engine, log = () => {}, cookieSecure: cookieSecureOpt
       const had = cookieOf(req);
       if (had) await pool.request().input('h', sql.VarBinary(32), sha(had)).query('DELETE FROM app_session WHERE sid_hash = @h').catch(() => {});
       reply.header('set-cookie', set);
-      return { login: u.login, role: u.role, ...(u.role === 'wall' ? { wall_board_uid: wallHome({ role: u.role, wallBoard: u.wall_board_uid }) } : {}) };
-    } finally { if (!settled) limiter.release(b.token); }
+      return { login: u.login, role: u.role, auth: u.auth, ...(u.role === 'wall' ? { wall_board_uid: wallHome({ role: u.role, wallBoard: u.wall_board_uid }) } : {}) };
+    } finally { if (turn) turn(); if (!settled) limiter.release(b.token); }
   });
   app.post('/api/v1/logout', async (req, reply) => {
     const sid = cookieOf(req);
@@ -334,6 +410,7 @@ function createApi({ pool, engine, log = () => {}, cookieSecure: cookieSecureOpt
   // Every session of the account ends and this browser gets a new one in the same transaction (a copy of the old
   // cookie is worth nothing afterwards).
   app.post('/api/v1/me/password', { preHandler: person }, async (req, reply) => {
+    if (req.user.auth !== 'local') return reply.code(409).send({ error: 'directory_account', hint: 'this account signs in with its directory password: change it there' });
     const b = req.body;
     if (!b || typeof b !== 'object' || Array.isArray(b)) return reply.code(415).send({ error: 'json_body_required' });
     const cur = b.current_password; const nw = b.new_password; const fields = {};
@@ -347,6 +424,7 @@ function createApi({ pool, engine, log = () => {}, cookieSecure: cookieSecureOpt
     let settled = false; let checked; let pwHash;
     try {
       checked = (await pool.request().input('id', sql.Int, req.user.userId).query('SELECT pw_hash FROM app_user WHERE id = @id')).recordset[0].pw_hash;
+      if (!checked) return reply.code(409).send({ error: 'directory_account', hint: 'the account changed meanwhile; sign in again' });
       // the check and the new hash in one place of the line
       const right = await inLine(source, async () => { const ok = await verify(cur, checked); if (ok) pwHash = await hashPassword(nw); return ok; });
       if (right === undefined) return reply.code(429).header('retry-after', '2').send({ error: 'busy', hint: 'try again' });
@@ -364,13 +442,13 @@ function createApi({ pool, engine, log = () => {}, cookieSecure: cookieSecureOpt
       try {
         const txReq = () => new sql.Request(tx);
         if (!(await adminLock(txReq))) { await tx.rollback(); return reply.code(503).send({ error: 'busy', hint: 'another change is being saved; try again' }); }
-        const u = (await txReq().input('id', sql.Int, req.user.userId).query('SELECT id, login, role, disabled, pw_hash FROM app_user WITH (UPDLOCK, HOLDLOCK) WHERE id = @id')).recordset[0];
+        const u = (await txReq().input('id', sql.Int, req.user.userId).query('SELECT id, login, role, auth, disabled, pw_hash FROM app_user WITH (UPDLOCK, HOLDLOCK) WHERE id = @id')).recordset[0];
         // the session asking is used up here (deleted while it is alive): a logout that got in first leaves nothing to renew
         const live = u && (await txReq().input('h', sql.VarBinary(32), req.user.sidHash).input('u', sql.Int, req.user.userId).query('DELETE FROM app_session WHERE sid_hash = @h AND user_id = @u AND expires_utc > SYSUTCDATETIME()')).rowsAffected[0] === 1;
         if (!u || u.disabled || u.role === 'wall' || u.pw_hash !== checked || !live) { await tx.rollback(); return reply.code(409).send({ error: 'conflict', hint: 'the account changed meanwhile; sign in again' }); }
         await txReq().input('id', sql.Int, u.id).input('h', sql.NVarChar(256), pwHash).query(`UPDATE app_user SET pw_hash = @h, updated_utc = ${NEXT_UPDATED} WHERE id = @id`);
         await txReq().input('u', sql.Int, u.id).query('DELETE FROM app_session WHERE user_id = @u');
-        const set = await openSession(txReq, u.id, u.role, pwHash);
+        const set = await openSession(txReq, { ...u, pw_hash: pwHash });
         await audit(u.login, 'password_change', 'app_user', u.id, null, null, txReq);
         await tx.commit();
         reply.header('set-cookie', set);
@@ -378,7 +456,7 @@ function createApi({ pool, engine, log = () => {}, cookieSecure: cookieSecureOpt
       } catch (e) { await tx.rollback().catch(() => {}); throw e; }
     });
   });
-  app.get('/api/v1/me', { preHandler: anyRole }, async req => ({ login: req.user.login, role: req.user.role, ...(req.user.role === 'wall' ? { wall_board_uid: wallHome(req.user) } : {}) }));
+  app.get('/api/v1/me', { preHandler: anyRole }, async req => ({ login: req.user.login, role: req.user.role, auth: req.user.auth, ...(req.user.role === 'wall' ? { wall_board_uid: wallHome(req.user) } : {}) }));
 
   // --- read side
   // the site's rule for how long an acknowledgement lasts: the setting as a whole number in its range — anything else stored there (a blank, a word) is 8
@@ -753,11 +831,15 @@ function createApi({ pool, engine, log = () => {}, cookieSecure: cookieSecureOpt
         if (before) { o.version = before.version + 1; o.origin = 'user'; }
         o.updated_by = actor;
       } },
-    users: { table: 'app_user', cols: { login: 'str', pw_hash: 'str', role: 'str', disabled: 'bit', wall_board_uid: 'str' }, hidden: ['pw_hash'],
-      defaults: { disabled: false, wall_board_uid: null },
+    users: { table: 'app_user', cols: { login: 'str', auth: 'str', pw_hash: 'str', role: 'str', disabled: 'bit', wall_board_uid: 'str' }, hidden: ['pw_hash', 'dir_tries', 'dir_tried_utc'],
+      defaults: { auth: 'local', disabled: false, wall_board_uid: null },
       async check(o, errs, before, actor, { req, pwHash, samePw }) {
         if (!/^[A-Za-z0-9_.-]{1,64}$/.test(o.login || '')) errs.push('login must be 1..64 letters, digits, _ . -');
         if (!['admin', 'operator', 'viewer', 'wall'].includes(o.role)) errs.push('role must be admin, operator, viewer or wall');
+        if (!['local', 'ldap'].includes(o.auth)) errs.push('auth must be local or ldap');
+        const dir = o.auth === 'ldap';
+        if (dir && String(o.login || '').length > 20) errs.push('login must be at most 20 characters for a directory account (its sAMAccountName)');
+        if (dir && o.role === 'wall') errs.push('auth must be local for a wall account');
         if (o.role !== 'wall') o.wall_board_uid = null;   // only a wall account has a wall board; leaving the role clears it
         else if (o.wall_board_uid != null) {
           const wb = (await req().input('u', sql.NVarChar(64), String(o.wall_board_uid)).query('SELECT uid FROM board WHERE uid = @u')).recordset[0];
@@ -765,9 +847,13 @@ function createApi({ pool, engine, log = () => {}, cookieSecure: cookieSecureOpt
         }
         // a wall account's password is on a screen in the hall: an account that stops being one gets a new password (and
         // its sessions end, below)
-        if (before && before.role === 'wall' && o.role !== 'wall' && o.password == null) errs.push('password is required when a wall account gets another role');
+        if (dir) {
+          if (o.password != null) errs.push('password is not kept for a directory account');
+          o.pw_hash = null;
+        } else if (before && before.auth === 'ldap' && o.password == null) errs.push('password is required when an account stops using the directory');
+        else if (before && before.role === 'wall' && o.role !== 'wall' && o.password == null) errs.push('password is required when a wall account gets another role');
         else if (before && before.role === 'wall' && o.role !== 'wall' && samePw) errs.push('password must not be the one the wall account had');
-        if (o.password != null) {
+        if (dir) { /* nothing to hash */ } else if (o.password != null) {
           if (typeof o.password !== 'string' || o.password.length < 12 || o.password.length > 1024) errs.push('password must be 12..1024 characters');   // what login accepts
           else o.pw_hash = pwHash;   // hashed before the transaction: scrypt is slow and must not hold the user lock
         } else if (!before) errs.push('password is required');
@@ -956,11 +1042,14 @@ function createApi({ pool, engine, log = () => {}, cookieSecure: cookieSecureOpt
         });
         id = ins.recordset[0].k;
       }
-      // the last active administrator cannot be disabled or demoted: the platform refuses to start without one (S-26).
+      // the last active administrator with a password kept here cannot be disabled, demoted or handed to the directory: the
+      // platform refuses to start without one (S-26), and with the directory away nobody else could get in.
       // Checked after every user change, inside the transaction, with locks held to the end.
       if (spec.table === 'app_user' && before) {
-        const n = (await txReq().query("SELECT COUNT(*) AS n FROM app_user WITH (UPDLOCK, HOLDLOCK) WHERE role = 'admin' AND disabled = 0")).recordset[0].n;
-        if (!n) throw new Invalid(['this is the last active administrator']);
+        const n = (await txReq().query("SELECT COUNT(*) AS n FROM app_user WITH (UPDLOCK, HOLDLOCK) WHERE role = 'admin' AND disabled = 0 AND auth = 'local'")).recordset[0].n;
+        if (!n) throw new Invalid(['this is the last active administrator with a local password']);
+        // another name, another way in, or switched off and on: the directory attempts counted so far were another account's, or the administrator lets them start over
+        if (['login', 'auth', 'disabled'].some(c => o[c] !== before[c])) await txReq().input('id', sql.Int, id).query('UPDATE app_user SET dir_tries = 0, dir_tried_utc = NULL WHERE id = @id');
       }
       // a source collecting differently (type or configuration): every signal it feeds means something new
       if (spec.table === 'source' && before && (o.source_type !== before.source_type || canon(o.config_json ?? null) !== canon(before.config_json == null ? null : typeof before.config_json === 'string' ? JSON.parse(before.config_json) : before.config_json))) {
@@ -969,7 +1058,7 @@ function createApi({ pool, engine, log = () => {}, cookieSecure: cookieSecureOpt
       const after = await getOne(id, txReq);
       // switched off, a new password, or no longer a wall account: that account's sessions end with this save
       // (session() also checks the first two on every request; the role is read live)
-      if (spec.table === 'app_user' && before && (after.disabled || after.pw_hash !== before.pw_hash || (before.role === 'wall' && after.role !== 'wall'))) await txReq().input('u', sql.Int, before.id).query('DELETE FROM app_session WHERE user_id = @u');
+      if (spec.table === 'app_user' && before && (after.disabled || after.pw_hash !== before.pw_hash || after.auth !== before.auth || (after.auth === 'ldap' && after.login !== before.login) || (before.role === 'wall' && after.role !== 'wall'))) await txReq().input('u', sql.Int, before.id).query('DELETE FROM app_session WHERE user_id = @u');
       // a renamed account keeps the alerts it has taken (they are held by login): the old name holds nothing, so
       // an account given that name later is not their owner
       if (spec.table === 'app_user' && before && after.login !== before.login) await txReq().input('o', sql.NVarChar(64), before.login).input('n', sql.NVarChar(64), after.login).query("UPDATE alert SET assignee = @n WHERE assignee = @o AND status <> 'resolved'; UPDATE maintenance_window SET created_by = @n, updated_utc = " + NEXT_UPDATED + " WHERE created_by = @o");   // (and the maintenance windows they made: theirs to end)
@@ -989,8 +1078,9 @@ function createApi({ pool, engine, log = () => {}, cookieSecure: cookieSecureOpt
       const pwHash = spec.table === 'app_user' && typeof body.password === 'string' && body.password.length >= 12 && body.password.length <= 1024 ? await hashPassword(body.password) : null;
       // whether the password sent is the one the account has now (checked here, outside the transaction; `had` is the
       // hash it was checked against — the save goes on only if the row still carries it)
-      let had = null; let samePw = false;
-      if (pwHash && k != null) { const row = await getOne(k); if (row) { had = row.pw_hash; samePw = await verifyPassword(body.password, had); } }
+      // (null: a directory account has none)
+      let had; let samePw = false;
+      if (pwHash && k != null) { const row = await getOne(k); if (row) { had = row.pw_hash; samePw = had != null && await verifyPassword(body.password, had); } }
       const tx = new sql.Transaction(pool);
       await tx.begin();
       const txReq = () => new sql.Request(tx);
@@ -1017,7 +1107,7 @@ function createApi({ pool, engine, log = () => {}, cookieSecure: cookieSecureOpt
           if (back.status) { await tx.rollback(); return reply.code(back.status).send(back.body); }
           body = back.cols;
         }
-        if (had != null && before && before.pw_hash !== had) { await tx.rollback(); return reply.code(409).send({ error: 'conflict', current: fromRow(spec, before) }); }
+        if (had !== undefined && before && before.pw_hash !== had) { await tx.rollback(); return reply.code(409).send({ error: 'conflict', current: fromRow(spec, before) }); }
         ({ id, after } = await writeRow(txReq, { before, body, actor: req.user.login, back, pwHash, samePw }));
         await tx.commit();
       } catch (e) { await tx.rollback().catch(() => {}); if (e instanceof Answer) return reply.code(e.status).send(e.body); if (isBusy(e)) return reply.code(503).send({ error: 'busy', hint: 'the database is busy; try again' }); throw e; }
@@ -1061,7 +1151,7 @@ function createApi({ pool, engine, log = () => {}, cookieSecure: cookieSecureOpt
   let hostPassive = null; let hostChecked = null; let hostChecking = false;
   const hostFacts = async () => hostChecked || await (hostPassive ||= probeHost({ active: false, env: diag.env || process.env, sea: inSea }).catch(() => null));
   const diagnose = async () => collectDiagnostics({ pool, engine, log, env: diag.env || process.env, logDir: diag.logDir, runDir: diag.runDir, lock: diag.lock, startedMs: diag.startedMs,
-    host: await hostFacts(), maintenance: diag.maintenance, tls: diag.tlsMode ? { mode: diag.tlsMode, cert: tlsFacts } : null, secrets: diag.secrets || null, envFile: diag.envFile || null });
+    host: await hostFacts(), maintenance: diag.maintenance, tls: diag.tlsMode ? { mode: diag.tlsMode, cert: tlsFacts } : null, secrets: diag.secrets || null, envFile: diag.envFile || null, directory: directory ? stateOf(directory) : null });
   app.get('/api/v1/admin/diagnostics', { preHandler: admin }, async (req, reply) => { reply.header('cache-control', 'no-store'); return diagnose(); });
   app.get('/api/v1/admin/diagnostics/share', { preHandler: admin }, async (req, reply) => reply.header('cache-control', 'no-store').type('text/plain; charset=utf-8').send(shareText(await diagnose())));
   // D2: the site environment check (one Windows PowerShell: DPAPI, language mode, elevation, executable ACL). It starts a
