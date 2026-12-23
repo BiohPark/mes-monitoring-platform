@@ -359,7 +359,7 @@ test('T-BUF: a long backlog goes in parts; a signal switched off and on does not
     assert.strictEqual(t.notes().filter(n => n.signal === 'e-up').length, 0, 'it came and went within the backlog');
     await t.direct.request().query(`UPDATE signal SET enabled = 0 WHERE id = ${e.ids[0]}`);
 
-    // two failures with a silence longer than stale_after_s between them are not two in a row (enter_n 3 needs three)
+    // two failures with a silence longer than the stale rule between them are not two in a row (enter_n 3 needs three)
     const b = await t.mk('b', ['up'], '1');
     await t.cyc(); await t.cyc();
     await t.px.down();
@@ -371,7 +371,10 @@ test('T-BUF: a long backlog goes in parts; a signal switched off and on does not
     await t.px.up();
     await t.cyc();
     assert.strictEqual((await q(t.direct, `SELECT 1 AS x FROM alert WHERE signal_id = ${b.ids[0]}`)).length, 0, 'no alert from failures that were not consecutive');
-    assert.ok((await t.trs(b.ids[0])).some(x => x.reason_code === 'stale'), 'the silence is in the history');
+    const gone = (await t.trs(b.ids[0])).find(x => x.reason_code === 'stale');
+    assert.ok(gone, 'the silence is in the history');
+    const rawB = (await t.raws(b.ids[0])).map(x => x.observed_utc.getTime());
+    assert.ok(rawB.includes(gone.at_utc.getTime() - 2000), 'from interval_s + stale_after_s after the sample before it, as a live cycle would have found it');
 
     // ... and only for kept results: a live signal collected less often than its stale rule still becomes Green
     // (the stale check of a cycle comes after its fresh sample)
@@ -451,7 +454,7 @@ test('T-BUF: results for closed hours are kept as late samples once, even with n
 
 test('A changed target starts from nothing: not the old Gray age, not the old sample times', { skip: skipNoDb, timeout: 60e3 }, async () => {
   let clock = Date.parse('2026-12-01T00:00:00Z');
-  const t = await setup('buf_key', { engine: { now: () => new Date(clock) } });
+  const t = await setup('buf_key', { engine: { now: () => new Date(clock), budgetMs: 500 } });
   try {
     const cat = (await one(t.direct, "SELECT id FROM signal_category WHERE code = 'app'")).id;
     const t1 = (await one(t.direct, "INSERT target (name) OUTPUT inserted.id VALUES (N'old')")).id;
@@ -466,7 +469,8 @@ test('A changed target starts from nothing: not the old Gray age, not the old sa
     assert.ok(st0.last_sample_utc, 'it has samples');
     clock += 2 * 3600e3;
     await t.direct.request().query(`UPDATE signal SET target_id = ${t2} WHERE id = ${sid}; UPDATE source SET interval_s = 86400 WHERE id = ${src.src}`);
-    // its source is not due (and a signal keeps its source: one without is never escalated, which would prove nothing here)
+    src.f.setMode('hang');
+    // it is collected at once, but there is no answer yet in this cycle (and a signal keeps its source: one without is never escalated, which would prove nothing here)
     const r = await t.engine.runCycle();
     const st1 = await one(t.direct, `SELECT since_utc, last_sample_utc, last_ok_utc FROM signal_state WHERE signal_id = ${sid}`);
     assert.strictEqual(st1.since_utc.getTime(), clock, 'the new target has been unknown since now, not for two hours');

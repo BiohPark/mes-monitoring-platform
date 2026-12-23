@@ -12,7 +12,7 @@ const REASONS = new Set([
 ]);
 // words our log events carry in `reason` and `code` besides reason codes: stop reasons, refusals, our own error codes
 const EVENT_WORDS = new Set(['stop_file', 'schema_lock_lost', 'instance_lock_lost', 'schema_check_failed', 'lock_busy', 'heartbeat_recent', 'config_changed',
-  'db_cert_config_conflict', 'db_ca_file_unreadable', 'engine_superseded', 'overflow', 'rejected', 'migrate_locked', 'migration_running', 'stopped', 'admin_disabled', 'schema_refused', 'schema_newer', 'schema_behind', 'hash_mismatch', 'error', 'diagnose_timeout', 'no_connection',
+  'db_cert_config_conflict', 'db_ca_file_unreadable', 'engine_superseded', 'overflow', 'rejected', 'migrate_locked', 'migrate_denied', 'migration_running', 'stopped', 'admin_disabled', 'schema_refused', 'schema_newer', 'schema_behind', 'hash_mismatch', 'error', 'diagnose_timeout', 'no_connection',
   'secrets_unreadable', 'not_windows', 'file_missing', 'ps_language', 'load', 'file', 'format', 'password', 'legacy_encryption', 'no_key', 'tls_pfx_unreadable', 'tls_config_conflict', 'plain_http_refused', 'plain_http_needs_proxy', 'export_inconsistent',
   // the settings file (envfile.js): refusals and their reasons
   'env_file_missing', 'env_file_unreadable', 'env_file_invalid', 'env_file_secret', 'no_file', 'no_path', 'cannot_read', 'encoding', 'too_large', 'not_name_value', 'unknown_name', 'repeated_name', 'quoted_value', 'secret_name', 'env_file', 'environment',

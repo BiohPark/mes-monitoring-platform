@@ -7,6 +7,7 @@ const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
 const { sql, dbCertState, expressLimitBytes, checkSchema, migrationFiles, runtimePrivileges, runtimeObjectAccess } = require('./db');
+const { adapters } = require('./collectors');
 const { build } = require('./build-info');
 const { inSea } = require('./assets');
 const { verdict, finalizeLag } = require('./diag-rules');
@@ -164,7 +165,7 @@ async function collect({ pool, engine = null, log = null, env = process.env, log
   out.sources = srcs.map(s => {
     let cfg = {}; try { cfg = JSON.parse(s.config_json || '{}'); } catch { /* shown as is */ }
     const names = (s.secret_env_names || '').split(',').map(x => x.trim()).filter(Boolean);
-    return { id: s.id, type: s.source_type, name: s.name, host: hostOf(cfg), enabled: !!s.enabled, interval_s: s.interval_s, timeout_ms: s.timeout_ms,
+    return { id: s.id, type: s.source_type, unsupported: !adapters.has(s.source_type), name: s.name, host: hostOf(cfg), enabled: !!s.enabled, interval_s: s.interval_s, timeout_ms: s.timeout_ms,
       secrets: names.map(n => ({ name: n, set: env[n] != null && env[n] !== '' })), stats: engine && engine.sourceStats.get(s.id) || null };
   });
   out.signals = await step(async () => {
@@ -187,7 +188,7 @@ async function collect({ pool, engine = null, log = null, env = process.env, log
 }
 
 // --- share text: only safe fields; names become numbers
-const SAFE_EVENT_KEYS = new Set(['at', 'event', 'line', 'code', 'kind', 'attempts', 'number', 'attempt', 'count', 'ms', 'reason', 'exit', 'version', 'signal_id', 'alert_id', 'restart_count', 'startup_ms', 'sea',
+const SAFE_EVENT_KEYS = new Set(['at', 'event', 'line', 'code', 'kind', 'attempts', 'number', 'attempt', 'count', 'ms', 'reason', 'exit', 'version', 'signal_id', 'source_id', 'alert_id', 'restart_count', 'startup_ms', 'sea',
   'pending_dropped', 'abandoned', 'route', 'applied', 'pending', 'checks', 'missing', 'problems', 'hours', 'rows', 'deleted', 'local_date', 'port', 'servers', 'sent']);
 const SAFE_SETTINGS = new Set(['cycle_s', 'self_stale_s', 'raw_days', 'hourly_days', 'heartbeat_days', 'retention_hour_local', 'retention_batch', 'display_tz', 'buffer_max', 'collect_max',
   'accept_hours', 'finalized_before_utc', 'finalize_pending_utc', 'engine_generation', 'last_purge_local_date', 'stopped_utc']);
@@ -291,7 +292,7 @@ function shareText(d, { events = 100 } = {}) {
   const hosts = new Map(); const hostId = h => { if (!h) return '-'; if (!hosts.has(h)) hosts.set(h, `host#${hosts.size + 1}`); return hosts.get(h); };
   for (const s of d.sources || []) {
     const st = s.stats;
-    L.push(`source#${s.id}: ${code(s.type)} ${hostId(s.host)} enabled=${s.enabled} every=${s.interval_s}s timeout=${s.timeout_ms}ms secrets=${s.secrets.filter(x => x.set).length}/${s.secrets.length}`
+    L.push(`source#${s.id}: ${code(s.type)}${s.unsupported ? ' source_unsupported' : ''} ${hostId(s.host)} enabled=${s.enabled} every=${s.interval_s}s timeout=${s.timeout_ms}ms secrets=${s.secrets.filter(x => x.set).length}/${s.secrets.length}`
       + (st ? ` runs=${st.runs} fails=${st.fails} last=${code(st.last_quality)}/${reason(st.last_reason)} ${st.last_ms ?? '-'}ms at=${timeOr(st.last_utc)} last_ok=${timeOr(st.last_ok_utc)} overrun=${st.overrun_skips} queue=${st.queue_skips ?? 0} abandoned=${st.abandoned}` : ''));
   }
   if (d.perf_db) kv('perf', d.perf_db);

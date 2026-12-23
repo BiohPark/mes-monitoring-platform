@@ -38,7 +38,7 @@ function createEngine({ pool, log = () => {}, now = () => new Date(), env = proc
   const alerts = createAlerts({ pool, logDir, log });
   const running = new Map();   // source_id -> promise still in flight
   const aborts = new Map();    // source_id -> AbortController of that call (stop() cancels them)
-  const deadlines = new Map(); // source_id -> its deadline timer (stop() clears those of calls it leaves behind)
+  const deadlines = new Map(); // source_id -> its deadline timer, while the call may still answer in time (stop() clears those of calls it leaves behind)
   const lastRun = new Map();   // source_id -> ms
   // a source switched off and on again starts fresh: collected at once, and a result of a call started before it was
   // switched back on (it belongs to the time it was off) is dropped
@@ -48,6 +48,10 @@ function createEngine({ pool, log = () => {}, now = () => new Date(), env = proc
   // transaction did not go through) and counts against buffer_max
   const pending = [];
   const sigOff = new Set(); const sigOnAt = new Map();   // as sourceOff / sourceOnAt, for a signal or its target switched off and on
+  // a signal that is new, switched on or given another meaning does not wait for its source's next turn (up to a day):
+  // the source is collected in the next cycle in which it is free. One request per source, however many signals or saves.
+  const needRun = new Set(); const meaning = new Map();   // source ids; signal id -> what it read when it was last seen active
+  const unsupportedSaid = new Set();   // source ids whose type has no collector here: said once
   // signal id -> { gen, seq }: how far the signal has gone through the queue — what its last committed transaction
   // applied, or let go for good. In memory: the stored cursor (signal_state.last_gen/last_seq) guards a retried commit,
   // this one says which kept results a signal still needs (also for a signal with no state row yet).
@@ -266,7 +270,7 @@ function createEngine({ pool, log = () => {}, now = () => new Date(), env = proc
     return place.then(release => {
       if (!release) return { notStarted: true, samples: [] };
       let t;
-      const deadline = new Promise(res => { t = setTimeout(() => { ac.abort(); res({ timedOut: true }); }, src.timeout_ms + graceMs); });
+      const deadline = new Promise(res => { t = setTimeout(() => { deadlines.delete(src.id); ac.abort(); res({ timedOut: true }); }, src.timeout_ms + graceMs); });
       deadlines.set(src.id, t);
       return Promise.race([p.then(samples => ({ samples }), () => ({ samples: FAIL('plat_adapter_error') })), deadline])
         .then(r => { if (r.timedOut) { abandoned++; p.catch(() => {}).finally(() => { abandoned--; }); return { samples: FAIL('plat_adapter_error'), timedOut: true }; } return r; })
@@ -457,17 +461,30 @@ function createEngine({ pool, log = () => {}, now = () => new Date(), env = proc
       // the same for a signal or its target: a result from before it was switched back on is not its result (one kept
       // for another signal of the source would otherwise reach it later)
       for (const s of cfg.signals) { if (!s.enabled || !s.target_enabled) sigOff.add(s.id); else if (sigOff.delete(s.id)) sigOnAt.set(s.id, nowMs); }
+      const here = new Set();
+      for (const s of cfg.signals) {
+        if (!active(s) || s.source_id == null) continue;
+        here.add(s.id);
+        const o = cfg.sources.get(s.source_id) || {};   // (its limits too: whoever raises a timeout wants to see whether it helped)
+        const m = [s.source_id, evalKeyOf(s), o.timeout_ms, o.max_rows, o.max_bytes, o.failure_overrides_json].join('|');
+        if (meaning.get(s.id) === m) continue;
+        meaning.set(s.id, m); needRun.add(s.source_id);   // (a result from before it was there is not its own: r.keys)
+      }
+      for (const id of meaning.keys()) if (!here.has(id)) meaning.delete(id);   // off: asked for again when it is back
+      for (const id of needRun) if (!used.has(id)) needRun.delete(id);
+      for (const s of cfg.sources.values()) if (s.enabled && used.has(s.id) && !adapters.has(s.source_type) && !unsupportedSaid.has(s.id)) { unsupportedSaid.add(s.id); log({ event: 'source_unsupported', source_id: s.id }); }
     }
     const budget = budgetMs ?? Math.max(200, Number(setting.cycle_s || 10) * 500);
     // a source being tested from diagnostics waits for the next cycle (one call per source at a time; no sample for the
     // wait). Decided here, with no await between this check and runSource: a test cannot start in between
-    const due = [...cfg.sources.values()].filter(s => s.enabled && used.has(s.id) && !probing.has(s.id) && (force || nowMs - (lastRun.get(s.id) ?? -Infinity) >= s.interval_s * 1000));
+    const due = [...cfg.sources.values()].filter(s => s.enabled && used.has(s.id) && adapters.has(s.source_type) && !probing.has(s.id)
+      && (force || (needRun.has(s.id) && !running.has(s.id)) || nowMs - (lastRun.get(s.id) ?? -Infinity) >= s.interval_s * 1000));
     // what each signal meant when these calls started: a result is applied only to the same target and metric
     // (per source: a kept result holds only its own signals' keys, not a map of every signal of the cycle)
     const keysAtStart = new Map();
     for (const x of cfg.signals) { if (x.source_id == null) continue; if (!keysAtStart.has(x.source_id)) keysAtStart.set(x.source_id, new Map()); keysAtStart.get(x.source_id).set(x.id, evalKeyOf(x)); }
     const all = due.map(src => {
-      if (!running.has(src.id)) lastRun.set(src.id, nowMs);
+      if (!running.has(src.id)) { lastRun.set(src.id, nowMs); needRun.delete(src.id); }   // (not started after all: lastRun goes, so it is due next cycle)
       // deferred from birth when it finishes while the store is down (whichever cycle picks it up)
       return runSource(src).then(r => { if (r.notStarted) { if (lastRun.get(src.id) === nowMs) lastRun.delete(src.id); return; } pending.push({ ...r, source_id: src.id, started_ms: nowMs, keys: keysAtStart.get(src.id) || new Map(), gen: generation, seq: ++resultSeq, ts_utc: now(), deferred: !reachable }); if (!reachable && lastBufferMax === 0) { pending.pop(); openIncident(Date.now()).dropped_results++; log({ event: 'buffer_dropped', count: 1, reason: 'overflow' }); } });
     });
@@ -477,6 +494,7 @@ function createEngine({ pool, log = () => {}, now = () => new Date(), env = proc
     // the snapshot: everything finished so far, in completion order (kept ones from earlier cycles first). A result that
     // finishes after this line belongs to the next cycle — nothing below looks at it, removes it or counts it.
     const batch = pending.slice();
+    const answering = new Set(deadlines.keys());   // called when they were due, and still within their time: the next sample is on its way
     const bufferMax = Math.max(0, Number(setting.buffer_max ?? 10000) || 0); lastBufferMax = bufferMax;
     // settle(needed): the results of the snapshot some signal still needs stay for the next cycle (deferred), the others
     // leave the queue; what is kept beyond buffer_max goes, oldest first, and is counted
@@ -602,13 +620,16 @@ function createEngine({ pool, log = () => {}, now = () => new Date(), env = proc
           }
           const step = r => { raw = r.next; if (r.transition) rawTr.push(r.transition); };
           let notBefore = keyChanged ? ts.getTime() : -Infinity;   // transitions stay in time order
-          if (raw && rag.isOff(raw)) { step(rag.forceGray(raw, 'unknown', 'switched_on', ts)); notBefore = ts.getTime(); }   // back on: the off time ends here
+          // (back on, it waits for its first sample like a new one: the age of the last one from before is not its age)
+          const again = { last_value: null, last_sample_utc: null, last_ok_utc: null };
+          if (raw && rag.isOff(raw)) { const r = rag.forceGray(raw, 'unknown', 'switched_on', ts); step({ ...r, next: { ...r.next, ...again } }); notBefore = ts.getTime(); }   // back on: the off time ends here
           // seen switched off, but that reset never committed, and it is on again: what the committed reset and the
           // switch back on would have done — the old alerts end, the state starts over as unknown from now
-          else if (offPending.has(s.id) && raw) {
+          // (not once more over a sample taken since: this is then the retry of a commit whose answer was lost)
+          else if (offPending.has(s.id) && raw && !(Number.isFinite(onAt) && raw.last_sample_utc && new Date(raw.last_sample_utc).getTime() >= onAt)) {
             await alerts.closeFor(req, s, 'signal_disabled', ts, quiet);
             const r0 = rag.forceGray(raw, 'unknown', 'switched_on', ts);
-            step({ next: { ...r0.next, since_utc: ts, pending_state: null, pending_count: 0 }, transition: r0.transition || (raw.state === 'gray' ? null : undefined) });
+            step({ next: { ...r0.next, ...again, since_utc: ts, pending_state: null, pending_count: 0 }, transition: r0.transition || (raw.state === 'gray' ? null : undefined) });
             notBefore = ts.getTime();
           }
           const src = s.source_id != null ? cfg.sources.get(s.source_id) : null;
@@ -616,7 +637,7 @@ function createEngine({ pool, log = () => {}, now = () => new Date(), env = proc
           if (!src || !src.enabled) step(rag.forceGray(raw, 'unknown', 'not_collectable', ts));
           else if (!adapters.has(src.source_type)) step(rag.forceGray(raw, 'unknown', 'source_unsupported', ts));
           else {
-            const list = mine;
+            const list = mine; const limitOf = st => rag.staleLimitMs(st, s.stale_after_s, src.interval_s);
             if (list && list.length) {
               let overrides = null;
               try { overrides = src.failure_overrides_json ? JSON.parse(src.failure_overrides_json) : null; } catch { overrides = null; }
@@ -641,14 +662,14 @@ function createEngine({ pool, log = () => {}, now = () => new Date(), env = proc
                 if (await insertSample(req, s, sample, closedBefore, lateSeen, ms => att.late.push(ms)) === 'late') continue;
                 const atEval = at.getTime() < notBefore ? new Date(notBefore) : at;
                 const n0 = rawTr.length;
-                // a result kept through an outage, after a silence longer than stale_after_s (plus one collection
-                // interval: a live cycle judges staleness after the fresh sample, so a signal collected less often than
-                // its stale rule is never stale while samples keep coming): the cycles in between judged nothing, so the
-                // consecutive counts end there, as their stale check would have ended them. Never in a closed hour.
+                // a result kept through an outage, after a silence longer than the stale rule: the cycles in between
+                // judged nothing, so the consecutive counts end there, as their stale check would have ended them.
+                // Never in a closed hour.
+                const staleMs = limitOf(raw);
                 const prevAt = raw && raw.last_sample_utc ? new Date(raw.last_sample_utc).getTime() : null;
-                if (r.deferred && s.stale_after_s > 0 && prevAt != null && atEval.getTime() - prevAt > (s.stale_after_s + src.interval_s) * 1000 && !(raw.state === 'gray' && raw.last_reason_code === 'stale')) {
+                if (r.deferred && staleMs > 0 && prevAt != null && atEval.getTime() - prevAt > staleMs && !(raw.state === 'gray' && raw.last_reason_code === 'stale')) {
                   // (nor before the state's last change: the history stays in time order)
-                  const staleAt = Math.min(atEval.getTime(), Math.max(notBefore === -Infinity ? 0 : notBefore, closedBefore ? closedBefore.getTime() : 0, raw.since_utc ? new Date(raw.since_utc).getTime() : 0, prevAt + s.stale_after_s * 1000));
+                  const staleAt = Math.min(atEval.getTime(), Math.max(notBefore === -Infinity ? 0 : notBefore, closedBefore ? closedBefore.getTime() : 0, raw.since_utc ? new Date(raw.since_utc).getTime() : 0, prevAt + staleMs));
                   step(rag.forceGray(raw, 'unknown', 'stale', new Date(staleAt)));
                 }
                 step(rag.evaluate(policy, raw, { ...sample, ts_utc: atEval }, atEval));
@@ -656,10 +677,14 @@ function createEngine({ pool, log = () => {}, now = () => new Date(), env = proc
               }
             }
             // stale after the results too: a result that finished long ago does not count as fresh
-            const last = raw && raw.last_sample_utc ? new Date(raw.last_sample_utc).getTime() : null;
-            const age = last == null ? Infinity : ts.getTime() - last;
+            // (before its first sample a signal waits from now on: the row is made here, so that a first collection that
+            // is slow is not "stale", and one that never comes is — or, without a stale rule, still escalates)
+            if (!raw) raw = rag.initialState(ts);
+            const age = ts.getTime() - new Date(raw.last_sample_utc || raw.since_utc).getTime(); const staleMs = limitOf(raw);
             // (not while a backlog is only partly applied: its last applied sample is old because the rest is still waiting)
-            if (!att.cut && s.stale_after_s > 0 && age > s.stale_after_s * 1000 && !(raw && raw.state === 'gray' && raw.last_reason_code === 'stale')) step(rag.forceGray(raw, 'unknown', 'stale', ts));
+            // (nor while the source is being called: with a stale rule shorter than a cycle and a slow answer, every sample
+            // would be found too old seconds before the next one is in, and the count would never reach exit_n)
+            if (!att.cut && !answering.has(src.id) && staleMs > 0 && age > staleMs && !(raw.state === 'gray' && raw.last_reason_code === 'stale')) step(rag.forceGray(raw, 'unknown', 'stale', ts));
           }
           if (!raw) { if (!heldBy) return base; raw = rag.initialState(ts); }   // held before its first result: shown held all the same
           raw = { ...raw, eval_key: evalKey, ...(cursor || {}) };
@@ -755,7 +780,7 @@ function createEngine({ pool, log = () => {}, now = () => new Date(), env = proc
     // source is unknown by its configuration, not by a failure of the collection: it stays in the unknown list and does not
     // count here (or the platform would be Red for as long as somebody leaves the signal unconnected)
     const escalated = evalStates.filter(x => x.signal.source_id != null && x.state.state === 'gray' && x.state.gray_kind === 'unknown' && x.policy.gray_escalate_s > 0
-      && ts.getTime() - new Date(x.state.since_utc).getTime() >= x.policy.gray_escalate_s * 1000).length;
+      && ts.getTime() - rag.escalateFromMs(x.policy, x.state, (cfg.sources.get(x.signal.source_id) || {}).interval_s) >= x.policy.gray_escalate_s * 1000).length;
     const selfSig = cfg.signals.find(s => s.id === selfSignalId) || { id: selfSignalId, target_id: null, metric: SELF.metric, name: SELF.name, target_name: SELF.target };
     const selfPrev = cfg.states.get(selfSignalId) || null;
     // a cycle that could not save every signal is a platform failure too (S-28): Red with the number of failed saves
@@ -892,7 +917,7 @@ function createEngine({ pool, log = () => {}, now = () => new Date(), env = proc
   async function probe(src, { signal, before } = {}) {
     if (probing.has(src.id) || running.has(src.id)) return { busy: true };
     const adapter = adapters.get(src.source_type);
-    if (!adapter) return { ms: 0, samples: [{ metric: '*', value: null, quality: 'collector_fail', reason_code: 'plat_adapter_error' }] };
+    if (!adapter) return { ms: 0, samples: [{ metric: '*', value: null, quality: 'collector_fail', reason_code: 'source_unsupported' }] };
     let cfg;
     try { cfg = JSON.parse(src.config_json || '{}'); } catch { return { ms: 0, samples: [{ metric: '*', value: null, quality: 'collector_fail', reason_code: 'plat_internal' }] }; }
     const release = gate.tryAcquire();   // a test does not wait in line: no free place (or a stop) -> busy

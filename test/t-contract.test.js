@@ -164,7 +164,7 @@ test('T-CONTRACT v0.2: states through a range, series meta (signal, thresholds, 
     // series meta: the signal (also when switched off), today's thresholds, an earlier meaning in the range
     const R = `/api/v1/signals/${sid}/series?from=2026-12-01T00:00:00Z&to=2026-12-01T06:00:00Z`;
     const m0 = (await c.get(R)).meta;
-    assert.deepStrictEqual([m0.policy, m0.earlier_version_in_range, m0.signal], [null, false, { name: 'band', target: 'band-t', category: 'app', category_name: 'App', unit: null, enabled: true, stale_after_s: 300 }]);
+    assert.deepStrictEqual([m0.policy, m0.earlier_version_in_range, m0.signal], [null, false, { name: 'band', target: 'band-t', category: 'app', category_name: 'App', unit: null, enabled: true, stale_after_s: 300, gap_after_s: 300 }]);
     await pool.request().query(`INSERT rag_policy (signal_id, direction, amber_on, red_on, inclusive) VALUES (${sid}, 'low', 20, 5, 0);
       INSERT sample_hourly (signal_id, hour_utc, config_version, ok_count, value_sum, value_min, value_max, target_fail_count, collector_fail_count, is_final) VALUES (${sid}, '2026-12-01T02:00:00', 1, 1, 1, 1, 1, 0, 0, 1);
       UPDATE signal SET config_version = 2, enabled = 0, unit = N'ms' WHERE id = ${sid}`);

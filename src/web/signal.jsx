@@ -135,16 +135,16 @@ export function SignalChart({ win, range, changes = null, changesFailed = false 
   }
   const { meta, points } = s;
   const from = Date.parse(meta.from); const to = Date.parse(meta.to); const w = W - ML - MR;
-  const tz = meta.display_tz || displayTz(); const stale = meta.signal ? meta.signal.stale_after_s : 0; const unit = (meta.signal && meta.signal.unit) || '';
+  const tz = meta.display_tz || displayTz(); const gapS = meta.signal ? meta.signal.gap_after_s : 0; const unit = (meta.signal && meta.signal.unit) || '';
   const hourly = meta.step === 'hour'; const drawable = meta.step === 'raw' || hourly;
   const asOf = band ? Date.parse(band.meta.as_of_utc) : Math.min(to, win.at || to);
   const end = Math.min(to, asOf);
   const cols = hourly ? C.hourCols(points, from, to, w) : [];
-  const runs = hourly ? C.hourRuns(cols) : meta.step === 'raw' ? C.rawRuns(points, stale) : [];
+  const runs = hourly ? C.hourRuns(cols, gapS) : meta.step === 'raw' ? C.rawRuns(points, gapS) : [];
   const dom = drawable ? C.yDomain(hourly ? cols.flatMap(c => [c.min, c.max]) : points.map(p => (p.q === 'ok' ? p.v : null)), meta.policy) : null;
   // a truncated answer left the earlier changes out: that part is "left out", not "no record"
   const rects = band ? C.stateCols(band.start || (band.meta.truncated ? { key: 'cut' } : null), band.changes, from, to, asOf, w) : [];
-  const gaps = drawable ? C.gapCols(C.noSampleSpans(points, meta.step, stale, from, end), rects, from, to, w) : [];
+  const gaps = drawable ? C.gapCols(C.noSampleSpans(points, meta.step, gapS, from, end), rects, from, to, w) : [];
   const marks = drawable ? C.failMarks(points, meta.step, from, to, w) : [];
   const tk = C.ticks(from, to, tz, Math.max(3, Math.min(8, Math.floor(w / 90))));
   const closed = meta.closed_before_utc ? Date.parse(meta.closed_before_utc) : null;

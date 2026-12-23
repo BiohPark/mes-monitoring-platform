@@ -155,6 +155,12 @@ async function checkDirectory() {
   process.exitCode = s.state === 'off' || (s.probe && s.probe.every(p => p === 'ok')) ? 0 : EXIT.access;
 }
 
+// a migration that failed for want of a right. Some numbers say so; others say "does not exist, or you do not have
+// permission" (1088): there it is asked what the login may do — a mistake in a migration must not read as a missing right,
+// nor a deadlock on a login that happens to have few
+const DENIED = new Set([229, 230, 262, 297, 300, 4613, 15247]); const DENIED_OR_MISSING = new Set([1088, 2760, 3701, 4902, 15151]);
+const migrateDenied = async (pool, number) => DENIED.has(number) || (DENIED_OR_MISSING.has(number)
+  && pool.request().query("SELECT HAS_PERMS_BY_NAME(NULL, 'DATABASE', 'CREATE TABLE') AS c, HAS_PERMS_BY_NAME('dbo', 'SCHEMA', 'CONTROL') AS a").then(r => r.recordset[0].c !== 1 || r.recordset[0].a !== 1, () => false));
 async function runMigrations(stopSignal) {
   const cfg = storageConfig({ ...env, MMP_DB_USER: env.MMP_MIGRATE_USER || env.MMP_DB_USER, MMP_DB_PASSWORD: env.MMP_MIGRATE_PASSWORD || env.MMP_DB_PASSWORD });
   const pool = await connect(cfg, { log, retries: 3, signal: stopSignal });
@@ -162,9 +168,10 @@ async function runMigrations(stopSignal) {
     const pw = env.MMP_ADMIN_PASSWORD;
     if (pw != null && (pw.length < 12 || pw.length > 1024)) throw new Refused(EXIT.admin, 'admin_password_short', { hint: '12 to 1024 characters' });
     const admin = pw ? { login: 'admin', pwHash: await hashPassword(pw) } : null;
-    const applied = await migrate(pool, { log, admin, lockMs: Number(env.MMP_MIGRATE_LOCK_MS || 10000) }).catch(e => {
+    const applied = await migrate(pool, { log, admin, lockMs: Number(env.MMP_MIGRATE_LOCK_MS || 10000) }).catch(async e => {
       if (e.code === 'schema_refused') throw new Refused(EXIT.schema, 'schema_refused', { problems: e.problems });
       if (e.code === 'migrate_locked') throw new Refused(EXIT.schema, 'migrate_locked', { reason: e.reason || 'lock_busy', hint: 'a platform or another migration is running: ops/stop.ps1 -Disable first' });
+      if (await migrateDenied(pool, e.number)) throw new Refused(EXIT.access, 'migrate_denied', { number: e.number, hint: 'this login may not change the schema: --migrate-only runs as the schema owner (MMP_MIGRATE_USER, MMP_MIGRATE_PASSWORD; ops/migrate.ps1 -MigrateUser). Nothing was changed' });
       if (e.code === 'admin_disabled') throw new Refused(EXIT.admin, 'admin_disabled', { hint: 're-enable the admin login (docs/operations.md), the first-install password does not replace it' });
       throw e;
     });

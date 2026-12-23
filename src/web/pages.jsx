@@ -212,7 +212,7 @@ function Diagnostics() {
     <section className="widget"><h2>{t('diag.sources')}</h2><div className="scroll"><table data-testid="diag-sources"><thead><tr>
       {['id', 'type', 'name', 'stats', 'probe'].map(c => <th key={c} scope="col">{t(`diag.col.${c}`)}</th>)}</tr></thead><tbody>
       {(x.sources || []).map(s => { const st = s.stats; const p = probes[s.id]; return <tr key={s.id}><td>{s.id}</td><td>{s.type}{s.enabled ? '' : ` (${t('diag.off')})`}</td><td>{s.name}<br /><span className="muted">{s.host || ''}</span></td>
-        <td>{st ? t('diag.stats', { runs: st.runs, fails: st.fails, last: st.last_reason || st.last_quality || '-', ms: st.last_ms ?? '-' }) : t('common.none')}</td>
+        <td>{st ? t('diag.stats', { runs: st.runs, fails: st.fails, last: st.last_reason || st.last_quality || '-', ms: st.last_ms ?? '-' }) : s.unsupported ? t('reason.source_unsupported') : t('common.none')}</td>
         <td><button type="button" disabled={busy != null} onClick={() => probe(s.id)}>{t('diag.probe')}</button>
           {p && <div data-testid={`probe-${s.id}`}><ProbeResult r={p} /></div>}</td></tr>; })}
     </tbody></table></div></section>

@@ -1,6 +1,6 @@
 // Chart arithmetic for the signal detail: no DOM, no React, no strings (test/t-chart.test.js runs it in Node).
 // Times are UTC milliseconds, x is in pixels of a plot `w` wide over [from, to). Nothing here invents a value:
-// a failed sample and a silence longer than stale_after_s break the line, an hour is drawn over the hour it summarizes.
+// a failed sample and a silence longer than the signal's gap_after_s (its stale rule plus one collection interval) break the line, an hour is drawn over the hour it summarizes.
 export const HOUR = 3600e3;
 export const DAY = 24 * HOUR;
 // one pixel column can hold several states: the worst is drawn (the order of the board's roll-up, then the quiet ones)
@@ -28,13 +28,13 @@ export function yDomain(values, policy) {
 }
 export const yOf = (v, d, h) => h - ((v - d.lo) / (d.hi - d.lo)) * h;
 
-// --- raw samples: runs of consecutive good values. A failed sample ends a run; so does a silence longer than staleS.
-export function rawRuns(points, staleS) {
+// --- raw samples: runs of consecutive good values. A failed sample ends a run; so does a silence longer than gapS.
+export function rawRuns(points, gapS) {
   const runs = []; let cur = null; let last = null;
   for (const p of points) {
     const t = ms(p.t);
     if (p.q !== 'ok' || typeof p.v !== 'number') { cur = null; last = null; continue; }
-    if (!cur || (staleS > 0 && last != null && t - last > staleS * 1000)) { cur = []; runs.push(cur); }
+    if (!cur || (gapS > 0 && last != null && t - last > gapS * 1000)) { cur = []; runs.push(cur); }
     cur.push({ t, v: p.v }); last = t;
   }
   return runs;
@@ -59,12 +59,13 @@ export function hourCols(points, from, to, w) {
   }
   return cols.map(c => ({ ...c, avg: c.ok ? c.sum / c.ok : null, x0: xOf(c.t0, from, to, w), x1: xOf(c.t1, from, to, w) }));
 }
-// the mean line joins neighbouring hours that both have values; a missing or empty hour breaks it
-export function hourRuns(cols) {
+// the mean line joins neighbouring hours that both have values. A failed hour breaks it, and so do hours without a sample
+// once they add up to gapS (an hourly source can leave one hour empty and be on time)
+export function hourRuns(cols, gapS = 0) {
   const runs = []; let cur = null; let prev = null;
   for (const c of cols) {
-    if (c.avg == null) { cur = null; prev = null; continue; }
-    if (!cur || !prev || c.t0 !== prev.t1) { cur = []; runs.push(cur); }
+    if (c.avg == null) { if (c.tf || c.cf) { cur = null; prev = null; } continue; }
+    if (!cur || !prev || (c.t0 > prev.t1 && c.t0 - prev.t1 >= gapS * 1000)) { cur = []; runs.push(cur); }
     cur.push({ t: (c.t0 + c.t1) / 2, v: c.avg, provisional: c.provisional }); prev = c;
   }
   return runs;
@@ -86,14 +87,14 @@ export function failMarks(points, step, from, to, w) {
 }
 
 // --- time without samples in [from, end): what the recorded state cannot show (a stopped engine records nothing).
-// raw: a silence longer than staleS between two samples, before the first or after the last one. hour: an hour with
-// no row or a row without any sample — but not an hour that has only just begun, nor the part of an hour before `from`
-// (the hourly answer starts at the first whole hour). Every span is inside [from, end).
-export function noSampleSpans(points, step, staleS, from, end) {
-  const out = []; const limit = (staleS > 0 ? staleS : 300) * 1000;
+// raw: a silence longer than gapS between two samples, before the first or after the last one. hour: hours in a row with
+// no row or a row without any sample, once they add up to gapS — but not an hour that has only just begun (unless the
+// silence before it goes on in it for two minutes: the hour before may not be summed up yet), nor the part of an hour before `from` (the hourly answer starts at the first whole hour). Every span is inside [from, end).
+export function noSampleSpans(points, step, gapS, from, end) {
+  const out = []; const limit = (gapS > 0 ? gapS : 300) * 1000;
   if (!(end > from)) return out;
   if (step === 'raw') {
-    if (!(staleS > 0)) return out;   // stale_after_s 0 = the signal has no staleness rule: no silence is called a gap
+    if (!(gapS > 0)) return out;   // stale_after_s 0 = the signal has no staleness rule: no silence is called a gap
     let last = from;
     for (const p of points) { const t = Math.min(ms(p.t), end); if (t - last > limit) out.push([last, t]); last = Math.max(last, t); }
     if (end - last > limit) out.push([last, end]);
@@ -101,11 +102,11 @@ export function noSampleSpans(points, step, staleS, from, end) {
   }
   const have = new Set(points.filter(p => (p.ok || 0) + (p.tf || 0) + (p.cf || 0) > 0).map(p => ms(p.t)));
   for (let h = Math.ceil(from / HOUR) * HOUR; h < end; h += HOUR) {
-    if (have.has(h) || h + limit > end) continue;
     const a = Math.max(h, from); const b = Math.min(h + HOUR, end); const prev = out[out.length - 1];
+    if (have.has(h) || (h + Math.min(limit, HOUR) > end && !(prev && prev[1] === a && end - h >= 120e3))) continue;
     if (prev && prev[1] === a) prev[1] = b; else out.push([a, b]);
   }
-  return out;
+  return out.filter(([a, b]) => b - a >= limit);
 }
 
 // --- state band: start (the state at `from`, or null = no record) and the changes inside, oldest first, each with a

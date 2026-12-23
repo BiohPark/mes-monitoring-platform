@@ -102,6 +102,35 @@ test('T-RET: roll, finalize, purge and KST daily aggregates', { skip: skipNoDb, 
   } finally { await pool.close(); }
 });
 
+test('U6: an hour without a sample keeps the recorded state until the sample before it is too old', { skip: skipNoDb, timeout: 120e3 }, async () => {
+  const pool = await freshDb('ret_u6');
+  try {
+    const cat = (await q(pool, "SELECT id FROM signal_category WHERE code = 'app'"))[0].id;
+    const tid = (await q(pool, "INSERT target (name) OUTPUT inserted.id VALUES (N'synthetic-u6')"))[0].id;
+    const src = (await q(pool, "INSERT source (source_type, path, name, config_json, interval_s, timeout_ms, max_rows, max_bytes) OUTPUT inserted.id VALUES ('http_check', 'agentless', N'two hours', N'{}', 7200, 2000, 100, 1048576)"))[0].id;
+    // one with the default rule, one never stale, one without a source: the same history, samples at 00:10 and 02:10, then none
+    const ids = [];
+    for (const [name, source, stale] of [['rule', src, 300], ['never', src, 0], ['lone', 'NULL', 300], ['failed', src, 300]]) {
+      const id = (await q(pool, `INSERT signal (name, category_id, target_id, metric, source_id, stale_after_s) OUTPUT inserted.id VALUES (N'${name}', ${cat}, ${tid}, 'v_${name}', ${source}, ${stale})`))[0].id; ids.push(id);
+      await pool.request().query(`INSERT sample_raw (signal_id, observed_utc, generation, config_version, value, quality) VALUES (${id}, '2026-11-20T00:10:00', 1, 1, 1, 0), (${id}, '2026-11-20T02:10:00', 1, 1, ${name === 'failed' ? 'NULL, 2' : '1, 0'});
+        INSERT bucket_state (signal_id, hour_utc, config_version, max_seq) SELECT ${id}, h, 1, 0 FROM (VALUES ('2026-11-20T00:00:00'), ('2026-11-20T01:00:00'), ('2026-11-20T02:00:00'), ('2026-11-20T03:00:00'), ('2026-11-20T04:00:00'), ('2026-11-20T05:00:00')) v(h);
+        INSERT state_transition (signal_id, from_state, to_state, gray_kind, at_utc, reason_code, kind) VALUES (${id}, 'gray', 'green', NULL, '2026-11-20T00:00:00', NULL, 'shown'),
+          (${id}, 'green', 'red', NULL, '2026-11-20T03:30:00', NULL, 'shown'), (${id}, 'red', 'gray', 'hold', '2026-11-20T04:45:00', 'hold', 'shown')`);
+    }
+    await roll(pool, { limit: 5000 }); await finalize(pool, { maxHours: 6 });
+    const hour = async (id, h) => Object.values((await q(pool, `SELECT green_s, amber_s, red_s, unknown_s, hold_s, disabled_s FROM sample_hourly WHERE signal_id = ${id} AND hour_utc = '2026-11-20T0${h}:00:00'`))[0]);
+    for (const id of ids.slice(0, 2)) {
+      assert.deepStrictEqual(await hour(id, 1), [3600, 0, 0, 0, 0, 0], 'the empty hour between two samples that came in time');
+      assert.deepStrictEqual(await hour(id, 3), [1800, 0, 1800, 0, 0, 0], 'with the changes in it');
+      // the last sample 02:10 is good until 04:15 (7200 + 300 s): then unknown, and the hold stays a hold
+      assert.deepStrictEqual(await hour(id, 4), [0, 0, 900, 1800, 900, 0]);
+      assert.deepStrictEqual(await hour(id, 5), [0, 0, 0, 0, 3600, 0]);
+    }
+    assert.deepStrictEqual(await hour(ids[2], 1), [0, 0, 0, 3600, 0, 0], 'without a source there is no rhythm to go by: unknown, as before');
+    assert.deepStrictEqual([await hour(ids[3], 1), await hour(ids[3], 3)], [[3600, 0, 0, 0, 0, 0], [0, 0, 0, 3600, 0, 0]], 'a failed collection carries no state over an hour');
+  } finally { await pool.close(); }
+});
+
 test('S-29: late samples, retry cursor, config version, one storage writer', { skip: skipNoDb, timeout: 120e3 }, async () => {
   const pool = await freshDb('ret_w');
   const fake = createFakeTarget(); const port = await fake.listen();

@@ -45,6 +45,14 @@ test('Start refusals and --migrate-only', { skip: skipNoDb, timeout: 180e3 }, as
 
     // the runtime login (mmp_runtime only) starts, and is refused for each broken precondition
     const rt = await runtimeLogin('boot_mig', db);
+    // it may not change the schema, though: said as that, not as SQL Server's "cannot find the object" (1088)
+    const den = await refused({ ...rt.env, MMP_ADMIN_PASSWORD: ADMIN_PW }, 'migrate_denied', 5, ['--migrate-only']);
+    assert.ok(!den.events.some(e => e.event === 'fatal') && !JSON.stringify(den.events).includes(rt.login), 'one reason, and no account in it');
+    // it may create tables but not hand out rights (grants.sql): the same answer
+    const ddl = await runtimeLogin('boot_ddl', db);
+    await pool.request().batch(`ALTER ROLE db_ddladmin ADD MEMBER ${ddl.login}`);
+    await refused({ ...ddl.env, MMP_ADMIN_PASSWORD: ADMIN_PW }, 'migrate_denied', 5, ['--migrate-only']);
+
     // a running platform holds the schema lock: --migrate-only is refused with nothing changed
     const ok = spawnMmp({ ...rt.env, MMP_PORT: '0' });
     try {

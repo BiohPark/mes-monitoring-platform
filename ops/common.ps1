@@ -22,7 +22,7 @@ $script:MmpCodes = @(
   'schema_behind', 'migration_running', 'schema_lock_lost', 'instance_running', 'instance_lock_lost', 'schema_refused',
   'admin_missing', 'admin_disabled', 'admin_password_short', 'runtime_privileged', 'runtime_grants_missing',
   'secrets_unreadable', 'plain_http_refused', 'plain_http_needs_proxy', 'tls_config_conflict', 'tls_pfx_unreadable',
-  'db_cert_config_conflict', 'db_ca_file_unreadable', 'env_file_missing', 'env_file_unreadable', 'env_file_invalid', 'env_file_secret', 'db_connect_failed', 'migrate_locked', 'heartbeat_recent',
+  'db_cert_config_conflict', 'db_ca_file_unreadable', 'env_file_missing', 'env_file_unreadable', 'env_file_invalid', 'env_file_secret', 'db_connect_failed', 'migrate_locked', 'migrate_denied', 'heartbeat_recent',
   'backup_locked', 'backup_unusable', 'restore_not_permitted', 'restore_check_foreign', 'restore_space_short', 'fatal',
   # a prepared settings file (mmp.exe --check-settings, install.ps1 -Settings)
   'settings_invalid', 'required_missing', 'port_invalid', 'number_invalid', 'switch_invalid', 'path_not_full', 'path_collision', 'ldap_url_invalid', 'ldap_domain_invalid', 'ldap_needs_https',

@@ -3,7 +3,7 @@
 // -> quality target_fail, Red after enter_n (not Gray), reason code on the transition; recovery -> Green after exit_n.
 const test = require('node:test');
 const assert = require('node:assert');
-const { sql, skipNoDb, freshDb, startApp, client, catIds, stateOf, transitionsOf, ensureReader, dbProxy } = require('./helpers');
+const { sql, skipNoDb, freshDb, startApp, client, catIds, stateOf, transitionsOf, ensureReader, dbProxy, freePort } = require('./helpers');
 const { createFakeTarget } = require('../tools/fake-target');
 
 test('T-FAIL-T: target failures go Red, recover to Green', { skip: skipNoDb }, async () => {
@@ -11,7 +11,7 @@ test('T-FAIL-T: target failures go Red, recover to Green', { skip: skipNoDb }, a
   const env = await ensureReader('failt');
   const fakes = { refused: createFakeTarget(), hang: createFakeTarget(), err500: createFakeTarget(), cond: createFakeTarget() };
   const ports = {};
-  for (const [k, f] of Object.entries(fakes)) ports[k] = await f.listen();
+  for (const [k, f] of Object.entries(fakes)) ports[k] = await f.listen(k === 'refused' ? await freePort() : 0);   // refused: closed and opened again on the same port
   const proxy = dbProxy(); await proxy.up();
   const app = await startApp(pool, { env });
   try {

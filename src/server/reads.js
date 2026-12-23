@@ -6,6 +6,7 @@
 const { sql } = require('./db');
 const { stateSeconds, keyOf, localParts, HOUR, SYSTEM_SIGNAL, LIMITS } = require('./retention');
 const { localToUtc } = require('./maintenance');
+const { staleAfterMs, silenceLimitMs } = require('./rag');
 
 const DAY = 24 * HOUR;
 const CAP = 2000;                 // points per answer, every step
@@ -42,9 +43,9 @@ async function series(pool, id, q) {
   if (q.step != null && !['raw', 'hour', 'day'].includes(q.step)) throw new Bad(400, { error: 'bad_step', hint: 'step is raw, hour or day' });
   // the signal's meaning, its name and its thresholds in one read: what the values are drawn against (v0.2). The
   // thresholds are today's; a save of the policy (any field) moves policy.updated_utc, it is not "when the line moved"
-  const sig = (await pool.request().input('s', sql.Int, id).query(`SELECT s.config_version, s.name, s.unit, s.enabled, s.stale_after_s, t.name AS target, c.code AS category, c.name AS category_name,
+  const sig = (await pool.request().input('s', sql.Int, id).query(`SELECT s.config_version, s.name, s.unit, s.enabled, s.stale_after_s, src.interval_s, t.name AS target, c.code AS category, c.name AS category_name,
       p.id AS policy_id, p.direction, p.amber_on, p.red_on, p.inclusive, p.updated_utc AS policy_updated_utc
-    FROM signal s JOIN target t ON t.id = s.target_id JOIN signal_category c ON c.id = s.category_id LEFT JOIN rag_policy p ON p.signal_id = s.id WHERE s.id = @s`)).recordset[0];
+    FROM signal s JOIN target t ON t.id = s.target_id JOIN signal_category c ON c.id = s.category_id LEFT JOIN source src ON src.id = s.source_id LEFT JOIN rag_policy p ON p.signal_id = s.id WHERE s.id = @s`)).recordset[0];
   if (!sig) throw new Bad(404, { error: 'not found' });
   const v = sig.config_version; const tz = await displayTz(pool); const bnd = await closedBefore(pool);
   const bind = r => r.input('s', sql.Int, id).input('v', sql.Int, v).input('f', sql.DateTime2(3), from).input('t', sql.DateTime2(3), to);
@@ -97,7 +98,8 @@ async function series(pool, id, q) {
     OR EXISTS (SELECT 1 FROM sample_raw WHERE signal_id = @s AND config_version < @v AND observed_utc >= @f AND observed_utc < @t) THEN 1 ELSE 0 END AS e`)).recordset[0].e === 1;
   return { meta: { step, from: from.toISOString(), to: to.toISOString(), display_tz: tz, config_version: v, closed_before_utc: bnd ? bnd.toISOString() : null, points: points.length,
     earlier_version_in_range: earlier,
-    signal: { name: sig.name, target: sig.target, category: sig.category, category_name: sig.category_name, unit: sig.unit, enabled: !!sig.enabled, stale_after_s: sig.stale_after_s },
+    signal: { name: sig.name, target: sig.target, category: sig.category, category_name: sig.category_name, unit: sig.unit, enabled: !!sig.enabled, stale_after_s: sig.stale_after_s,
+      gap_after_s: (step === 'raw' ? staleAfterMs : silenceLimitMs)(sig.stale_after_s, sig.interval_s) / 1000 },   // a silence longer than this is a gap (0: no rule)
     policy: sig.policy_id == null ? null : { direction: sig.direction, amber_on: sig.amber_on, red_on: sig.red_on, inclusive: !!sig.inclusive, updated_utc: sig.policy_updated_utc } }, points };
 }
 

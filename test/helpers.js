@@ -88,7 +88,8 @@ function dbProxy(targetPort = Number(process.env.MMP_TEST_DB_PORT || 14330)) {
   const net = require('node:net');
   const socks = new Set(); let server = null; let port = 0;
   const stop = () => new Promise(r => { for (const s of socks) s.destroy(); socks.clear(); if (!server) return r(); const sv = server; server = null; sv.close(() => r()); });
-  const listen = onConn => stop().then(() => new Promise(r => {
+  // (a port of our own range: one the system lends could be taken by any outgoing connection while the proxy is down)
+  const listen = onConn => stop().then(async () => { port = port || await freePort(); }).then(() => new Promise(r => {
     server = net.createServer(onConn);
     server.listen(port, '127.0.0.1', () => { port = server.address().port; r(port); });
   }));

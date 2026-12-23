@@ -65,6 +65,32 @@ function forceGray(prev, kind, reason, now) {
   return { next, transition: changed ? makeTransition(p, next, { quality: 'collector_fail', reason_code: reason, value: null }, now) : null };
 }
 
+// Two clocks that run on the source's own rhythm. A source collected every hour gives a sample every hour: "too old" and
+// "unknown for too long" are measured from when the next sample was due, not from the last one (U6: with 3600 s between
+// samples and 300 s of patience a healthy signal was stale for 55 minutes of every hour and never became Green).
+// staleAfterMs: older than this, the newest sample is stale. 0 = the signal has no staleness rule.
+// staleLimitMs: the same for a state as it is. A failed collection is not a look at the target: a Green (or Red) kept by it
+// gets the patience, not another whole interval (or a daily source that cannot be read would stay Green for three days
+// until enter_n failures are in). A Gray state is unknown already and keeps the reason of its failure.
+// silenceLimitMs: the same where a silence has to end somewhere even without a rule (hourly seconds, the hourly chart): 300 s then.
+const staleAfterMs = (staleAfterS, intervalS) => (staleAfterS > 0 ? (staleAfterS + (intervalS || 0)) * 1000 : 0);
+const staleLimitMs = (st, staleAfterS, intervalS) => staleAfterMs(staleAfterS, st && st.state !== 'gray' && st.last_quality === 'collector_fail' ? 0 : intervalS);
+const silenceLimitMs = (staleAfterS, intervalS) => staleAfterMs(staleAfterS || 300, intervalS);
+// escalateFromMs: when an unknown Gray starts to count toward gray_escalate_s. From its beginning — except that while
+// samples do arrive (they are being counted up to exit_n / enter_n) it counts from when the next one is due, for as long
+// as the count may take from the beginning. After that the beginning counts again: a signal unknown for long that gets
+// its first good sample stays escalated until it is known (not Green for a moment and Red again). The newest sample may be from before the Gray: a maintenance that ends starts a new one while
+// the count goes on. A failure of the collection is not such a sample: it never buys time, and ends what a sample from
+// before the Gray gave; nor is anything due from a
+// source that has no collector.
+function escalateFromMs(policy, st, intervalS) {
+  const ms = t => (t == null ? -Infinity : new Date(t).getTime());
+  const since = ms(st.since_utc); const seen = ms(st.last_quality === 'collector_fail' ? st.last_ok_utc : st.last_sample_utc);
+  if (st.last_reason_code === 'source_unsupported' || (st.last_quality === 'collector_fail' && seen < since)) return since;
+  const every = (intervalS || 0) * 1000; const due = seen + every;
+  return due > since && due <= since + every * Math.max(policy.enter_n || 1, policy.exit_n || 1) ? due : since;
+}
+
 function makeTransition(prev, next, sample, now) {
   return { from_state: prev.state, to_state: next.state, gray_kind: next.state === 'gray' ? next.gray_kind : null, at_utc: now,
     value: typeof sample.value === 'number' ? sample.value : null, quality: sample.quality || null, reason_code: sample.reason_code || null };
@@ -80,4 +106,4 @@ function aggregate(states) {
   return worst === 'unknown' ? { state: 'gray', gray_kind: 'unknown' } : { state: worst, gray_kind: null };
 }
 
-module.exports = { classifyValue, observe, needed, evaluate, forceGray, aggregate, initialState, isOff };
+module.exports = { classifyValue, observe, needed, evaluate, forceGray, aggregate, initialState, isOff, staleAfterMs, staleLimitMs, silenceLimitMs, escalateFromMs };

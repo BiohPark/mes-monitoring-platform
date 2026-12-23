@@ -55,6 +55,12 @@ test('chart: 720 hours on 320 pixels keep the spike; an empty hour breaks the me
   assert.deepStrictEqual(c.hourRuns(gap).map(r => r.length), [2, 2]);
   const missing = c.hourRuns(c.hourCols([pts[0], pts[1], pts[3]], T0, T0 + 4 * HOUR, 400));
   assert.deepStrictEqual(missing.map(r => r.length), [2, 1], 'an hour without a row is not bridged');
+  // a source collected every two hours leaves every other hour empty, and is on time (7 500 s = 2 h + 300 s)
+  const alt = c.hourCols([0, 2, 4, 8].map(i => ({ t: iso(T0 + i * HOUR), min: 1, max: 1, avg: 1, ok: 1, tf: 0, cf: 0 })), T0, T0 + 9 * HOUR, 900);
+  assert.deepStrictEqual(c.hourRuns(alt, 7500).map(r => r.length), [3, 1], 'one empty hour is joined, three are not');
+  assert.deepStrictEqual(c.hourRuns(alt, 300).map(r => r.length), [1, 1, 1, 1]);
+  const failed = c.hourCols([[0, 1], [1, 0], [2, 1]].map(([i, ok]) => ({ t: iso(T0 + i * HOUR), min: ok || null, max: ok || null, avg: ok || null, ok, tf: 1 - ok, cf: 0 })), T0, T0 + 3 * HOUR, 300);
+  assert.deepStrictEqual(c.hourRuns(failed, 7500).map(r => r.length), [1, 1], 'an hour of failures always breaks it');
   assert.deepStrictEqual(c.failMarks(pts.slice(0, 24), 'hour', T0, T0 + DAY, 240), [{ col: 105, tf: true, cf: false }]);
 });
 
@@ -82,6 +88,13 @@ test('chart: time without samples is laid over the band, except where the band s
   assert.deepStrictEqual(c.noSampleSpans(hours, 'hour', 300, T0, T0 + 4 * HOUR + MIN), [[T0 + HOUR, T0 + 3 * HOUR]], 'an empty row and a missing row; failures are samples; the hour that just began is not counted');
   assert.deepStrictEqual(c.noSampleSpans([{ t: iso(T0 + HOUR), ok: 1, tf: 0, cf: 0 }], 'hour', 300, T0 + 30 * MIN, T0 + 3 * HOUR), [[T0 + 2 * HOUR, T0 + 3 * HOUR]], 'the part of an hour before from is not called a gap (the answer starts at a whole hour)');
   assert.deepStrictEqual(c.noSampleSpans([{ t: iso(T0 + 50 * MIN), v: 1, q: 'ok' }], 'raw', 300, T0, T0 + 40 * MIN), [[T0, T0 + 40 * MIN]], 'a sample after the end does not stretch a gap past it');
+  const one = [{ t: iso(T0), ok: 1, tf: 0, cf: 0 }];
+  assert.deepStrictEqual(c.noSampleSpans(one, 'hour', 3900, T0, T0 + 3 * HOUR - MIN), [[T0 + HOUR, T0 + 3 * HOUR - MIN]], 'a silence goes on in the hour that is not over yet');
+  assert.deepStrictEqual(c.noSampleSpans(one, 'hour', 3900, T0, T0 + 2 * HOUR + 4 * MIN), [], 'and is one only once it is long enough');
+  assert.deepStrictEqual(c.noSampleSpans(one, 'hour', 3605, T0, T0 + 2 * HOUR + 10e3), [], 'an hour that has just closed is summed up within a minute');
+  const sparse = [0, 2, 4, 8].map(i => ({ t: iso(T0 + i * HOUR), ok: 1, tf: 0, cf: 0 }));
+  assert.deepStrictEqual(c.noSampleSpans(sparse, 'hour', 7500, T0, T0 + 9 * HOUR), [[T0 + 5 * HOUR, T0 + 8 * HOUR]], 'every two hours: only the longer silence is a gap');
+  assert.deepStrictEqual(c.noSampleSpans(raw, 'raw', 3900, T0, T0 + HOUR), [], 'a raw gap waits for the interval too');
   const band = [{ x0: 0, x1: 20, key: 'green' }, { x0: 20, x1: 40, key: 'hold' }, { x0: 40, x1: 60, key: 'green' }];
   assert.deepStrictEqual(c.gapCols([[T0 + 10 * MIN, T0 + 50 * MIN]], band, T0, T0 + HOUR, 60), [{ x0: 10, x1: 20, key: 'gap' }, { x0: 40, x1: 50, key: 'gap' }]);
 });

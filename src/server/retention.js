@@ -11,6 +11,7 @@
 //   purge     final buckets older than raw_days: raw rows, then the bucket; hourly rows older than hourly_days;
 //             late samples after 30 days; heartbeats after heartbeat_days. History tables are never purged.
 const { sql } = require('./db');
+const { silenceLimitMs } = require('./rag');
 
 const HOUR = 3600 * 1000;
 const DAY = 24 * HOUR;
@@ -110,9 +111,21 @@ async function finalizeOne(req, sig, h) {
   const raw = (await bind(req()).query('SELECT TOP (1) 1 AS x FROM sample_raw WITH (FORCESEEK) WHERE signal_id = @s AND observed_utc >= @h AND observed_utc < @e')).recordset.length > 0;
   const start = (await bind(req()).query("SELECT TOP (1) to_state, gray_kind, reason_code FROM state_transition WHERE signal_id = @s AND kind = 'shown' AND at_utc < @h ORDER BY at_utc DESC, id DESC")).recordset[0];
   const within = (await bind(req()).query("SELECT to_state, gray_kind, reason_code, at_utc FROM state_transition WHERE signal_id = @s AND kind = 'shown' AND at_utc >= @h AND at_utc < @e ORDER BY at_utc, id")).recordset;
-  let secs = stateSeconds(start ? keyOf(start.to_state, start.gray_kind, start.reason_code) : 'unknown', within.map(t => ({ at_utc: t.at_utc, key: keyOf(t.to_state, t.gray_kind, t.reason_code) })), h, he);
-  // a silent hour does not stretch the last Green: without any raw row, all but hold and disabled time is unknown
-  if (!raw) { const moved = Object.entries(secs).filter(([k]) => k !== 'hold' && k !== 'disabled').reduce((a, [, v]) => a + v, 0); secs = { hold: secs.hold || 0, disabled: secs.disabled || 0, unknown: moved }; }
+  const startKey = start ? keyOf(start.to_state, start.gray_kind, start.reason_code) : 'unknown'; const changes = within.map(t => ({ at_utc: t.at_utc, key: keyOf(t.to_state, t.gray_kind, t.reason_code) }));
+  let secs = stateSeconds(startKey, changes, h, he);
+  // a silent hour does not stretch the last Green: without any raw row, all but hold and disabled time is unknown —
+  // from the moment the sample before it became too old. A source collected every two hours leaves every other hour
+  // empty, and that hour is known (U6). A signal without a staleness rule gets the default patience here: "never stale"
+  // on the screen must not turn a stopped engine into Green hours. A failed collection (2) gets the patience only, as live
+  if (!raw) {
+    const last = (await bind(req()).query('SELECT TOP (1) observed_utc, quality FROM sample_raw WITH (FORCESEEK) WHERE signal_id = @s AND observed_utc < @h ORDER BY observed_utc DESC')).recordset[0];
+    const until = last && sig.interval_s ? new Date(last.observed_utc).getTime() + silenceLimitMs(sig.stale_after_s, last.quality === 2 ? 0 : sig.interval_s) : h.getTime();
+    const cut = new Date(Math.min(he.getTime(), Math.max(h.getTime(), Math.floor(until / 1000) * 1000)));
+    const known = cut > h ? stateSeconds(startKey, changes, h, cut) : {};
+    const before = changes.filter(c => new Date(c.at_utc) < cut); const rest = cut < he ? stateSeconds(before.length ? before[before.length - 1].key : startKey, changes, cut, he) : {};
+    secs = known;
+    for (const [k, v] of Object.entries(rest)) { const to = k === 'hold' || k === 'disabled' ? k : 'unknown'; secs[to] = (secs[to] || 0) + v; }
+  }
   const top = buckets.length ? Math.max(...buckets.map(b => b.config_version)) : sig.config_version;
   const r = bind(req()).input('v', sql.Int, top);
   for (const k of KEYS) r.input(k, sql.Int, secs[k] || 0);
@@ -128,8 +141,8 @@ async function finalizeOne(req, sig, h) {
 async function finalizeHour(pool, b, selfId) {
   const he = new Date(b.getTime() + HOUR);
   // the signals that had a shown state by the end of the hour, or samples in it (not the platform's own signals)
-  const sigs = (await pool.request().input('h', sql.DateTime2(0), b).input('e', sql.DateTime2(3), he).input('self', sql.Int, selfId ?? -1).query(`SELECT s.id, s.config_version FROM signal s
-    JOIN signal_category c ON c.id = s.category_id JOIN target tg ON tg.id = s.target_id
+  const sigs = (await pool.request().input('h', sql.DateTime2(0), b).input('e', sql.DateTime2(3), he).input('self', sql.Int, selfId ?? -1).query(`SELECT s.id, s.config_version, s.stale_after_s, src.interval_s FROM signal s
+    JOIN signal_category c ON c.id = s.category_id JOIN target tg ON tg.id = s.target_id LEFT JOIN source src ON src.id = s.source_id
     WHERE s.id <> @self AND NOT ${SYSTEM_SIGNAL} AND (EXISTS (SELECT 1 FROM state_transition t WHERE t.signal_id = s.id AND t.kind = 'shown' AND t.at_utc < @e)
       OR EXISTS (SELECT 1 FROM bucket_state k WHERE k.signal_id = s.id AND k.hour_utc = @h))`)).recordset;
   for (const sig of sigs) await inTx(pool, tx => finalizeOne(tx, sig, b));
