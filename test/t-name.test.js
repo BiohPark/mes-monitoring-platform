@@ -12,8 +12,8 @@ const { execFileSync } = require('node:child_process');
 const root = path.join(__dirname, '..');
 const OLD = 'e' + 'ms';
 const WORDS = /^(items?|problems?|systems?|themselves|schemes?|elems?|stems?)$/i;
-// identifiers where a word ending in "e" or "em" meets "Ms" (milliseconds) or a capitalised word
-const JOINS = /^(graceMs|timeMs|aliveMs|cycleMs|staleMs|mtimeMs|lastFullSaveMs|lastCycleMs|systemSignal)$/;
+// identifiers where a word ending in "e" or "em" meets "Ms" (milliseconds) or a capitalised word (alignItems: the CSS property)
+const JOINS = /^(graceMs|timeMs|aliveMs|cycleMs|staleMs|mtimeMs|lastFullSaveMs|lastCycleMs|systemSignal|alignItems)$/;
 
 function tracked() {
   try { return execFileSync('git', ['ls-files', '-z'], { cwd: root, encoding: 'utf8' }).split('\0').filter(Boolean); } catch { /* not a git checkout: walk the tree */ }

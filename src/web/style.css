@@ -198,6 +198,7 @@ td.json { overflow-wrap: anywhere; word-break: normal; }
 .wall-top .grow { flex: 1; } .wall-strip { flex: 1; min-width: 0; } .wall-strip .sum-verdict { margin: 0; font-size: 22px; } .wall > .warn, .wall-body > .board-stale { margin: 0; padding: 4px 16px; flex: none; }
 .wall-clock { font-size: 26px; font-weight: 800; font-variant-numeric: tabular-nums; }
 .wall-body { flex: 1; min-height: 0; overflow: hidden; padding: 12px 16px; }
+.wall-over { position: fixed; left: 0; right: 0; bottom: 0; margin: 0; padding: 6px 16px; background: var(--panel); border-top: 2px dashed var(--st-amber-bg); font-size: 18px; z-index: 4; }   /* (over what is cut: it must be seen from where the wall is read) */
 .wall-body > .grid { height: 100%; grid-auto-rows: minmax(0, auto); align-content: start; }
 .wall .widget { overflow: hidden; } .wall .scroll { overflow: hidden; } .wall table { table-layout: fixed; } .wall td, .wall th { overflow-wrap: anywhere; word-break: normal; white-space: normal; }
 /* read from across the room: a list grows with the screen, and what is in a cell wraps in it */

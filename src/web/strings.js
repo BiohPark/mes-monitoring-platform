@@ -82,7 +82,7 @@ const ko = {
   'problems.left_red': '위험 {n}', 'problems.left_unknown': '모름 {n}', 'problems.left_amber': '주의 {n}',
   'verdict.none': '감시하는 신호가 없습니다', 'verdict.ok': '전체 정상 · 신호 {n}개', 'verdict.all_held': '신호 {n}개 모두 점검 중', 'verdict.red': '위험 {n}', 'verdict.unknown': '모름 {n}', 'verdict.amber': '주의 {n}',
   'verdict.oldest': '가장 오래된 위험 {d}', 'verdict.at': '{at} 기준', 'board.stale': '새로 읽지 못했습니다. 아래는 앞서 읽은 내용입니다.',
-  'wall.received': '받음 {at}', 'wall.place': '{i}/{n}', 'wall.def_stale': '전시 정의를 새로 읽지 못했습니다 — 앞서 읽은 것으로 보여 줍니다.',
+  'wall.received': '받음 {at}', 'wall.place': '{i}/{n}', 'wall.over': '보드가 화면보다 큽니다 — 위젯을 줄이거나 보드를 나누세요.', 'wall.none': '보여 줄 보드가 없습니다(모두 꺼져 있거나 없음)', 'wall.def_stale': '전시 정의를 새로 읽지 못했습니다 — 앞서 읽은 것으로 보여 줍니다.',
   'nav.reports': '보고', 'report.title_short': '월간 보고', 'report.title': '월간 보고 · {y}년 {m}월', 'report.meta': '{from} ~ {to} ({tz}) · 만든 시각 {at}',
   'report.provisional': '잠정 — {at}까지 확정. 그 뒤는 아직 닫히지 않은 시간으로 계산한 값입니다.', 'report.history.partial': '보관 기간이 지나 이 달의 앞부분 기록이 일부 지워졌을 수 있습니다({from} 이전).', 'report.history.gone': '보관 기간이 지나 이 달의 시간별 기록은 지워졌습니다({from} 이전). 시간 값은 남은 것만입니다.', 'report.provisional_none': '잠정 — 아직 확정된 시간이 없습니다. 모든 값은 닫히지 않은 시간으로 계산한 값입니다.',
   'report.prev': '이전 달', 'report.next': '다음 달', 'report.print': '인쇄', 'report.signoff_on': '결재란 넣기', 'report.sign.write': '작성', 'report.sign.review': '검토', 'report.sign.approve': '승인',
@@ -97,7 +97,7 @@ const ko = {
   'report.notes': '가용률 = (정상+주의) ÷ (정상+주의+위험), 관측한 시간만. 관측률 = 관측 ÷ (관측+모름). 점검·꺼짐 시간은 둘 다에서 뺍니다. 신규 알림 괄호 안은 지난달부터 이어진 알림. 시간은 그 시간이 시작한 날짜(표시 시간대)에 넣습니다.',
   'report.notes_provisional': '닫히지 않은 시간은 마지막 상태가 이어진 것으로 계산하며, 닫힐 때 표본이 없던 시간은 직전 표본이 유효한 동안(수집 간격 + 멈춤으로 보는 시간)만 그대로 두고 나머지는 모름으로 바뀝니다.',
   'red.none': '위험 없음', 'gray.none': '모름 없음', 'gray.hold_folded': '점검 {n}건(접힘)',
-  'platform.line': '마지막 수집 사이클 {at} ({ms}ms) · 오늘 전이(KST 날짜) {tr} · 열린 알림(확인 포함) {al} · 재기동 {rc}', 'platform.label': '플랫폼',
+  'platform.line': '마지막 수집 사이클 {at} ({ms}ms) · 오늘 전이(KST 날짜) {tr} · 열린 알림(확인 포함) {al} · 재기동 {rc}', 'platform.label': '플랫폼', 'platform.capacity': '저장 공간', 'platform.capacity_pct': '한도의 {pct}% 사용',
   // why a state is what it is: one text per reason code (reasons.js and the failure map; t-u5 checks that none is missing)
   'reason.awaiting_samples': '판정에 필요한 연속 표본을 기다리는 중', 'reason.no_data': '아직 자료 없음', 'reason.stale': '새 표본이 오지 않음', 'reason.not_collectable': '수집 원천이 연결되지 않음', 'reason.source_unsupported': '이 판이 지원하지 않는 원천 종류',
   'reason.key_changed': '대상·지표·원천이 바뀜', 'reason.switched_on': '다시 켜짐', 'reason.unclassified': '분류되지 않은 실패', 'reason.clock_set_back': '서버 시계가 되돌려져 지금부터 다시 셈', 'reason.plat_clock': '서버 시계가 이미 마감한 시간보다 뒤에 있음', 'reason.gray_escalated': '모름이 오래 이어져 위험으로 올림', 'reason.signal_disabled': '신호가 꺼짐',

@@ -40,7 +40,9 @@ export async function api(path, opts = {}) {
 // data tied to a component's life and to its path: a new path (or unmount) cancels the request in flight, and an answer
 // that arrives for an earlier path is dropped, so a slow reply can never overwrite the screen that replaced it. A refresh
 // while the previous request is still running waits for it (it ends by itself within the 10 s limit, as data or as an error).
-export function useApi(path, refreshMs) {
+// A refresh that fails keeps what was read before, beside the error. gone: not when it is refused or finds nothing (403,
+// 404) — it is not this reader's any more, and a failure after that does not bring it back (what a board shows).
+export function useApi(path, refreshMs, { gone = false } = {}) {
   const [st, setSt] = useState({ data: null, error: null, path: null });
   const ctlRef = useRef(null); const seq = useRef(0); const busy = useRef(false);
   const load = useCallback((refresh = false) => {
@@ -51,8 +53,8 @@ export function useApi(path, refreshMs) {
     busy.current = true;
     api(path, { signal: ctl.signal }).then(
       data => { if (n === seq.current) { busy.current = false; setSt({ data, error: null, path }); } },
-      e => { if (n === seq.current) { busy.current = false; if (!ctl.signal.aborted) setSt(s => ({ data: s.path === path ? s.data : null, error: e, path })); } });
-  }, [path]);
+      e => { if (n === seq.current) { busy.current = false; if (!ctl.signal.aborted) setSt(s => ({ data: s.path === path && !(gone && (e.status === 403 || e.status === 404)) ? s.data : null, error: e, path })); } });
+  }, [path, gone]);
   useEffect(() => { load(); return () => { seq.current++; busy.current = false; if (ctlRef.current) ctlRef.current.abort(); }; }, [load]);
   useInterval(() => load(true), path ? refreshMs : 0, [load]);   // (nothing to ask: no timer)
   return st.path === path ? { ...st, reload: load } : { data: null, error: null, reload: load };

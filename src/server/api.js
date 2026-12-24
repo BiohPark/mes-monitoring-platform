@@ -566,7 +566,8 @@ function createApi({ pool, engine, log = () => {}, cookieSecure: cookieSecureOpt
     ...(VERDICT_KINDS.some(k => kinds.has(k)) ? { verdict: { ...Object.fromEntries(Object.entries(COUNT_KINDS).filter(([, ks]) => ks.some(k => kinds.has(k))).map(([c]) => [c, s.verdict[c]])),
       ...(kinds.has('red_list') || kinds.has('problem_list') || kinds.has('signal_table') ? { oldest_red_since_utc: s.verdict.oldest_red_since_utc } : {}) } } : {}),
     ...(kinds.has('platform_status') ? { transitions_today: s.transitions_today, open_alerts: s.open_alerts } : {}),
-    platform: Object.fromEntries((kinds.has('platform_status') ? [...WALL_BAND, 'reason_code', 'cycle_ms', 'restart_count'] : WALL_BAND).map(k => [k, s.platform[k]])),
+    platform: { ...Object.fromEntries((kinds.has('platform_status') ? [...WALL_BAND, 'reason_code', 'cycle_ms', 'restart_count'] : WALL_BAND).map(k => [k, s.platform[k]])),
+      ...(kinds.has('platform_status') ? { capacity: s.platform.capacity && Object.fromEntries(['state', 'pct', 'reason_code'].map(k => [k, s.platform.capacity[k]])) } : {}) },
   });
   // (a wall's rights are read again after the summary it waited for: a board switched off meanwhile is not shown with the new numbers)
   app.get('/api/v1/summary', { preHandler: anyRole }, async req => { if (req.user.role !== 'wall') return sharedSummary(); const s = await sharedSummary(); const caps = await wallCaps(req.user); return forWall(s, caps.kinds); });
@@ -686,12 +687,28 @@ function createApi({ pool, engine, log = () => {}, cookieSecure: cookieSecureOpt
     const only = await wallBoards(req.user);
     return only ? rows.filter(r => only.has(r.uid.toLowerCase())) : rows;
   });
+  // showing: the boards of a rotation that can be shown now (the wall passes over the others). A save between the two
+  // reads shows in the rotation's version, and both are read again: never the boards of before with the state of after.
+  const boardRow = async uid => (await pool.request().input('u', sql.NVarChar(64), uid).query('SELECT uid, kind, title, definition_json, version, enabled FROM board WHERE uid = @u')).recordset[0];
+  async function readBoard(uid) {
+    let b = await boardRow(uid);
+    for (let i = 0; ; i++) {
+      if (!b || !b.enabled) return null;
+      const definition = JSON.parse(b.definition_json); const out = { uid: b.uid, kind: b.kind, title: b.title, version: b.version, definition };
+      if (b.kind !== 'rotation') return out;
+      const list = (definition.boards || []).map(String); const ask = [...new Set(list)]; const q = pool.request(); ask.forEach((u, n) => q.input(`b${n}`, sql.NVarChar(64), u));
+      const on = new Set(ask.length ? (await q.query(`SELECT uid FROM board WHERE uid IN (${ask.map((_, n) => `@b${n}`).join(', ')}) AND kind = 'board' AND enabled = 1`)).recordset.map(r => r.uid.toLowerCase()) : []);
+      const now = await boardRow(uid);
+      if (now && now.enabled && (now.version === b.version || i === 2)) return { ...out, showing: list.filter(u => on.has(u.toLowerCase())) };
+      b = now;
+    }
+  }
   app.get('/api/v1/boards/:uid', { preHandler: anyRole }, async (req, reply) => {
+    const b = await readBoard(req.params.uid);
+    // (asked after the read: what a save in between took away from a wall account does not go out)
     const only = await wallBoards(req.user);
     if (only && !only.has(String(req.params.uid).toLowerCase())) return reply.code(403).send({ error: 'not allowed', hint: 'a wall account shows its own board' });
-    const b = (await pool.request().input('u', sql.NVarChar(64), req.params.uid).query('SELECT uid, kind, title, definition_json, version, enabled FROM board WHERE uid = @u')).recordset[0];
-    if (!b || !b.enabled) return reply.code(404).send({ error: 'no such board' });
-    return { uid: b.uid, kind: b.kind, title: b.title, version: b.version, definition: JSON.parse(b.definition_json) };
+    return b || reply.code(404).send({ error: 'no such board' });
   });
 
   // --- admin CRUD
@@ -818,6 +835,7 @@ function createApi({ pool, engine, log = () => {}, cookieSecure: cookieSecureOpt
           }
         } else if (o.kind === 'rotation') {
           if (!Array.isArray(d.boards) || !d.boards.length) errs.push('definition.boards must list board uids');
+          else if (d.boards.length > 200) { errs.push('definition.boards must list at most 200 boards'); return; }   // (the wall reads them in one statement)
           const members = [];
           for (const [i, u] of (Array.isArray(d.boards) ? d.boards : []).entries()) {
             if (typeof u !== 'string') { errs.push(`definition.boards.${i}: not the uid of a board`); continue; }

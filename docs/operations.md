@@ -144,7 +144,7 @@ Collection does not stop. While the database cannot be reached MMP keeps collect
 - **복제** makes a switched-off draft of a row; nothing exists until it is saved. Nothing is deleted: rows are switched off, and the form says what that will stop (how many signals, their open alerts) before it is saved.
 - **지금 한 번 수집** (sources) collects the draft once without saving it — read-only requests only, at most 30 s — and says for each value what it would be, by itself, under the thresholds of the signals that read it. The consecutive-count rule, holds and staleness are not part of that sentence.
 - **Threshold preview** (policies): the signal's values of the last 24 hours with the lines of the draft; "다시 세기" asks the server to judge those values again from "unknown" with the draft and with the saved thresholds and reports how often each turned amber and red. It is a simulation on collected values (holds, switched-off periods and gaps are not replayed; at most the latest 20 000 values; one preview at a time).
-- **Boards**: a board is a list of widgets from top to bottom, each with its kind, an optional title and a width in twelfths of the screen (they flow into lines; the sketch under the list shows how, as on a wide screen — up to 900 px each takes a line of its own), a problem list also with its greatest number of rows (1 – 50, empty: 10). A rotation (번갈아 보기) is a list of plain boards and the seconds each is shown (5 – 3600). Changing the kind starts the other one empty; choosing the first kind again brings back what was there, until the form is saved. Keys the form does not know stay as they are. 「벽 화면으로 보기」 opens the **saved** board in a new window (switched-on boards only).
+- **Boards**: a board is a list of widgets from top to bottom, each with its kind, an optional title and a width in twelfths of the screen (they flow into lines; the sketch under the list shows how, as on a wide screen — up to 900 px each takes a line of its own), a problem list also with its greatest number of rows (1 – 50, empty: 10). A rotation (번갈아 보기) is a list of plain boards (at most 200) and the seconds each is shown (5 – 3600). Changing the kind starts the other one empty; choosing the first kind again brings back what was there, until the form is saved. Keys the form does not know stay as they are. 「벽 화면으로 보기」 opens the **saved** board in a new window (switched-on boards only).
 - Leaving a form with unsaved changes asks first (links, logout, choosing another row). The browser's back button is not intercepted.
 - The platform's own signals (self, capacity) are not offered: their thresholds are fixed.
 
@@ -233,7 +233,12 @@ is real beside it (「점검 · 실제 위험」).
   `관리 > 보드` (the old lists keep working, now with the date of a start that is not today and the acknowledgement).
 - The band at the top says which trouble it is: 「서버에 연결할 수 없습니다」 (this browser has had no answer for 15 s)
   or 「수집이 멈췄습니다」 (the server answers, its collection has not completed a cycle within `self_stale_s`).
-- **Wall**: one screen, never scrolled — a list shows the rows that fit and counts the rest by state. A clock to the
+- **Wall**: one screen, never scrolled — the lists of a board share the height there is, row by row from the top, so that
+  everything on the board stays on the screen; what a list leaves out it counts by state. A board that does not fit even
+  without rows says so at the bottom (「보드가 화면보다 큽니다」): take widgets out or split it into a rotation. A rotation
+  passes over boards that are switched off or gone (read every 15 s) and says so when none is left. The platform line
+  (here and on every board) adds the space used for data while it is not Green (SQL Server Express only: there is no limit
+  elsewhere). A clock to the
   second (a frozen browser stops it), 「받음」 (when the last summary came), the place in a rotation (2/3), and, while
   anything is Red or unknown, a line with the counts above whatever board is shown. A wall account gets no names of
   who acknowledged and no alert numbers, and of the counts only those its boards already show (tiles, a problem list or the signal table: all three; a Red list: Red; an unknown list: unknown). The signal table on a wall puts the worst first. A board switched off or taken away while a wall shows it disappears from it at its next reading. 「잠정」 / kept-history wording follows today's `hourly_days`: raising it does not bring back hours that were purged.

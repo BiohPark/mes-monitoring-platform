@@ -94,7 +94,7 @@ test('T-ROLE: every route answers each role as the table says; a wall account ge
     await c.put('/api/v1/admin/boards/wall-tiles', { definition_json: { widgets: [{ id: 'a', kind: 'category_tiles' }, { id: 'b', kind: 'platform_status' }, { id: 'c', kind: 'unknown_gray_list' }] } });
     sum = (await wget('/api/v1/summary')).body;
     assert.deepStrictEqual(Object.keys(sum).sort(), ['generated_utc', 'hold_gray_count', 'open_alerts', 'platform', 'tiles', 'transitions_today', 'unknown_gray', 'verdict']);
-    assert.deepStrictEqual(Object.keys(sum.platform).sort(), ['cycle_ms', 'display_tz', 'health', 'last_heartbeat_utc', 'reason_code', 'restart_count', 'self_stale_s', 'state'], 'what the platform line shows — not the capacity or the save counters');
+    assert.deepStrictEqual(Object.keys(sum.platform).sort(), ['capacity', 'cycle_ms', 'display_tz', 'health', 'last_heartbeat_utc', 'reason_code', 'restart_count', 'self_stale_s', 'state'], 'what the platform line shows — not the save counters');
     // a rotation: the widgets of the boards it shows that are switched on — a switched-off member gives nothing
     await c.post('/api/v1/admin/boards', { uid: 'rot', kind: 'rotation', title: 'Rotation', definition_json: { boards: ['wall-tiles', 'wall-table'], interval_s: 10 } });
     await c.put(`/api/v1/admin/users/${wallUser.id}`, { wall_board_uid: 'rot' });
