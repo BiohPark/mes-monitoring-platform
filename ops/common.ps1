@@ -19,7 +19,7 @@ $script:MmpCodes = @(
   'not_elevated', 'account_missing', 'account_is_admin', 'account_ambiguous', 'batch_logon_denied', 'bad_password', 'task_start_failed',
   'sleep_on_ac', 'no_sleep_info',
   # the executable's own refusals and events (docs/operations.md, Start refusals)
-  'schema_behind', 'migration_running', 'schema_lock_lost', 'instance_running', 'instance_lock_lost', 'schema_refused',
+  'schema_behind', 'migration_running', 'schema_lock_lost', 'instance_running', 'instance_lock_lost', 'lock_not_held', 'schema_refused',
   'admin_missing', 'admin_disabled', 'admin_password_short', 'runtime_privileged', 'runtime_grants_missing',
   'secrets_unreadable', 'plain_http_refused', 'plain_http_needs_proxy', 'tls_config_conflict', 'tls_pfx_unreadable',
   'db_cert_config_conflict', 'db_ca_file_unreadable', 'env_file_missing', 'env_file_unreadable', 'env_file_invalid', 'env_file_secret', 'db_connect_failed', 'migrate_locked', 'migrate_denied', 'heartbeat_recent',
@@ -84,7 +84,7 @@ function Get-MmpEvents([string]$LogDir, [datetime]$Since) {
 }
 
 # wait for MMP to say ready (after $Since) or refuse to start; returns @{ ok; code; event }
-$script:MmpRefusals = @('schema_behind', 'migration_running', 'schema_lock_lost', 'instance_running', 'instance_lock_lost', 'schema_refused',
+$script:MmpRefusals = @('schema_behind', 'migration_running', 'schema_lock_lost', 'instance_running', 'instance_lock_lost', 'lock_not_held', 'schema_refused',
   'admin_missing', 'runtime_privileged', 'runtime_grants_missing', 'secrets_unreadable', 'plain_http_refused', 'plain_http_needs_proxy',
   'tls_config_conflict', 'tls_pfx_unreadable', 'db_cert_config_conflict', 'db_ca_file_unreadable', 'env_file_missing', 'env_file_unreadable', 'env_file_invalid', 'env_file_secret', 'fatal')
 # -UntilReady: a refusal is not an answer (after a kill the first restarts are refused until the old heartbeat is old enough)

@@ -141,6 +141,8 @@ async function run(ctx, resolved, { mode = 'create_only' } = {}) {
   const plan = [];
   const q = (text, bind = r => r) => bind(txReq()).query(text).then(r => r.recordset);
   const byName = async (table, name) => (typeof name === 'string' && name.length <= 128 ? (await q(`SELECT * FROM ${table} WHERE name = @n`, r => r.input('n', sql.NVarChar(128), name)))[0] || null : null);
+  // the platform's own target, as the database compares names (api.js reservedErrors asks the same)
+  const ownName = async name => (await q("SELECT CASE WHEN @n = N'platform' THEN 1 ELSE 0 END AS own", r => r.input('n', sql.NVarChar(sql.MAX), String(name))))[0].own === 1;
   // a signal counts as it is in effect: its own switch, its target's and its source's
   const live = () => q(`SELECT s.id, s.config_version, CAST(CASE WHEN s.enabled = 1 AND t.enabled = 1 AND (s.source_id IS NULL OR src.enabled = 1) THEN 1 ELSE 0 END AS bit) AS live
     FROM signal s JOIN target t ON t.id = s.target_id LEFT JOIN source src ON src.id = s.source_id`);
@@ -175,7 +177,7 @@ async function run(ctx, resolved, { mode = 'create_only' } = {}) {
       return w.after;
     } catch (e) {
       if (!(e instanceof Invalid)) throw e;
-      for (const m of e.errors) fail(entry, 'invalid', scrub(m, values));
+      for (const m of e.errors) fail(entry, e.code || 'invalid', scrub(m, values));
       return null;
     }
   };
@@ -190,7 +192,7 @@ async function run(ctx, resolved, { mode = 'create_only' } = {}) {
   for (const [i, e] of resolved.targets.entries()) {
     const entry = start('targets', i); const before = await byName('target', e.name);
     if (!once(entry, 'target', before, e.name)) continue;
-    if ((before ? before.name : String(e.name).trim()).toLowerCase() === 'platform') { fail(entry, 'reserved', 'the platform target is the engine\'s own'); continue; }
+    if (await ownName(e.name)) { fail(entry, 'reserved', 'the platform target is the engine\'s own'); continue; }
     await put(entry, 'targets', before, pick(e, ['name', 'kind', 'enabled']), others(e, 'name'), { table: 'target' });
   }
   for (const [i, e] of resolved.sources.entries()) {
@@ -201,6 +203,8 @@ async function run(ctx, resolved, { mode = 'create_only' } = {}) {
   for (const [i, e] of resolved.signals.entries()) {
     const entry = start('signals', i);
     if (e.category === 'platform') { fail(entry, 'reserved', 'platform signals are the engine\'s own'); continue; }
+    // (before anything is looked up: a signal that sits there already is not the bundle's to repeat either)
+    if (e.target != null && await ownName(e.target)) { fail(entry, 'reserved', 'the platform target is the engine\'s own'); continue; }
     if (!/^[A-Za-z0-9_.]{1,64}$/.test(e.metric || '')) { fail(entry, 'invalid', 'metric must be letters, digits, _ or .'); continue; }
     const cat = cats.get(e.category);
     if (cat == null) fail(entry, 'unresolved_reference', 'category');
@@ -262,7 +266,7 @@ async function exportAll({ txReq, fromRow, ENTITIES, presetUids = new Set() }) {
   const q = text => txReq().query(text).then(r => r.recordset);
   const J = v => { if (v == null) return null; try { return JSON.parse(v); } catch { return null; } };
   const groups = await q('SELECT * FROM service_group ORDER BY name');
-  const targets = (await q('SELECT * FROM target ORDER BY name')).filter(t => String(t.name).trim().toLowerCase() !== 'platform');
+  const targets = await q("SELECT * FROM target WHERE name <> N'platform' ORDER BY name");
   const sources = await q('SELECT * FROM source ORDER BY name');
   const cats = new Map((await q('SELECT id, code FROM signal_category')).map(r => [r.id, r.code]));
   const pols = new Map((await q('SELECT * FROM rag_policy')).map(r => [r.signal_id, r]));

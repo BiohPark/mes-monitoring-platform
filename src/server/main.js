@@ -475,9 +475,10 @@ async function main() {
     if (stopping) return;
     // that connect may have waited for a database that went away: the locks are looked at again (and the schema, when
     // they had to be taken back) before the engine takes the database for its own
-    if (!(await checkLock()).ok) { if (stopping) return; throw new Refused(EXIT.schema, 'lock_not_held', { hint: 'the database locks could not be confirmed at start; the task starts MMP again' }); }
+    const notHeld = () => new Refused(EXIT.schema, 'lock_not_held', { hint: 'the database locks could not be confirmed at start; the task starts MMP again' });
+    if (!(await checkLock()).ok) { if (stopping) return; throw notHeld(); }
     engine = createEngine({ pool, log, env, logDir, stopping: () => !!stopping, fence: () => checkLock().then(r => r.ok, () => false), onSuperseded });
-    await engine.startup();
+    await engine.startup().catch(e => { throw e.code === 'ELOCK_NOT_HELD' ? notHeld() : e; });   // (it waits for a save still on its way, and looks at the locks again)
     if (stopping) return;
     engine.start();
     maintenance = createMaintenance({ pool, log, selfId: () => engine.selfSignalId,

@@ -9,7 +9,7 @@ const { adapters } = require('./collectors');
 const { makeClassifier } = require('./classify');
 const { createAlerts } = require('./alerts');
 const { activeFor, startOf } = require('./maintenance');
-const { writerLock } = require('./retention');
+const { writerLock, adminLock } = require('./retention');
 const { createPerf } = require('./perf');
 const { createOutbox } = require('./outbox');
 const { createGate } = require('./gate');
@@ -34,8 +34,8 @@ async function settings(pool) {
 
 // budgetMs: how long a cycle waits for due sources before moving on (default half a cycle). A slower source's
 // result is queued and evaluated by a later cycle, so it never delays the others.
-// fence: asked once before the first write after a storage outage — the runtime locks are still ours and the schema is
-// the one we checked (main.js). onSuperseded: another engine started on this database (its generation is newer).
+// fence: asked at the start, under the locks it waited for, and once before the first write after a storage outage — the
+// runtime locks are still ours and the schema is the one we checked (main.js). onSuperseded: another engine started on this database (its generation is newer).
 function createEngine({ pool, log = () => {}, now = () => new Date(), env = process.env, logDir, graceMs = 2000, budgetMs = null, fence = null, onSuperseded = null, aliveMs = 3000, stopping = () => false }) {
   const alerts = createAlerts({ pool, logDir, log });
   const running = new Map();   // source_id -> promise still in flight
@@ -89,14 +89,14 @@ function createEngine({ pool, log = () => {}, now = () => new Date(), env = proc
   let timer = null; let stopped = true; let processStart = now(); let restartCount = 0; let selfSignalId = null; let capSignalId = null; let lastCapMs = null; let capBusy = false;
   let generation = 0; let resultSeq = 0;   // S-29: every result is (generation, seq); generation rises on every start
 
-  async function ensureSelfSignal() {
-    selfSignalId = await ensurePlatformSignal(SELF, 1);
-    capSignalId = await ensurePlatformSignal(CAP, null, 70);   // the row matches CAP_POLICY (the engine evaluates with CAP_POLICY)
+  async function ensureSelfSignal(req = () => pool.request()) {
+    selfSignalId = await ensurePlatformSignal(req, SELF, 1);
+    capSignalId = await ensurePlatformSignal(req, CAP, null, 70);   // the row matches CAP_POLICY (the engine evaluates with CAP_POLICY)
     return selfSignalId;
   }
   // the platform's own signals (created at start, not by the migration: a new one needs no new 001)
-  async function ensurePlatformSignal(SIG, redOn, amberOn = null) {
-    const r = await pool.request().input('t', sql.NVarChar(128), SIG.target).input('c', sql.NVarChar(32), SIG.category).input('m', sql.NVarChar(64), SIG.metric).input('n', sql.NVarChar(128), SIG.name).input('ro', sql.Float, redOn).input('ao', sql.Float, amberOn).batch(`
+  async function ensurePlatformSignal(req, SIG, redOn, amberOn = null) {
+    const r = await req().input('t', sql.NVarChar(128), SIG.target).input('c', sql.NVarChar(32), SIG.category).input('m', sql.NVarChar(64), SIG.metric).input('n', sql.NVarChar(128), SIG.name).input('ro', sql.Float, redOn).input('ao', sql.Float, amberOn).batch(`
       IF NOT EXISTS (SELECT 1 FROM target WHERE name = @t) INSERT target (name, kind) VALUES (@t, 'platform');
       DECLARE @tid int = (SELECT id FROM target WHERE name = @t), @cid int = (SELECT id FROM signal_category WHERE code = @c);
       IF NOT EXISTS (SELECT 1 FROM signal WHERE category_id = @cid AND target_id = @tid AND metric = @m)
@@ -106,6 +106,46 @@ function createEngine({ pool, log = () => {}, now = () => new Date(), env = proc
         INSERT rag_policy (signal_id, direction, amber_on, red_on, inclusive, enter_n, exit_n, gray_escalate_s) VALUES (@sid, 'high', @ao, @ro, 1, 1, 1, 0);
       SELECT @sid AS id;`);
     return r.recordset[0].id;
+  }
+
+  // An installation of before the forms refused it may have them switched off, held, given a source or written with other
+  // letters: put back, at every start, each with its row in the trail. A target that was renamed is left alone — a new
+  // one has been made above (docs/operations.md says how to tidy up). Site signals on a target that was switched off
+  // stay as they were, not working: they are switched off themselves before the target comes back.
+  // A signal of the site that was given the free name of one of ours is ours from here on: what a source collected under it
+  // meant something else (a new version), and its state starts over — ours are never held, so nothing would end a hold.
+  // Inside the caller's transaction (administration lock, then storage writer lock: the rows are the ones just looked
+  // up by their fixed names, and no save comes in between). -> what was put back, for the log after the commit
+  async function restoreOwnRows(req, notes) {
+    const done = [];
+    const put = async (table, before, set) => {
+      const after = (await req().input('id', sql.Int, before.id).query(`UPDATE ${table} SET ${set}, updated_utc = SYSUTCDATETIME() OUTPUT inserted.* WHERE id = @id`)).recordset[0];
+      await req().input('e', sql.NVarChar(32), table).input('id', sql.NVarChar(64), String(before.id)).input('b', sql.NVarChar(sql.MAX), JSON.stringify(before)).input('a', sql.NVarChar(sql.MAX), JSON.stringify(after))
+        .query("INSERT audit_log (actor, action, entity, entity_id, before_json, after_json) VALUES ('system', 'update', @e, @id, @b, @a)");
+      done.push({ entity: table, id: before.id });
+    };
+    const row = async (table, id) => (await req().input('id', sql.Int, id).query(`SELECT * FROM ${table} WITH (UPDLOCK) WHERE id = @id`)).recordset[0];
+    const own = [[SELF, await row('signal', selfSignalId)], [CAP, await row('signal', capSignalId)]];
+    const target = await row('target', own[0][1].target_id);
+    if (!target.enabled) {
+      for (const s of (await req().input('t', sql.Int, target.id).query('SELECT * FROM signal WITH (UPDLOCK) WHERE target_id = @t AND enabled = 1')).recordset) if (!own.some(([, o]) => o.id === s.id)) await put('signal', s, 'enabled = 0');
+    }
+    // (the exact spelling too: the screens compare it as text)
+    if (!target.enabled || target.name !== SELF.target) await put('target', target, `enabled = 1, name = N'${SELF.target}'`);
+    for (const [SIG, s] of own) {
+      const fed = s.source_id != null;
+      if (!s.enabled || fed || s.stale_after_s !== 0 || s.hold_reason != null || s.metric !== SIG.metric) await put('signal', s, `enabled = 1, source_id = NULL, stale_after_s = 0, hold_reason = NULL, metric = N'${SIG.metric}'${fed ? ', config_version = config_version + 1' : ''}`);
+      const st = (await req().input('id', sql.Int, s.id).query('SELECT * FROM signal_state WITH (UPDLOCK, ROWLOCK) WHERE signal_id = @id')).recordset[0];
+      const held = !!st && (!!st.hold_kind || st.gray_kind === 'hold');
+      const sig = { id: s.id, target_id: s.target_id, metric: SIG.metric, name: s.name, target_name: SIG.target, config_version: s.config_version + (fed ? 1 : 0) };
+      // (or its state was built on something else: a source that was taken off again before this start)
+      const other = !!st && st.eval_key != null && st.eval_key !== evalKeyOf(sig);
+      const at = processStart; const said = held ? null : notes;
+      // an alert of what it was before is over. Ours of the capacity never turns Red: whatever is open there is not of ours
+      if (fed || held || other || SIG === CAP) await alerts.closeFor(req, sig, 'config_changed', at, said);
+      if (st && (fed || held || other)) await restart(req, said, sig, held ? { ...st, hold_kind: null, hold_window_id: null } : st, at);
+    }
+    return done;
   }
 
   // data files of this database against the Express limit (the same figure diagnostics shows); not Express or not
@@ -970,32 +1010,45 @@ function createEngine({ pool, log = () => {}, now = () => new Date(), env = proc
 
   // On start: count restarts and, if the heartbeat stopped longer than self_stale_s, record it on the platform signal.
   async function startup() {
-    processStart = now();
-    await ensureSelfSignal();
-    const s = await settings(pool);
-    allowNow = typeof s.http_allow === 'string' ? s.http_allow : '';
-    const newest = (await pool.request().query('SELECT TOP (1) restart_count FROM heartbeat ORDER BY id DESC')).recordset[0];
-    restartCount = newest ? newest.restart_count + 1 : 0;
-    // the last one written that is not still to come: a clock that was ahead must not hide how long nobody was there
-    const last = (await pool.request().input('t', sql.DateTime2(3), processStart).query('SELECT TOP (1) at_utc FROM heartbeat WHERE at_utc <= @t ORDER BY id DESC')).recordset[0];
     // generation: one atomic step per start, never reused (a start that dies before its first heartbeat still used one)
     // under the storage writer lock, like the check in every transaction: an older engine's transaction either commits
     // before this or sees the new number and writes nothing
     const gtx = new sql.Transaction(pool);
     await gtx.begin();
-    let g;
+    let g; let s; let last; let restored = []; const notes = [];
     try {
-      await writerLock(() => new sql.Request(gtx));
+      const req = () => new sql.Request(gtx);
+      // our own rows are looked up and put right as one step: a save of the platform before, still on its way, is either
+      // in before this or waits (administration lock first, as every save takes them)
+      // (up to a minute: a long preview of the platform before must not make this start fail; in short waits, so that a
+      // stop asked for meanwhile is not held up)
+      let turn = false; let left = 60000;
+      for (const t0 = performance.now(); !turn && !stopping() && left > 0; left = Math.floor(60000 - (performance.now() - t0))) turn = await adminLock(req, Math.min(2000, left));
+      if (!turn) throw Object.assign(new Error('administration busy'), { code: stopping() ? 'stopped' : 'EADMIN_BUSY' });
+      await writerLock(req);
+      // that was a wait: the database is still ours — else the one who has it now would be told that it is not
+      if (fence && !(await fence())) throw Object.assign(new Error('the runtime locks are not ours'), { code: 'ELOCK_NOT_HELD' });
+      processStart = now();   // read after the wait: a clock corrected meanwhile must not leave times still to come behind
+      s = await settings({ request: req });   // likewise: the gap that includes the wait is judged by the limit as it is saved now
+      allowNow = typeof s.http_allow === 'string' ? s.http_allow : '';
+      const newest = (await req().query('SELECT TOP (1) restart_count FROM heartbeat ORDER BY id DESC')).recordset[0];
+      restartCount = newest ? newest.restart_count + 1 : 0;
+      // the last one written that is not still to come: a clock that was ahead must not hide how long nobody was there
+      last = (await req().input('t', sql.DateTime2(3), processStart).query('SELECT TOP (1) at_utc FROM heartbeat WHERE at_utc <= @t ORDER BY id DESC')).recordset[0];
       g = (await new sql.Request(gtx).query("UPDATE setting SET value = CAST(ISNULL(TRY_CAST(value AS int), 0) + 1 AS nvarchar(400)), updated_utc = SYSUTCDATETIME(), updated_by = 'system' OUTPUT inserted.value WHERE [key] = 'engine_generation'")).recordset[0];
       // running from here on: the clean stop of the platform before is over (its time may lie a little ahead of now — markStopped)
       await new sql.Request(gtx).query("UPDATE setting SET value = '', updated_utc = SYSUTCDATETIME(), updated_by = 'system' WHERE [key] = 'stopped_utc' AND value <> ''");
+      await ensureSelfSignal(req);
+      restored = await restoreOwnRows(req, notes);
+      if (notes.length) await alerts.enqueue(req, notes, processStart);
       await gtx.commit();
     } catch (e) { await gtx.rollback().catch(() => {}); throw e; }
     generation = g ? Number(g.value) : restartCount + 1;
+    for (const r of restored) log({ event: 'platform_row_restored', entity: r.entity, id: r.id });
     const staleS = Number(s.self_stale_s || 30);
     if (last && processStart.getTime() - new Date(last.at_utc).getTime() > staleS * 1000) {
       const prev = (await pool.request().input('id', sql.Int, selfSignalId).query('SELECT * FROM signal_state WHERE signal_id = @id')).recordset[0] || null;
-      const sig = (await pool.request().input('id', sql.Int, selfSignalId).query('SELECT s.id, s.target_id, s.metric, s.name, t.name AS target_name FROM signal s JOIN target t ON t.id = s.target_id WHERE s.id = @id')).recordset[0];
+      const sig = (await pool.request().input('id', sql.Int, selfSignalId).query('SELECT s.id, s.target_id, s.metric, s.name, s.config_version, t.name AS target_name FROM signal s JOIN target t ON t.id = s.target_id WHERE s.id = @id')).recordset[0];
       const gapS = Math.round((processStart.getTime() - new Date(last.at_utc).getTime()) / 1000);
       const p = prev || rag.initialState(processStart);
       await inTx(async (req, notes) => {
@@ -1102,7 +1155,8 @@ function createEngine({ pool, log = () => {}, now = () => new Date(), env = proc
   // hold up the closing (and the purge) for good. While the store is away nothing is closed: results wait here.
   const settled = (at = Date.now()) => downSince == null && health.lastCycleMs != null && at - health.lastCycleMs <= awayMs(health.cycleS) && (backMs == null || at - backMs > 3600e3);
 
-  return { settled, configChanged: () => { cfgEpoch++; }, startup, start, stop, runCycle, health, sourceStats, perf, probe, get generation() { return generation; }, get probingCount() { return probing.size; }, get gateFree() { return !stopRequested && gate.running < gate.max && gate.queued === 0; }, get pendingKeys() { return pending.map(r => r.keys.size); }, get pendingCount() { return pending.length; }, get stopped() { return stopped; }, get stopping() { return stopRequested; }, get superseded() { return superseded; }, owns: () => inTx(async () => true).then(() => true, () => false), get storeDownSince() { return downSince; }, ensureSelfSignal, alerts, outbox, get selfSignalId() { return selfSignalId; }, get capSignalId() { return capSignalId; }, get restartCount() { return restartCount; }, get processStart() { return processStart; }, running };
+  // owns(): a start that was given up never had the database: nothing of ours to mark as stopped, and nothing to wait for
+  return { settled, configChanged: () => { cfgEpoch++; }, startup, start, stop, runCycle, health, sourceStats, perf, probe, get generation() { return generation; }, get probingCount() { return probing.size; }, get gateFree() { return !stopRequested && gate.running < gate.max && gate.queued === 0; }, get pendingKeys() { return pending.map(r => r.keys.size); }, get pendingCount() { return pending.length; }, get stopped() { return stopped; }, get stopping() { return stopRequested; }, get superseded() { return superseded; }, owns: async () => generation > 0 && inTx(async () => true).then(() => true, () => false), get storeDownSince() { return downSince; }, ensureSelfSignal, alerts, outbox, get selfSignalId() { return selfSignalId; }, get capSignalId() { return capSignalId; }, get restartCount() { return restartCount; }, get processStart() { return processStart; }, running };
 }
 
 module.exports = { createEngine, settings, DEFAULT_POLICY };

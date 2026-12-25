@@ -388,13 +388,14 @@ test('T-BUF: a long backlog goes in parts; a signal switched off and on does not
 });
 
 test('T-BUF: another engine takes the database — this one writes nothing more and says so; the fence holds writes back', { skip: skipNoDb, timeout: 120e3 }, async () => {
-  let fenceOk = false; let told = 0;
+  let fenceOk = true; let told = 0;   // (the start asks it too: the database is ours then)
   const t = await setup('buf_gen', { engine: { fence: async () => fenceOk, onSuperseded: () => { told++; } } });
   try {
     const a = await t.mk('a');
     await t.cyc();
     const n = async () => (await t.raws(a.ids[0])).length;
     // after an outage nothing is written until the fence agrees
+    fenceOk = false;
     await t.px.down();
     await t.cyc(); await t.cyc();
     await t.px.up();

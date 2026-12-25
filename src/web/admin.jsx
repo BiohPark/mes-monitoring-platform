@@ -11,7 +11,7 @@ import { useMaint } from './maint';
 import { Widgets, RotationBoards } from './boardform';
 import { NumberInput } from './number';
 import { word } from './boards.mjs';
-import { FORMS, NEEDS, REF, WEEKDAY_BITS, OPS, getAt, setAt, emptyOf, stripManaged, activeSignal, systemSignal } from './forms';
+import { FORMS, NEEDS, REF, WEEKDAY_BITS, OPS, getAt, setAt, emptyOf, stripManaged, activeSignal, systemSignal, reservedRow } from './forms';
 
 const NONE = [];   // no paths: what an error of before was about says nothing about a number half typed now
 const LISTS = ['targets', 'sources', 'signals', 'policies', 'service_groups', 'categories', 'boards'];
@@ -27,13 +27,18 @@ function useLists(tab, rows) {
   return useMemo(() => { const o = Object.fromEntries(LISTS.map((n, i) => [n, data[i] || []])); o[tab] = rows; o.ready = LISTS.every((n, i) => !need.includes(n) || n === tab || data[i]); return o; }, [tab, rows, ...data]);   // eslint-disable-line react-hooks/exhaustive-deps
 }
 
-function refRows(name, lists, spec, f, editing) {
+// f: the choices of a form's field (without it: what a table's cell says). kept: the field's value when the form opened
+function refRows(name, lists, spec, f, editing, kept) {
   const m = REF[name] || { value: 'id', label: 'name' };
   let rows = lists[name] || [];
   if (name === 'signals') rows = rows.filter(s => !systemSignal(s, lists));
   if (f && f.free && !editing) { const taken = new Set((lists[f.free] || []).map(p => p.signal_id)); rows = rows.filter(s => !taken.has(s.id)); }
+  // the platform's own target and category are not offered to a signal, nor is the target to a maintenance window that
+  // would hold nothing there; a row that has one already keeps it among its choices, said so
+  const reserved = x => !!f && reservedRow(name, x);
+  if (f) rows = rows.filter(x => !reserved(x) || kept.some(v => String(v) === String(x[m.value])) || (f.key === 'scope_id' && (lists.signals || []).some(s => s.target_id === x.id && !systemSignal(s, lists))));
   const label = x => (name === 'signals' ? `${((lists.targets || []).find(g => g.id === x.target_id) || {}).name || x.target_id} / ${x.name}` : name === 'boards' ? `${x.title} (${x.uid})` : x[m.label]);
-  return rows.map(x => ({ v: x[m.value], label: label(x) }));
+  return rows.map(x => ({ v: x[m.value], label: reserved(x) ? t('form.reserved', { name: label(x) }) : label(x) }));
 }
 
 // --- one line per collected sample: the value, or what failed; and what the value alone would be under each signal's
@@ -101,7 +106,7 @@ function ZonedTime({ value, write, bad, ...rest }) {
 
 function Field({ f, draft, set, errors, wrong, lists, spec, editing, creating, secret, setSecret, setLocal, bump, swap, forget }) {
   useEffect(() => () => setLocal(f.key, null), []);   // eslint-disable-line react-hooks/exhaustive-deps -- gone from the form: its complaint goes with it
-  const v = getAt(draft, f.key); const id = fid(f.key);
+  const v = getAt(draft, f.key); const id = fid(f.key); const first = useRef(v);
   const errId = `${id}-err`; const hintId = `${id}-hint`;
   const bad = errors && errors.length > 0;
   const described = [f.hint ? hintId : null, bad ? errId : null].filter(Boolean).join(' ') || undefined;
@@ -118,7 +123,7 @@ function Field({ f, draft, set, errors, wrong, lists, spec, editing, creating, s
     {f.none ? <option value="">{t(f.none)}</option> : null}{(v == null || v === '' ? !f.none : !f.options.some(o => o.v === v)) ? <option value={word(v)}>{word(v) || t('o.choose')}</option> : null}{f.options.map(o => <option key={o.v} value={o.v}>{t(o.label)}</option>)}</select>;
   else if (f.kind === 'ref') {
     const name = typeof f.ref === 'function' ? f.ref(draft) : f.ref; const m = REF[name] || { value: 'id' };
-    const rows = refRows(name, lists, spec, f, editing);
+    const rows = refRows(name, lists, spec, f, editing, [v, first.current]);
     const known = rows.some(o => String(o.v) === word(v));
     control = <select {...a11y} disabled={locked} value={word(v)} onChange={e => write(e.target.value === '' ? emptyOf(f) : m.value === 'id' ? Number(e.target.value) : e.target.value)}>
       <option value="">{t(f.none || 'o.choose')}</option>{v != null && !known ? <option value={word(v)}>{word(v)}</option> : null}{rows.map(o => <option key={o.v} value={o.v}>{o.label}</option>)}</select>;
@@ -254,6 +259,8 @@ export function AdminTab({ tab }) {
     if (!confirmDiscard()) return;
     const f = (spec.fields || []).find(q => q.key === spec.name); const tail = t('form.copy_suffix');
     const d = { ...stripManaged(x), [spec.name]: `${String(x[spec.name] ?? '').slice(0, Math.max(0, ((f && f.max) || 128) - tail.length))}${tail}`, enabled: false };
+    // (a copy is a new signal: it does not come to sit on the platform's own target or in its category)
+    if (tab === 'signals') for (const [k, n] of [['target_id', 'targets'], ['category_id', 'categories']]) if ((lists[n] || []).some(q => q.id === d[k] && reservedRow(n, q))) d[k] = null;
     start(null, d, null);
   };
   const fresh = () => { if (confirmDiscard()) start(null, blank, blank); };
@@ -422,6 +429,7 @@ export function AdminTab({ tab }) {
     <section className="widget form" ref={formRef} aria-labelledby="form-title">
       <h2 id="form-title">{editing ? t('admin.editing', { k: nameOf(base) }) : clean == null ? t('form.copy_title') : t('admin.new')}</h2>
       <p className="muted">{t('form.hint')}</p>
+      {editing && reservedRow(tab, base) ? <p className="warn" data-testid="reserved-note">{t('form.reserved_note')}</p> : null}
       {editing && ENTITY_OF[tab] ? <p><a data-testid="history-link" href={href(['admin', 'audit'], { entity: ENTITY_OF[tab], entity_id: base[keyName] })}>{t('form.history')}</a></p> : null}
       {tab === 'boards' && editing && base.enabled ? <p><a data-testid="wall-link" href={href(['wall', base.uid])} target="_blank" rel="noopener noreferrer">{t('board.on_wall')}</a> <span className="muted">{t('board.on_wall_hint')}</span></p> : null}
       <div className="form-errors" role="alert" tabIndex={-1}>

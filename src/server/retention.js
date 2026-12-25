@@ -93,6 +93,9 @@ async function writerLock(req, waitMs = 20000) {
   const rc = (await req().input('w', sql.Int, waitMs).query("DECLARE @rc int; EXEC @rc = sp_getapplock @Resource = 'mmp_storage_writer', @LockMode = 'Exclusive', @LockOwner = 'Transaction', @LockTimeout = @w; SELECT @rc AS rc")).recordset[0].rc;
   if (rc < 0) throw Object.assign(new Error('storage writer busy'), { code: 'EWRITER_BUSY' });
 }
+// administration saves one at a time (api.js). Whoever needs both takes this one first. -> false: not got in waitMs
+// (below the request timeout, as above)
+const adminLock = async (req, waitMs = 10000) => (await req().input('w', sql.Int, waitMs).query("DECLARE @rc int; EXEC @rc = sp_getapplock @Resource = 'mmp_admin_save', @LockMode = 'Exclusive', @LockOwner = 'Transaction', @LockTimeout = @w; SELECT @rc AS rc")).recordset[0].rc >= 0;
 // generation(): the engine's number (engine.js, S-29). Read again under the lock, as in the engine's own transactions: when
 // another engine has started on this database meanwhile, this process closes, sums and deletes nothing more
 async function inTx(pool, fn, generation = null) {
@@ -439,4 +442,4 @@ async function daily(pool, signalId, tzWindows = 'Korea Standard Time', tz = 'As
   return [...byDate.values()].sort((x, y) => (x.local_date < y.local_date ? -1 : 1));
 }
 
-module.exports = { SYSTEM_SIGNAL, roll, finalize, purge, createMaintenance, daily, closedFor, liveSeconds, inForce, shownIn, SHOWN_COLS, stateSeconds, keyOf, localParts, writerLock, LIMITS, HOUR };
+module.exports = { SYSTEM_SIGNAL, roll, finalize, purge, createMaintenance, daily, closedFor, liveSeconds, inForce, shownIn, SHOWN_COLS, stateSeconds, keyOf, localParts, writerLock, adminLock, LIMITS, HOUR };

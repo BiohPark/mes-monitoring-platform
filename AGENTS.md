@@ -89,8 +89,8 @@ npm run sea:win && npm run release:win      # mmp.exe and dist/release/ (sea:mac
   alerts the engine opens and closes): the engine's per-signal transaction (`inTx` in `engine.js`) and the retention
   jobs. Inside it, the lock rules of [docs/storage-gate.md](docs/storage-gate.md) apply (bucket row before samples,
   seek-only joins, no `HOLDLOCK`).
-- `mmp_admin_save` — taken by admin saves (`adminLock` in `api.js`). A save that changes a source or a signal takes the
-  storage-writer lock *after* it — never the other way round — and, when the change alters what the numbers mean
+- `mmp_admin_save` — taken by admin saves (`notMyTurn` in `api.js`: the lock, and the database still ours under it) and
+  by the start, which puts the platform's own rows right. A save that changes a source or a signal takes the storage-writer lock *after* it — never the other way round — and, when the change alters what the numbers mean
   (source type or configuration, a signal's target, metric or source), bumps `config_version` so results of the old
   meaning are not stored under the new one.
 - What people do to an alert (acknowledge, take, note — `alerts.js`, called from `api.js`) is its own short transaction

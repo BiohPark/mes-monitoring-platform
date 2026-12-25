@@ -17,7 +17,7 @@ const { parsePolicy } = require('./collectors/dest');
 const rag = require('./rag');
 const { readAsset, typeOf, inSea } = require('./assets');
 const { probeHost } = require('./hostcheck');
-const { daily, writerLock, SYSTEM_SIGNAL } = require('./retention');
+const { daily, writerLock, adminLock, SYSTEM_SIGNAL } = require('./retention');
 const bundle = require('./bundle');
 const reads = require('./reads');
 const maintView = require('./maint-view');
@@ -47,7 +47,8 @@ const { BOARDS: PRESETS } = require('./presets');
 const PRESET_UIDS = new Set(PRESETS.map(b => b.uid.toLowerCase()));
 
 class Answer extends Error { constructor(status, body) { super('answer'); this.status = status; this.body = body; } }
-class Invalid extends Error { constructor(errors, fields = {}) { super('invalid'); this.errors = errors; this.fields = fields; } }
+// code: invalid, or reserved — the row is the platform's own (reservedErrors)
+class Invalid extends Error { constructor(errors, fields = {}, code = 'invalid') { super(code); this.errors = errors; this.fields = fields; this.code = code; } }
 
 // Which form field an error text is about (U3a): { <path>: [text, ...] }. The checks write "<field> ..." or
 // "config.<path>: ..."; adapter checks name their configuration key first. A text that names no field the form has is
@@ -222,7 +223,7 @@ function createApi({ pool, engine, log = () => {}, cookieSecure: cookieSecureOpt
   const anyRole = need(null); const admin = need(['admin']); const person = need(['admin', 'operator', 'viewer']);
 
   app.setErrorHandler((e, req, reply) => {
-    if (e instanceof Invalid) return reply.code(400).send({ error: 'invalid', errors: e.errors, fields: e.fields });
+    if (e instanceof Invalid) return reply.code(400).send({ error: e.code, errors: e.errors, fields: e.fields });
     if (e.validation) return reply.code(400).send({ error: 'invalid', errors: [e.message] });
     if (e.statusCode && e.statusCode < 500) return reply.code(e.statusCode).send({ error: e.code || 'bad request' });
     // the storage cannot be reached (or no connection came free in time): said as that — the screen stays as it is and
@@ -443,7 +444,7 @@ function createApi({ pool, engine, log = () => {}, cookieSecure: cookieSecureOpt
       await tx.begin();
       try {
         const txReq = () => new sql.Request(tx);
-        if (!(await adminLock(txReq))) { await tx.rollback(); return reply.code(503).send({ error: 'busy', hint: 'another change is being saved; try again' }); }
+        { const no = await notMyTurn(txReq); if (no) { await tx.rollback(); return reply.code(503).send(no); } }
         const u = (await txReq().input('id', sql.Int, req.user.userId).query('SELECT id, login, role, auth, disabled, pw_hash FROM app_user WITH (UPDLOCK, HOLDLOCK) WHERE id = @id')).recordset[0];
         // the session asking is used up here (deleted while it is alive): a logout that got in first leaves nothing to renew
         const live = u && (await txReq().input('h', sql.VarBinary(32), req.user.sidHash).input('u', sql.Int, req.user.userId).query('DELETE FROM app_session WHERE sid_hash = @h AND user_id = @u AND expires_utc > SYSUTCDATETIME()')).rowsAffected[0] === 1;
@@ -720,11 +721,17 @@ function createApi({ pool, engine, log = () => {}, cookieSecure: cookieSecureOpt
   const actorRole = async (txReq, user, hold = false) => ((await txReq().input('u', sql.Int, user.userId).input('h', sql.VarBinary(32), user.sidHash)
     .query(`SELECT u.role FROM app_user u ${hold ? 'WITH (HOLDLOCK, ROWLOCK)' : ''} JOIN app_session s ON s.user_id = u.id WHERE u.id = @u AND u.disabled = 0 AND s.sid_hash = @h AND s.expires_utc > SYSUTCDATETIME()`)).recordset[0] || {}).role || null;
   const actorOk = async (txReq, user, roles = ['admin']) => roles.includes(await actorRole(txReq, user));
-  const adminLock = async txReq => (await txReq().query("DECLARE @rc int; EXEC @rc = sp_getapplock @Resource = 'mmp_admin_save', @LockMode = 'Exclusive', @LockOwner = 'Transaction', @LockTimeout = 10000; SELECT @rc AS rc")).recordset[0].rc >= 0;
   const isBusy = e => e && (e.number === 1205 || e.number === 1222 || e.code === 'ETIMEOUT' || e.code === 'EWRITER_BUSY');
   // administration saves wait for their turn here, holding no database connection (a queue of saves must not take the
   // pool the engine needs); the database lock above stays as the guard across processes
   let gateTail = Promise.resolve();
+  // The administration lock, and the database still ours under it: a platform that started meanwhile took the same lock to
+  // put its own rows right, and a save of this one that was held up until now would undo that. -> the 503 to send, or null
+  async function notMyTurn(txReq) {
+    if (!(await adminLock(txReq))) return { error: 'busy', hint: 'another change is being saved; try again' };
+    const g = ((await txReq().query("SELECT value FROM setting WHERE [key] = 'engine_generation'")).recordset[0] || {}).value;
+    return engine.generation && g != null && Number(g) !== engine.generation ? { error: 'storage_unavailable' } : null;
+  }
   async function adminGate(reply, fn) {
     const prev = gateTail; let release; const mine = new Promise(r => { release = r; });
     gateTail = prev.then(() => mine);
@@ -742,6 +749,38 @@ function createApi({ pool, engine, log = () => {}, cookieSecure: cookieSecureOpt
 
   // a name: required, and no longer than its column (said here, not by a truncation error from the database)
   const nameErr = (o, errs, max = 128) => { if (!o.name || typeof o.name !== 'string') errs.push('name is required'); else if (o.name.length > max) errs.push(`name must be at most ${max} characters`); };
+  // The platform's own rows: the target `platform` and the engine's two signals on it (engine.js SELF, CAP). The engine
+  // finds them by these fixed names and judges them by rules of its own; every report and count leaves them out by the
+  // same names. So nobody renames them, switches them off, or makes a row that would pass for one of them. Asked of the
+  // database, which decides what the same name is (letter case, trailing blanks), and whether or not the row exists.
+  // What refers to them already — a site signal somebody put on that target or in that category — can still be changed
+  // and moved away; only choosing them anew is refused. -> errors as spec.check writes them ("<field> ...")
+  async function reservedErrors(table, before, o, req) {
+    const errs = [];
+    if (table === 'target') {
+      const r = (await req().input('n', sql.NVarChar(sql.MAX), o.name).input('b', sql.NVarChar(sql.MAX), before ? before.name : null)
+        .query("SELECT CASE WHEN @n = N'platform' THEN 1 ELSE 0 END AS now, CASE WHEN @b = N'platform' THEN 1 ELSE 0 END AS was")).recordset[0];
+      if (!r.was) { if (r.now) errs.push('name is reserved: the target of that name is the platform\'s own'); return errs; }
+      if (o.name !== before.name && o.name !== 'platform') errs.push('name cannot change: this target is the platform\'s own');
+      if (!o.enabled) errs.push('enabled cannot be switched off: this target is the platform\'s own');
+    } else if (table === 'signal') {
+      const at = async s => (await req().input('c', sql.Int, Number(s.category_id)).input('t', sql.Int, Number(s.target_id)).input('m', sql.NVarChar(64), s.metric)
+        .query(`SELECT c.code_own AS category, tg.name_own AS target, CASE WHEN c.code_own = 1 AND tg.name_own = 1 AND @m IN ('self', 'capacity_pct') THEN 1 ELSE 0 END AS own
+          FROM (SELECT CASE WHEN EXISTS (SELECT 1 FROM signal_category WHERE id = @c AND code = 'platform') THEN 1 ELSE 0 END AS code_own) c
+          CROSS JOIN (SELECT CASE WHEN EXISTS (SELECT 1 FROM target WHERE id = @t AND name = N'platform') THEN 1 ELSE 0 END AS name_own) tg`)).recordset[0];
+      const was = before ? await at(before) : { category: 0, target: 0, own: 0 };
+      if (was.own) return ['this signal is the platform\'s own: it cannot be changed'];
+      const now = await at(o);
+      if (now.target && !was.target) errs.push('target_id is reserved: that target is the platform\'s own');
+      if (now.category && !was.category) errs.push('category_id is reserved: that category is for the platform\'s own signals');
+      if (now.own && !errs.length) errs.push('metric is reserved: the platform has its own signal of that name there');
+    } else if (table === 'rag_policy') {
+      const r = (await req().input('s', sql.Int, Number(o.signal_id)).query(`SELECT 1 AS x FROM signal s JOIN signal_category c ON c.id = s.category_id JOIN target tg ON tg.id = s.target_id WHERE s.id = @s AND ${SYSTEM_SIGNAL}`)).recordset[0];
+      if (r) errs.push('signal_id is reserved: the thresholds of the platform\'s own signals are fixed');
+    }
+    return errs;
+  }
+
   const ENTITIES = {
     targets: { table: 'target', cols: { name: 'str', kind: 'str', enabled: 'bit' },
       async check(o, errs, before) { nameErr(o, errs); if (!o.kind || typeof o.kind !== 'string') o.kind = before ? before.kind : 'system'; else if (o.kind.length > 32) errs.push('kind must be at most 32 characters'); } },
@@ -941,7 +980,7 @@ function createApi({ pool, engine, log = () => {}, cookieSecure: cookieSecureOpt
     await tx.begin();
     const txReq = () => new sql.Request(tx);
     try {
-      if (!(await adminLock(txReq))) { await tx.rollback(); return reply.code(503).send({ error: 'busy', hint: 'another change is being saved; try again' }); }
+      { const no = await notMyTurn(txReq); if (no) { await tx.rollback(); return reply.code(503).send(no); } }
       const role = await actorRole(txReq, req.user, true);
       if (role !== 'admin' && role !== 'operator') { await tx.rollback(); return reply.code(403).send({ error: 'not allowed' }); }
       // the database's now in whole seconds, as a window stores its times — cut, not rounded: a window that starts "now" has started
@@ -970,7 +1009,8 @@ function createApi({ pool, engine, log = () => {}, cookieSecure: cookieSecureOpt
     // what it would hold must be there and working; and not held already (a second window would only hide when the first ends)
     // (a signal the engine works on and can hold — not its own, not one whose source is switched off: the list's rule)
     const sig = body.scope === 'signal' ? (await txReq().input('id', sql.Int, body.scope_id).query(`${maintView.WORKING} AND s.id = @id`)).recordset[0]
-      : (await txReq().input('id', sql.Int, body.scope_id).query('SELECT id FROM target WHERE id = @id AND enabled = 1')).recordset[0];
+      : (await txReq().input('id', sql.Int, body.scope_id).query(`SELECT t.id FROM target t WHERE t.id = @id AND t.enabled = 1
+          AND (t.name <> N'platform' OR EXISTS (${maintView.WORKING.replace(/^SELECT[\s\S]*?FROM signal s/, 'SELECT 1 FROM signal s')} AND s.target_id = @id))`)).recordset[0];   // (the platform's own target: only when a site signal sits there — its own are never held)
     if (!sig) return bad([`scope_id: no such ${body.scope} that is switched on`], { scope_id: [`no such ${body.scope} that is switched on`] });
     // (no row locks: every write to these rows holds the administration lock this transaction has)
     const live = (await txReq().input('n', sql.DateTime2(0), now).query("SELECT * FROM maintenance_window WHERE enabled = 1 AND (kind = 'weekly' OR (start_utc <= @n AND end_utc > @n))")).recordset.filter(w => inWindow(w, now.getTime()));
@@ -1038,6 +1078,8 @@ function createApi({ pool, engine, log = () => {}, cookieSecure: cookieSecureOpt
       const errs = [];
       await spec.check(o, errs, before, actor, { req: txReq, pwHash, samePw });
       if (errs.length) throw new Invalid(errs, fieldsOf(spec.cols, errs, 'config_json' in spec.cols ? 'config_json' : null));
+      const own = await reservedErrors(spec.table, before, o, txReq);
+      if (own.length) throw new Invalid(own, fieldsOf(spec.cols, own), 'reserved');
       if (back) {
         o.origin = back.origin;
         // what the board has already (as the checks leave it): nothing to write, no new version
@@ -1113,7 +1155,7 @@ function createApi({ pool, engine, log = () => {}, cookieSecure: cookieSecureOpt
         // administration saves one at a time, taken before any row is read: checks that read other rows (the last
         // administrator, boards a rotation shows) see no save in between, two saves never wait on each other's rows, and
         // a save stuck behind a lock holds one connection while the others give up after 10 s instead of filling the pool
-        if (!(await adminLock(txReq))) { await tx.rollback(); return reply.code(503).send({ error: 'busy', hint: 'another change is being saved; try again' }); }
+        { const no = await notMyTurn(txReq); if (no) { await tx.rollback(); return reply.code(503).send(no); } }
         if (!(await actorOk(txReq, req.user))) { await tx.rollback(); return reply.code(403).send({ error: 'not allowed' }); }
         // a change to what a signal means (S-29) is made under the storage writer lock (admin lock, then storage lock; the
         // engine never takes the admin lock): no ingest transaction runs between its version check and its commit
@@ -1380,7 +1422,7 @@ function createApi({ pool, engine, log = () => {}, cookieSecure: cookieSecureOpt
     const txReq = () => new sql.Request(tx);
     let out, print;
     try {
-      if (!(await adminLock(txReq))) { await tx.rollback(); return reply.code(503).send({ error: 'busy', hint: 'another change is being saved; try again' }); }
+      { const no = await notMyTurn(txReq); if (no) { await tx.rollback(); return reply.code(503).send(no); } }
       if (!(await actorOk(txReq, req.user))) { await tx.rollback(); return reply.code(403).send({ error: 'not allowed' }); }
       // the storage lock, as a form save of a source or signal takes it — but only when existing ones can change
       // (update): rows that are only created change no signal's meaning, and a long create-only import or preview
@@ -1412,7 +1454,7 @@ function createApi({ pool, engine, log = () => {}, cookieSecure: cookieSecureOpt
     await tx.begin();
     const txReq = () => new sql.Request(tx);
     try {
-      if (!(await adminLock(txReq))) { await tx.rollback(); return reply.code(503).send({ error: 'busy', hint: 'another change is being saved; try again' }); }
+      { const no = await notMyTurn(txReq); if (no) { await tx.rollback(); return reply.code(503).send(no); } }
       if (!(await actorOk(txReq, req.user))) { await tx.rollback(); return reply.code(403).send({ error: 'not allowed' }); }
       const out = await bundle.exportAll({ txReq, fromRow, ENTITIES, presetUids: PRESET_UIDS });
       await audit(req.user.login, 'export', 'config', '-', null, { counts: Object.fromEntries(bundle.KINDS.map(k => [k, out[k].length])) }, txReq);
@@ -1441,7 +1483,7 @@ function createApi({ pool, engine, log = () => {}, cookieSecure: cookieSecureOpt
     await tx.begin();
     try {
       const txReq = () => new sql.Request(tx);
-      if (!(await adminLock(txReq))) { await tx.rollback(); return reply.code(503).send({ error: 'busy', hint: 'another change is being saved; try again' }); }
+      { const no = await notMyTurn(txReq); if (no) { await tx.rollback(); return reply.code(503).send(no); } }
       if (!(await actorOk(txReq, req.user))) { await tx.rollback(); return reply.code(403).send({ error: 'not allowed' }); }
       // the value before, read in the transaction: the audit row has the value this save replaced
       const before = (await txReq().input('k', sql.NVarChar(64), key).query('SELECT * FROM setting WITH (UPDLOCK) WHERE [key] = @k')).recordset[0];

@@ -164,7 +164,7 @@ export const FORMS = {
 
 // the lists a tab needs for its references, its "used by" column and the switch-off sentence
 export const NEEDS = { targets: ['signals', 'sources'], sources: ['signals', 'targets'], signals: ['categories', 'targets', 'sources', 'service_groups', 'policies'], policies: ['signals', 'targets', 'categories'],
-  maintenance: ['service_groups', 'targets', 'signals', 'sources'], users: ['boards'], service_groups: [], channels: [], boards: [] };
+  maintenance: ['service_groups', 'targets', 'signals', 'sources', 'categories'], users: ['boards'], service_groups: [], channels: [], boards: [] };
 export const REF = { boards: { value: 'uid', label: 'title' }, categories: { value: 'id', label: 'name' } };
 
 // --- paths
@@ -185,5 +185,10 @@ export const activeSignal = (s, lists) => {
   const tg = (lists.targets || []).find(x => x.id === s.target_id); const src = s.source_id == null ? null : (lists.sources || []).find(x => x.id === s.source_id);
   return !!s.enabled && !!tg && !!tg.enabled && (s.source_id == null || (!!src && !!src.enabled));
 };
-// the platform's own signals: the engine does not read their rows
-export const systemSignal = (s, lists) => ['self', 'capacity_pct'].includes(s.metric) && ((lists.targets || []).find(x => x.id === s.target_id) || {}).name === 'platform';
+// the platform's own rows: its target, the category of its signals, and its two signals (the server refuses to change
+// them, api.js reservedErrors). Compared as they are written: every start spells our rows right (engine.js restoreOwnRows)
+// and no save changes that, while on some databases `Platform`, and on all of them ` platform`, is a name like any other
+const own = v => v === 'platform';
+export const reservedRow = (list, x) => (list === 'targets' ? own(x.name) : list === 'categories' ? own(x.code) : false);
+export const systemSignal = (s, lists) => ['self', 'capacity_pct'].includes(s.metric)
+  && (lists.targets || []).some(x => x.id === s.target_id && own(x.name)) && (lists.categories || []).some(x => x.id === s.category_id && own(x.code));
