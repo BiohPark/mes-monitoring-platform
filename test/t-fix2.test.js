@@ -12,9 +12,9 @@ const crypto = require('node:crypto');
 const nodeHttp = require('node:http');
 const httpc = require('../src/server/collectors/http');
 const sqlc = require('../src/server/collectors/sql');
-const { purge, createMaintenance } = require('../src/server/retention');
+const { createMaintenance } = require('../src/server/retention');
 const { dbConfig, connect, migrate } = require('../src/server/db');
-const { sql, skipNoDb, freshDb, startApp, client, catIds, stateOf, ensureReader, dbEnv, sleep } = require('./helpers');
+const { sql, skipNoDb, freshDb, startApp, client, catIds, stateOf, ensureReader, dbEnv, sleep, purgeWith } = require('./helpers');
 
 const ctx = (extra = {}) => ({ env: {}, timeout_ms: 3000, max_rows: 100, max_bytes: 4096, ...extra });
 const HOUR = 3600e3, DAY = 24 * HOUR;
@@ -69,9 +69,9 @@ test('Retention: raw is deleted on time even when hourly is kept for less', { sk
       INSERT sample_raw (signal_id, observed_utc, generation, config_version, value, quality) VALUES (@s, @t, 1, 1, 1, 0);
       INSERT sample_hourly (signal_id, hour_utc, config_version, ok_count, value_sum, value_min, value_max, target_fail_count, collector_fail_count, is_final) VALUES (@s, @h, 1, 1, 1, 1, 1, 0, 0, 1)`);
     const s = { raw_days: '30', hourly_days: '1', heartbeat_days: '7', retention_batch: '100' };
-    const first = await purge(pool, s, now);
+    const first = await purgeWith(pool, s, now);
     assert.deepStrictEqual([first.sample_raw, first.sample_hourly], [0, 1], 'day 0: the 2-day-old hourly row goes, raw stays');
-    const later = await purge(pool, s, new Date(now.getTime() + 31 * DAY));
+    const later = await purgeWith(pool, s, new Date(now.getTime() + 31 * DAY));
     assert.strictEqual(later.sample_raw, 1, 'day 31: the raw row is past raw_days and goes');
     assert.strictEqual((await pool.request().query('SELECT COUNT(*) AS n FROM sample_raw')).recordset[0].n, 0);
   } finally { await pool.close(); }
@@ -92,7 +92,7 @@ test('Settings: protection, limits and audit use the stored key', { skip: skipNo
     await assert.rejects(c.put('/api/v1/admin/settings/Finalized_Before_UTC', { value: '2026-01-01T00:00:00Z' }), e => e.status === 400, 'system key under another case');
     const set = await settingsOf(pool);
     assert.deepStrictEqual([set.raw_days, set.retention_batch, set.finalized_before_utc], ['30', '5000', ''], 'nothing written');
-    assert.deepStrictEqual(await c.put('/api/v1/admin/settings/Raw_Days', { value: '5' }), { key: 'raw_days', value: '5' });
+    assert.deepStrictEqual(await c.put('/api/v1/admin/settings/Raw_Days', { value: '5', expected_value: '30', confirm: { kind: 'delete', before_utc: null } }), { key: 'raw_days', value: '5' });
     const a = (await pool.request().query("SELECT TOP (1) entity_id FROM audit_log WHERE entity = 'setting' ORDER BY id DESC")).recordset[0];
     assert.strictEqual(a.entity_id, 'raw_days', 'audited under the stored key');
   } finally { await app.close(); await pool.close(); }

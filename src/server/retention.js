@@ -12,6 +12,7 @@
 //             late samples after 30 days; heartbeats after heartbeat_days. History tables are never purged.
 const { sql } = require('./db');
 const { silenceLimitMs } = require('./rag');
+const { whole, zoneOr } = require('./settings');
 
 const HOUR = 3600 * 1000;
 const DAY = 24 * HOUR;
@@ -118,8 +119,11 @@ async function setSetting(req, key, value) {
   await req().input('k', sql.NVarChar(64), key).input('v', sql.NVarChar(400), value).query(`MERGE setting AS d USING (SELECT @k AS [key]) AS x ON d.[key] = x.[key]
     WHEN MATCHED THEN UPDATE SET value = @v, updated_utc = SYSUTCDATETIME(), updated_by = 'system' WHEN NOT MATCHED THEN INSERT ([key], value, updated_by) VALUES (@k, @v, 'system');`);
 }
-const earlier = async (pool, now) => new Date(Math.min(now.getTime(), new Date((await pool.request().query('SELECT SYSUTCDATETIME() AS n')).recordset[0].n).getTime()));
-const acceptHours = v => { const n = Number(v); return Number.isInteger(n) ? Math.min(72, Math.max(24, n)) : 24; };
+const earlier = async (pool, now, req = () => pool.request()) => new Date(Math.min(now.getTime(), new Date((await req().query('SELECT SYSUTCDATETIME() AS n')).recordset[0].n).getTime()));
+// where each limit cuts, at the time n (the earlier clock): for the runs below, and for what a save of the setting announces
+const cutHour = (n, days) => floorHour(new Date(n.getTime() - days * DAY));
+const cutBeat = (n, days) => new Date(n.getTime() - days * DAY);
+const closeTo = (n, hours) => floorHour(new Date(n.getTime() - hours * HOUR));
 const dateOr = v => (v ? new Date(v) : null);
 
 // --- roll: one bucket, inside a writer transaction
@@ -196,29 +200,38 @@ async function finalizeHour(pool, b, selfId, generation) {
   }, generation);
 }
 
+// the first hour there is anything of, or null: where the closing starts on a database that never closed one
+async function firstHour(req) {
+  const first = (await req().query("SELECT (SELECT MIN(hour_utc) FROM bucket_state) AS b, (SELECT MIN(at_utc) FROM state_transition WHERE kind = 'shown') AS t")).recordset[0];
+  const at = [first.b, first.t].filter(Boolean).map(x => floorHour(new Date(x)).getTime());
+  return at.length ? new Date(Math.min(...at)) : null;
+}
+
 // Close hours up to (now - accept_hours), one hour at a time, at most maxHours per call. Restartable: an hour
 // is done again in full if the boundary did not move past it.
 // "Now" is the earlier of the database's clock and this machine's (E1): samples are timed by this machine, so with either
 // clock ahead of the other the hours would close while their samples are still to come — and a closed hour stays closed.
 async function finalize(pool, { selfId = null, maxHours = 24, ready = () => true, generation = null, now = new Date() } = {}) {
   const req = () => pool.request();
-  const target = floorHour(new Date((await earlier(pool, now)).getTime() - acceptHours(await getSetting(req, 'accept_hours')) * HOUR));
+  const n = await earlier(pool, now);
+  // how late a sample may be is asked for again with every hour, under the lock: a save that raises it takes the same lock
+  // (api.js), so once it is saved no further hour is closed by the value of before
+  const upTo = async rq => closeTo(n, whole('accept_hours', await getSetting(rq, 'accept_hours')));
   let b = dateOr(await getSetting(req, 'finalized_before_utc'));
   if (!b) {
-    const first = (await req().query("SELECT (SELECT MIN(hour_utc) FROM bucket_state) AS b, (SELECT MIN(at_utc) FROM state_transition WHERE kind = 'shown') AS t")).recordset[0];
-    const earliest = [first.b, first.t].filter(Boolean).map(x => floorHour(new Date(x)).getTime());
-    b = new Date(Math.min(target.getTime(), ...earliest));
-    await inTx(pool, tx => setSetting(tx, 'finalized_before_utc', b.toISOString()), generation);
+    const first = await firstHour(req);
+    b = await inTx(pool, async tx => { const to = await upTo(tx); const at = first && first < to ? first : to; await setSetting(tx, 'finalized_before_utc', at.toISOString()); return at; }, generation);
   }
   // an hour closed by an earlier run that stopped before finishing it: finish it first
   const pending = dateOr(await getSetting(req, 'finalize_pending_utc'));
   if (pending) await finalizeHour(pool, pending, selfId, generation);
   let hours = 0;
-  while (b < target && hours < maxHours) {
+  while (hours < maxHours && b < await upTo(req)) {
     const he = new Date(b.getTime() + HOUR);
     // close the hour for writers first (a sample for it from now on is late), then finalize what is in it: nothing can
     // land in it while or after it is finalized. The hour is remembered until it is done (a restart finishes it).
     const closed = await inTx(pool, async tx => {
+      if (he > await upTo(tx)) return false;
       if (!ready()) return false;   // asked for every hour, under the lock: the machine can fall asleep at any time
       const cur = dateOr(await getSetting(tx, 'finalized_before_utc'));
       if (!cur || cur < he) await setSetting(tx, 'finalized_before_utc', he.toISOString());
@@ -232,39 +245,39 @@ async function finalize(pool, { selfId = null, maxHours = 24, ready = () => true
   return { hours, resumed: !!pending, boundary: b.toISOString() };
 }
 
-// Same lower limits as the settings API, so a value written around the API cannot delete what is still needed or loop.
-const LIMITS = { raw_days: [1, 3650, 30], hourly_days: [1, 36500, 730], heartbeat_days: [1, 3650, 7], retention_batch: [100, 100000, 5000] };
-function limited(s, key) {
-  const [lo, hi, def] = LIMITS[key];
-  const v = Number(s[key]);
-  return Number.isInteger(v) ? Math.min(hi, Math.max(lo, v)) : def;
-}
+// The hours whose raw samples may go (of bucket_state b): closed, before @c, and not needed for an hour still open (from @b).
+const RAW_DUE = `b.is_final = 1 AND b.hour_utc < @c
+        AND (@b IS NULL OR b.hour_utc <= (SELECT DATEADD(second, -3600 - COALESCE(NULLIF(s.stale_after_s, 0), 300) - ISNULL(src.interval_s, 0), @b) FROM signal s LEFT JOIN source src ON src.id = s.source_id WHERE s.id = b.signal_id))`;
+const HOURLY_LAST = 'SELECT MAX(y.hour_utc) AS h FROM signal s CROSS APPLY (SELECT TOP (1) hour_utc FROM sample_hourly h WHERE h.signal_id = s.id AND h.hour_utc < @c AND h.is_final = 1 ORDER BY h.hour_utc DESC) y';
 
-async function purge(pool, s, now = new Date(), { generation = null } = {}) {
+// How long each kind is kept is read here, and again inside every transaction that deletes: a save that raises it takes the
+// same lock (api.js), so once it is saved nothing more goes by the value of before.
+async function purge(pool, now = new Date(), { generation = null } = {}) {
   const own = fn => inTx(pool, fn, generation);
-  const batch = limited(s, 'retention_batch');
+  const kept = async (key, req = () => pool.request()) => whole(key, await getSetting(req, key));
+  const batch = await kept('retention_batch');
   // raw: raw_days, but never a sample that an hour still open is judged by: a silent hour asks how long the sample before
   // it holds (hourSeconds). With raw_days short and accept_hours long that sample can be older than raw_days. Per signal:
   // one with a stale rule of a week must not keep everybody's samples for a week.
-  const bnd = await closedFor(pool);
-  const rawCut = floorHour(new Date(now.getTime() - limited(s, 'raw_days') * DAY));
   const out = { sample_raw: 0, bucket_state: 0, sample_hourly: 0, late_samples: 0, heartbeat: 0, notify_outbox: 0, app_session: 0 };
-  // raw: final buckets whose hour ended before the cutoff (hour < cutoff, both whole hours); re-checked under the lock. Each
-  // round goes on from the hour the one before ended in: what is held for its signal is passed once, not in every round
-  let from = null;
+  // raw: final buckets whose hour ended before the cutoff (hour < cutoff, both whole hours); all of it asked again under the
+  // lock (the limit, or how long the signal's samples hold, may have been raised since). Each round goes on behind the last
+  // one of the round before: what stays is passed once, not in every round
+  const due = async (rq, req) => rq.input('c', sql.DateTime2(0), cutHour(now, await kept('raw_days', req))).input('b', sql.DateTime2(0), await closedFor(null, req));
+  let last = null;
   for (let round = 0; round < 1000; round++) {
-    const cands = (await pool.request().input('c', sql.DateTime2(0), rawCut).input('b', sql.DateTime2(0), bnd).input('f', sql.DateTime2(0), from).query(`SELECT TOP (50) signal_id, hour_utc, config_version
-      FROM bucket_state b WITH (READCOMMITTEDLOCK, READPAST, FORCESEEK (ix_bucket_state_work (is_final, hour_utc))) WHERE is_final = 1 AND hour_utc < @c AND hour_utc >= ISNULL(@f, '2000-01-01')
-        AND (@b IS NULL OR hour_utc <= (SELECT DATEADD(second, -3600 - COALESCE(NULLIF(s.stale_after_s, 0), 300) - ISNULL(src.interval_s, 0), @b) FROM signal s LEFT JOIN source src ON src.id = s.source_id WHERE s.id = b.signal_id))
-      ORDER BY hour_utc OPTION (LOOP JOIN)`)).recordset;
+    const cands = (await (await due(pool.request(), () => pool.request())).input('f', sql.DateTime2(0), last && new Date(last.hour_utc)).input('fs', sql.Int, last && last.signal_id).input('fv', sql.Int, last && last.config_version).query(`SELECT TOP (50) signal_id, hour_utc, config_version
+      FROM bucket_state b WITH (READCOMMITTEDLOCK, READPAST, FORCESEEK (ix_bucket_state_work (is_final, hour_utc))) WHERE ${RAW_DUE} AND b.hour_utc >= ISNULL(@f, '2000-01-01')
+        AND (@f IS NULL OR b.hour_utc > @f OR b.signal_id > @fs OR (b.signal_id = @fs AND b.config_version > @fv))
+      ORDER BY hour_utc, signal_id, config_version OPTION (LOOP JOIN)`)).recordset;
     if (!cands.length) break;
-    from = new Date(cands[cands.length - 1].hour_utc);
+    last = cands[cands.length - 1];
     for (const c of cands) {
       const key = q => q.input('s', sql.Int, c.signal_id).input('h', sql.DateTime2(0), new Date(c.hour_utc)).input('v', sql.Int, c.config_version);
       for (;;) {   // one batch per transaction: the writer lock is released between batches
         const done = await own(async req => {
-          const b = (await key(req()).query('SELECT is_final, dirty, applied_seq, max_seq FROM bucket_state WITH (UPDLOCK, ROWLOCK) WHERE signal_id = @s AND hour_utc = @h AND config_version = @v')).recordset[0];
-          if (!b || !b.is_final || b.dirty || String(b.applied_seq) !== String(b.max_seq)) return true;   // not (or no longer) fully summarized: kept
+          const b = (await key(await due(req(), req)).query(`SELECT b.dirty, b.applied_seq, b.max_seq FROM bucket_state b WITH (UPDLOCK, ROWLOCK) WHERE b.signal_id = @s AND b.hour_utc = @h AND b.config_version = @v AND ${RAW_DUE}`)).recordset[0];
+          if (!b || b.dirty || String(b.applied_seq) !== String(b.max_seq)) return true;   // not (or no longer) due, or not fully summarized: kept
           const r = await key(req()).input('e', sql.DateTime2(3), new Date(new Date(c.hour_utc).getTime() + HOUR)).input('n', sql.Int, batch)
             .query('DELETE TOP (@n) FROM sample_raw WHERE signal_id = @s AND observed_utc >= @h AND observed_utc < @e AND config_version = @v');
           out.sample_raw += r.rowsAffected[0];
@@ -277,16 +290,21 @@ async function purge(pool, s, now = new Date(), { generation = null } = {}) {
     }
   }
   // hourly: per signal (the key leads with signal_id)
-  const hourCut = floorHour(new Date(now.getTime() - limited(s, 'hourly_days') * DAY));
-  const old = (await pool.request().input('c', sql.DateTime2(0), hourCut).query('SELECT MAX(y.hour_utc) AS h FROM signal s CROSS APPLY (SELECT TOP (1) hour_utc FROM sample_hourly h WHERE h.signal_id = s.id AND h.hour_utc < @c AND h.is_final = 1 ORDER BY h.hour_utc DESC) y')).recordset[0].h;
-  // written down before the first row goes: a report of a month that lost hours says so, also when the purge was cut short
-  // or hourly_days is raised again later. Up to the last hour that goes, not up to the cut: there may have been nothing there
-  const gone = old && new Date(new Date(old).getTime() + HOUR);
-  if (old) await own(async req => { const was = dateOr(await getSetting(req, 'hourly_purged_before_utc')); if (!was || was < gone) await setSetting(req, 'hourly_purged_before_utc', gone.toISOString()); });
+  const hourCut = async req => cutHour(now, await kept('hourly_days', req));
+  // up to when hours went is written down with them, in the same transaction: a report of a month that lost hours says so, also
+  // when the purge was cut short or hourly_days is raised again later — and of a month that lost none, nothing
+  const old = (await pool.request().input('c', sql.DateTime2(0), await hourCut()).query(HOURLY_LAST)).recordset[0].h;
   if (old) for (const { id } of (await pool.request().query('SELECT id FROM signal')).recordset) {
     for (;;) {
-      const n = await own(async req => (await req().input('s', sql.Int, id).input('c', sql.DateTime2(0), hourCut).input('n', sql.Int, batch)
-        .query('DELETE TOP (@n) FROM sample_hourly WHERE signal_id = @s AND hour_utc < @c AND is_final = 1')).rowsAffected[0]);
+      const n = await own(async req => {
+        const r = (await req().input('s', sql.Int, id).input('c', sql.DateTime2(0), await hourCut(req)).input('n', sql.Int, batch).query(`DECLARE @gone TABLE (h datetime2(0));
+          DELETE TOP (@n) FROM sample_hourly OUTPUT deleted.hour_utc INTO @gone WHERE signal_id = @s AND hour_utc < @c AND is_final = 1;
+          SELECT COUNT(*) AS n, MAX(h) AS h FROM @gone`)).recordset[0];
+        if (!r.n) return 0;
+        const gone = new Date(new Date(r.h).getTime() + HOUR); const was = dateOr(await getSetting(req, 'hourly_purged_before_utc'));
+        if (!was || was < gone) await setSetting(req, 'hourly_purged_before_utc', gone.toISOString());
+        return r.n;
+      });
       out.sample_hourly += n;
       if (n < batch) break;
     }
@@ -298,7 +316,7 @@ async function purge(pool, s, now = new Date(), { generation = null } = {}) {
     if (n < batch) break;
   }
   for (;;) {
-    const n = await own(async req => (await req().input('b', sql.DateTime2(3), new Date(now.getTime() - limited(s, 'heartbeat_days') * DAY)).input('n', sql.Int, batch).query('DELETE TOP (@n) FROM heartbeat WHERE at_utc < @b')).rowsAffected[0]);
+    const n = await own(async req => (await req().input('b', sql.DateTime2(3), cutBeat(now, await kept('heartbeat_days', req))).input('n', sql.Int, batch).query('DELETE TOP (@n) FROM heartbeat WHERE at_utc < @b')).rowsAffected[0]);
     out.heartbeat += n;
     if (n < batch) break;
   }
@@ -347,14 +365,14 @@ function createMaintenance({ pool, log = () => {}, now = () => new Date(), selfI
       // (rows are written every minute; only a closed hour is an event — the memory of the last 300 events would hold nothing else)
       if (f.hours || f.resumed) log({ event: 'rollup', rows: rolled, hours: f.hours });
     }
-    const tz = s.display_tz || 'Asia/Seoul';
+    const tz = zoneOr(s.display_tz);   // (a name that is none would throw here: never purged again)
     const lp = localParts(n, tz);
     // from retention_hour_local on, once a local day (>=, not ==: a machine that is off every day during that hour would
     // otherwise never purge)
-    if (lp.hour >= Number(s.retention_hour_local ?? 3) && s.last_purge_local_date !== lp.date) {
+    if (lp.hour >= whole('retention_hour_local', s.retention_hour_local) && s.last_purge_local_date !== lp.date) {
       if (!ready()) return { skipped: 'no_cycle' };
       const t0 = Date.now();
-      const r = await purge(pool, s, await earlier(pool, n), { generation });   // by the earlier clock: nothing is deleted before its time
+      const r = await purge(pool, await earlier(pool, n), { generation });   // by the earlier clock: nothing is deleted before its time
       last.purge = { at_utc: new Date().toISOString(), ms: Date.now() - t0, rows: Object.values(r).reduce((a, x) => a + (Number(x) || 0), 0) };
       await inTx(pool, req => setSetting(req, 'last_purge_local_date', lp.date), generation);
       log({ event: 'purge', local_date: lp.date, ...r });
@@ -366,11 +384,33 @@ function createMaintenance({ pool, log = () => {}, now = () => new Date(), selfI
 // The boundary of the closed hours as a reader may use it: hours before it are final for every signal. The boundary is read
 // first and the hour being closed after it: whatever the closing does in between, an hour then is read either as closed
 // or as open, never both and never neither.
-async function closedFor(pool) {
-  const req = () => pool.request();
+async function closedFor(pool, req = () => pool.request()) {
   const b = dateOr(await getSetting(req, 'finalized_before_utc'));
   const pend = dateOr(await getSetting(req, 'finalize_pending_utc'));
   return b && pend && pend < b ? pend : b;
+}
+
+// What lowering a limit does at the next run, for the person who is about to save it: by the rules the runs use. Of now —
+// by the time of the run the clock has moved on a little. before_utc: the end of the last hour that goes (heartbeats: the
+// cut); null: nothing is that old yet. Not everything before it has to go: raw samples an open hour is judged by stay.
+async function lowering(req, key, to, now = new Date()) {
+  const n = await earlier(null, now, req);
+  const out = { at_utc: n.toISOString() };
+  if (key === 'accept_hours') {
+    const from = await closedFor(null, req) || await firstHour(req); const before = closeTo(n, to);
+    const more = from && before > from;
+    return { kind: 'close', ...out, from_utc: more ? from.toISOString() : null, before_utc: more ? before.toISOString() : null };
+  }
+  let last = null;
+  if (key === 'raw_days') {
+    last = (await req().input('c', sql.DateTime2(0), cutHour(n, to)).input('b', sql.DateTime2(0), await closedFor(null, req))
+      .query(`SELECT TOP (1) b.hour_utc AS h FROM bucket_state b WHERE ${RAW_DUE} AND b.dirty = 0 AND b.applied_seq = b.max_seq ORDER BY b.hour_utc DESC`)).recordset[0];
+  } else if (key === 'hourly_days') last = (await req().input('c', sql.DateTime2(0), cutHour(n, to)).query(HOURLY_LAST)).recordset[0];
+  else if (key === 'heartbeat_days') {
+    const cut = cutBeat(n, to);
+    return { kind: 'delete', ...out, before_utc: (await req().input('c', sql.DateTime2(3), cut).query('SELECT TOP (1) 1 AS x FROM heartbeat WHERE at_utc < @c')).recordset.length ? cut.toISOString() : null };
+  }
+  return { kind: 'delete', ...out, before_utc: last && last.h ? new Date(new Date(last.h).getTime() + HOUR).toISOString() : null };
 }
 
 // Seconds per state of the hours not closed yet, [from, to) with `from` a whole hour: Map(signal id -> [{ h, secs }]), by the
@@ -442,4 +482,4 @@ async function daily(pool, signalId, tzWindows = 'Korea Standard Time', tz = 'As
   return [...byDate.values()].sort((x, y) => (x.local_date < y.local_date ? -1 : 1));
 }
 
-module.exports = { SYSTEM_SIGNAL, roll, finalize, purge, createMaintenance, daily, closedFor, liveSeconds, inForce, shownIn, SHOWN_COLS, stateSeconds, keyOf, localParts, writerLock, adminLock, LIMITS, HOUR };
+module.exports = { SYSTEM_SIGNAL, roll, finalize, purge, createMaintenance, daily, closedFor, liveSeconds, inForce, shownIn, SHOWN_COLS, stateSeconds, keyOf, localParts, writerLock, adminLock, HOUR, lowering };

@@ -8,7 +8,7 @@ const reads = require('../src/server/reads');
 const { roll, finalize, purge, daily, inForce, liveSeconds, createMaintenance } = require('../src/server/retention');
 const { platformAlive, markStopped } = require('../src/server/db');
 const { settings, createEngine } = require('../src/server/engine');
-const { skipNoDb, freshDb, startApp, client, catIds, stateOf, sleep } = require('./helpers');
+const { skipNoDb, freshDb, startApp, client, catIds, stateOf, sleep, purgeWith } = require('./helpers');
 const { createFakeTarget } = require('../tools/fake-target');
 
 const MIN = 60e3; const HOUR = 60 * MIN;
@@ -365,7 +365,7 @@ test('a purge goes past what it keeps for one signal, once, and takes the rest',
     for (const [id, back] of [[slow, 144], [other, 124]]) await t.q(`WITH h AS (SELECT TOP (120) ROW_NUMBER() OVER (ORDER BY (SELECT 1)) AS i FROM sys.all_columns)
       INSERT bucket_state (signal_id, hour_utc, config_version, is_final, dirty, max_seq, applied_seq) SELECT ${id}, DATEADD(hour, i - ${back}, '${b.toISOString().slice(0, 19)}'), 1, 1, 0, 1, 1 FROM h; SELECT 1 AS x`);
     let rounds = 0; sql.Request.prototype.query = function (q, ...x) { if (/ix_bucket_state_work/.test(q) && /TOP \(50\)/.test(q)) rounds++; return query.call(this, q, ...x); };
-    await purge(t.pool, { ...(await settings(t.pool)), raw_days: '1' });
+    await purgeWith(t.pool, { raw_days: '1' });
     const left = Object.fromEntries((await t.q('SELECT signal_id, COUNT(*) AS n FROM bucket_state WHERE is_final = 1 GROUP BY signal_id')).map(r => [r.signal_id, r.n]));
     assert.deepStrictEqual([left[slow], left[other] || 0], [120, 0]); assert.ok(rounds <= 5, `${rounds} rounds`);
   } finally { sql.Request.prototype.query = query; await t.close(); }
@@ -382,9 +382,9 @@ test('a sample that an open hour is still judged by is kept, however short raw_d
     await roll(t.pool); await finalize(t.pool, { maxHours: 3 });   // closed up to 3:00
     const secs = async () => (await liveSeconds(t.pool, new Date(t.T0 + 3 * HOUR), new Date(t.T0 + 4 * HOUR), sig)).get(sig)[0].secs;
     const want = await secs(); assert.ok(want.green >= 3600, JSON.stringify(want));
-    await purge(t.pool, { ...(await settings(t.pool)), raw_days: '1' });
+    await purgeWith(t.pool, { raw_days: '1' });
     assert.deepStrictEqual(await secs(), want); assert.strictEqual(await t.rows('sample_raw', `signal_id = ${sig} AND observed_utc < DATEADD(hour, 3, '${new Date(t.T0).toISOString().slice(0, 23)}')`) >= 1, true);
-    await purge(t.pool, { ...(await settings(t.pool)), raw_days: '1' }, new Date()); await finalize(t.pool, { maxHours: 5 }); await purge(t.pool, { ...(await settings(t.pool)), raw_days: '1' });
+    await purgeWith(t.pool, { raw_days: '1' }, new Date()); await finalize(t.pool, { maxHours: 5 }); await purgeWith(t.pool, { raw_days: '1' });
     assert.ok(await t.rows('sample_raw', `signal_id = ${sig}`) < 4, 'and goes when it is not needed any more');
   } finally { await t.close(); }
 });
@@ -409,7 +409,7 @@ test('an engine that has been replaced closes, sums and deletes nothing', { skip
     const refused = { code: 'ESUPERSEDED' };
     await assert.rejects(roll(t.pool, { generation }), refused);
     await assert.rejects(finalize(t.pool, { generation }), refused);
-    await assert.rejects(purge(t.pool, await settings(t.pool), new Date(), { generation }), refused);
+    await assert.rejects(purge(t.pool, new Date(), { generation }), refused);
     await assert.rejects(createMaintenance({ pool: t.pool, generation })(await settings(t.pool)), refused);
     assert.deepStrictEqual([await t.get('finalized_before_utc') || null, await t.rows('late_samples'), await t.rows('bucket_state', 'dirty = 0')], [null, 1, 0]);
     assert.ok(await roll(t.pool, { generation: () => next.generation }) > 0, 'the one that took over does');
@@ -420,16 +420,17 @@ test('a month that lost hours says so, also when hourly_days is raised again', {
   const t = await setup('e1j', { ageH: 60 });
   try {
     await t.signal(await t.source(), 's'); await t.run(3); await roll(t.pool); await finalize(t.pool, { maxHours: 100 });
-    const s = await settings(t.pool);
     assert.strictEqual(await t.get('hourly_purged_before_utc') || null, null);
-    await purge(t.pool, { ...s, hourly_days: '730' }); assert.strictEqual(await t.get('hourly_purged_before_utc') || null, null, 'nothing to delete: nothing written down');
-    // cut short right after the first delete would begin: it is written down before
+    await purgeWith(t.pool, { hourly_days: '730' }); assert.strictEqual(await t.get('hourly_purged_before_utc') || null, null, 'nothing to delete: nothing written down');
+    // it is written down with the rows that go: a purge cut short before any of them went has taken nothing from a report
     const query = sql.Request.prototype.query;
     sql.Request.prototype.query = function (text, ...r) { if (/DELETE TOP \(@n\) FROM sample_hourly/.test(text)) return Promise.reject(Object.assign(new Error('gone'), { code: 'ESOCKET' })); return query.call(this, text, ...r); };
-    try { await assert.rejects(purge(t.pool, { ...s, hourly_days: '1' }), { code: 'ESOCKET' }); } finally { sql.Request.prototype.query = query; }
+    try { await assert.rejects(purgeWith(t.pool, { hourly_days: '1' }), { code: 'ESOCKET' }); } finally { sql.Request.prototype.query = query; }
+    assert.strictEqual(await t.get('hourly_purged_before_utc') || null, null);
+    const last = +(await t.q('SELECT MAX(hour_utc) AS h FROM sample_hourly WHERE is_final = 1 AND hour_utc < DATEADD(hour, -24, SYSUTCDATETIME())'))[0].h;
+    await purgeWith(t.pool, { hourly_days: '1' }); assert.ok(await t.rows('sample_hourly') < 60);
     const gone = await t.get('hourly_purged_before_utc'); assert.strictEqual(Date.parse(gone) % HOUR, 0); assert.ok(Date.now() - Date.parse(gone) < 26 * HOUR);
-    assert.strictEqual(Date.parse(gone), +(await t.q('SELECT MAX(hour_utc) AS h FROM sample_hourly WHERE is_final = 1 AND hour_utc < DATEADD(hour, -24, SYSUTCDATETIME())'))[0].h + HOUR, 'the last hour that goes');
-    await purge(t.pool, { ...s, hourly_days: '1' }); assert.ok(await t.rows('sample_hourly') < 60);
+    assert.strictEqual(Date.parse(gone), last + HOUR, 'the last hour that went');
     const month = new Date(Date.parse(gone) - HOUR + 9 * HOUR).toISOString().slice(0, 7);
     const m = await reads.monthly(t.pool, month); assert.strictEqual(m.kept_from_utc, gone); assert.notStrictEqual(m.history, 'complete');
     await assert.rejects(t.c.put('/api/v1/admin/settings/hourly_purged_before_utc', { value: '2020-01-01T00:00:00.000Z' }), e => e.status === 400);

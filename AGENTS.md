@@ -51,6 +51,7 @@ src/server/
   secrets.js tlsconf.js auth.js loginlimit.js redact.js    DPAPI secrets file, PFX, scrypt, throttling, masking
   bundle.js configcli.js    configuration bundles: shape, placeholders, the import through the forms' row write; its CLI client
   backup.js          copy-only backup, restore check into a throwaway copy
+  settings.js        the settings' limits, defaults and rules (pure): what may be saved, how a stored value is read
   presets.js         boards and SQL presets created on first start
   control.js logger.js gate.js assets.js build-info.js
 src/web/             React (esbuild, hash router). strings.js = every Korean text. *.mjs = pure logic with node tests
@@ -124,7 +125,9 @@ triggers of its own to the MMP database.
   `reasons.js` (`REASONS` / `EVENT_WORDS`) or `ops/common.ps1` (`$script:MmpCodes`); a new *start refusal* also to
   `$script:MmpRefusals` there (or the scripts wait for a `ready` that never comes) and to operations.md's table; a new
   field of an event that may be shared to `SAFE_EVENT_KEYS` in `diagnostics.js`.
-- *A setting*: `SETTING_LIMITS` in `api.js`, seed in the migration, `SAFE_SETTINGS` if it may be shared, operations.md.
+- *A setting*: `LIMITS` and `FALLBACK` in `settings.js` (and `CONFIRM_DECREASE` when lowering it takes something away: then also
+  `lowering` in `retention.js`), seed in the migration, `SAFE_SETTINGS` if it may be shared, its words in `strings.js`
+  (`set.<key>`, `set.h.`, `set.w.`, `set.u.`) and its place in `src/web/settings.jsx`, operations.md.
 - *An environment variable*: take it from the `env` object the caller passes (`process.env` only as a parameter's
   default) — `main.js` passes the environment with the secrets file laid over it, and a direct `process.env` read
   would miss that. Name it `MMP_…`, document it in operations.md ("Settings and secrets"), add a *setting* to `SETTINGS` in `envfile.js` (the names the

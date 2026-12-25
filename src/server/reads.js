@@ -4,8 +4,9 @@
 // here, by the local start of each UTC hour in the validated display_tz (any offset, also 30/45 minutes and DST): an
 // hour belongs to the day/month in which it starts locally, and seconds are never split at local midnight.
 const { sql } = require('./db');
-const { keyOf, localParts, HOUR, SYSTEM_SIGNAL, LIMITS, SHOWN_COLS, inForce, closedFor, liveSeconds } = require('./retention');
+const { keyOf, localParts, HOUR, SYSTEM_SIGNAL, SHOWN_COLS, inForce, closedFor, liveSeconds } = require('./retention');
 const { localToUtc } = require('./maintenance');
+const { whole, zoneOr } = require('./settings');
 const { staleAfterMs, silenceLimitMs } = require('./rag');
 
 const DAY = 24 * HOUR;
@@ -27,8 +28,7 @@ const ceilHour = d => new Date(Math.ceil(d.getTime() / HOUR) * HOUR);
 
 async function displayTz(pool) {
   const v = (await pool.request().query("SELECT value FROM setting WHERE [key] = 'display_tz'")).recordset.map(r => r.value)[0];
-  if (!v) return 'Asia/Seoul';
-  try { new Intl.DateTimeFormat('en', { timeZone: v }); return v; } catch { return 'Asia/Seoul'; }
+  return zoneOr(v);
 }
 async function closedBefore(pool) {
   const v = (await pool.request().query("SELECT value FROM setting WHERE [key] = 'finalized_before_utc'")).recordset.map(r => r.value)[0];
@@ -411,8 +411,7 @@ async function monthly(pool, month) {
   // what is kept of the month: finalized hours older than hourly_days are purged (retention.js) — before that
   // boundary the month may have lost hours; a month that ends before it has lost them all
   // (as retention reads the setting, and by the hours that are the month's: [h0, h1))
-  const [hlo, hhi, hdef] = LIMITS.hourly_days;
-  const hd = /^\d+$/.test(String(head.hd || '')) ? Math.min(hhi, Math.max(hlo, Number(head.hd))) : hdef;
+  const hd = whole('hourly_days', head.hd);
   // (and never earlier than what a purge has already taken: raising the setting brings nothing back)
   const kept = Math.max(dbNow.getTime() - hd * 86400e3, head.gone ? new Date(head.gone).getTime() || 0 : 0);
   // (judged by today's setting: "gone" only when no hour of the month is left to show — a setting lowered before the

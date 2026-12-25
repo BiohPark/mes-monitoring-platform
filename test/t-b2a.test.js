@@ -192,8 +192,8 @@ test('Review fixes: wall boards, rotations, saves that move forward, settings, r
     const now2 = await c.put(`/api/v1/admin/targets/${t.id}`, { name: 'fwd2', expected_updated_utc: was });
     assert.ok(new Date(now2.updated_utc) > new Date(was), 'later than the value the editor read');
     // settings: the value replaced is read in the save; a stale editor is refused
-    await c.put('/api/v1/admin/settings/cycle_s', { value: '11' });
-    await assert.rejects(c.put('/api/v1/admin/settings/cycle_s', { value: '12', expected_value: '10' }), e => e.status === 409 && e.body.current.value === '11');
+    await c.put('/api/v1/admin/settings/cycle_s', { value: '9' });
+    await assert.rejects(c.put('/api/v1/admin/settings/cycle_s', { value: '8', expected_value: '10' }), e => e.status === 409 && e.body.current.value === '9');
     const aud = (await pool.request().query("SELECT TOP (1) before_json FROM audit_log WHERE entity = 'setting' AND entity_id = 'cycle_s' ORDER BY id DESC")).recordset[0];
     assert.deepStrictEqual(JSON.parse(aud.before_json), { value: '10' });
     // a one-time window given without an offset is UTC, whatever the server's zone

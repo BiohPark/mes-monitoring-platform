@@ -5,6 +5,7 @@ import { useEffect, useRef, useState } from 'react';
 import { t, hasKey } from './strings';
 import { api, useApi, go, href, full, wallOf, zonedToUtc, displayTz } from './lib';
 import { FORMS } from './forms';
+import { settingName } from './settings';
 import { TABS, diff, parse, text, clip, nameOf, isVersion } from './changes.mjs';
 
 const FILTERS = ['entity', 'entity_id', 'actor', 'action', 'from', 'to'];
@@ -13,7 +14,7 @@ const ACTIONS = ['create', 'update', 'revert', 'ack', 'unack', 'ack_expired', 't
 const PAGE = 50;
 const word = (kind, k) => (hasKey(`audit.${kind}.${k}`) ? t(`audit.${kind}.${k}`) : String(k ?? ''));
 // (names of what is in no form)
-const LABELS = { app_user: { source: 'audit.f.source', reason: 'audit.f.reason' } };
+const LABELS = { setting: { value: 'set.col.value' }, app_user: { source: 'audit.f.source', reason: 'audit.f.reason' } };
 export const fieldLabel = (entity, path) => { const tab = TABS[entity]; const f = tab && FORMS[tab] && (FORMS[tab].fields || []).find(x => x.key === path); const k = f ? f.label : (LABELS[entity] || {})[path]; return k ? t(k) : null; };
 const shown = v => { if (typeof v === 'string' && /^dir_[a-z_]+$/.test(v)) { const k = `audit.reason.${v}`; const w = t(k); if (w !== k) return w; }   // why a sign-in failed
   const s = text(v); return s == null || s === '' ? t('common.none') : s; };
@@ -24,7 +25,7 @@ function Row({ r, board, onRevert, busy }) {
   const d = r.action === 'create' ? diff(null, after).filter(x => x.after != null) : diff(before, after);
   const one = r.action !== 'create' && d.length === 1 ? d[0] : null;
   const label = p => fieldLabel(r.entity, p) || p;
-  const name = nameOf(r, before, after);
+  const name = r.entity === 'setting' ? settingName(nameOf(r, before, after)) : nameOf(r, before, after);
   const head = <><span className="when">{full(r.at_utc)}</span> · <b>{r.actor}</b> · {word('entity', r.entity)}{name ? ` 「${name}」` : ''}{r.entity === 'rag_policy' && name !== String(r.entity_id) ? ` #${r.entity_id}` : ''} {word('action', r.action)}
     {one ? <> · {label(one.path)} <span className="was">{clip(shown(one.before), 60)}</span> → <span className="is">{clip(shown(one.after), 60)}</span></> : null}
     {!one && d.length > 0 && r.action !== 'create' ? ` · ${t('audit.n_fields', { n: d.length })}` : ''}{lost ? ` · ${t('audit.unreadable')}` : ''}</>;
@@ -35,6 +36,7 @@ function Row({ r, board, onRevert, busy }) {
     <div className="scroll"><table className="diff"><thead><tr><th scope="col">{t('audit.col.field')}</th><th scope="col">{t('audit.col.before')}</th><th scope="col">{t('audit.col.after')}</th></tr></thead>
       <tbody>{d.slice(0, 40).map(x => <tr key={x.path}><th scope="row">{fieldLabel(r.entity, x.path) || <code>{x.path}</code>}</th>
         <td title={text(x.before) || undefined}>{clip(shown(x.before))}</td><td title={text(x.after) || undefined}>{clip(shown(x.after))}</td></tr>)}</tbody></table></div>
+    {r.entity === 'setting' ? <p><a href={href(['admin', 'settings'])}>{t('audit.to_settings')}</a></p> : null}
     {d.length > 40 ? <p className="muted">{t('audit.more_fields', { n: d.length - 40 })}</p> : null}
   </details>{revert}</li>;
 }

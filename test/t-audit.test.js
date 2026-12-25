@@ -33,7 +33,7 @@ test('Audit: filters, half-open time range, paging without gaps, export (CSV, cu
     const t1 = await c.post('/api/v1/admin/targets', { name: 'audit-t1' });
     await c2.post('/api/v1/admin/targets', { name: 'audit-t2' });
     await c.put(`/api/v1/admin/targets/${t1.id}`, { name: 'audit-t1b' });
-    await c2.put('/api/v1/admin/settings/cycle_s', { value: '20' });
+    await c2.put('/api/v1/admin/settings/cycle_s', { value: '9' });
     // rows at known times, and rows a script might have written: a secret-looking key, text that is not JSON, a formula
     const ins = (actor, action, entity, id, before, after, at) => pool.request().input('a', sql.NVarChar(64), actor).input('ac', sql.NVarChar(32), action).input('e', sql.NVarChar(32), entity).input('id', sql.NVarChar(64), id)
       .input('b', sql.NVarChar(sql.MAX), before).input('af', sql.NVarChar(sql.MAX), after).input('at', sql.DateTime2(3), new Date(at)).query('INSERT audit_log (at_utc, actor, action, entity, entity_id, before_json, after_json) VALUES (@at, @a, @ac, @e, @id, @b, @af)');

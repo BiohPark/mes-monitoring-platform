@@ -186,8 +186,8 @@ not in the release folder you installed from.
    *Installed without `-SecretsFile`?* Then MMP does not read that file: set each one as a machine variable instead, with
    typed input (the command is in operations.md "Settings and secrets"), and restart the task the same way.
 2. **Where HTTP collection may go** — the setting `http_allow`. Its default `loopback,private` already covers this
-   machine and the private address ranges; nothing outside the list is contacted. There is no screen for settings: to
-   change it see operations.md "Where collection may connect, and how" and "Retention" (the settings API). An HTTP
+   machine and the private address ranges; nothing outside the list is contacted. Change
+   it under 관리 → 설정; what may be listed is in operations.md "Where collection may connect, and how". An HTTP
    source normally only reads (`GET`); one configured to `POST` can change its target: the draft test refuses to send one, and the saved source's
    test under 진단 asks first.
 3. **대상** (targets) — one per server or system: a name your team uses.

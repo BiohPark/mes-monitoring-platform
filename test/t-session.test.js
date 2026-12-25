@@ -107,7 +107,7 @@ test('Session: kept in the database — outlives a restart, ends by the database
     // purge: rows that ended more than a day ago
     const old = await signIn(app.base); const recent = await signIn(app.base);
     await move(pool, old, { expiresS: -2 * D }); await move(pool, recent, { expiresS: -H });
-    const out = await purge(pool, await settings(pool));
+    const out = await purge(pool);
     assert.ok(out.app_session >= 1);
     assert.deepStrictEqual([await rowOf(pool, old), !!(await rowOf(pool, recent))], [undefined, true]);
   } finally { await app.close(); await pool.close(); }

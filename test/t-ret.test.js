@@ -5,8 +5,8 @@
 // Write contract (S-29): late samples, retry cursor, config version, one storage writer with the job running alongside.
 const test = require('node:test');
 const assert = require('node:assert');
-const { sql, skipNoDb, freshDb, startApp, client, catIds } = require('./helpers');
-const { roll, finalize, purge, daily, stateSeconds, localParts } = require('../src/server/retention');
+const { sql, skipNoDb, freshDb, startApp, client, catIds, purgeWith } = require('./helpers');
+const { roll, finalize, daily, stateSeconds, localParts } = require('../src/server/retention');
 const { createFakeTarget } = require('../tools/fake-target');
 
 const HOUR = 3600e3, DAY = 24 * HOUR;
@@ -83,7 +83,7 @@ test('T-RET: roll, finalize, purge and KST daily aggregates', { skip: skipNoDb, 
     const s = { raw_days: '30', hourly_days: '730', heartbeat_days: '7', retention_batch: '500' };
     const before = (await q(pool, `SELECT COUNT(*) AS n FROM sample_raw WHERE observed_utc >= '2026-10-31T18:00:00'`))[0].n;
     const hourlyBefore = (await q(pool, 'SELECT COUNT(*) AS n FROM sample_hourly'))[0].n;
-    const p = await purge(pool, s, END);
+    const p = await purgeWith(pool, s, END);
     assert.ok(p.sample_raw > 0 && p.bucket_state > 0);
     assert.strictEqual((await q(pool, `SELECT COUNT(*) AS n FROM sample_raw WHERE observed_utc < '2026-10-31T18:00:00'`))[0].n, 0, 'older than raw_days: gone');
     assert.strictEqual((await q(pool, `SELECT COUNT(*) AS n FROM sample_raw WHERE observed_utc >= '2026-10-31T18:00:00'`))[0].n, before, 'inside raw_days: kept');
@@ -96,7 +96,7 @@ test('T-RET: roll, finalize, purge and KST daily aggregates', { skip: skipNoDb, 
     await pool.request().query(`INSERT bucket_state (signal_id, hour_utc, config_version, is_final, dirty, max_seq) VALUES (${sid}, '2026-09-02T00:00:00', 1, 1, 1, 5);
       INSERT sample_raw (signal_id, observed_utc, generation, config_version, value, quality) VALUES (${sid}, '2026-09-02T00:10:00', 1, 1, 1, 0);
       INSERT sample_hourly (signal_id, hour_utc, config_version, ok_count, target_fail_count, collector_fail_count, is_final) VALUES (${sid}, '2026-09-03T00:00:00', 1, 1, 0, 0, 0)`);
-    await purge(pool, { ...s, hourly_days: '1' }, END);
+    await purgeWith(pool, { ...s, hourly_days: '1' }, END);
     assert.strictEqual((await q(pool, `SELECT COUNT(*) AS n FROM sample_raw WHERE observed_utc < '2026-10-01'`))[0].n, 2);
     assert.strictEqual((await q(pool, `SELECT COUNT(*) AS n FROM sample_hourly WHERE hour_utc = '2026-09-03T00:00:00'`))[0].n, 1, 'not final: kept');
   } finally { await pool.close(); }

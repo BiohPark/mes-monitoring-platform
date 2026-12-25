@@ -17,7 +17,7 @@ const { parsePolicy } = require('./collectors/dest');
 const rag = require('./rag');
 const { readAsset, typeOf, inSea } = require('./assets');
 const { probeHost } = require('./hostcheck');
-const { daily, writerLock, adminLock, SYSTEM_SIGNAL } = require('./retention');
+const { daily, writerLock, adminLock, lowering, SYSTEM_SIGNAL } = require('./retention');
 const bundle = require('./bundle');
 const reads = require('./reads');
 const maintView = require('./maint-view');
@@ -33,15 +33,7 @@ const POLICY_DEFAULT = { direction: 'high', amber_on: null, red_on: null, inclus
 const SESSION = { person: { idle: 12 * 3600, max: 7 * 86400, renew: 300, cap: 20, cookie: 7 * 86400 }, directory: { idle: 14 * 3600, max: 14 * 3600, renew: 300, cap: 20, cookie: 14 * 3600 }, wall: { idle: 30 * 86400, max: 0, renew: 300, cap: 100, cookie: 400 * 86400 } };
 const sha = v => crypto.createHash('sha256').update(v).digest();
 const WIDGETS = ['category_tiles', 'red_list', 'unknown_gray_list', 'problem_list', 'platform_status', 'signal_table'];
-// whole-number settings: [min, max]. Lower limits keep retention from deleting unrolled data or looping on DELETE TOP (0).
-const SETTING_LIMITS = {
-  cycle_s: [1, 3600],
-  self_stale_s: [6, 86400],   // the browser polls the summary every 5 s: a shorter limit would flash 「데이터가 멈춤」 while the loop runs
-  raw_days: [1, 3650], hourly_days: [1, 36500], heartbeat_days: [1, 3650], retention_hour_local: [0, 23], retention_batch: [100, 100000], buffer_max: [0, 1000000], collect_max: [1, 64],
-  ack_expire_h: [0, 168],   // an acknowledgement ends after this many hours; 0: it does not
-  accept_hours: [24, 72],   // samples for older hours are late (not summarized); raising it never reopens a closed hour
-};
-const SYSTEM_SETTINGS = ['finalized_before_utc', 'finalize_pending_utc', 'engine_generation', 'last_purge_local_date', 'stopped_utc', 'hourly_purged_before_utc'];
+const settings = require('./settings');   // what may be saved, how a stored value is read
 const { SECRETISH, hasSecret, maskText, changedKeys, csvCell } = require('./redact');
 const { BOARDS: PRESETS } = require('./presets');
 const PRESET_UIDS = new Set(PRESETS.map(b => b.uid.toLowerCase()));
@@ -462,8 +454,6 @@ function createApi({ pool, engine, log = () => {}, cookieSecure: cookieSecureOpt
   app.get('/api/v1/me', { preHandler: anyRole }, async req => ({ login: req.user.login, role: req.user.role, auth: req.user.auth, ...(req.user.role === 'wall' ? { wall_board_uid: wallHome(req.user) } : {}) }));
 
   // --- read side
-  // the site's rule for how long an acknowledgement lasts: the setting as a whole number in its range — anything else stored there (a blank, a word) is 8
-  const ackRule = raw => (typeof raw === 'string' && /^\d{1,3}$/.test(raw) && Number(raw) <= 168 ? Number(raw) : 8);
   // alerts: also each signal's alert that is not closed (the newest), read in the same batch — one connection
   async function signalRows(alerts = false) {
     // the signals the engine works on (engine.js active()): signal, target and its source switched on
@@ -537,7 +527,7 @@ function createApi({ pool, engine, log = () => {}, cookieSecure: cookieSecureOpt
         // A7: data used against the Express limit (Amber at 70 %); not part of the platform's state or health
         capacity: cap && cap.state ? { state: cap.state, pct: cap.last_value == null ? null : Math.round(cap.last_value * 10) / 10, reason_code: cap.last_reason_code, at_utc: cap.last_sample_utc } : null,
         last_heartbeat_utc: h ? h.at_utc : null, cycle_ms: h ? h.cycle_ms : null, process_start_utc: h ? h.process_start_utc : null, restart_count: h ? h.restart_count : null,
-        self_stale_s: Number(set.self_stale_s || 30), display_tz: set.display_tz || 'Asia/Seoul', ack_expire_h: ackRule(set.ack_expire_h),
+        self_stale_s: settings.whole('self_stale_s', set.self_stale_s), display_tz: settings.zoneOr(set.display_tz), ack_expire_h: settings.ackHours(set.ack_expire_h),
         health: healthOf(), last_full_save_utc: engine.health.lastFullSaveMs ? new Date(engine.health.lastFullSaveMs).toISOString() : null, save_failures: engine.health.lastSaveFailures,
       },
     };
@@ -622,7 +612,7 @@ function createApi({ pool, engine, log = () => {}, cookieSecure: cookieSecureOpt
     if (body.note != null && !noteOf(body.note)) invalid.note = [`note must be 1..${reads.NOTE_MAX} characters of plain text`];
     if (body.expires_in_h != null && !isInt(body.expires_in_h, 0, 168)) invalid.expires_in_h = ['expires_in_h must be 0..168 (0: the acknowledgement does not end)'];
     if (Object.keys(invalid).length) return { invalid };
-    const rule = ackRule(((await txReq().query("SELECT value FROM setting WHERE [key] = 'ack_expire_h'")).recordset[0] || {}).value);
+    const rule = settings.ackHours(((await txReq().query("SELECT value FROM setting WHERE [key] = 'ack_expire_h'")).recordset[0] || {}).value);
     let hours = body.expires_in_h;
     if (hours == null) hours = rule;
     else if (user.role !== 'admin') {
@@ -744,8 +734,7 @@ function createApi({ pool, engine, log = () => {}, cookieSecure: cookieSecureOpt
   const poolReq = () => pool.request();
   async function fcmRows(req = poolReq) { return (await req().query('SELECT source_type, reason_code, overridable FROM failure_class_map')).recordset; }
   async function exists(table, id, req = poolReq) { return (typeof id === 'number' || /^\d+$/.test(String(id))) && isInt(Number(id), 1, 2147483647) && (await req().input('id', sql.Int, Number(id)).query(`SELECT 1 AS x FROM ${table} WHERE id = @id`)).recordset.length === 1; }
-  const siteTz = async (req = poolReq) => { const v = ((await req().query("SELECT value FROM setting WHERE [key] = 'display_tz'")).recordset[0] || {}).value; return validTz(v) ? v : 'Asia/Seoul'; };
-  const validTz = z => { try { new Intl.DateTimeFormat('en', { timeZone: z }); return typeof z === 'string' && z.length <= 64; } catch { return false; } };
+  const siteTz = async (req = poolReq) => { const v = ((await req().query("SELECT value FROM setting WHERE [key] = 'display_tz'")).recordset[0] || {}).value; return settings.zoneOr(v); };
 
   // a name: required, and no longer than its column (said here, not by a truncation error from the database)
   const nameErr = (o, errs, max = 128) => { if (!o.name || typeof o.name !== 'string') errs.push('name is required'); else if (o.name.length > max) errs.push(`name must be at most ${max} characters`); };
@@ -937,7 +926,7 @@ function createApi({ pool, engine, log = () => {}, cookieSecure: cookieSecureOpt
         else if (!tables[o.scope]) errs.push('scope must be all, service_group, target or signal');
         else if (!(await exists(tables[o.scope], o.scope_id, req))) errs.push(`scope_id: no such ${o.scope}`);   // existence only: a window over something switched off may still be edited
         if (o.tz == null || o.tz === '') o.tz = await siteTz(req);   // a new window without one: the site's display zone
-        if (!validTz(o.tz)) errs.push('tz must be a time zone name such as Asia/Seoul');
+        if (!settings.usable(o.tz)) errs.push('tz must be a time zone name such as Asia/Seoul');
         if (o.kind === 'once') {
           // whole seconds, as stored (datetime2(0)): checked on what the database will keep
           const utc = v => (typeof v === 'string' && /^\d{4}-\d\d-\d\d[T ]/.test(v.trim()) && !/(Z|[+-]\d\d:?\d\d)$/i.test(v.trim()) ? `${v.trim().replace(' ', 'T').replace(/T(\d):/, 'T0$1:')}Z` : v);   // no offset: UTC, not the server's zone
@@ -996,7 +985,7 @@ function createApi({ pool, engine, log = () => {}, cookieSecure: cookieSecureOpt
   }));
   const bad = (errs, fields) => ({ status: 400, body: { error: 'invalid', errors: errs, fields } });
   mwWrite('/api/v1/maintenance/quick', async ({ body, admin: isAdmin, login, now, txReq }) => {
-    const cycle = Number(((await txReq().query("SELECT value FROM setting WHERE [key] = 'cycle_s'")).recordset[0] || {}).value) || 60;
+    const cycle = settings.whole('cycle_s', ((await txReq().query("SELECT value FROM setting WHERE [key] = 'cycle_s'")).recordset[0] || {}).value);
     const least = Math.max(5, Math.ceil((2 * cycle) / 60) + 1);   // longer than two cycles: the engine has to see it, and then hold for a while
     const most = isAdmin ? maintView.ADMIN_MAX_MIN : maintView.OP_MAX_MIN;
     const fields = {};
@@ -1463,31 +1452,57 @@ function createApi({ pool, engine, log = () => {}, cookieSecure: cookieSecureOpt
     } catch (e) { await tx.rollback().catch(() => {}); if (isBusy(e)) return reply.code(503).send({ error: 'busy', hint: 'the database is busy; try again' }); throw e; }
   }));
 
-  app.get('/api/v1/admin/settings', { preHandler: admin }, async () => (await pool.request().query('SELECT * FROM setting')).recordset);
+  app.get('/api/v1/admin/settings', { preHandler: admin }, async () => (await pool.request().query('SELECT * FROM setting')).recordset.map(r => {
+    const lim = settings.LIMITS[r.key];
+    return { ...r, system: settings.SYSTEM.includes(r.key), min: lim ? lim[0] : null, max: lim ? lim[1] : null, confirm_decrease: settings.CONFIRM_DECREASE.includes(r.key), used: settings.used(r.key, r.value) };
+  }));
   app.put('/api/v1/admin/settings/:key', { preHandler: admin }, (req, reply) => adminGate(reply, () => putSetting(req, reply)));
   async function putSetting(req, reply) {
     const v = req.body && req.body.value;
     if (typeof v !== 'string' || v.length > 400) throw new Invalid(['value must be a string of at most 400 characters']);
-    const known = (await pool.request().input('k', sql.NVarChar(64), req.params.key).query('SELECT [key] FROM setting WHERE [key] = @k')).recordset[0];
+    const known = (await pool.request().input('k', sql.NVarChar(64), req.params.key).query('SELECT [key], value FROM setting WHERE [key] = @k')).recordset[0];
     if (!known) return reply.code(404).send({ error: 'unknown setting' });
     // the database compares keys without case; every check below uses the key as stored, not as typed in the URL
     const key = known.key;
-    if (SYSTEM_SETTINGS.includes(key)) throw new Invalid([`${key} is managed by the system`]);
+    if (settings.SYSTEM.includes(key)) throw new Invalid([`${key} is managed by the system`]);
+    // what is there already, also when it could not be saved today (it is from an earlier version): nothing changes
+    if (v === known.value && (req.body.expected_value == null || req.body.expected_value === v)) return { key, value: v };
     // http_allow may be empty (nothing is allowed); every other setting needs a value. Its entries are checked here.
     if (key === 'http_allow') { const bad = parsePolicy(v).errors; if (bad.length) throw new Invalid(bad.map(e => `http_allow: ${e}`)); }
-    else if (!v.trim().length) throw new Invalid(['value must be a non-empty string']);
-    const lim = SETTING_LIMITS[key];
-    if ((lim || /_(s|days|hour_local|batch|max)$/.test(key)) && !/^\d+$/.test(v)) throw new Invalid(['value must be a whole number']);
-    if (lim && (Number(v) < lim[0] || Number(v) > lim[1])) throw new Invalid([`${key} must be ${lim[0]}..${lim[1]}`]);
+    else { const errors = settings.checkValue(key, v); if (errors.length) return reply.code(400).send({ error: 'invalid', errors, ...(key === 'display_tz' && settings.zoneName(v) ? { suggest: settings.zoneName(v) } : {}) }); }
     const tx = new sql.Transaction(pool);
     await tx.begin();
     try {
       const txReq = () => new sql.Request(tx);
       { const no = await notMyTurn(txReq); if (no) { await tx.rollback(); return reply.code(503).send(no); } }
       if (!(await actorOk(txReq, req.user))) { await tx.rollback(); return reply.code(403).send({ error: 'not allowed' }); }
+      // how long things are kept: the closing and the deleting read it under the storage writer's lock, in every step. Behind
+      // the same lock the save is before or after such a step, and what it says will go cannot change until it is saved
+      if (settings.CONFIRM_DECREASE.includes(key) && key !== 'buffer_max') await writerLock(txReq, 5000);
       // the value before, read in the transaction: the audit row has the value this save replaced
       const before = (await txReq().input('k', sql.NVarChar(64), key).query('SELECT * FROM setting WITH (UPDLOCK) WHERE [key] = @k')).recordset[0];
       if (req.body.expected_value != null && req.body.expected_value !== before.value) { await tx.rollback(); return reply.code(409).send({ error: 'conflict', current: { key, value: before.value } }); }
+      if (v === before.value) { await tx.rollback(); return { key, value: v }; }   // nothing changes: no row in the trail
+      if (key === 'cycle_s' || key === 'self_stale_s') {
+        const other = key === 'cycle_s' ? 'self_stale_s' : 'cycle_s';
+        const is = ((await txReq().input('k', sql.NVarChar(64), other).query('SELECT value FROM setting WITH (UPDLOCK) WHERE [key] = @k')).recordset[0] || {}).value;
+        const short = x => { const pair = { [key]: settings.whole(key, x), [other]: settings.whole(other, is) }; return settings.staleShort(pair.cycle_s, pair.self_stale_s); };
+        // (values from before this rule may break it: a save that brings them nearer is let through)
+        if (short(v) > 0 && short(v) >= short(before.value)) {
+          await tx.rollback();
+          return reply.code(400).send({ error: 'stale_too_short', needs: settings.staleNeeds(key === 'cycle_s' ? Number(v) : settings.whole('cycle_s', is)), errors: [`self_stale_s must be at least 2 x cycle_s + 10${key === 'cycle_s' ? ` (${settings.staleNeeds(Number(v))} for this cycle_s): raise self_stale_s first` : ` (${settings.staleNeeds(settings.whole('cycle_s', is))} now)`}`] });
+        }
+      }
+      // lowering these takes away what is there: only when the caller says it knows — of the value it saw, and of no less
+      // than what would go now (an hour may have been closed, or somebody else may have saved, since it was asked)
+      if (settings.decreases(key, before.value, v)) {
+        const held = engine.health.buffer.held;
+        const effect = key === 'buffer_max' ? { kind: 'drop', at_utc: new Date().toISOString(), held, dropped: Math.max(0, held - Number(v)) } : await lowering(txReq, key, Number(v));
+        if (req.body.expected_value == null || !settings.covers(effect, req.body.confirm)) {
+          await tx.rollback();
+          return reply.code(409).send({ error: 'confirm_needed', key, from: before.value, to: v, effect, hint: 'send confirm: the effect as answered here, with expected_value' });
+        }
+      }
       await new sql.Request(tx).input('k', sql.NVarChar(64), key).input('v', sql.NVarChar(400), v).input('by', sql.NVarChar(64), req.user.login)
         .query('UPDATE setting SET value = @v, updated_by = @by, updated_utc = SYSUTCDATETIME() WHERE [key] = @k');
       await audit(req.user.login, 'update', 'setting', key, { value: before.value }, { value: v }, () => new sql.Request(tx));
@@ -1563,4 +1578,4 @@ function createApi({ pool, engine, log = () => {}, cookieSecure: cookieSecureOpt
   return { app, summary, routes, limiter, reloadTls, tlsFacts: () => tlsFacts };
 }
 
-module.exports = { createApi, WIDGETS, SETTING_LIMITS };
+module.exports = { createApi, WIDGETS };

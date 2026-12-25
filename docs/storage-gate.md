@@ -51,7 +51,7 @@ The plain `Lock Timeouts/sec` counter is not used: `READPAST` probes (rollup/pur
 - **Delay rule.** A cycle is due every interval from the start of the phase. It is late when its write failed, when it started more than 1 000 ms after its due time, or when it committed after the next cycle was due.
 - **Concurrency rule.** Each successful request records its start and end. The purge requests are merged into busy spans; the decision is the common intersection of all four workloads (purge, ingest, boards, rollup/finalize) inside them, which must be > 0 ms. Pairwise overlap is not enough (three loads taking turns beside different purge requests fail), and spans that only touch end to end do not count.
 - **24 h board rule.** The 24 h trend query takes the simulated now for both ranges (`@from = now − 24 h` on `sample_hourly`, `@rawFrom = now − 2 h` on `sample_raw`) — never the server clock.
-- **Retention rule.** The cut is fixed at the start of the phase: `cut = T − 30 days`. A bucket's raw rows are purged only when the whole bucket is past retention (`hour_utc + 1 h ≤ cut`), so no raw row younger than 30 days is ever deleted.
+- **Retention rule.** The cut is `T − raw_days` with T, the start of the phase, fixed for all of it (30 days here); `raw_days` is read again under the lock of every deleting transaction, so raising it holds at once. A bucket's raw rows are purged only when the whole bucket is past retention (`hour_utc + 1 h ≤ cut`), so no raw row younger than that is ever deleted.
 
 ## Result — decision run, 2026-12-06 01:23:53–01:45:23 KST
 **19 of 19 checks passed.** Load 341 s, concurrent phase 901 s. The Mac stayed awake for the whole window (no Sleep/DarkWake in `pmset -g log`).

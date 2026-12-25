@@ -10,6 +10,7 @@ const { makeClassifier } = require('./classify');
 const { createAlerts } = require('./alerts');
 const { activeFor, startOf } = require('./maintenance');
 const { writerLock, adminLock } = require('./retention');
+const { whole } = require('./settings');
 const { createPerf } = require('./perf');
 const { createOutbox } = require('./outbox');
 const { createGate } = require('./gate');
@@ -538,8 +539,8 @@ function createEngine({ pool, log = () => {}, now = () => new Date(), env = proc
     reachable = !!got;
     loadedEpoch = got ? epoch0 : cfgEpoch;
     const { cfg, setting } = got || lastGood;
-    health.cycleS = Math.max(1, Number(setting.cycle_s) || 10);
-    if (got) { sourcesNow = cfg.sources; usedNow = new Set(cfg.signals.filter(x => active(x) && x.source_id != null).map(x => x.source_id)); const cm = Number(setting.collect_max); gate.setMax(Number.isInteger(cm) && cm >= 1 && cm <= 64 ? cm : 8); }
+    health.cycleS = whole('cycle_s', setting.cycle_s);
+    if (got) { sourcesNow = cfg.sources; usedNow = new Set(cfg.signals.filter(x => active(x) && x.source_id != null).map(x => x.source_id)); gate.setMax(whole('collect_max', setting.collect_max)); }
     // every place taken by calls that do not end (an adapter ignoring its cancel) while others wait: say so
     if (gate.queued > 0 && abandoned > 0 && gate.running >= gate.max && Date.now() - starvedAt > 60000) { starvedAt = Date.now(); log({ event: 'collect_gate_starved', max: gate.max, running: gate.running, queued: gate.queued, abandoned }); }
     if (stopRequested && !force) return { stopped: true };   // a stop came while configuration loaded: read and start nothing more
@@ -566,7 +567,7 @@ function createEngine({ pool, log = () => {}, now = () => new Date(), env = proc
       for (const id of needRun) if (!used.has(id)) needRun.delete(id);
       for (const s of cfg.sources.values()) if (s.enabled && used.has(s.id) && !adapters.has(s.source_type) && !unsupportedSaid.has(s.id)) { unsupportedSaid.add(s.id); log({ event: 'source_unsupported', source_id: s.id }); }
     }
-    const budget = budgetMs ?? Math.max(200, Number(setting.cycle_s || 10) * 500);
+    const budget = budgetMs ?? whole('cycle_s', setting.cycle_s) * 500;
     // a source being tested from diagnostics waits for the next cycle (one call per source at a time; no sample for the
     // wait). Decided here, with no await between this check and runSource: a test cannot start in between
     const due = [...cfg.sources.values()].filter(s => s.enabled && used.has(s.id) && adapters.has(s.source_type) && !probing.has(s.id)
@@ -587,7 +588,7 @@ function createEngine({ pool, log = () => {}, now = () => new Date(), env = proc
     // finishes after this line belongs to the next cycle — nothing below looks at it, removes it or counts it.
     const batch = pending.slice();
     const answering = new Set(deadlines.keys());   // called when they were due, and still within their time: the next sample is on its way
-    const bufferMax = Math.max(0, Number(setting.buffer_max ?? 10000) || 0); lastBufferMax = bufferMax;
+    const bufferMax = whole('buffer_max', setting.buffer_max); lastBufferMax = bufferMax;
     // settle(needed): the results of the snapshot some signal still needs stay for the next cycle (deferred), the others
     // leave the queue; what is kept beyond buffer_max goes, oldest first, and is counted
     const settle = needed => {
@@ -1045,7 +1046,7 @@ function createEngine({ pool, log = () => {}, now = () => new Date(), env = proc
     } catch (e) { await gtx.rollback().catch(() => {}); throw e; }
     generation = g ? Number(g.value) : restartCount + 1;
     for (const r of restored) log({ event: 'platform_row_restored', entity: r.entity, id: r.id });
-    const staleS = Number(s.self_stale_s || 30);
+    const staleS = whole('self_stale_s', s.self_stale_s);
     if (last && processStart.getTime() - new Date(last.at_utc).getTime() > staleS * 1000) {
       const prev = (await pool.request().input('id', sql.Int, selfSignalId).query('SELECT * FROM signal_state WHERE signal_id = @id')).recordset[0] || null;
       const sig = (await pool.request().input('id', sql.Int, selfSignalId).query('SELECT s.id, s.target_id, s.metric, s.name, s.config_version, t.name AS target_name FROM signal s JOIN target t ON t.id = s.target_id WHERE s.id = @id')).recordset[0];

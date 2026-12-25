@@ -17,7 +17,7 @@ const until = async (fn, ms, what) => { const end = Date.now() + ms; for (;;) { 
 test('T-SELF: stale band, restart count and heartbeat gap', { skip: skipNoDb || skipNoBrowser, timeout: 120e3 }, async t => {
   ensureBuilt();
   const pool = await freshDb('self');
-  await pool.request().query("UPDATE setting SET value = '8' WHERE [key] = 'self_stale_s'; UPDATE setting SET value = '1' WHERE [key] = 'cycle_s'");
+  await pool.request().query("UPDATE setting SET value = '12' WHERE [key] = 'self_stale_s'; UPDATE setting SET value = '1' WHERE [key] = 'cycle_s'");
   const browser = await launch();
   t.diagnostic(`browser ${browser.version()}`);
   let child = null; let app = null;
@@ -60,7 +60,7 @@ test('T-SELF: stale band, restart count and heartbeat gap', { skip: skipNoDb || 
     assert.strictEqual(first.rc, lastRc + 1);
     child.kill('SIGKILL');
     await new Promise(r => child.once('exit', r));
-    await sleep(13000);                          // longer than self_stale_s and than the crash window (2 cycles + 10 s)
+    await sleep(14000);                          // longer than self_stale_s and than the crash window (2 cycles + 10 s)
     const second = await run();
     assert.strictEqual(second.rc, first.rc + 1, 'restart_count increments');
     const self = (await pool.request().query("SELECT s.id FROM signal s JOIN signal_category c ON c.id = s.category_id WHERE c.code = 'platform' AND s.metric = 'self'")).recordset[0].id;

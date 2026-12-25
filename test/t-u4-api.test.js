@@ -59,7 +59,7 @@ test('U4: report coverage and alert outcomes as of; kept history; default month;
     r = await c.get('/api/v1/reports/monthly?month=2026-11');
     assert.ok(r.signals.every(x => x.new_alerts === x.recovered_alerts + x.ended_other + x.still_open), 'opened = recovered + other + open');
     // what is kept: hourly rows older than hourly_days are purged — a month before that boundary may have lost hours
-    await c.put('/api/v1/admin/settings/hourly_days', { value: '1' });
+    await c.put('/api/v1/admin/settings/hourly_days', { value: '1', expected_value: '36500', confirm: { kind: 'delete', before_utc: new Date().toISOString() } });
     r = await c.get('/api/v1/reports/monthly?month=2026-11');
     assert.strictEqual(r.history, 'partial', 'before the boundary, but its hours are still there (the purge has not run): not "gone"');
     await q(pool, "DELETE FROM sample_hourly WHERE hour_utc < '2026-12-01'");   // (what the daily purge does)

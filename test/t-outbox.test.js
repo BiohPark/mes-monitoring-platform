@@ -297,8 +297,7 @@ test('T-OUTBOX: done rows are purged after 30 days, pending ones never; the runt
     // one of each kind per alert
     const dup = await pool.request().query(`INSERT notify_outbox (alert_id, kind, payload_json) VALUES (${al2}, 'alert_open', '{}')`).then(() => null, e => e);
     assert.ok(dup && (dup.number === 2601 || dup.number === 2627), 'a second row of the same kind for one alert is refused');
-    const set = Object.fromEntries((await q(pool, 'SELECT [key], value FROM setting')).map(r => [r.key, r.value]));
-    const out = await purge(pool, set, new Date());
+    const out = await purge(pool);
     assert.strictEqual(out.notify_outbox, 1);
     assert.deepStrictEqual((await q(sa, 'SELECT kind, state FROM notify_outbox ORDER BY id')).map(r => `${r.kind}:${r.state}`), ['alert_resolved:skipped', 'alert_open:pending']);
     // still append-only where it must be

@@ -169,7 +169,7 @@ test('Runtime login: does its whole job, cannot rewrite history or change the sc
     const alert = (await c.get('/api/v1/alerts')).find(a => a.signal_id === s.id);
     assert.ok(alert, 'the failing target opened an alert');
     await c.post(`/api/v1/alerts/${alert.id}/ack`, {});
-    await c.put('/api/v1/admin/settings/raw_days', { value: '30' });
+    await c.put('/api/v1/admin/settings/raw_days', { value: '31' });
     // a 40-day-old final hour: roll, finalize and purge all run as the runtime login
     await sa.request().query(`DECLARE @h datetime2(0) = DATEADD(hour, DATEDIFF(hour, '2000-01-01', DATEADD(day, -40, SYSUTCDATETIME())), '2000-01-01');
       INSERT bucket_state (signal_id, hour_utc, config_version, is_final, dirty, max_seq) SELECT id, @h, 1, 1, 0, 0 FROM signal WHERE name = 'rt';

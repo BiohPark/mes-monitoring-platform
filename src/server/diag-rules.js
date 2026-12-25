@@ -13,6 +13,8 @@ const T = {
   clockSkewMs: 5000, clockRttMaxMs: 500,
   certWarnDays: 30,
 };
+const { whole } = require('./settings');
+
 const HOUR = 3600e3;
 const floorHour = t => Math.floor(t / HOUR) * HOUR;
 const num = v => (v == null || v === '' ? null : Number.isFinite(Number(v)) ? Number(v) : null);
@@ -22,7 +24,7 @@ const timeMs = v => { if (!v) return null; const t = new Date(v).getTime(); retu
 function finalizeLag(d) {
   const s = d.settings || {}; const now = timeMs(d.db && d.db.now_utc);
   const fb = timeMs(s.finalized_before_utc); const pend = s.finalize_pending_utc ? timeMs(d.finalize_pending_since_utc) : null;   // the value is the hour; the write time is when
-  const accept = Math.min(72, Math.max(24, num(s.accept_hours) ?? 24));
+  const accept = whole('accept_hours', s.accept_hours);
   return {
     behind_h: now != null && fb != null ? Math.max(0, Math.round((floorHour(now - accept * HOUR) - fb) / HOUR)) : null,
     pending_age_h: now != null && pend != null ? Math.round((now - pend) / HOUR * 10) / 10 : null,
@@ -51,7 +53,7 @@ function verdict(d, { now = Date.now() } = {}) {
   else if (dir && dir.probe && dir.probe.length && dir.probe.every(p => p !== 'ok')) add('fail', 'directory_unreachable');
   else if (dir && dir.probe && dir.probe.some(p => p !== 'ok')) add('warn', 'directory_server_down');
   // the saving engine (same rule as /api/v1/health: 2 cycles + 10 s without a full save)
-  const cycleS = num(set.cycle_s) || 10;
+  const cycleS = whole('cycle_s', set.cycle_s);
   if (h && eng.running) {
     if (h.lastSaveFailures > 0) add('fail', 'save_failing');
     else if (h.lastFullSaveMs != null && now - h.lastFullSaveMs > 2 * (h.cycleS || 10) * 1000 + 10000) add('fail', 'save_stale');
@@ -75,7 +77,7 @@ function verdict(d, { now = Date.now() } = {}) {
   // write path (RC-6)
   if (perf && perf.n >= T.minSamples && perf.tx_ms.p95 > T.writerP95Ms) add('warn', 'writer_slow');
   if (perf && perf.gave_up > 0) add('warn', 'writer_gave_up');
-  if (hb && hb.n >= T.minSamples && num(set.cycle_s) && hb.p95 > Number(set.cycle_s) * 1000) add('warn', 'cycle_over_budget');
+  if (hb && hb.n >= T.minSamples && set.cycle_s != null && hb.p95 > cycleS * 1000) add('warn', 'cycle_over_budget');
   if (d.perf_db && num(d.perf_db.late_24h) > 0) add('warn', 'late_samples');
   // notifications: one waiting for more than 10 minutes (a channel keeps failing), or given up after a day
   const ob = d.perf_db && d.perf_db.outbox && !d.perf_db.outbox.error ? d.perf_db.outbox : null;

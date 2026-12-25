@@ -10,6 +10,7 @@ import { fixedWindow, periodsOf } from './alerts.mjs';
 import { flat } from './flat.mjs';
 import { useMaint, QuickForm, WindowActions, windowName } from './maint';
 import { AdminTab, ProbeResult } from './admin';
+import { SettingsPage } from './settings';
 
 const STATES = ['red', 'amber', 'green', 'gray', 'hold'];
 
@@ -128,11 +129,11 @@ export function Signal({ id, query = {}, me = { role: 'viewer' } }) {
   </Page>;
 }
 
-export const ADMIN_TABS = ['targets', 'sources', 'signals', 'policies', 'service_groups', 'maintenance', 'channels', 'boards', 'users', 'audit', 'diagnostics'];
+export const ADMIN_TABS = ['targets', 'sources', 'signals', 'policies', 'service_groups', 'maintenance', 'channels', 'boards', 'users', 'settings', 'audit', 'diagnostics'];
 export function Admin({ tab, query = {} }) {
   return <Page title={t('page.admin', { tab: t(`admin.tab.${tab}`) })}>
     <nav aria-label={t('admin.tabs')} className="tabs">{ADMIN_TABS.map(k => <a key={k} href={href(['admin', k])} aria-current={k === tab ? 'page' : undefined}>{t(`admin.tab.${k}`)}</a>)}</nav>
-    {tab === 'diagnostics' ? <Diagnostics /> : tab === 'audit' ? <AuditPage query={query} /> : <AdminTab key={tab} tab={tab} />}
+    {tab === 'diagnostics' ? <Diagnostics /> : tab === 'audit' ? <AuditPage query={query} /> : tab === 'settings' ? <SettingsPage /> : <AdminTab key={tab} tab={tab} />}
   </Page>;
 }
 // --- diagnostics (D1): the full view for this screen; 「공유용 복사」 copies the share text (safe fields only) for support

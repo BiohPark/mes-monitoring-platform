@@ -165,4 +165,11 @@ async function freePort() {
   }
 }
 
-module.exports = { freePort, runtimeLogin, spawnMmp, ensureReader, readerPassword, dbProxy, hasDb, skipNoDb, freshDb, startApp, client, catIds, stateOf, transitionsOf, sleep, dbEnv, ADMIN_PW, sql };
+// one purge with other limits than the stored ones: it reads them from the database itself, in every step
+async function purgeWith(pool, over, ...rest) {
+  const put = (k, v) => pool.request().input('k', sql.NVarChar(64), k).input('v', sql.NVarChar(400), v).query('UPDATE setting SET value = @v OUTPUT deleted.value AS was WHERE [key] = @k');
+  const was = []; for (const [k, v] of Object.entries(over)) was.push([k, (await put(k, v)).recordset[0].was]);
+  try { return await require('../src/server/retention').purge(pool, ...rest); } finally { for (const [k, v] of was) await put(k, v); }
+}
+
+module.exports = { purgeWith, freePort, runtimeLogin, spawnMmp, ensureReader, readerPassword, dbProxy, hasDb, skipNoDb, freshDb, startApp, client, catIds, stateOf, transitionsOf, sleep, dbEnv, ADMIN_PW, sql };

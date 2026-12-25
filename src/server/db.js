@@ -5,6 +5,7 @@ const path = require('node:path');
 const crypto = require('node:crypto');
 const sql = require('mssql');
 const { readCaFile } = require('./tlsconf');
+const { whole, staleNeeds } = require('./settings');
 
 let sea = null;
 try { sea = require('node:sea'); if (!sea.isSea()) sea = null; } catch { sea = null; }
@@ -175,10 +176,10 @@ async function checkSchema(pool, files) {
 // written before a clock was corrected and says nothing about now (E1: it would refuse every start until that time came).
 const HB = `(SELECT MAX(at_utc) FROM heartbeat WHERE at_utc <= DATEADD(minute, 5, SYSUTCDATETIME()))`;
 async function platformAlive(request, capS = 86400) {
-  return (await request().input('cap', sql.Int, capS).query(`IF OBJECT_ID('dbo.heartbeat') IS NULL OR OBJECT_ID('dbo.setting') IS NULL SELECT 0 AS busy ELSE
-    SELECT CASE WHEN h.at > DATEADD(second, -w.s, SYSUTCDATETIME()) AND (st.v IS NULL OR st.v < h.at) THEN 1 ELSE 0 END AS busy
+  const cycle = (await request().query("IF OBJECT_ID('dbo.setting') IS NULL SELECT NULL AS v ELSE SELECT (SELECT value FROM setting WHERE [key] = 'cycle_s') AS v")).recordset[0].v;
+  return (await request().input('s', sql.Int, Math.min(capS, staleNeeds(whole('cycle_s', cycle)))).query(`IF OBJECT_ID('dbo.heartbeat') IS NULL OR OBJECT_ID('dbo.setting') IS NULL SELECT 0 AS busy ELSE
+    SELECT CASE WHEN h.at > DATEADD(second, -@s, SYSUTCDATETIME()) AND (st.v IS NULL OR st.v < h.at) THEN 1 ELSE 0 END AS busy
     FROM (SELECT ${HB} AS at) h
-    CROSS JOIN (SELECT CASE WHEN q.x > @cap THEN @cap ELSE q.x END AS s FROM (SELECT 2 * ISNULL((SELECT TRY_CAST(value AS int) FROM setting WHERE [key] = 'cycle_s'), 10) + 10 AS x) q) w
     OUTER APPLY (SELECT TRY_CAST(value AS datetime2(3)) AS v FROM setting WHERE [key] = 'stopped_utc') st`)).recordset[0].busy === 1;
 }
 // a clean stop records itself, so an upgrade right after it is not mistaken for a running platform: not earlier than the
