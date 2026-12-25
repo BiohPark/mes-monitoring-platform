@@ -130,6 +130,18 @@ function fmt(d, opts) {
 // happens twice is the first of the two.
 const wallParts = (ms, zone) => Object.fromEntries(new Intl.DateTimeFormat('en-CA', { timeZone: zone, hourCycle: 'h23', year: 'numeric', month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit', second: '2-digit' }).formatToParts(new Date(ms)).map(p => [p.type, p.value]));
 export function wallOf(d, zone = tz) { if (d == null || Number.isNaN(new Date(d).getTime())) return ''; const p = wallParts(new Date(d).getTime(), zone); return `${p.year}-${p.month}-${p.day} ${p.hour}:${p.minute}`; }
+// a stretch of time typed as wall time: { from, to } as instants (those given), or { bad }: the string that says why not. was:
+// the instants the texts were made of — one that was not retyped stays the same instant, to the second
+export function typedRange(typed, was, zone = tz) {
+  const out = {};
+  for (const k of ['from', 'to']) {
+    const v = String(typed[k] || '').trim(); if (!v) continue;
+    if (was[k] && v === wallOf(was[k], zone)) { out[k] = was[k]; continue; }
+    const d = zonedToUtc(v, zone); if (!d) return { bad: 'form.bad_time' };
+    out[k] = d.toISOString();
+  }
+  return out.from && out.to && Date.parse(out.to) <= Date.parse(out.from) ? { bad: 'audit.bad_range' } : out;
+}
 export function zonedToUtc(text, zone = tz) {
   const m = /^\s*(\d{4})-(\d\d)-(\d\d)[ T](\d\d):(\d\d)\s*$/.exec(String(text ?? ''));
   if (!m) return null;
@@ -144,6 +156,7 @@ export function zonedToUtc(text, zone = tz) {
 export const hhmm = d => fmt(d, { hour: '2-digit', minute: '2-digit' });
 // a time people act on (an acknowledgement's end): the hour today, with its date on any other day
 export const until = d => (d && fmt(d, { year: 'numeric', month: '2-digit', day: '2-digit' }) !== fmt(Date.now(), { year: 'numeric', month: '2-digit', day: '2-digit' }) ? fmt(d, { month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit' }) : hhmm(d));
+export const minute = d => fmt(d, { year: 'numeric', month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit' });
 export const full = d => fmt(d, { year: 'numeric', month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit', second: '2-digit' });
 export const dur = s => (s == null ? t('common.none') : s < 60 ? t('dur.s', { n: Math.round(s) }) : s < 3600 ? t('dur.m', { n: Math.floor(s / 60) })
   : s < 86400 ? t('dur.h', { h: Math.floor(s / 3600), m: Math.floor((s % 3600) / 60) }) : t('dur.d', { d: Math.floor(s / 86400), h: Math.floor((s % 86400) / 3600) }));

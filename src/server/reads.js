@@ -211,7 +211,7 @@ async function lastNotes(pool, rows) {
   return rows.map(r => ({ ...r, last_note: by.get(String(r.id)) || null }));
 }
 // notes: true for a person who works the alerts (operator, administrator) asking with include=last_note
-const ALERT_PARAMS = ['status', 'limit', 'before_id', 'from', 'to', 'include'];
+const ALERT_PARAMS = ['status', 'limit', 'before_id', 'from', 'to', 'signal_id', 'include'];
 async function alertList(pool, reply, q, notes = false) {
   const extra = Object.keys(q || {}).filter(k => !ALERT_PARAMS.includes(k));
   if (extra.length) throw new Bad(400, { error: 'bad_parameter', hint: ALERT_PARAMS.join(', ') });
@@ -223,10 +223,14 @@ async function alertList(pool, reply, q, notes = false) {
   // when an alert ended, [from, to): a question about closed alerts only
   if ((from || to) && status !== 'resolved') throw new Bad(400, { error: 'bad_parameter', hint: 'from and to go with status=resolved' });
   if (from && to && to <= from) throw new Bad(400, { error: 'bad_to', hint: 'to must be after from' });
+  // one signal's closed alerts (also of a signal that is switched off)
+  const sid = q.signal_id == null || q.signal_id === '' ? null : /^[1-9]\d{0,9}$/.test(String(q.signal_id)) && Number(q.signal_id) <= 2147483647 ? Number(q.signal_id) : NaN;
+  if (Number.isNaN(sid)) throw new Bad(400, { error: 'bad_signal_id', hint: 'signal_id is the number of a signal' });
+  if (sid != null && status !== 'resolved') throw new Bad(400, { error: 'bad_parameter', hint: 'signal_id goes with status=resolved' });
   const { limit, before } = pageArgs(q);
   const active = async () => (await pool.request().query(`SELECT ${ALERT_COLS} ${ALERT_FROM} WHERE a.status ${status === 'open' ? "= 'open'" : status === 'ack' ? "= 'ack'" : "<> 'resolved'"} ORDER BY a.id DESC`)).recordset;
-  const resolved = async () => paged(reply, (await pool.request().input('n', sql.Int, limit + 1).input('b', sql.BigInt, before).input('f', sql.DateTime2(3), from).input('t', sql.DateTime2(3), to)
-    .query(`SELECT TOP (@n) ${ALERT_COLS} ${ALERT_FROM} WHERE a.status = 'resolved' AND (@b IS NULL OR a.id < @b) AND (@f IS NULL OR a.resolved_utc >= @f) AND (@t IS NULL OR a.resolved_utc < @t) ORDER BY a.id DESC OPTION (RECOMPILE)`)).recordset, limit);
+  const resolved = async () => paged(reply, (await pool.request().input('n', sql.Int, limit + 1).input('b', sql.BigInt, before).input('f', sql.DateTime2(3), from).input('t', sql.DateTime2(3), to).input('s', sql.Int, sid)
+    .query(`SELECT TOP (@n) ${ALERT_COLS} ${ALERT_FROM} WHERE a.status = 'resolved' AND (@s IS NULL OR a.signal_id = @s) AND (@b IS NULL OR a.id < @b) AND (@f IS NULL OR a.resolved_utc >= @f) AND (@t IS NULL OR a.resolved_utc < @t) ORDER BY a.id DESC OPTION (RECOMPILE)`)).recordset, limit);
   let rows;
   if (status === 'resolved' || (status === 'all' && before)) rows = await resolved();
   else if (status !== 'all') { reply.header('x-has-more', 'false'); rows = await active(); }

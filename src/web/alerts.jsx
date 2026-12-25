@@ -4,14 +4,14 @@
 // on something newer.
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { t } from './strings';
-import { api, useApi, go, href, full, dur, until, displayTz } from './lib';
+import { api, useApi, go, href, full, dur, until, displayTz, wallOf, typedRange } from './lib';
 import { Page, StateBadge, stateLabel, Loading, Reason } from './ui';
-import { useSummary } from './board';
+import { useSummary, useFilterDraft } from './board';
 import { windowName } from './maint';
 import { sortActive, mineOf, alertId, expiryChoices, alertWindow, timeline, foldClosed } from './alerts.mjs';
 
 const TABS = ['open', 'history', 'handover'];
-const ENDS = ['recovered', 'signal_disabled', 'target_disabled', 'source_disabled', 'key_changed', 'hold_ended'];
+const ENDS = ['recovered', 'signal_disabled', 'target_disabled', 'source_disabled', 'key_changed', 'config_changed', 'hold_ended'];
 const NOTE_MAX = 2000; const PAGE = 50; const DAY = 86400e3;
 const endWord = a => t(`alerts.end.${ENDS.includes(a.resolved_reason) ? a.resolved_reason : 'other'}`);
 const sameId = (a, id) => String(a.id) === String(id);
@@ -56,7 +56,7 @@ export function Alerts({ query, me }) {
       {k === 'open' && act.data ? t('alerts.tab.open_n', { n: rows.length, u: rows.filter(a => a.status === 'open').length }) : t(`alerts.tab.${k}`)}</a>)}</nav>
     {openId && <Panel key={openId} id={openId} row={rows.find(a => sameId(a, openId)) || null} active={rows} listTick={act.data} me={me} can={can} reload={act.reload} closeHref={here({ open: '' })} />}
     {tab === 'open' ? <Queue act={act} rows={rows} query={query} me={me} here={here} openId={openId} />
-      : tab === 'history' ? <History here={here} openId={openId} /> : <Handover query={query} can={can} />}
+      : tab === 'history' ? <History query={query} here={here} openId={openId} /> : <Handover query={query} can={can} />}
   </Page>;
 }
 
@@ -222,32 +222,67 @@ function Panel({ id, row, active, listTick, me, can, reload, closeHref }) {
   </section>;
 }
 
-// closed alerts, newest by number (the order they opened in), a page at a time
-function History({ here, openId }) {
-  const [st, setSt] = useState({ rows: [], next: null, more: false, error: null, busy: true });
+// closed alerts, newest by number (the order they opened in), a page at a time; which ones — ended when, of which signal —
+// is in the address (an open panel stays, and opening one does not start the list over)
+const HIST = ['from', 'to', 'signal_id'];
+function History({ query, here, openId }) {
+  const f = Object.fromEntries(HIST.filter(k => query[k]).map(k => [k, query[k]])); const key = JSON.stringify(f); const filtered = key !== '{}';
+  const [now, setSt] = useState({ key, rows: [], next: null, more: false, error: null, busy: true });
+  const st = now.key === key ? now : { key, rows: [], next: null, more: false, error: null, busy: true };   // (never the rows of another filter)
   const seq = useRef(0); const ctl = useRef(null);
   const load = (before, prev) => {
     const n = ++seq.current;
     if (ctl.current) ctl.current.abort();
     ctl.current = new AbortController();
-    setSt(s => ({ ...s, rows: prev, busy: true, error: null }));
-    api(`/api/v1/alerts?status=resolved&limit=${PAGE}${before ? `&before_id=${before}` : ''}`, { raw: 'json', signal: ctl.current.signal }).then(r => {
-      if (n === seq.current) setSt({ rows: [...prev, ...r.data], next: r.headers.get('x-next-before-id'), more: r.headers.get('x-has-more') === 'true', error: null, busy: false });
+    setSt(s => ({ ...s, key, rows: prev, busy: true, error: null, ...(prev.length ? {} : { next: null, more: false }) }));
+    api(`/api/v1/alerts?${new URLSearchParams({ status: 'resolved', limit: PAGE, ...f, ...(before ? { before_id: before } : {}) })}`, { raw: 'json', signal: ctl.current.signal }).then(r => {
+      if (n === seq.current) setSt({ key, rows: [...prev, ...r.data], next: r.headers.get('x-next-before-id'), more: r.headers.get('x-has-more') === 'true', error: null, busy: false });
     }, e => { if (n === seq.current) setSt(s => ({ ...s, busy: false, error: e })); });
   };
-  useEffect(() => { load(null, []); return () => { seq.current++; if (ctl.current) ctl.current.abort(); }; }, []);   // eslint-disable-line react-hooks/exhaustive-deps
+  useEffect(() => { load(null, []); return () => { seq.current++; if (ctl.current) ctl.current.abort(); }; }, [key]);   // eslint-disable-line react-hooks/exhaustive-deps
   const rows = st.rows;
-  return <section className="widget">
+  // the last page takes the button away: whoever pressed it goes on at the first row that came with it
+  const table = useRef(null); const from = useRef(null);
+  useEffect(() => {
+    if (st.busy || from.current == null) return;
+    const i = from.current; from.current = null;
+    if (!st.more && !st.error && table.current) { const a = table.current.querySelectorAll('a[data-open]')[i]; if (a && (!document.activeElement || document.activeElement === document.body)) a.focus(); }   // (not away from where they went meanwhile)
+  }, [st]);
+  // the form: what is typed stays here until it is asked for; times are typed in the display zone
+  const sigs = useApi('/api/v1/signals', 0); const { zone, draft, setDraft } = useFilterDraft(f, key, { signal_id: f.signal_id || '' });
+  const [bad, setBad] = useState(null);
+  useEffect(() => { setBad(null); }, [key]);   // eslint-disable-line react-hooks/exhaustive-deps
+  const put = k => e => setDraft(d => ({ ...d, [k]: e.target.value }));
+  const submit = e => {
+    e.preventDefault();
+    const span = typedRange(draft, f, zone); if (span.bad) { setBad(t(span.bad)); return; }
+    setBad(null); go(here({ from: '', to: '', ...span, signal_id: draft.signal_id }));
+  };
+  // a signal that is not in the list (switched off): by the name its alerts carry
+  const choices = (sigs.data || []).map(s => [String(s.id), `${s.target} / ${s.name}`]).sort((a, b) => a[1].localeCompare(b[1]));
+  for (const id of new Set([f.signal_id, draft.signal_id])) if (id && !choices.some(([v]) => v === id)) { const a = rows.find(x => String(x.signal_id) === id); choices.push([id, a ? `${a.target_name} / ${a.signal_name}` : `#${id}`]); }
+  const said = [f.signal_id && (choices.find(([v]) => v === f.signal_id) || [])[1], (f.from || f.to) && t('alerts.hist.ended', { from: wallOf(f.from), to: wallOf(f.to) })].filter(Boolean).join(' · ');
+  return <section className="widget hist">
+    <form className="filters" onSubmit={submit} aria-label={t('alerts.hist.filters')} data-testid="history-filters">
+      <label>{t('col.signal')}<select value={draft.signal_id} onChange={put('signal_id')}><option value="">{t('common.all')}</option>{choices.map(([v, n]) => <option key={v} value={v}>{n}</option>)}</select></label>
+      <label>{t('alerts.hist.from')} <span className="muted hint">{zone}</span><input value={draft.from} placeholder="2026-01-31 22:00" onChange={put('from')} /></label>
+      <label>{t('alerts.hist.to')} <span className="muted hint">{zone}</span><input value={draft.to} placeholder="2026-02-01 06:00" onChange={put('to')} /></label>
+      <div className="row"><button type="submit" className="primary">{t('audit.apply')}</button></div>
+      {bad ? <p className="err" role="alert">{bad}</p> : null}
+    </form>
+    {filtered ? <p data-testid="history-said">{t('alerts.hist.said', { what: said })} <a className="no-print" href={here({ from: '', to: '', signal_id: '' })} data-testid="history-clear">{t('audit.clear')}</a></p> : null}
     <p className="row no-print"><button type="button" disabled={st.busy} onClick={() => load(null, [])} data-testid="history-reload">{t('alerts.reload')}</button><span className="muted">{t('alerts.history_hint')}</span></p>
-    {st.error ? <p className="err" role="alert">{t('common.failed')}</p> : null}
-    {rows.length ? <div className="scroll"><table data-testid="alerts-history">
-      <thead><tr>{['id', 'signal', 'opened', 'ended', 'length', 'how', 'notes'].map(c => <th key={c} scope="col">{t(`alerts.col.${c}`)}</th>)}</tr></thead>
+    {st.error ? <p className="err" role="alert">{t(st.error.status === 400 ? 'audit.bad_filter' : 'common.failed')}</p> : null}
+    {rows.length ? <div className="scroll"><table ref={table} data-testid="alerts-history">
+      <thead><tr>{['id', 'signal', 'opened_at', 'ended', 'length', 'how', 'notes'].map(c => <th key={c} scope="col">{t(`alerts.col.${c}`)}</th>)}</tr></thead>
       <tbody>{rows.map(a => <tr key={a.id} data-id={a.id}>
         <th scope="row"><a href={here({ open: a.id })} aria-current={openId && sameId(a, openId) ? 'true' : undefined} data-open={a.id}>#{a.id}</a></th>
         <td><a href={href(['signals', String(a.signal_id)])}>{a.signal_name}</a> <span className="muted">{a.target_name}</span></td>
         <td className="nw">{full(a.opened_utc)}</td><td className="nw">{full(a.resolved_utc)}</td><td className="nw">{spanOf(a)}</td><td>{endWord(a)}</td><td>{a.note_count || ''}</td></tr>)}</tbody></table></div>
-      : st.busy ? <Loading /> : !st.error ? <p data-testid="history-none">{t('alerts.history_none')}</p> : null}
-    {st.more ? <button type="button" disabled={st.busy} data-testid="history-more" onClick={() => load(st.next, rows)}>{t('alerts.more')}</button> : null}
+      : st.busy ? <Loading /> : null}
+    {st.more ? <button type="button" disabled={st.busy} data-testid="history-more" onClick={() => { from.current = rows.length; load(st.next, rows); }}>{t('alerts.more')}</button> : null}
+    <div role="status">{st.busy || st.error ? null : rows.length ? <p className="muted" data-testid="history-shown">{t(st.more ? 'alerts.hist.shown_more' : 'alerts.hist.shown', { n: rows.length })}</p>
+      : <p data-testid="history-none">{t(filtered ? 'alerts.history_none_filtered' : 'alerts.history_none')}</p>}</div>
   </section>;
 }
 

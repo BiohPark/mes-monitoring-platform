@@ -55,7 +55,7 @@ test('U3b: the audit screen — address filters, sentences, the fields that diff
     assert.strictEqual(await page.inputValue('.filters select >> nth=0'), 'rag_policy');
     assert.strictEqual(await page.inputValue('.filters input >> nth=0'), String(pol.id));
     // opened: the fields that differ, by the names the form gives them — not the version counter, not who and when
-    await page.click('[data-testid=audit-rows] > li >> nth=0 >> summary');
+    await page.click('[data-testid=audit-rows] > li >> nth=0 >> summary'); await seen('[data-testid=audit-rows] > li >> nth=0 >> table.diff');
     const cells = await page.locator('[data-testid=audit-rows] > li >> nth=0 >> table.diff tbody tr').allInnerTexts();
     assert.strictEqual(cells.length, 3);
     assert.ok(cells.some(x => /85\s+88/.test(x)) && cells.some(x => /80\s+70/.test(x)) && cells.some(x => /3\s+5/.test(x)), cells.join(' | '));

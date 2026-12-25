@@ -3,7 +3,8 @@
 // cursor of the next page is in a header).
 import { useEffect, useRef, useState } from 'react';
 import { t, hasKey } from './strings';
-import { api, useApi, go, href, full, wallOf, zonedToUtc, displayTz } from './lib';
+import { api, useApi, go, href, full, typedRange } from './lib';
+import { useFilterDraft } from './board';
 import { FORMS } from './forms';
 import { settingName } from './settings';
 import { TABS, diff, parse, text, clip, nameOf, isVersion } from './changes.mjs';
@@ -14,12 +15,25 @@ const ACTIONS = ['create', 'update', 'revert', 'ack', 'unack', 'ack_expired', 't
 const PAGE = 50;
 const word = (kind, k) => (hasKey(`audit.${kind}.${k}`) ? t(`audit.${kind}.${k}`) : String(k ?? ''));
 // (names of what is in no form)
-const LABELS = { setting: { value: 'set.col.value' }, app_user: { source: 'audit.f.source', reason: 'audit.f.reason' } };
+const LABELS = { setting: { value: 'set.col.value' }, app_user: { source: 'audit.f.source', reason: 'audit.f.reason' },
+  channel: { group_wait_s: 'f.channel.group_wait', group_interval_s: 'f.channel.group_interval', repeat_interval_s: 'f.channel.repeat' } };
 export const fieldLabel = (entity, path) => { const tab = TABS[entity]; const f = tab && FORMS[tab] && (FORMS[tab].fields || []).find(x => x.key === path); const k = f ? f.label : (LABELS[entity] || {})[path]; return k ? t(k) : null; };
 const shown = v => { if (typeof v === 'string' && /^dir_[a-z_]+$/.test(v)) { const k = `audit.reason.${v}`; const w = t(k); if (w !== k) return w; }   // why a sign-in failed
   const s = text(v); return s == null || s === '' ? t('common.none') : s; };
 
+// a value in full: a long one in a box of its own height that can be copied (a definition, a query)
+function Val({ v }) {
+  const s = shown(v); const box = useRef(null); const [said, setSaid] = useState(null);
+  if (s.length <= 120 && !s.includes('\n')) return s;
+  const whole = v && typeof v === 'object' ? JSON.stringify(v, null, 2) : s;
+  const select = () => { const g = window.getSelection(); g.removeAllRanges(); const a = document.createRange(); a.selectNodeContents(box.current); g.addRange(a); box.current.focus(); setSaid('hand'); };
+  const copy = () => { if (navigator.clipboard) navigator.clipboard.writeText(whole).then(() => setSaid('ok'), select); else select(); };   // (no clipboard on a plain http page)
+  return <><pre ref={box} tabIndex={0} role="group" aria-label={t('audit.long', { n: whole.length })}>{whole}</pre>
+    <button type="button" className="no-print" onClick={copy}>{t('audit.copy')}</button> <span role="status">{said ? t(said === 'ok' ? 'handover.copied' : 'handover.copy_failed') : ''}</span></>;
+}
+
 function Row({ r, board, onRevert, busy }) {
+  const [open, setOpen] = useState(false);
   const before = parse(r.before_json); const after = parse(r.after_json);
   const lost = before === '(unreadable)' || after === '(unreadable)';
   const d = r.action === 'create' ? diff(null, after).filter(x => x.after != null) : diff(before, after);
@@ -32,12 +46,11 @@ function Row({ r, board, onRevert, busy }) {
   const revert = r.entity === 'board' && board && isVersion(after) && after.version !== board.version
     ? <button type="button" disabled={busy} onClick={() => onRevert(r, after, board)}>{t('audit.revert', { v: after.version ?? '?' })}</button> : null;
   if (!d.length) return <li data-id={r.id}><div className="line">{head} {revert}</div></li>;
-  return <li data-id={r.id}><details><summary>{head}</summary>
-    <div className="scroll"><table className="diff"><thead><tr><th scope="col">{t('audit.col.field')}</th><th scope="col">{t('audit.col.before')}</th><th scope="col">{t('audit.col.after')}</th></tr></thead>
-      <tbody>{d.slice(0, 40).map(x => <tr key={x.path}><th scope="row">{fieldLabel(r.entity, x.path) || <code>{x.path}</code>}</th>
-        <td title={text(x.before) || undefined}>{clip(shown(x.before))}</td><td title={text(x.after) || undefined}>{clip(shown(x.after))}</td></tr>)}</tbody></table></div>
-    {r.entity === 'setting' ? <p><a href={href(['admin', 'settings'])}>{t('audit.to_settings')}</a></p> : null}
-    {d.length > 40 ? <p className="muted">{t('audit.more_fields', { n: d.length - 40 })}</p> : null}
+  return <li data-id={r.id}><details onToggle={e => setOpen(e.currentTarget.open)}><summary>{head}</summary>
+    {open ? <><div className="scroll"><table className="diff"><thead><tr><th scope="col">{t('audit.col.field')}</th><th scope="col">{t('audit.col.before')}</th><th scope="col">{t('audit.col.after')}</th></tr></thead>
+      <tbody>{d.map(x => <tr key={x.path}><th scope="row">{fieldLabel(r.entity, x.path) || <code>{x.path}</code>}</th>
+        <td><Val v={x.before} /></td><td><Val v={x.after} /></td></tr>)}</tbody></table></div>
+    {r.entity === 'setting' ? <p><a href={href(['admin', 'settings'])}>{t('audit.to_settings')}</a></p> : null}</> : null}
   </details>{revert}</li>;
 }
 
@@ -61,21 +74,14 @@ export function AuditPage({ query }) {
   const rows = st.key === key ? st.rows : [];
 
   // --- the filter form: what is typed stays here until it is asked for; times are typed in the display zone
-  const [zone] = useState(() => displayTz());
-  const start = () => ({ ...Object.fromEntries(FILTERS.map(k => [k, f[k] || ''])), from: wallOf(f.from, zone), to: wallOf(f.to, zone) });
-  const [draft, setDraft] = useState(start); const [bad, setBad] = useState(null);
-  useEffect(() => { setDraft(start()); setBad(null); setMsg(null); setExp(x => ({ ...x, msg: null, err: null })); }, [key]);   // eslint-disable-line react-hooks/exhaustive-deps
+  const { zone, draft, setDraft, was } = useFilterDraft(f, key, Object.fromEntries(FILTERS.map(k => [k, f[k] || '']))); const [bad, setBad] = useState(null);
+  useEffect(() => { setBad(null); setMsg(null); setExp(x => ({ ...x, msg: null, err: null })); }, [key]);   // eslint-disable-line react-hooks/exhaustive-deps
   const put = k => e => setDraft(d => ({ ...d, [k]: e.target.value }));
   const submit = e => {
     e.preventDefault();
-    const out = {};
-    for (const k of FILTERS) {
-      const v = String(draft[k] || '').trim(); if (!v) continue;
-      if ((k === 'from' || k === 'to') && f[k] && v === wallOf(f[k], zone)) { out[k] = f[k]; continue; }   // not retyped: the instant of the address, to the second
-      if (k === 'from' || k === 'to') { const d = zonedToUtc(v, zone); if (!d) { setBad(t('form.bad_time')); return; } out[k] = d.toISOString(); } else out[k] = v;
-    }
-    if (out.from && out.to && out.to <= out.from) { setBad(t('audit.bad_range')); return; }
-    setBad(null); go(href(['admin', 'audit'], out));
+    const span = typedRange(draft, f, zone); if (span.bad) { setBad(t(span.bad)); return; }
+    const rest = FILTERS.filter(k => k !== 'from' && k !== 'to').map(k => [k, String(draft[k] || '').trim()]);
+    setBad(null); go(href(['admin', 'audit'], { ...Object.fromEntries(rest), ...span }));
   };
 
   // --- a board's row: back to that version (a new version; decided on the version the board has now)
@@ -101,7 +107,7 @@ export function AuditPage({ query }) {
   };
 
   // --- export: the filters of the address, as a file (not while the form holds filters that were not asked for yet)
-  const pending = JSON.stringify(draft) !== JSON.stringify(start());
+  const pending = JSON.stringify(draft) !== JSON.stringify(was);
   const [redact, setRedact] = useState(false); const [exp, setExp] = useState({ busy: false, msg: null, err: null });
   const exportCsv = async () => {
     setExp({ busy: true, msg: null, err: null });
@@ -126,7 +132,7 @@ export function AuditPage({ query }) {
       <label>{t('audit.f.action')}<select value={draft.action} onChange={put('action')}><option value="">{t('common.all')}</option>
         {draft.action && !ACTIONS.includes(draft.action) ? <option value={draft.action}>{draft.action}</option> : null}{ACTIONS.map(k => <option key={k} value={k}>{word('action', k)}</option>)}</select></label>
       <label>{t('audit.f.from')} <span className="muted hint">{zone}</span><input value={draft.from} placeholder="2026-01-31 22:00" onChange={put('from')} /></label>
-      <label>{t('audit.f.to')}<input value={draft.to} placeholder="2026-02-01 06:00" onChange={put('to')} /></label>
+      <label>{t('audit.f.to')} <span className="muted hint">{zone}</span><input value={draft.to} placeholder="2026-02-01 06:00" onChange={put('to')} /></label>
       <div className="row"><button type="submit" className="primary">{t('audit.apply')}</button><a href={href(['admin', 'audit'])}>{t('audit.clear')}</a></div>
       {bad ? <p className="err" role="alert">{bad}</p> : null}
     </form></section>

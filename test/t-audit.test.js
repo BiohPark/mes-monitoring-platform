@@ -4,7 +4,7 @@ const test = require('node:test');
 const assert = require('node:assert');
 const { sql, skipNoDb, freshDb, startApp, client } = require('./helpers');
 const { createApi } = require('../src/server/api');
-const { maskDeep, maskText, changedKeys, csvCell, secretKey } = require('../src/server/redact');
+const { maskDeep, maskText, changedKeys, csvCell, secretKey, hasSecret } = require('../src/server/redact');
 
 test('Redaction and CSV cells (unit)', () => {
   for (const k of ['password', 'Password', 'db_pwd', 'apiKey', 'api_key', 'x-api-key', 'client_secret', 'token', 'accessToken', 'credential', 'Authorization', 'authorization', 'Cookie', 'pw_hash', 'pw_mark', 'passphrase', 'private_key', 'privateKey', 'Proxy-Authorization', 'credentials', 'secrets', 'tokens', 'passwords', 'secret_key', 'access_key', 'private-key', 'pfx_passphrase', 'old_pw_hash', 'passwd', 'pw']) assert.ok(secretKey(k), k);
@@ -15,6 +15,21 @@ test('Redaction and CSV cells (unit)', () => {
   assert.deepStrictEqual(maskDeep({ config_json: '{"headers":{"Authorization":"Bearer x"},"password":"p","url":"u"}', note: '[not json', broken_json: 'bad{' }),
     { config_json: '{"headers":{"Authorization":"***"},"password":"***","url":"u"}', note: '[not json', broken_json: '(unreadable)' });
   assert.deepStrictEqual([maskText(null), maskText('{"a":1}'), maskText('not json {"password":"p"}')], [null, { a: 1 }, '(unreadable)']);
+  // an address with a credential in it: before its @, or as a parameter (written in any way, in a text or as the text)
+  for (const [was, is] of [
+    ['https://u:p@plant.example/a', 'https://***@plant.example/a'], ['https://u:p@q@plant.example', 'https://***@plant.example'], ['https://user name:p w@plant.example/', 'https://***@plant.example/'],
+    ['https://plant.example/a?x=1&token=abc&y=2#z', 'https://plant.example/a?x=1&token=***&y=2#z'], ['https://plant.example/?api%5Fkey=abc', 'https://plant.example/?api%5Fkey=***'],
+    ['https://plant.example/?password=a b c&n=1', 'https://plant.example/?password=***&n=1'], ['https://plant.example/#access_token=abc', 'https://plant.example/#access_token=***'],
+    ['https://plant.example/a;x=1?token=abc', 'https://plant.example/a;x=1?token=***'], ['https://plant.example/a;token=abc/b;x=1', 'https://plant.example/a;token=***;x=1'],
+    ['https://plant.example/?token=a;b?c&n=1', 'https://plant.example/?token=***&n=1'], ['https://plant.example/?a=1;token=b;c', 'https://plant.example/?a=1;token=***'], ['https://plant.example/?a=1?token=b', 'https://plant.example/?a=1?token=***'],
+    [`https://plant.example/?${'k'.repeat(300)}_token=abc`, `https://plant.example/?${'k'.repeat(300)}_token=***`], ['jdbc:sqlserver://db1:1433;user=u;password=a/b c;x=1', 'jdbc:sqlserver://db1:1433;user=u;password=***'],
+    ['jdbc:sqlserver://db1:1433;user=u;password={a?b;c d};encrypt=true', 'jdbc:sqlserver://db1:1433;user=u;password=***'], ['see postgres://u:p@db1/x?sslmode=a&password=b c', 'see postgres://***@db1/x?sslmode=a&password=***'],
+    ['see https://plant.example/a\u00a0b?token=abc', 'see https://plant.example/a\u00a0b?token=***'],
+    ['see https://plant.example/?token=abc and mail a@b.example', 'see https://plant.example/?token=*** and mail a@b.example'],
+  ]) { assert.strictEqual(maskDeep(was), is); assert.deepStrictEqual(maskDeep({ config_json: JSON.stringify({ url: was }) }), { config_json: JSON.stringify({ url: is }) }); }
+  for (const s of ['https://plant.example/a?x=1&tokens_per_min=3', 'https://plant.example/~a@b', 'jdbc:sqlserver://db1:1433;user=u;encrypt=true', 'https://plant.example/a&token=literal', 'a@b.example ? token=abc', 'https://plant.example/?token=']) { assert.strictEqual(maskDeep(s), s); }
+  assert.ok(!hasSecret({ title: 'https://plant.example/?token=abc' }), 'what is refused when saved goes by the names of the fields');
+  const t0 = performance.now(); for (const s of ['://;', ';a=', '?token', '://a@', 'a:']) for (const head of ['', 'x ']) maskDeep(`${head}https://${s.repeat(200000)}`); assert.ok(performance.now() - t0 < 5000, 'long texts');
   const known = new Set(['name', 'enabled', 'config_json']);
   assert.deepStrictEqual(changedKeys({ name: 'a', enabled: true, config_json: { u: 1 }, 'site-secret-key': 1 }, { name: 'b', enabled: true, config_json: { u: 2 }, 'site-secret-key': 2 }, known), ['config_json', 'name', 'other']);
   assert.deepStrictEqual([changedKeys(null, { name: 'a' }, known), changedKeys('text', ['a'], known), changedKeys({ name: 1 }, { name: 1 }, known)], [['name'], [], []]);

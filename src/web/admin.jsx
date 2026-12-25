@@ -7,11 +7,11 @@ import { t, hasKey } from './strings';
 import { api, useApi, href, wallOf, zonedToUtc, displayTz, useLeaveGuard, confirmDiscard } from './lib';
 import { ENTITY_OF } from './changes.mjs';
 import { Loading, StateBadge, Reason } from './ui';
-import { useMaint } from './maint';
+import { useMaint, weekly, span } from './maint';
 import { Widgets, RotationBoards } from './boardform';
 import { NumberInput } from './number';
 import { word } from './boards.mjs';
-import { FORMS, NEEDS, REF, WEEKDAY_BITS, OPS, getAt, setAt, emptyOf, stripManaged, activeSignal, systemSignal, reservedRow } from './forms';
+import { FORMS, NEEDS, REF, SCOPE_LIST, WEEKDAY_BITS, OPS, getAt, setAt, emptyOf, stripManaged, activeSignal, systemSignal, reservedRow } from './forms';
 
 const NONE = [];   // no paths: what an error of before was about says nothing about a number half typed now
 const LISTS = ['targets', 'sources', 'signals', 'policies', 'service_groups', 'categories', 'boards'];
@@ -254,14 +254,17 @@ export function AdminTab({ tab }) {
   };
   // a new draft: whatever was asked for the one before (a save, a test collection) no longer belongs on the screen
   const start = (b, d, c) => { gen.current++; stash.current = {}; if (probeCtl.current) probeCtl.current.abort(); setProbing(false); setBusy(false); setBase(b); setDraft(d); setClean(c); setEpoch(e => e + 1); setJsonText(null); setSecret(''); setErrs({}); setSummary([]); setLocalState({}); setMsg(null); setConflict(null); setProbe(null); setAdvOpen(!spec.fields); };
-  const edit = x => { if (confirmDiscard()) { const d = stripManaged(x); start(x, d, d); } };
+  // on a narrow screen the form stands below the whole list: it is brought to who asked for it
+  const [toForm, setToForm] = useState(0);
+  useEffect(() => { if (!toForm || !window.matchMedia('(max-width: 900px)').matches) return; const h = document.getElementById('form-title'); if (h) { h.scrollIntoView({ block: 'start' }); h.focus({ preventScroll: true }); } }, [toForm]);
+  const edit = x => { if (confirmDiscard()) { const d = stripManaged(x); start(x, d, d); setToForm(n => n + 1); } };
   const copy = x => {
     if (!confirmDiscard()) return;
     const f = (spec.fields || []).find(q => q.key === spec.name); const tail = t('form.copy_suffix');
     const d = { ...stripManaged(x), [spec.name]: `${String(x[spec.name] ?? '').slice(0, Math.max(0, ((f && f.max) || 128) - tail.length))}${tail}`, enabled: false };
     // (a copy is a new signal: it does not come to sit on the platform's own target or in its category)
     if (tab === 'signals') for (const [k, n] of [['target_id', 'targets'], ['category_id', 'categories']]) if ((lists[n] || []).some(q => q.id === d[k] && reservedRow(n, q))) d[k] = null;
-    start(null, d, null);
+    start(null, d, null); setToForm(n => n + 1);
   };
   const fresh = () => { if (confirmDiscard()) start(null, blank, blank); };
 
@@ -400,8 +403,9 @@ export function AdminTab({ tab }) {
     } finally { if (!c.signal.aborted) setProbing(false); }
   };
 
+  const over = x => x.kind === 'once' && x.end_utc != null && Date.parse(x.end_utc) <= Date.now();   // a one-time window that is behind us
   const shown = useMemo(() => {
-    const off = x => (tab === 'users' ? !!x.disabled : x.enabled === false);
+    const off = x => (tab === 'users' ? !!x.disabled : x.enabled === false || (tab === 'maintenance' && over(x)));
     const sys = x => !!spec.system && (tab === 'signals' ? systemSignal(x, lists) : (lists.signals || []).some(s => s.id === x.signal_id && systemSignal(s, lists)));
     return rows.filter(x => !sys(x)).map((x, i) => [x, i]).sort((a, b) => off(a[0]) - off(b[0]) || a[1] - b[1]).map(([x]) => ({ x, off: off(x) }));
   }, [rows, lists, tab, spec]);
@@ -409,6 +413,11 @@ export function AdminTab({ tab }) {
     const v = x[c.key];
     if (c.key === '@signals') return t('v.signals', { n: (lists.signals || []).filter(s => (tab === 'targets' ? s.target_id : s.source_id) === x.id).length });
     if (c.key === '@policy') return (lists.policies || []).some(p => p.signal_id === x.id) ? t('v.policy_set') : t('v.policy_default');
+    if (c.key === '@scope') {
+      const o = x.scope === 'all' ? null : refRows(SCOPE_LIST[x.scope], { ...lists, signals: lists.signals || [] }, spec).find(q => q.v === x.scope_id);
+      return `${hasKey(`o.${x.scope}`) ? t(`o.${x.scope}`) : x.scope}${x.scope === 'all' ? '' : ` 「${o ? o.label : `#${x.scope_id}`}」`}`;
+    }
+    if (c.key === '@period') return x.kind === 'weekly' ? weekly(x) : over(x) ? t('v.mw_past', { span: span(x) }) : span(x);
     if (c.fmt === 'bool') return v ? t('v.on') : t('v.off');
     if (c.fmt === 'yes') return v ? t('v.yes') : '';
     if (c.fmt === 'secs') return t('v.secs', { n: v });
@@ -427,7 +436,7 @@ export function AdminTab({ tab }) {
           {spec.copy ? <button type="button" aria-label={t('form.copying', { k: nameOf(x) })} onClick={() => copy(x)}>{t('form.copy')}</button> : null}</td></tr>)}
     </tbody></table></div>}</section>
     <section className="widget form" ref={formRef} aria-labelledby="form-title">
-      <h2 id="form-title">{editing ? t('admin.editing', { k: nameOf(base) }) : clean == null ? t('form.copy_title') : t('admin.new')}</h2>
+      <h2 id="form-title" tabIndex={-1}>{editing ? t('admin.editing', { k: nameOf(base) }) : clean == null ? t('form.copy_title') : t('admin.new')}</h2>
       <p className="muted">{t('form.hint')}</p>
       {editing && reservedRow(tab, base) ? <p className="warn" data-testid="reserved-note">{t('form.reserved_note')}</p> : null}
       {editing && ENTITY_OF[tab] ? <p><a data-testid="history-link" href={href(['admin', 'audit'], { entity: ENTITY_OF[tab], entity_id: base[keyName] })}>{t('form.history')}</a></p> : null}

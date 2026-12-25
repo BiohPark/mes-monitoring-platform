@@ -105,12 +105,12 @@ export const FORMS = {
   },
   maintenance: {
     name: 'name', copy: true, blank: { name: '', reason: null, scope: 'all', scope_id: null, kind: 'once', start_utc: null, end_utc: null, weekdays: null, local_start: null, duration_min: null, tz: null, enabled: true },   // (tz: the server gives a new window the site's display zone)
-    cols: [{ key: 'name', label: 'f.name' }, { key: 'scope', label: 'f.mw.scope', opt: true }, { key: 'kind', label: 'f.mw.kind', opt: true }, { key: 'enabled', label: 'f.enabled', fmt: 'bool' }],
+    cols: [{ key: 'name', label: 'f.name' }, { key: '@scope', label: 'f.mw.scope' }, { key: '@period', label: 'f.mw.period' }, { key: 'enabled', label: 'f.enabled', fmt: 'bool' }],
     fields: [
       { key: 'name', kind: 'text', label: 'f.name', required: true, max: 128, empty: '' },
       { key: 'reason', kind: 'text', label: 'f.mw.reason', hint: 'h.mw.reason', required: true, max: 400 },
       { key: 'scope', kind: 'select', label: 'f.mw.scope', options: [opt('all', 'o.all'), opt('service_group', 'o.service_group'), opt('target', 'o.target'), opt('signal', 'o.signal')], clears: ['scope_id'] },
-      { key: 'scope_id', kind: 'ref', label: 'f.mw.scope_id', ref: d => ({ service_group: 'service_groups', target: 'targets', signal: 'signals' })[d.scope], required: true, showIf: d => d.scope !== 'all' },
+      { key: 'scope_id', kind: 'ref', label: 'f.mw.scope_id', ref: d => SCOPE_LIST[d.scope], required: true, showIf: d => d.scope !== 'all' },
       { key: 'kind', kind: 'select', label: 'f.mw.kind', options: [opt('once', 'o.once'), opt('weekly', 'o.weekly')] },
       { key: 'start_utc', kind: 'datetime', label: 'f.mw.start', hint: 'h.mw.time', required: true, showIf: d => d.kind === 'once' },
       { key: 'end_utc', kind: 'datetime', label: 'f.mw.end', hint: 'h.mw.time', required: true, showIf: d => d.kind === 'once' },
@@ -123,7 +123,7 @@ export const FORMS = {
     ],
   },
   channels: {
-    name: 'name', copy: true, blank: { name: '', kind: 'log', config_json: {}, enabled: false, group_wait_s: 30, group_interval_s: 300, repeat_interval_s: 14400 },
+    name: 'name', copy: true, blank: { name: '', kind: 'log', config_json: {}, enabled: false },   // (the three intervals of a channel do nothing yet: not asked for; the row keeps what it has)
     cols: [{ key: 'name', label: 'f.name' }, { key: 'kind', label: 'f.channel.kind', opt: true }, { key: 'enabled', label: 'f.enabled', fmt: 'bool' }],
     fields: [
       { key: 'name', kind: 'text', label: 'f.name', required: true, max: 64, empty: '' },
@@ -132,8 +132,6 @@ export const FORMS = {
       { key: 'config_json.file', kind: 'text', label: 'f.channel.file', hint: 'h.channel.file' },
       { key: 'config_json.max_bytes', kind: 'int', label: 'f.channel.max_bytes', hint: 'h.channel.max_bytes', min: 1048576, max: 1073741824 },
       { key: 'config_json.keep', kind: 'int', label: 'f.channel.keep', hint: 'h.channel.keep', min: 1, max: 50 },
-      { key: 'group_wait_s', kind: 'int', label: 'f.channel.group_wait', required: true, min: 0, max: 86400, fold: true }, { key: 'group_interval_s', kind: 'int', label: 'f.channel.group_interval', required: true, min: 0, max: 86400, fold: true },
-      { key: 'repeat_interval_s', kind: 'int', label: 'f.channel.repeat', required: true, min: 0, max: 604800, fold: true },
     ],
   },
   users: {
@@ -163,6 +161,7 @@ export const FORMS = {
 };
 
 // the lists a tab needs for its references, its "used by" column and the switch-off sentence
+export const SCOPE_LIST = { service_group: 'service_groups', target: 'targets', signal: 'signals' };   // where the target of a maintenance window's scope is found
 export const NEEDS = { targets: ['signals', 'sources'], sources: ['signals', 'targets'], signals: ['categories', 'targets', 'sources', 'service_groups', 'policies'], policies: ['signals', 'targets', 'categories'],
   maintenance: ['service_groups', 'targets', 'signals', 'sources', 'categories'], users: ['boards'], service_groups: [], channels: [], boards: [] };
 export const REF = { boards: { value: 'uid', label: 'title' }, categories: { value: 'id', label: 'name' } };

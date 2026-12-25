@@ -1,7 +1,7 @@
 // Boards: the summary shared by widgets, the "data stopped" band (decided in the browser, FR-SELF-3), widgets, the wall.
 import { Component, createContext, useCallback, useContext, useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { t } from './strings';
-import { reg, useApi, useInterval, setDisplayTz, hhmm, full, dur, href, until, go, displayTz } from './lib';
+import { reg, useApi, useInterval, setDisplayTz, hhmm, full, dur, href, until, go, displayTz, wallOf } from './lib';
 import { fitRows } from './fit.mjs';
 import { turn } from './turn.mjs';
 import { StateBadge, Shape, stateCls, stateLabel, Loading, Reason, Value } from './ui';
@@ -9,6 +9,20 @@ import { StateBadge, Shape, stateCls, stateLabel, Loading, Reason, Value } from 
 const SummaryCtx = createContext({ data: null, error: null, receivedMs: null });
 const fmtSec = d => new Intl.DateTimeFormat('ko-KR', { timeZone: displayTz(), hour12: false, hour: '2-digit', minute: '2-digit', second: '2-digit' }).format(new Date(d));
 export const useSummary = () => useContext(SummaryCtx);   // (a screen that reads it is drawn again when the display zone or a site rule arrives)
+// What is typed into a filter with a stretch of time (`from`, `to` of the address, as wall time) beside its other fields.
+// The display zone is known with the first summary, which may come after the form: the form takes it over then — but
+// not under a time that is being typed, which means what the label beside it said when it was typed.
+export function useFilterDraft(f, key, rest) {
+  useSummary(); const live = displayTz();
+  const [zone, setZone] = useState(live);
+  const span = z => ({ from: wallOf(f.from, z), to: wallOf(f.to, z) });
+  const [draft, setDraft] = useState(() => ({ ...rest, ...span(zone) }));
+  const was = { ...rest, ...span(zone) };   // the form as the address has it
+  const typed = draft.from !== was.from || draft.to !== was.to;
+  useEffect(() => { setDraft(was); }, [key]);   // eslint-disable-line react-hooks/exhaustive-deps
+  useEffect(() => { if (zone !== live && !typed) { setZone(live); setDraft(d => ({ ...d, ...span(live) })); } }, [zone, live, typed]);   // eslint-disable-line react-hooks/exhaustive-deps
+  return { zone, draft, setDraft, was };
+}
 export function SummaryProvider({ children, band = false }) {   // band: the caller places the band itself (the wall)
   const s = useApi('/api/v1/summary', 5000);
   const last = useRef(null); const got = useRef(null); const gotMono = useRef(null);

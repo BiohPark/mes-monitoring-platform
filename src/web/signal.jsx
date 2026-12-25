@@ -127,9 +127,9 @@ const ML = 52; const MR = 10; const BAND = 14; const GAP = 6; const TOP = BAND +
 
 export function SignalChart({ win, range, changes = null, changesFailed = false }) {
   const [ref, W] = useWidth();
-  const [pick, setPick] = useState(null);
+  const [pick, setPick] = useState(null);   // what is being read (its time in ms, and which of that time): the same one after a refresh, whatever its place in the list is then
   const s = win.series; const band = win.band;
-  useEffect(() => setPick(null), [s]);
+  useEffect(() => setPick(null), [win.key]);   // (a refresh keeps it: the same moment is still being read)
   if (!s) {
     return <div ref={ref} className="chart" data-testid="chart">{win.seriesError ? <p className="err" role="alert">{t('common.failed')}</p> : <p className="muted" role="status">{t('common.loading')}</p>}</div>;
   }
@@ -152,19 +152,20 @@ export function SignalChart({ win, range, changes = null, changesFailed = false 
   const provX = hourly && end > from && (closed == null ? points.some(p => p.provisional) : closed < end) ? (closed == null ? 0 : Math.max(0, C.xOf(closed, from, to, w))) : null;
   const items = hourly ? cols : points;
   const tOf = hourly ? (c => (c.t0 + c.t1) / 2) : (p => Date.parse(p.t));
-  const sel = pick != null && items[pick] ? items[pick] : null;
+  const at = tms => (hourly ? C.containing(cols, tms) : C.nearest(items, tms, tOf));
+  const sel = pick != null && pick.t >= from && pick.t <= to ? (hourly ? at(pick.t) : C.picked(items, pick, tOf)) : null;
   const selX = sel ? C.xOf(tOf(sel), from, to, w) : null;
   const onMove = e => {
     const box = e.currentTarget.getBoundingClientRect();
     const tms = from + ((e.clientX - box.left) / box.width) * (to - from);
-    const hit = hourly ? C.containing(cols, tms) : C.nearest(items, tms, tOf);
-    setPick(hit ? items.indexOf(hit) : null);
+    const hit = at(tms);
+    setPick(hit ? C.pickOf(items, hit, tOf) : null);
   };
   const onKey = e => {
     if (!items.length || (e.key !== 'ArrowLeft' && e.key !== 'ArrowRight' && e.key !== 'Home' && e.key !== 'End')) return;
     e.preventDefault();
-    const i = pick == null ? items.length - 1 : pick;
-    setPick(e.key === 'Home' ? 0 : e.key === 'End' ? items.length - 1 : Math.max(0, Math.min(items.length - 1, i + (e.key === 'ArrowLeft' ? -1 : 1))));
+    const i = sel ? items.indexOf(sel) : items.length - 1;
+    setPick(C.pickOf(items, items[e.key === 'Home' ? 0 : e.key === 'End' ? items.length - 1 : Math.max(0, Math.min(items.length - 1, i + (e.key === 'ArrowLeft' ? -1 : 1)))], tOf));
   };
   const vals = hourly ? cols.filter(c => c.min != null) : points.filter(p => p.q === 'ok' && typeof p.v === 'number');
   const vmin = vals.length ? Math.min(...vals.map(x => (hourly ? x.min : x.v))) : null; const vmax = vals.length ? Math.max(...vals.map(x => (hourly ? x.max : x.v))) : null;
@@ -205,7 +206,7 @@ export function SignalChart({ win, range, changes = null, changesFailed = false 
         {tri && <path d={tri} className="mark-tf" data-testid="chart-tf" />}
         {cross && <path d={cross} className="mark-cf" data-testid="chart-cf" />}
         {selX != null && <line x1={selX} x2={selX} y1={-TOP} y2={PH} className="cursor" />}
-        <rect x={0} y={-TOP} width={w} height={TOP + PH} fill="transparent" onPointerMove={onMove} onPointerLeave={() => setPick(null)} />
+        <rect className="hit" x={0} y={-TOP} width={w} height={TOP + PH} fill="transparent" onPointerDown={onMove} onPointerMove={onMove} onPointerLeave={e => { if (e.pointerType === 'mouse') setPick(null); }} />
       </g>
     </svg>}
     <p className="readout" aria-live="polite" data-testid="chart-readout">{sel ? (hourly

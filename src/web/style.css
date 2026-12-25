@@ -27,7 +27,8 @@ nav .muted, nav .who { overflow-wrap: anywhere; min-width: 0; }
 main { padding: 16px; }
 main:focus { outline: none; }
 .page-title { font-size: 20px; margin: 0 0 12px; }
-.page-title:focus { outline: none; }
+.page-title:focus, #form-title:focus { outline: none; }
+#form-title { scroll-margin-top: 8px; }
 .band { background: var(--band); color: #fff; font-weight: 700; padding: 10px 16px; font-size: 18px; }
 .band-info { background: #2b3440; border-left: 6px solid var(--focus); padding: 10px 12px; }
 .grid { display: grid; grid-template-columns: repeat(12, minmax(0, 1fr)); gap: 12px; }
@@ -131,6 +132,7 @@ details.adv { margin: 12px 0; } details.adv > summary { cursor: pointer; color: 
 /* signal chart (U1b). Text is --muted on --panel; lines and marks are 3:1 or more against the panel. */
 .chart { min-width: 0; }
 .chart .plot { display: block; color: var(--muted); max-width: 100%; }
+.chart .hit { touch-action: pan-y; }
 .chart .plot text { fill: currentColor; font-size: 11px; }
 .chart .frame { fill: none; stroke: var(--line); }
 .chart .grid-line { stroke: var(--line); stroke-dasharray: 2 4; }
@@ -157,12 +159,15 @@ details.adv { margin: 12px 0; } details.adv > summary { cursor: pointer; color: 
 .account { max-width: 420px; display: grid; gap: 10px; }
 
 /* U3b: the audit trail, change marks on the chart */
-.audit .filters { display: grid; grid-template-columns: repeat(auto-fit, minmax(170px, 1fr)); gap: 8px 12px; align-items: end; }
-.audit .filters label { display: grid; gap: 2px; } .audit .filters .row { grid-column: 1 / -1; align-items: center; }
+.audit .filters, .hist .filters { display: grid; grid-template-columns: repeat(auto-fit, minmax(170px, 1fr)); gap: 8px 12px; align-items: end; }
+.audit .filters label, .hist .filters label { display: grid; gap: 2px; } .audit .filters .row, .hist .filters .row { grid-column: 1 / -1; align-items: center; }
 .audit-rows { list-style: none; margin: 0; padding: 0; } .audit-rows > li { border-top: 1px solid var(--line); padding: 6px 0; }
 .audit-rows summary { cursor: pointer; } .audit-rows .line { padding-left: 1em; } .audit-rows .when { color: var(--muted); font-variant-numeric: tabular-nums; }
 .audit-rows .was { text-decoration: line-through; color: var(--muted); } .audit-rows button { margin: 4px 0 0 1em; }
 table.diff { margin: 6px 0 4px 1em; } table.diff td { overflow-wrap: anywhere; max-width: 40ch; } table.diff th[scope=row] { font-weight: 400; }
+table.diff pre { margin: 0; max-height: 40vh; overflow: auto; white-space: pre-wrap; overflow-wrap: anywhere; font-size: 12px; min-width: 24ch; }
+@media print { table.diff pre { max-height: none; overflow: visible; } }
+table.diff button { margin: 4px 0 0; } .hist button { white-space: nowrap; }
 .chart .chg { stroke: var(--edge); stroke-width: 1.5; stroke-dasharray: 5 3; } .chg-list { margin: 4px 0; padding-left: 1.2em; }
 @media print { .audit .filters, .audit-rows button { display: none; } }
 
@@ -209,6 +214,7 @@ td.json { overflow-wrap: anywhere; word-break: normal; }
   .wall .tile .counts { font-size: clamp(14px, 1vw, 26px); } .wall .widget h2 { font-size: clamp(14px, .85vw, 22px); } .wall .more { font-size: clamp(16px, 1.05vw, 28px); } }
 .report-tools { display: flex; flex-wrap: wrap; gap: 8px 16px; align-items: center; margin-bottom: 10px; }
 .report-head { display: flex; justify-content: space-between; gap: 16px; align-items: flex-start; }
+@media screen and (max-width: 700px) { .report-head { flex-wrap: wrap; } }
 .signoff { width: auto; border: 1px solid var(--line); } .signoff th, .signoff td { border: 1px solid var(--line); text-align: center; width: 72px; } .signoff td { height: 48px; }
 .report-sum ul { margin: 0 0 8px; padding-left: 1.2em; } .report-sum h2 { font-size: 16px; } .report-sum h3 { font-size: 14px; margin: 8px 0 4px; }
 .report-table { margin-top: 12px; } .report-table td, .report-table th { white-space: nowrap; font-variant-numeric: tabular-nums; } .report-table tbody th[scope=row] { white-space: normal; overflow-wrap: anywhere; }

@@ -4,7 +4,7 @@
 // change at its next cycle — the screen says so.
 import { createContext, useContext, useMemo, useRef, useState, useEffect } from 'react';
 import { t } from './strings';
-import { api, useApi, href, full, dur, until, displayTz } from './lib';
+import { api, useApi, href, full, minute, dur, until, displayTz } from './lib';
 import { Page, Loading } from './ui';
 import { useSummary } from './board';
 import { WEEKDAY_BITS } from './forms';
@@ -24,8 +24,8 @@ export const useMaint = () => useContext(MaintCtx);
 export const windowName = w => (w.name === 'quick' ? t('mw.quick') : w.name);
 const scopeWord = w => (w.scope === 'all' ? t('o.all') : `${t(`o.${w.scope}`)} 「${w.scope_name ?? t('mw.scope_off')}」`);
 const days = bits => WEEKDAY_BITS.map((b, i) => (bits & b ? t('mw.wd')[i] : '')).join('');
-const weekly = w => `${t('mw.weekly', { days: days(w.weekdays), at: w.local_start, min: w.duration_min })}${w.tz && w.tz !== displayTz() ? ` (${w.tz})` : ''}`;
-const span = o => `${full(o.start_utc)} ~ ${until(o.end_utc)}`;
+export const weekly = w => `${t('mw.weekly', { days: days(w.weekdays), at: w.local_start, min: w.duration_min })}${w.tz && w.tz !== displayTz() ? ` (${w.tz})` : ''}`;
+export const span = o => `${minute(o.start_utc)} ~ ${until(o.end_utc)}`;
 
 // the frame's line: what is in maintenance now, and what starts within the hour (neutral — nothing is wrong)
 export function MaintBanner() {
@@ -104,7 +104,9 @@ export function QuickForm({ me, fixed = null, onDone }) {
 }
 
 // end now / later, for a running one-time window the caller may change (the list says which)
-// onActed: where the word about what was done is shown (this row may be gone when the snapshot is read again)
+// onActed: where the word about what was done is shown (this row may be gone when the snapshot is read again), with the
+// number of the click: answers do not come in the order of the clicks, and what was asked last is what is said
+let clicks = 0;
 export function WindowActions({ w, onActed }) {
   const maint = useMaint();
   const [busy, setBusy] = useState(false); const [msg, setMsg] = useState(null);
@@ -112,8 +114,8 @@ export function WindowActions({ w, onActed }) {
   if (!w.can_end && !w.can_extend) return null;
   const act = async (name, body, ok) => {
     if (busy) return;
-    setBusy(true); setMsg(null);
-    try { await api(`/api/v1/maintenance/${w.id}/${name}`, { method: 'POST', body: JSON.stringify({ updated_utc: w.updated_utc, ...body }) }); if (onActed) onActed(ok); else if (alive.current) setMsg({ ok }); }
+    setBusy(true); setMsg(null); const nth = ++clicks;
+    try { await api(`/api/v1/maintenance/${w.id}/${name}`, { method: 'POST', body: JSON.stringify({ updated_utc: w.updated_utc, ...body }) }); if (onActed) onActed(ok, name, w, nth); else if (alive.current) setMsg({ ok }); }
     catch (e) { if (alive.current) setMsg({ err: refusal(e) }); } finally { maint.reload(); if (alive.current) setBusy(false); }
   };
   return <span className="mw-actions no-print">

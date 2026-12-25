@@ -213,3 +213,11 @@ export function nearest(items, t, tOf) {
   for (const it of items) { const x = Math.abs(tOf(it) - t); if (x < d) { d = x; best = it; } }
   return best;
 }
+// Which of the raw samples is being read: its time, and its place among those of the same time (a source may give two).
+export const pickOf = (items, hit, tOf) => ({ t: tOf(hit), n: items.slice(0, items.indexOf(hit)).filter(x => tOf(x) === tOf(hit)).length });
+// ... and the one that is after a refresh: the nearest when that time is gone, the last of them when there are fewer
+export function picked(items, pick, tOf) {
+  const hit = nearest(items, pick.t, tOf); if (!hit) return null;
+  const same = items.filter(x => tOf(x) === tOf(hit));
+  return tOf(hit) === pick.t ? same[Math.min(pick.n, same.length - 1)] : hit;
+}

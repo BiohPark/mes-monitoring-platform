@@ -29,9 +29,9 @@ export function Signals({ query }) {
       <label>{t('signals.state')} <select value={query.state || ''} onChange={e => set('state', e.target.value)}>
         <option value="">{t('common.all')}</option>{STATES.map(x => <option key={x} value={x}>{t(`state.${x}`)}</option>)}</select></label>
       <label>{t('signals.category')} <select value={query.cat || ''} onChange={e => set('cat', e.target.value)}>
-        <option value="">{t('common.all')}</option>{cats.map(([c, name]) => <option key={c} value={c}>{name}</option>)}</select></label>
+        <option value="">{t('common.all')}</option>{cats.map(([c, name]) => <option key={c} value={c}>{name}</option>)}{query.cat && !cats.some(([c]) => c === query.cat) ? <option value={query.cat}>{query.cat}</option> : null}</select></label>
       <label>{t('signals.service')} <select value={query.svc || ''} onChange={e => set('svc', e.target.value)} data-testid="svc-filter">
-        <option value="">{t('common.all')}</option>{svcs.map(([k, n]) => <option key={k} value={k}>{n}</option>)}<option value="none">{t('signals.no_service')}</option></select></label>
+        <option value="">{t('common.all')}</option>{svcs.map(([k, n]) => <option key={k} value={k}>{n}</option>)}<option value="none">{t('signals.no_service')}</option>{query.svc && query.svc !== 'none' && !svcs.some(([k]) => k === query.svc) ? <option value={query.svc}>#{query.svc}</option> : null}</select></label>
       <label>{t('signals.q')} <input type="search" value={query.q || ''} onChange={e => set('q', e.target.value)} /></label>
     </form>
     {s.error && !s.data ? <p className="err" role="alert">{t('common.failed')}</p> : !s.data ? <Loading /> : <>
@@ -69,7 +69,7 @@ function dailyRows(rows, n = 31) {
 const num = v => (v == null ? t('common.none') : String(Math.round(v * 1000) / 1000));
 
 export function Signal({ id, query = {}, me = { role: 'viewer' } }) {
-  const maint = useMaint(); const [quick, setQuick] = useState(false); const [acted, setActed] = useState(null);
+  const maint = useMaint(); const [quick, setQuick] = useState(false); const [acted, setActed] = useState(null); const lastAct = useRef(0);   // (the newest click answered, also when its words are gone again)
   const can = me.role === 'admin' || me.role === 'operator';
   // a window fixed in the address (from an alert): shown as it is, not refreshed; otherwise a range that slides with now
   const fixed = useMemo(() => fixedWindow(query, Date.now()), [query.from, query.to]);   // eslint-disable-line react-hooks/exhaustive-deps
@@ -87,25 +87,33 @@ export function Signal({ id, query = {}, me = { role: 'viewer' } }) {
   const askedFor = useRef(undefined);
   useEffect(() => { askedFor.current = undefined; }, [id, unitNow]);
   useEffect(() => { if (unitNow === undefined || !daily.data || !daily.data.length || (unit || null) === unitNow || askedFor.current === unitNow) return; askedFor.current = unitNow; daily.reload(); }, [id, unitNow, daily.data]);   // eslint-disable-line react-hooks/exhaustive-deps
+  // the windows running over it. What was done to one is said while it is about what runs now: a longer end while that window
+  // does, an end until another window begins
+  const over = r && maint.data ? maint.data.windows.filter(x => x.phase === 'active' && (x.scope === 'all' || (x.scope === 'signal' && x.scope_id === r.id) || (x.scope === 'target' && x.scope_id === r.target_id) || (x.scope === 'service_group' && x.scope_id === r.service_group_id))) : [];
+  const gone = !!acted && !!r && !!maint.data && (acted.kind === 'end' ? over.some(x => x.id !== acted.id) : !over.some(x => x.id === acted.id));
+  useEffect(() => { if (gone) setActed(null); }, [gone]);
+  const past = <p><a href={href(['alerts'], { tab: 'history', signal_id: id })} data-testid="signal-past">{t('signal.past_alerts')}</a></p>;
   return <Page title={t('page.signal', { name: r ? r.name : off ? off.name : id })}>
     <p><a href={href(['signals'])}>{t('signal.back')}</a></p>
     {sig.error && !sig.data ? <p className="err" role="alert">{t('common.failed')}</p> : sig.data && !r && off ? <section className="widget" data-testid="signal-head">
-      <p><b>{off.name}</b> · {t('signal.meta', { category: off.category_name || off.category, target: off.target })}</p><p data-testid="signal-off">{t('signal.off')}</p></section>
+      <p><b>{off.name}</b> · {t('signal.meta', { category: off.category_name || off.category, target: off.target })}</p><p data-testid="signal-off">{t('signal.off')}</p>{past}</section>
       : sig.data && !r && win.missing ? <p className="err" role="alert">{t('signal.notfound', { id })}</p> : sig.data && !r && win.seriesError ? <p className="err" role="alert">{t('common.failed')}</p> : !r ? <Loading /> : <section className="widget" data-testid="signal-head">
       <p><StateBadge state={r.state} grayKind={r.gray_kind} /> <b>{r.name}</b> · {t('signal.meta', { category: r.category_name || r.category, target: r.target })}</p>
       <p data-testid="signal-now">{t(r.value_current || r.last_value == null ? 'col.value' : 'signal.last_good')} {r.last_value == null ? t('common.none') : <Value v={r.last_value} unit={r.unit} />} · {t('col.reason')} {r.last_reason_code ? <Reason code={r.last_reason_code} full /> : t('common.none')} · {t('col.last_sample')} {full(r.last_sample_utc)}</p>
       {r.hold_kind && <p data-testid="signal-hold">{r.hold_kind === 'maintenance' ? t('signal.held_maintenance', { name: r.maintenance_window ? windowName(r.maintenance_window) : '' }) : t('signal.held')}
         {' · '}{t('signal.raw_state')} <StateBadge state={r.raw_state || 'gray'} grayKind={r.raw_state === 'gray' || !r.raw_state ? 'unknown' : null} /></p>}
       {(() => {   // every running window that covers it, as the maintenance snapshot has them: when the cover ends, and ending it when it is one window of this signal alone
-        const ws = r.hold_kind === 'maintenance' && maint.data ? maint.data.windows.filter(x => x.phase === 'active' && (x.scope === 'all' || (x.scope === 'signal' && x.scope_id === r.id) || (x.scope === 'target' && x.scope_id === r.target_id) || (x.scope === 'service_group' && x.scope_id === r.service_group_id))) : [];
-        if (!ws.length) return acted ? <p className="ok" data-testid="signal-acted" role="status">{acted} {t('mw.next_cycle')}</p> : null;
+        const ws = r.hold_kind === 'maintenance' ? over : [];
+        const said = acted && (acted.kind === 'end' ? !ws.length : ws.some(x => x.id === acted.id)) ? <span className="ok" data-testid="signal-acted" role="status">{acted.text} {t('mw.next_cycle')}</span> : null;
+        if (!ws.length) return said ? <p>{said}</p> : null;
         const endless = ws.some(x => x.current.endless); const last = ws.map(x => x.current.end_utc).sort().pop(); const own = ws.length === 1 && ws[0].scope === 'signal' ? ws[0] : null;
         return <p data-testid="signal-window">{endless ? t('mw.endless') : t('mw.until_short', { until: until(last) })}{ws.length > 1 ? ` ${t('mw.several', { n: ws.length })}` : !own ? ` ${t('mw.wider', { n: ws[0].signals })}` : ''}
-          {' '}{own ? <WindowActions key={own.id} w={own} onActed={setActed} /> : null} <a href={href(['maintenance'])}>{t('nav.maintenance')}</a></p>;
+          {' '}{own ? <WindowActions key={own.id} w={own} onActed={(text, kind, w, nth) => { if (nth > lastAct.current) { lastAct.current = nth; setActed({ text, kind, id: w.id }); } }} /> : null} <a href={href(['maintenance'])}>{t('nav.maintenance')}</a>{said ? <> · {said}</> : null}</p>;
       })()}
       {can && !r.hold_kind && !(r.category === 'platform' && r.target === 'platform' && r.metric === 'self') ? <div className="no-print">{quick ? <QuickForm me={me} fixed={{ id: r.id, name: r.name, state: r.state }} /> : <button type="button" onClick={() => setQuick(true)} data-testid="signal-quick">{t('mw.start_here')}</button>}</div> : null}
       {r.alert && <p data-testid="signal-alert"><a href={href(['alerts'], { open: r.alert.id })}>{t('signal.alert', { id: r.alert.id })}</a> · {r.alert.status === 'ack'
         ? t(r.alert.ack_expires_utc ? 'alerts.acked_until' : 'alerts.acked_never', { by: r.alert.ack_by || '', until: until(r.alert.ack_expires_utc) }) : t('alerts.unacked')}</p>}
+      {past}
     </section>}
     <section className="widget"><h2>{t('chart.title')}</h2>
       <RangeTabs id={id} range={range} />
