@@ -111,7 +111,7 @@ const ko = {
   'w.category_tiles': '신호 분류', 'w.red_list': '위험 목록', 'w.unknown_gray_list': '확인 불가 목록', 'w.platform_status': '플랫폼 자기 상태', 'w.signal_table': '신호 전체', 'w.problem_list': '문제 목록',
   'tile.empty': '신호 없음', 'tile.counts': '정상 {g} · 주의 {a} · 위험 {r} · 확인 불가 {u} · 점검 {h}',
   'tile.count.green': '정상', 'tile.count.amber': '주의', 'tile.count.red': '위험', 'tile.count.gray_unknown': '확인 불가', 'tile.count.gray_hold': '점검',
-  'problems.none': '위험·확인 불가·주의 없음', 'problems.acked': '확인됨', 'problems.acked_by': '확인됨 · {by}', 'problems.left': '외 {list}', 'problems.left_all': '외 {n}개({list})',
+  'problems.none': '위험·확인 불가·주의 없음', 'problems.acked': '확인됨', 'problems.acked_by': '확인됨 · {by}', 'problems.left': '외 {list}', 'problems.left_all': '외 {n}개({list})', 'problems.left_n': '외 {n}개',
   'problems.left_red': '위험 {n}', 'problems.left_unknown': '확인 불가 {n}', 'problems.left_amber': '주의 {n}',
   'verdict.none': '감시하는 신호가 없습니다', 'verdict.ok': '전체 정상 · 신호 {n}개', 'verdict.all_held': '신호 {n}개 모두 점검 중', 'verdict.red': '위험 {n}', 'verdict.unknown': '확인 불가 {n}', 'verdict.amber': '주의 {n}',
   'verdict.oldest': '가장 오래된 위험 {d}', 'verdict.at': '{at} 기준', 'board.stale': '새로 읽지 못했습니다. 아래는 앞서 읽은 내용입니다.',

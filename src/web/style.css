@@ -208,10 +208,25 @@ td.json { overflow-wrap: anywhere; word-break: normal; }
 .wall-body { flex: 1; min-height: 0; overflow: hidden; padding: 12px 16px; }
 .wall-over { position: fixed; left: 0; right: 0; bottom: 0; margin: 0; padding: 6px 16px; background: var(--panel); border-top: 2px dashed var(--st-amber-bg); font-size: 18px; z-index: 4; }   /* (over what is cut: it must be seen from where the wall is read) */
 .wall-body > .grid { height: 100%; grid-auto-rows: minmax(0, auto); align-content: start; }
-.wall .widget { overflow: hidden; } .wall .scroll { overflow: hidden; } .wall table { table-layout: fixed; } .wall td, .wall th { overflow-wrap: anywhere; word-break: normal; white-space: normal; }
+.wall .widget { overflow: hidden; } .wall .scroll { overflow: hidden; } .wall td, .wall th { overflow-wrap: anywhere; word-break: keep-all; white-space: normal; }
 /* read from across the room: a list grows with the screen, and what is in a cell wraps in it */
-@media screen { .wall td, .wall th { font-size: clamp(16px, 1.05vw, 28px); } .wall td .pill, .wall td .raw-state, .wall td .acked { font-size: .86em; } .wall td .val, .wall td .raw-state, .wall td .pill { white-space: normal; } .wall td .shape { width: .9em; height: .9em; flex: none; }
+@media screen { .wall td, .wall th { font-size: clamp(16px, 1.05vw, 28px); } .wall td .pill, .wall td .raw-state, .wall td .acked { font-size: .86em; } .wall td .val, .wall td .raw-state { white-space: normal; } .wall td .shape { width: .9em; height: .9em; flex: none; }
   .wall .tile .counts { font-size: clamp(14px, 1vw, 26px); } .wall .widget h2 { font-size: clamp(14px, .85vw, 22px); } .wall .more { font-size: clamp(16px, 1.05vw, 28px); } }
+/* The columns of a wall's lists: what has a known form (a state, a time) gets the room it needs and is never broken; the rest is
+   shared by the names and values. Nothing here follows what is in the cells: the widths would change with the rows that fit, and
+   the rows that fit with the widths. A row is a grid of its own, so all rows have the same columns. Where the list is narrow it
+   goes without the columns that say what another one says already (how long: since when; the state: how old the sample is) */
+@media screen {
+  .wall .scroll { container-type: inline-size; font-size: clamp(16px, 1.05vw, 28px); }
+  .wall .scroll > table, .wall .scroll > table > thead, .wall .scroll > table > tbody { display: block; } .wall .scroll > table { font-size: inherit; }
+  .wall .scroll > table > * > tr { display: grid; grid-template-columns: var(--cols); }
+  .fit-red { --cols: minmax(0, 3fr) minmax(0, 2fr) minmax(0, 1.7fr) 6em 5.6em; } .fit-gray { --cols: minmax(0, 3fr) minmax(0, 2fr) minmax(0, 1.7fr) 6em; }
+  .fit-problems { --cols: 7em minmax(0, 3fr) minmax(0, 2fr) minmax(0, 1.7fr) 6em 5.6em; } .fit-signals { --cols: 7em minmax(0, 3fr) minmax(0, 1.7fr) minmax(0, 1.7fr) minmax(0, 1.7fr) 5.6em 4.6em; }
+  @container (max-width: 54em) { .wall .fit-signals { --cols: 7em minmax(0, 3fr) minmax(0, 1.7fr) minmax(0, 1.7fr) minmax(0, 1.7fr) 4.6em; } .wall .fit-signals tr > :nth-child(6) { display: none; } }
+  @container (max-width: 44em) { .wall .fit-signals { --cols: 7em minmax(0, 3fr) minmax(0, 1.7fr) minmax(0, 1.7fr) minmax(0, 1.7fr); } .wall .fit-signals tr > :nth-child(7) { display: none; }
+    .wall .fit-red { --cols: minmax(0, 3fr) minmax(0, 2fr) minmax(0, 1.7fr) 5.6em; } .wall .fit-red tr > :nth-child(4) { display: none; }
+    .wall .fit-problems { --cols: 7em minmax(0, 3fr) minmax(0, 2fr) minmax(0, 1.7fr) 5.6em; } .wall .fit-problems tr > :nth-child(5) { display: none; } }
+}
 .report-tools { display: flex; flex-wrap: wrap; gap: 8px 16px; align-items: center; margin-bottom: 10px; }
 .report-head { display: flex; justify-content: space-between; gap: 16px; align-items: flex-start; }
 @media screen and (max-width: 700px) { .report-head { flex-wrap: wrap; } }
