@@ -7,8 +7,8 @@ const A = '/api/v1/admin'; const MIN = 60e3;
 
 // Two services on one database system, an application of the first, a system nobody watches, one no service uses.
 async function plant(name, over) {
-  const pool = await freshDb(name); let queries = [];
-  const counted = new Proxy(pool, { get: (p, k) => { if (k === 'request') return (...a) => { const r = p.request(...a); const q = r.query.bind(r); r.query = text => { queries.push(String(text)); return q(text); }; return r; };
+  const pool = await freshDb(name); let queries = []; let around = (text, run) => run();
+  const counted = new Proxy(pool, { get: (p, k) => { if (k === 'request') return (...a) => { const r = p.request(...a); const q = r.query.bind(r); r.query = text => { queries.push(String(text)); return around(String(text), () => q(text)); }; return r; };
     const v = p[k]; return typeof v === 'function' ? v.bind(p) : v; } });
   const app = await startApp(pool, { ...over, api: { pool: counted } }); const c = await client(app.base); const cats = await catIds(c);
   const src = (await c.post(`${A}/sources`, { source_type: 'http_check', name: 'src1', interval_s: 60, timeout_ms: 500, config_json: { url: 'http://127.0.0.1:9/x', values: { v: 'body.v' } } })).id;
@@ -28,6 +28,6 @@ async function plant(name, over) {
   await sig('screen', 'app1'); await sig('queue', 'app1', { state: 'amber', value: 75 }, { required: false }); await sig('disk', 'db1');
   await sig('moves', 'db1', { state: 'red', value: 95, mins: 30 }, { service_group_id: id.Transport }); await sig('paper', 'lone1', { state: 'red', value: 99 });
   const overview = async () => { const s = await c.get('/api/v1/summary'); return Object.fromEntries(s.services.map(g => [g.name, g])); };
-  return { pool, app, c, id, sig, svc, sys, put, cats, src, src2, overview, service: k => c.get(`/api/v1/services/${id[k]}`), system: k => c.get(`/api/v1/systems/${id[k]}`), asked: () => { const q = queries; queries = []; return q; }, close: async () => { await app.close(); await pool.close(); } };
+  return { pool, app, c, id, sig, svc, sys, put, cats, src, src2, overview, service: k => c.get(`/api/v1/services/${id[k]}`), system: k => c.get(`/api/v1/systems/${id[k]}`), asked: () => { const q = queries; queries = []; return q; }, around: f => { around = f; }, close: async () => { await app.close(); await pool.close(); } };
 }
 module.exports = { plant, A, MIN };

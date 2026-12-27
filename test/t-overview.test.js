@@ -152,8 +152,10 @@ test('Who sees it: people who sign in, contacts too; a wall gets no services and
     assert.ok(!/desk 100|infra 200|dba 300|Production|Transport/.test(JSON.stringify(w)));
     for (const u of [`/api/v1/services/${id.Production}`, `/api/v1/systems/${id.db1}`]) await assert.rejects(wall.get(u), e => e.status === 403);
     assert.strictEqual((await view.get(`/api/v1/services/${id.Production}`)).service.contact, 'desk 100'); assert.strictEqual((await view.get(`/api/v1/systems/${id.db1}`)).system.contact, 'dba 300');
-    // thirty at once: at most the reading on its way and the next one
+    // thirty at once: the first one's reading is held until all of them have come in, and the next reading answers the rest
+    const isReading = q => /FROM signal s JOIN signal_category c/.test(q) && /value_current/.test(q); let come = 0; let go; const all = new Promise(r => { go = r; });
+    p.around(async (q, run) => { if (isReading(q)) await all; const x = await run(); if (/FROM app_session s JOIN app_user u/.test(q) && ++come === 30) setTimeout(go, 200); return x; });
     p.asked(); await Promise.all(Array.from({ length: 10 }, () => [c.get('/api/v1/summary'), view.get(`/api/v1/services/${id.Production}`), view.get(`/api/v1/systems/${id.db1}`)]).flat());
-    const reads = p.asked().filter(q => /FROM signal s JOIN signal_category c/.test(q) && /value_current/.test(q)).length; assert.ok(reads >= 1 && reads <= 3, `${reads} readings`);
+    assert.strictEqual(p.asked().filter(isReading).length, 2);
   } finally { await p.close(); }
 });
