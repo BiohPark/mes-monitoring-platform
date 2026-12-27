@@ -7,7 +7,7 @@ const { sql, expressLimitBytes, storeDown } = require('./db');
 const rag = require('./rag');
 const { adapters } = require('./collectors');
 const { makeClassifier } = require('./classify');
-const { createAlerts, evalKeyOf } = require('./alerts');
+const { createAlerts, evalKeyOf, ofBefore } = require('./alerts');
 const { activeFor, startOf } = require('./maintenance');
 const { byTarget, servicesOf, pickSample } = require('./services');
 const { LINKS } = require('./maint-view');
@@ -64,7 +64,7 @@ function createEngine({ pool, log = () => {}, now = () => new Date(), env = proc
   // once; null = there was none, undefined = to be read. A slow cycle or an outage of the store is not one.
   let leftMs = null;
   let lastNowMs = null;
-  const seenFrom = new Map();   // signal -> { since, at }: unknown since `since`, and an engine has been looking from `at` on (see lookedFrom)
+  const seenFrom = new Map();   // signal id -> { since, at }: unknown since `since`, and an engine has been looking from `at` on (see lookedFrom)
   const sigOff = new Set(); const sigOnAt = new Map();   // as sourceOff / sourceOnAt, for a signal or its target switched off and on: { turn, ms }
   // a signal that is new, switched on or given another meaning does not wait for its source's next turn (up to a day):
   // the source is collected in the next cycle in which it is free. One request per source, however many signals or saves.
@@ -75,7 +75,9 @@ function createEngine({ pool, log = () => {}, now = () => new Date(), env = proc
   // this one says which kept results a signal still needs (also for a signal with no state row yet).
   const passed = new Map();
   const after = (r, c) => !c || r.gen > c.gen || (r.gen === c.gen && r.seq > c.seq);
-  const heldOpens = new Map();    // signal id -> alert_open notes of a backlog that is only partly applied (sent, or dropped, when it has caught up)
+  // whether a result is still to be judged for this signal: not one from before its source, or it, was switched back on,
+  // nor one it is past. The same for what is judged, what is kept for the next cycle and what a notification waits for
+  const dueFor = (r, id) => r.turn >= (sourceOnAt.get(r.source_id) ?? 0) && r.turn >= (sigOnAt.get(id) || { turn: 0 }).turn && after(r, passed.get(id));
   const lateDone = new Map();     // signal id -> Map(ms -> late rows this engine knows it committed), so a retry counts only rows of the attempt in doubt
   const uncertain = new Set();    // signals whose last transaction ended on a lost connection: its commit may or may not have happened
   const offPending = new Set();   // signals seen switched off whose reset (state, alerts) has not been committed yet
@@ -174,7 +176,7 @@ function createEngine({ pool, log = () => {}, now = () => new Date(), env = proc
     // signals before sources: a source changed in between makes its signals' versions newer than the ones read here,
     // so results collected with the new source configuration fail the version check (dropped), never the other way
     const signals = await pool.request().query(`SELECT s.id, s.config_version, s.name, s.category_id, c.code AS category, s.target_id, t.name AS target_name, t.enabled AS target_enabled,
-          s.metric, s.instance, s.source_id, s.stale_after_s, s.hold_reason, s.enabled, src.enabled AS source_enabled, s.service_group_id,
+          s.metric, s.instance, s.unit, s.source_id, s.stale_after_s, s.hold_reason, s.enabled, src.enabled AS source_enabled, s.service_group_id,
           p.direction, p.amber_on, p.red_on, p.inclusive, p.enter_n, p.exit_n, p.target_fail_state, p.gray_escalate_s, p.id AS policy_id
         FROM signal s JOIN signal_category c ON c.id = s.category_id JOIN target t ON t.id = s.target_id LEFT JOIN rag_policy p ON p.signal_id = s.id
           LEFT JOIN source src ON src.id = s.source_id`);
@@ -185,6 +187,7 @@ function createEngine({ pool, log = () => {}, now = () => new Date(), env = proc
       readHolds(pool.request()),
     ]);
     const st = new Map(states.recordset.map(r => [r.signal_id, r]));
+    for (const x of signals.recordset) x.policy = policyOf(x);
     return { sources: new Map(sources.recordset.map(r => [r.id, r])), signals: placed(signals.recordset, holds), states: st, classify: makeClassifier(fcm.recordset), holds };
   }
 
@@ -198,12 +201,14 @@ function createEngine({ pool, log = () => {}, now = () => new Date(), env = proc
   const HOLDS_AT = [['maintenance_window', "WHERE enabled = 1 AND (kind = 'weekly' OR end_utc > DATEADD(day, -1, SYSUTCDATETIME()))"], ['service_target', '']]
     .map(([x, where]) => `(SELECT CONCAT(COUNT_BIG(*), ':', SUM(DATEDIFF_BIG(millisecond, '2020-01-01', updated_utc))) FROM ${x} WITH (READPAST) ${where})`).join(" + '/' + ");
   // locked: asked under the storage lock, where such an import must not be waited for (it waits for that lock to commit)
+  // names: the services' (an alert keeps the names of the moment it opens)
   async function readHolds(req, { locked = false } = {}) {
-    const [at, windows, links] = (await req.query(`SELECT ${HOLDS_AT} AS holds_at;
-      SELECT id, scope, scope_id, kind, start_utc, end_utc, weekdays, local_start, duration_min, tz, enabled FROM maintenance_window WHERE enabled = 1; ${locked ? LINKS.replace('FROM service_target', 'FROM service_target WITH (READPAST)') : LINKS}`)).recordsets;
-    return { at: at[0].holds_at, windows, index: byTarget(links) };
+    const [at, windows, links, services] = (await req.query(`SELECT ${HOLDS_AT} AS holds_at;
+      SELECT id, scope, scope_id, kind, start_utc, end_utc, weekdays, local_start, duration_min, tz, enabled FROM maintenance_window WHERE enabled = 1; ${locked ? LINKS.replace('FROM service_target', 'FROM service_target WITH (READPAST)') : LINKS};
+      SELECT id, name FROM service_group${locked ? ' WITH (READPAST)' : ''}`)).recordsets;
+    return { at: at[0].holds_at, windows, index: byTarget(links), names: new Map(services.map(g => [g.id, g.name])) };
   }
-  const placed = (signals, holds) => { for (const x of signals) x.services = servicesOf(x, holds.index); return signals; };
+  const placed = (signals, holds) => { for (const x of signals) { x.services = servicesOf(x, holds.index); x.belongs = x.services.map(id => ({ id, name: holds.names.get(id) ?? null })); } return signals; };
   // S-30: held by its hold_reason, else by a maintenance window active at the cycle time (the earliest-started one, then
   // the lowest id, is recorded)
   const holdOf = (cfg, s, ts) => {
@@ -211,18 +216,40 @@ function createEngine({ pool, log = () => {}, now = () => new Date(), env = proc
     const wins = activeFor(cfg.holds.windows, s, ts.getTime()).map(w => ({ id: w.id, start: startOf(w, ts.getTime()) })).sort((a, b) => a.start - b.start || a.id - b.id);
     return wins.length ? { by: 'maintenance', windowId: wins[0].id } : { by: null, windowId: null };
   };
-  // a signal as it is saved now, asked under the lock: what it means, whether it is on, and what holdNow goes by
-  const savedNow = async (req, id) => (await req().input('id', sql.Int, id).query(`SELECT s.config_version, s.hold_reason, s.service_group_id, s.enabled, t.enabled AS target_enabled, s.source_id, src.enabled AS source_enabled, SYSUTCDATETIME() AS now_utc, ${HOLDS_AT} AS holds_at
+  // a signal as it is saved now, asked under the lock: what it means, whether it is on, how long it may be unknown, and
+  // what holdNow goes by. (Its rule is not waited for — a save of it takes no storage lock: NULL while it is being
+  // written, and then the one the cycle read counts, as it does for a signal without a rule.)
+  const savedNow = async (req, id) => (await req().input('id', sql.Int, id).query(`SELECT s.id, s.target_id, s.metric, s.instance, s.config_version, (SELECT p.gray_escalate_s FROM rag_policy p WITH (READPAST) WHERE p.signal_id = s.id) AS gray_escalate_s, s.hold_reason, s.service_group_id, s.enabled, t.enabled AS target_enabled, s.source_id, src.enabled AS source_enabled, SYSUTCDATETIME() AS now_utc, ${HOLDS_AT} AS holds_at
     FROM signal s JOIN target t ON t.id = s.target_id LEFT JOIN source src ON src.id = s.source_id WHERE s.id = @id`)).recordset[0] || null;
-  // the hold as it is saved now. row: savedNow's (with the database's time then). ts is when the cycle began to write; with many signals this one's turn comes later, and a
-  // window that somebody started "now" in between — by the database's clock, which may be ahead of ours — begins after ts:
-  // it holds as well (one that ran at ts and is over holds this once more)
+  const laterOf = row => new Date(Math.max(now().getTime(), row.now_utc.getTime()));   // a window started "now" begins by the database's clock, which may be ahead of ours
+  // the hold as it is saved now. row: savedNow's (with the database's time then). ts is when the cycle began to write; with
+  // many signals this one's turn comes later, and a window that somebody started in between begins after ts: it holds as
+  // well (one that ran at ts and is over holds this once more)
   async function holdNow(req, cfg, s, ts, row) {
-    if (row.holds_at !== cfg.holds.at) { cfg.holds = await readHolds(req(), { locked: true }); placed(cfg.signals, cfg.holds); }
+    if (row.holds_at !== cfg.holds.at) {
+      const was = cfg.holds; cfg.holds = await readHolds(req(), { locked: true });
+      for (const [id, name] of was.names) if (!cfg.holds.names.has(id)) cfg.holds.names.set(id, name);   // (a row that is being written is not read here)
+      placed(cfg.signals, cfg.holds);
+    }
     s.hold_reason = row.hold_reason;
     if (s.service_group_id !== row.service_group_id) { s.service_group_id = row.service_group_id; placed([s], cfg.holds); }
-    const h = holdOf(cfg, s, ts); const at = new Date(Math.max(now().getTime(), row.now_utc.getTime()));
+    const h = holdOf(cfg, s, ts); const at = laterOf(row);
     return h.by || at <= ts ? h : holdOf(cfg, s, at);
+  }
+  // whether an "opened" has to wait, asked right before it is sent — which may be before the engine's next cycle has seen
+  // what was saved: the signal is held or switched off as it is saved now, it means something else than what its state was
+  // judged by (the next cycle closes the alert), or results an outage left are still waiting for it (they may close it)
+  let sendHolds = null;
+  async function quietNow(req, id, key) {
+    if (id === selfSignalId || id === capSignalId) return false;   // never held, never off
+    const row = await savedNow(req, id);
+    if (!row || !active(row)) return true;
+    if (pending.some(r => r.deferred && r.source_id === row.source_id && dueFor(r, id))) return true;
+    if (key !== alerts.dedupKey(row)) return true;   // (a state written before there was an eval_key says nothing of it)
+    const st = (await req().input('id', sql.Int, id).query('SELECT eval_key FROM signal_state WHERE signal_id = @id')).recordset[0];
+    if (st && ofBefore(row, st.eval_key)) return true;
+    if (!sendHolds || sendHolds.at !== row.holds_at) sendHolds = await readHolds(req(), { locked: true });
+    return !!holdOf({ holds: sendHolds }, placed([row], sendHolds)[0], laterOf(row)).by;
   }
 
   const policyOf = s => (s.policy_id == null ? { ...DEFAULT_POLICY } : {
@@ -279,35 +306,7 @@ function createEngine({ pool, log = () => {}, now = () => new Date(), env = proc
     }
   }
 
-  const outbox = createOutbox({ pool, send: (ch, p) => alerts.send(ch, p), channels: () => alerts.channels(), inTx: fn => inTx(fn, { quick: () => stopRequested || stopping() }), log, now, usable: () => !superseded && !stopRequested && !stopping() && downSince == null });   // stopping(): the process is asked to stop (also while it is still starting)
-  // An open alert that was never notified and has nothing queued: its open was being held back for a backlog when the
-  // process died (the queue row is otherwise written with the alert). Once at start; last_channel_result NULL keeps out
-  // every alert whose notification already ended one way or another (their rows may have been purged since).
-  // (nor an alert somebody acknowledged meanwhile and whose acknowledgement has ended: people have seen it, and its
-  // "opened" would arrive hours late — the trail says whether it was ever acknowledged)
-  const NEVER_ACKED = "NOT EXISTS (SELECT 1 FROM audit_log g WHERE g.entity = 'alert' AND g.entity_id = CAST(a.id AS nvarchar(64)) AND g.action = 'ack')";
-  // open alerts of one signal that were never notified and have no notification queued, as notes
-  async function bareOpens(req, s) {
-    return (await req().input('s', sql.Int, s.id).query(`SELECT a.id, a.dedup_key, a.reason_code, a.opened_utc FROM alert a
-      WHERE a.signal_id = @s AND a.status = 'open' AND a.notify_count = 0 AND a.last_channel_result IS NULL AND NOT EXISTS (SELECT 1 FROM notify_outbox o WHERE o.alert_id = a.id AND o.kind = 'alert_open') AND ${NEVER_ACKED}`)).recordset
-      .map(a => ({ id: a.id, payload: { kind: 'alert_open', at_utc: a.opened_utc, alert_id: String(a.id), dedup_key: a.dedup_key, signal: s.name, target: s.target_name, metric: s.metric, state: 'red', reason_code: a.reason_code, late: true } }));
-  }
-  let requeuePending = true;   // until the sweep has succeeded once (a start whose sweep failed tries again every cycle)
-  async function requeueBare() {
-    const bare = (await pool.request().query(`SELECT a.id, a.dedup_key, a.reason_code, a.opened_utc, s.name AS signal, t.name AS target, s.metric FROM alert a
-      JOIN signal s ON s.id = a.signal_id JOIN target t ON t.id = s.target_id
-      WHERE a.status = 'open' AND a.notify_count = 0 AND a.last_channel_result IS NULL AND NOT EXISTS (SELECT 1 FROM notify_outbox o WHERE o.alert_id = a.id AND o.kind = 'alert_open') AND ${NEVER_ACKED}`)).recordset;
-    if (!bare.length) return 0;
-    await inTx(async (req, notes) => {
-      for (const a of bare) notes.push({ id: a.id, payload: { kind: 'alert_open', at_utc: a.opened_utc, alert_id: String(a.id), dedup_key: a.dedup_key, signal: a.signal, target: a.target, metric: a.metric, state: 'red', reason_code: a.reason_code, late: true } });
-    });
-    return bare.length;
-  }
-  async function requeueOnce() {
-    if (!requeuePending) return;
-    try { const n = await requeueBare(); requeuePending = false; if (n) log({ event: 'alerts_requeued', count: n }); }
-    catch (e) { log({ event: 'alert_requeue_failed', code: e.code || e.name }); }
-  }
+  const outbox = createOutbox({ pool, send: (ch, p) => alerts.send(ch, p), channels: () => alerts.channels(), inTx: fn => inTx(fn, { quick: () => stopRequested || stopping() }), log, now, usable: () => !superseded && !stopRequested && !stopping() && downSince == null, quiet: quietNow });   // stopping(): the process is asked to stop (also while it is still starting)
 
   // Run one source with a hard deadline. Never throws. A still-running previous call -> overrun skip.
   // At the deadline the adapter is told to stop (ctx.signal): HTTP aborts the request, SQL cancels the query.
@@ -415,9 +414,11 @@ function createEngine({ pool, log = () => {}, now = () => new Date(), env = proc
     const key = evalKeyOf(signal);
     if (next.eval_key !== key) next = { ...next, eval_key: key };
     if (next !== prev) await saveState(req, signal.id, next);
-    if (result.transition) await saveTransition(req, notes, signal, result.transition);
+    if (result.transition) await saveTransition(req, notes, signal, seenAs(result.transition, next));
     return next;
   }
+  // a change with what was last known of the signal when it came (an alert it opens says so)
+  const seenAs = (tr, st) => Object.assign(tr, { last_value: st.last_value ?? null, last_ok_utc: st.last_ok_utc ?? null });
 
   // A stored state that begins after now: it was written before the clock was set back (E1). It holds from now on, and that is
   // written down as a change to the same state — else the time until its old beginning would read as what held before it
@@ -689,8 +690,26 @@ function createEngine({ pool, log = () => {}, now = () => new Date(), env = proc
     const skipped = batch.filter(r => r.skipped && !r.deferred).length;
 
     // 2. every signal: disabled / key changed / hold / not collectable / samples / stale
-    const evalStates = []; let unseen = 0;
+    let unseen = 0; let escalated = 0;   // escalated: signals that are unknown for too long now, whatever has been said of it
     const missMs = awayMs(health.cycleS);
+    // Unknown since a time nobody looked in (U7): "for too long" counts from the first heartbeat after it, the return, or
+    // every signal collected once an hour would raise an alert each time a machine is switched on after a weekend. Read from
+    // the heartbeats, so that a second restart soon after does not forget it; asked once per Gray, and only for one that
+    // would count now. The return may be this very cycle, whose heartbeat is not written yet: from now on. The answer is
+    // kept while the process runs: where heartbeats cannot be written, every cycle would find a later "now". (By id: one a
+    // wrong clock wrote ahead, before it was corrected, is not the return. Of the ten minutes before it, a seek; the whole
+    // table only when nobody looked then.) What was unknown before the absence had a heartbeat near its beginning and keeps
+    // its time. None before it: the platform's first cycle never wrote one, and the next one is the return as well — unless
+    // that one is as old as heartbeats are kept: then those before it were purged, and nothing says that nobody was there.
+    // -> { since, at }
+    const beatsFrom = ts.getTime() - whole('heartbeat_days', setting.heartbeat_days) * 24 * HOUR;
+    const lookedFrom = async (req, s, st, own) => {
+      const since = +new Date(st.since_utc); const k = own || seenFrom.get(s.id);
+      if (k && k.since === since) return k;
+      const r = (await req().input('t', sql.DateTime2(3), new Date(since)).query('DECLARE @b bigint = (SELECT MAX(id) FROM heartbeat WHERE at_utc < @t AND at_utc >= DATEADD(minute, -10, @t)); IF @b IS NULL SET @b = (SELECT TOP (1) id FROM heartbeat WHERE at_utc < @t ORDER BY id DESC); SELECT @b AS before, (SELECT MIN(at_utc) FROM heartbeat WHERE at_utc >= @t AND id > ISNULL(@b, 0)) AS after')).recordset[0];
+      const back = r.after ? +new Date(r.after) : ts.getTime();
+      return { since, at: back - since > missMs && (r.before || back - beatsFrom > missMs) ? back : since };
+    };
     for (const s of cfg.signals) {
       if (s.id === selfSignalId || s.id === capSignalId) continue;   // the platform's own signals: evaluated below, never held
       const prev = cfg.states.get(s.id) || null;
@@ -716,18 +735,18 @@ function createEngine({ pool, log = () => {}, now = () => new Date(), env = proc
         } catch (e) { saveFailed++; offPending.add(s.id); log({ event: 'signal_eval_failed', signal_id: s.id, code: e.code || e.name }); noteFail(s, e, null, false); }
         continue;
       }
-      const policy = policyOf(s);
+      const policy = s.policy;
       // this signal's results of the snapshot: not those from before it was switched back on, not those it refused
       const onAt = sigOnAt.get(s.id) || null;
-      const all = (s.source_id != null && bySource.get(s.source_id) || []).filter(r => (!onAt || r.turn >= onAt.turn) && after(r, passed.get(s.id)));
+      const all = (s.source_id != null && bySource.get(s.source_id) || []).filter(r => dueFor(r, s.id));
       const mine = all.slice(0, REPLAY_MAX);   // a long backlog goes in parts; collection goes on between them
       const att = { cut: all.length > mine.length };   // counted by the attempt that commits
       // a stop has begun: a backlog is not worked through now (it could take longer than the stop may) — it is counted
       // as dropped by the stop, like everything else still waiting
       if (stopRequested && !force && all.some(r => r.deferred)) { unfinished.add(s.id); continue; }
       try {
-        const next = await inTx(async (req, notes, attempt) => {
-          att.tf = 0; att.cf = 0; att.disc = 0; att.late = []; att.unseen = false; att.ownAt = null; att.own = null;
+        const state = await inTx(async (req, notes, attempt) => {
+          att.tf = 0; att.cf = 0; att.disc = 0; att.late = []; att.unseen = false; att.ownAt = null; att.own = null; att.seen = null; att.long = false;
           const lateSeen = (attempt > 0 || uncertain.has(s.id)) && mine.length ? await lateSeenOf(req, s, mine[0].ts_utc) : null;
           // S-29, under the storage writer lock: the signal still means what this cycle read (else its results are
           // dropped and it waits for the next cycle), and the state is read again (a retried transaction sees what an
@@ -735,6 +754,7 @@ function createEngine({ pool, log = () => {}, now = () => new Date(), env = proc
           // (switched off meanwhile, itself, its system or its source: nothing opens for it any more; the next cycle closes what is open)
           const ver = await savedNow(req, s.id);
           if (!ver || ver.config_version !== (s.config_version ?? 1) || !active(ver)) { att.disc++; return null; }
+          if (ver.gray_escalate_s != null && ver.gray_escalate_s !== s.policy.gray_escalate_s) s.policy = { ...s.policy, gray_escalate_s: ver.gray_escalate_s };   // switched off, or given longer, while this cycle collected
           const { by: heldBy, windowId } = await holdNow(req, cfg, s, ts, ver);
           const row = (await req().input('id', sql.Int, s.id).query('SELECT * FROM signal_state WITH (UPDLOCK, ROWLOCK) WHERE signal_id = @id')).recordset[0] || null;
           let base = await restate(req, s, row, ts, mine);
@@ -742,6 +762,7 @@ function createEngine({ pool, log = () => {}, now = () => new Date(), env = proc
           const quiet = wasHeld || heldBy ? null : notes;   // no notification while held (before or now)
           const key = alerts.dedupKey(s); const evalKey = evalKeyOf(s);
           const openNow = (await req().input('s', sql.Int, s.id).query("SELECT dedup_key FROM alert WHERE signal_id = @s AND status <> 'resolved'")).recordset.map(r => r.dedup_key);
+          let judged = false;   // a result was judged in this attempt
           const openOld = openNow.some(k => k !== key);   // an open alert under the old target or metric
           if (openOld) await alerts.closeFor(req, s, 'key_changed', ts, quiet);
           const keyChanged = base && (openOld || (base.eval_key != null && base.eval_key !== evalKey));
@@ -759,7 +780,7 @@ function createEngine({ pool, log = () => {}, now = () => new Date(), env = proc
               if (r.transition) rawTr.push(r.transition);
             }
           }
-          const step = r => { raw = r.next; if (r.transition) rawTr.push(r.transition); };
+          const step = r => { raw = r.next; if (r.transition) rawTr.push(seenAs(r.transition, raw)); };
           // transitions stay in time order: a result that finished while the cycle before this one was writing is older than
           // a hold released there, and counts from the release. (Never after now: restate.)
           const since = raw && raw.since_utc ? new Date(raw.since_utc).getTime() : -Infinity;
@@ -841,8 +862,8 @@ function createEngine({ pool, log = () => {}, now = () => new Date(), env = proc
                 const prevAt = raw && raw.last_sample_utc ? new Date(raw.last_sample_utc).getTime() : null;
                 if (r.deferred && staleMs > 0 && prevAt != null && atEval.getTime() - prevAt > staleMs && !(raw.state === 'gray' && raw.last_reason_code === 'stale')) wentStale(prevAt + staleMs, atEval.getTime(), closedBefore);
                 else { const end = await ranOutUnseen(raw, atEval.getTime()); const was = raw && raw.state; if (end != null) { wentStale(end, atEval.getTime(), closedBefore); if (was !== 'gray') att.unseen = true; } }
-                step(rag.evaluate(policy, raw, { ...sample, ts_utc: atEval }, atEval));
-                if (r.deferred) for (let i = n0; i < rawTr.length; i++) rawTr[i].deferred = true;
+                step(rag.evaluate(policy, raw, { ...sample, ts_utc: atEval }, atEval)); judged = true;
+                if (r.deferred || att.cut) for (let i = n0; i < rawTr.length; i++) rawTr[i].deferred = true;
                 if (raw.state !== 'gray') att.ownAt = null; else if (r.deferred && att.ownAt == null) att.ownAt = atEval.getTime();
               }
             }
@@ -865,44 +886,43 @@ function createEngine({ pool, log = () => {}, now = () => new Date(), env = proc
           // be written (what was unknown before keeps its own time)
           att.own = raw.state === 'gray' && att.ownAt != null && !(base && +new Date(base.since_utc) === +new Date(raw.since_utc)) ? { since: +new Date(raw.since_utc), at: att.ownAt } : null;
           if (!base && !rawTr.length) rawTr.push({ from_state: 'gray', to_state: raw.state, gray_kind: raw.state === 'gray' ? 'unknown' : null, at_utc: ts, value: null, quality: null, reason_code: raw.last_reason_code || null });
+          // What the state the signal is in now means for its alert, once everything there was is applied and nothing holds
+          // it. Unknown for too long and no alert yet -> one opens, here, where the state, the hold and the version have just
+          // been read under the lock: nothing is opened from a list that was made before somebody saved something.
+          // An alert that results kept through an outage opened (notify_held) is told when it is still open now — not while
+          // the signal is counting up to Green (the next sample decides), and also when no sample comes at all any more
+          // (a restart in between: patience from the newest sample or this start on).
+          const settleAlert = async st => {
+            if (att.cut) return;
+            const a = openNow.length || rawTr.length || keyChanged ? await alerts.activeOf(req, s) : null;
+            if (a && a.notify_held && !a.first_ack_utc) {
+              const from = Math.max(st.last_sample_utc ? +new Date(st.last_sample_utc) : 0, processStart.getTime());
+              if (judged ? st.pending_state !== 'green' : ts.getTime() - from > rag.silenceLimitMs(s.stale_after_s, src && src.interval_s)) await alerts.announce(req, s, a.id, notes);
+            }
+            const patience = s.policy.gray_escalate_s;
+            if (s.source_id == null || st.state !== 'gray' || st.gray_kind !== 'unknown' || !(patience > 0)) return;
+            const tooLong = x => ts.getTime() - rag.escalateFromMs(policy, x, src && src.interval_s) >= patience * 1000;
+            if (!tooLong(st)) return;
+            const seen = await lookedFrom(req, s, st, att.own);
+            att.seen = seen;
+            if (seen.at !== seen.since && !tooLong({ ...st, since_utc: new Date(seen.at) })) return;
+            att.long = true;
+            if (!a) await alerts.openUnknown(req, s, st, ts, notes);
+          };
           if (!wasHeld && !heldBy) {   // not held: the raw state is what is shown (as before S-30)
-            for (const tr of rawTr) {
-              const n0 = notes.length;
-              await saveTransition(req, notes, s, tr);
-              if (tr.deferred) for (let i = n0; i < notes.length; i++) notes[i].deferred = true;
-            }
-            // results kept through an outage: an alert that opened and closed again within them is history, not news —
-            // neither is sent. One still open when the signal has caught up is sent once, marked late; while a backlog is
-            // only partly applied its opens wait (the rest may close them).
-            const closedNow = new Set(notes.filter(n => n.payload.kind === 'alert_resolved').map(n => String(n.id)));
-            const dropBoth = id => { for (let i = notes.length - 1; i >= 0; i--) if (String(notes[i].id) === id) notes.splice(i, 1); };
-            let carry = [];
-            for (const n of heldOpens.get(s.id) || []) { if (closedNow.has(String(n.id))) dropBoth(String(n.id)); else carry.push(n); }
-            // an open of this signal that has nothing queued and is not known here: it was opened by a transaction whose
-            // commit happened but whose answer was lost (this run is its retry and no longer sees the transition), so
-            // the note it carried is gone — taken up again from the alert itself
-            if (attempt > 0 || uncertain.has(s.id) || mine.some(r => r.deferred)) {
-              const known = new Set([...notes, ...carry].map(n => String(n.id)));
-              for (const a of await bareOpens(req, s)) if (!known.has(String(a.id)) && !closedNow.has(String(a.id))) carry.push(Object.assign(a, { deferred: true }));
-            }
-            for (const n of notes.filter(x => x.deferred && x.payload.kind === 'alert_open')) {
-              if (closedNow.has(String(n.id))) dropBoth(String(n.id));
-              else if (att.cut) { notes.splice(notes.indexOf(n), 1); carry.push(n); }
-              else n.payload.late = true;
-            }
-            if (!att.cut) { for (const n of carry) { n.payload.late = true; if (!notes.includes(n)) notes.push(n); } carry = []; }
-            att.carry = carry;
+            for (const tr of rawTr) await saveTransition(req, notes, s, tr);
             if (!sameState(base, raw)) await saveState(req, s.id, raw);
+            await settleAlert(raw);
             return raw;
           }
           // a hold that ended while a backlog is only partly applied stays until the signal has caught up: released now,
           // a Red of the applied part would open an alert that the rest then closes at an earlier time
           const heldNow = heldBy || (att.cut && wasHeld ? base.hold_kind : null);
           const windowNow = heldBy ? windowId : heldNow ? base.hold_window_id ?? null : null;
-          // under a hold (now, or until this cycle): raw transitions are history; a recovery closes the alert, silently
+          // under a hold (now, or until this cycle): raw transitions are history; what ends the alert ends it, silently
           for (const tr of rawTr) {
             await saveTransition(req, null, s, tr, 'raw', false);
-            if (tr.to_state === 'green') await alerts.closeFor(req, s, 'recovered', tr.at_utc, null);
+            await alerts.closeQuietly(req, s, tr.to_state, tr.at_utc);
           }
           if (heldNow) {
             let shown;
@@ -930,24 +950,29 @@ function createEngine({ pool, log = () => {}, now = () => new Date(), env = proc
           }
           // the hold ends: shown becomes the raw state at once (it already counted its N), one transition at release time
           const shown = { ...raw, gray_kind: raw.state === 'gray' ? 'unknown' : null, since_utc: ts, hold_kind: null, hold_window_id: null };
-          const tr = { from_state: base.state, to_state: shown.state, gray_kind: shown.gray_kind, at_utc: ts, value: raw.last_value ?? null, quality: raw.last_quality || null, reason_code: 'hold_released' };
+          const tr = { from_state: base.state, to_state: shown.state, gray_kind: shown.gray_kind, at_utc: ts, value: raw.last_quality === 'ok' ? raw.last_value ?? null : null, quality: raw.last_quality || null, reason_code: 'hold_released' };
           await saveTransition(req, null, s, tr, 'shown', false);
           if (shown.state === 'red') {   // still Red: the alert from before the hold ends, a new one opens (new id, notified)
-            await alerts.closeFor(req, s, 'hold_ended', ts, null);
-            await alerts.onTransition(req, s, { ...tr, reason_code: raw.last_reason_code || tr.reason_code }, notes);
-          } else if (shown.state === 'green') await alerts.closeFor(req, s, 'recovered', ts, null);
+            const [before] = (await alerts.closeFor(req, s, 'hold_ended', ts, null)).slice(-1);
+            await alerts.onTransition(req, s, seenAs({ ...tr, reason_code: raw.last_reason_code || tr.reason_code }, raw), notes, { previous: before ?? null });
+          } else {
+            await alerts.closeQuietly(req, s, shown.state, ts);
+            // still unknown: how long it has been so counts from the end of the hold, and its alert with it (a new one then)
+            if (shown.state === 'gray') await alerts.closeFor(req, s, 'hold_ended', ts, null, { only: 'unknown' });
+          }
           await saveState(req, s.id, shown);
+          await settleAlert(shown);
           return shown;
         });
         targetFail += att.tf; collectorFail += att.cf; discarded += att.disc;
         offPending.delete(s.id); uncertain.delete(s.id);
         if (att.unseen) unseen++;
-        if (att.own) seenFrom.set(s.id, att.own);
+        if (att.own || att.seen) seenFrom.set(s.id, att.own || att.seen);
+        else if (state && !(state.state === 'gray' && state.gray_kind === 'unknown')) seenFrom.delete(s.id);
+        if (att.long) escalated++;
         if (att.late && att.late.length) { const m = lateDone.get(s.id) || new Map(); for (const ms of att.late) m.set(ms, (m.get(ms) || 0) + 1); lateDone.set(s.id, m); }
-        if (att.carry && att.carry.length) heldOpens.set(s.id, att.carry); else if (att.carry || !att.cut) heldOpens.delete(s.id);
         if (mine.length) { const last = mine[mine.length - 1]; passed.set(s.id, { gen: last.gen, seq: last.seq }); }
-        // a state built on part of a backlog is not the current one: not judged for escalation, and the signal is not done
-        if (att.cut) unfinished.add(s.id); else if (next) evalStates.push({ signal: s, policy, state: next });
+        if (att.cut) unfinished.add(s.id);   // a state built on part of a backlog is not the current one: the signal is not done
       } catch (e) {
         saveFailed++;
         log({ event: 'signal_eval_failed', signal_id: s.id, code: e.code || e.name });
@@ -965,29 +990,8 @@ function createEngine({ pool, log = () => {}, now = () => new Date(), env = proc
       .query('IF NOT EXISTS (SELECT 1 FROM heartbeat WHERE at_utc = @at AND process_start_utc = @ps) INSERT heartbeat (at_utc, cycle_ms, sources_run, target_fail, collector_fail, skipped, process_start_utc, restart_count) VALUES (@at, @ms, @n, @tf, @cf, @sk, @ps, @rc)'))
       .catch(e => { if (e.code === 'ESUPERSEDED') throw e; saveFailed++; if (storeDown(e)) down = true; log({ event: 'heartbeat_save_failed', code: e.code || e.name }); });
 
-    // 4. platform self signal: unknown Gray older than gray_escalate_s -> Red (monitoring failure). A signal without a
-    // source is unknown by its configuration, not by a failure of the collection: it stays in the unknown list and does not
-    // count here (or the platform would be Red for as long as somebody leaves the signal unconnected)
-    // Unknown since a time nobody looked in (U7): "for too long" counts from the first heartbeat after it, the return, or
-    // an hourly signal would turn the platform Red for an hour each time a machine is switched on after a weekend. Read
-    // from the heartbeats, so that a second restart soon after does not forget it; asked once per Gray, and only for one
-    // that would count now. (By id: one a wrong clock wrote ahead, before it was corrected, is not the return. Of the ten minutes before it, a seek; the whole table only when nobody looked then.) What was unknown before the absence had a heartbeat near its beginning and keeps its time.
-    const lookedFrom = async x => {
-      const since = +new Date(x.state.since_utc); const k = seenFrom.get(x.signal.id);
-      if (k && k.since === since) return k.at;
-      const r = (await pool.request().input('t', sql.DateTime2(3), new Date(since)).query('DECLARE @b bigint = (SELECT MAX(id) FROM heartbeat WHERE at_utc < @t AND at_utc >= DATEADD(minute, -10, @t)); IF @b IS NULL SET @b = (SELECT TOP (1) id FROM heartbeat WHERE at_utc < @t ORDER BY id DESC); SELECT @b AS before, (SELECT MIN(at_utc) FROM heartbeat WHERE at_utc >= @t AND id > ISNULL(@b, 0)) AS after')).recordset[0];
-      const at = r.before && r.after && +new Date(r.after) - since > missMs ? +new Date(r.after) : since;
-      if (r.after) seenFrom.set(x.signal.id, { since, at });   // (none yet: this cycle's could not be written)
-      return at;
-    };
-    const tooLong = (x, st) => ts.getTime() - rag.escalateFromMs(x.policy, st, (cfg.sources.get(x.signal.source_id) || {}).interval_s) >= x.policy.gray_escalate_s * 1000;
-    let escalated = 0;
-    for (const x of evalStates) {
-      if (x.signal.source_id == null || x.state.state !== 'gray' || x.state.gray_kind !== 'unknown') { seenFrom.delete(x.signal.id); continue; }
-      if (!(x.policy.gray_escalate_s > 0) || !tooLong(x, x.state)) continue;
-      const at = down ? null : await lookedFrom(x).catch(() => null);   // not to be read: as if somebody had looked all the time
-      if (at == null || tooLong(x, { ...x.state, since_utc: new Date(at) })) escalated++;
-    }
+    // 4. platform self signal: what is wrong with MMP itself. Signals that stay unknown are not that: each of them has its
+    // own alert, which says which one it is
     const selfSig = cfg.signals.find(s => s.id === selfSignalId) || { id: selfSignalId, target_id: null, metric: SELF.metric, name: SELF.name, target_name: SELF.target };
     const selfPrev = cfg.states.get(selfSignalId) || null;
     // a cycle that could not save every signal is a platform failure too (S-28): Red with the number of failed saves
@@ -995,13 +999,13 @@ function createEngine({ pool, log = () => {}, now = () => new Date(), env = proc
     const closedTo = Date.parse(setting.finalized_before_utc || '');
     const selfSample = saveFailed ? { ts_utc: ts, value: saveFailed, quality: 'ok', reason_code: 'plat_save_failed' }
       : closedTo > ts.getTime() ? { ts_utc: ts, value: 1, quality: 'ok', reason_code: 'plat_clock' }
-      : { ts_utc: ts, value: escalated, quality: 'ok', reason_code: escalated ? 'gray_escalated' : null };
+      : { ts_utc: ts, value: 0, quality: 'ok', reason_code: null };
     if (down) saveFailed = Math.max(1, saveFailed);
-    // (not while a signal is still catching up: the count of escalated signals is not complete, a recovery would be early)
+    // (not while a signal is still catching up with what an outage left: a recovery of the platform would be said early)
     else if (!unfinished.size || saveFailed) try { await inTx(async (req, notes) => { const sp = await restate(req, selfSig, (await req().input('id', sql.Int, selfSignalId).query('SELECT * FROM signal_state WITH (UPDLOCK, ROWLOCK) WHERE signal_id = @id')).recordset[0] || null, ts); return apply(req, notes, selfSig, sp, rag.evaluate(SELF_POLICY, sp, selfSample, ts)); }); } catch (e) { if (e.code === 'ESUPERSEDED') throw e; saveFailed++; if (storeDown(e)) down = true; log({ event: 'self_save_failed', code: e.code || e.name }); }
     // S-02: what stays for the next cycle — the results of sources with a signal that is not done
     const waiting = cfg.signals.filter(x => unfinished.has(x.id) && x.source_id != null && active(x));   // a switched-off signal needs no results
-    settle(r => r.turn >= (sourceOnAt.get(r.source_id) ?? 0) && waiting.some(x => x.source_id === r.source_id && after(r, passed.get(x.id)) && r.turn >= (sigOnAt.get(x.id) || { turn: 0 }).turn));
+    settle(r => waiting.some(x => x.source_id === r.source_id && dueFor(r, x.id)));
     const held = pending.filter(r => r.deferred).length;
     if (down) { storeAway(t0); if (downSince == null) { downSince = nowMs; openIncident(nowMs).down = true; log({ event: 'store_down', held }); } }
     else if (downSince != null) { log({ event: 'store_back', down_s: Math.max(0, Math.round((nowMs - downSince) / 1000)), held }); downSince = null; }
@@ -1016,7 +1020,6 @@ function createEngine({ pool, log = () => {}, now = () => new Date(), env = proc
       // acknowledgements whose end has come are open again (a failure is tried again next cycle; it stops nothing)
       // (not for a signal still working through kept results; another engine having the database is not "a failure")
       await inTx(req => alerts.expireAcks(req, [...unfinished])).then(n => { if (n) log({ event: 'ack_expired', count: n }); }, e => { if (e.code === 'ESUPERSEDED') throw e; log({ event: 'ack_expire_failed', code: e.code || e.name }); });
-      await requeueOnce();
       const sent = outbox.drain().then(() => { if (superseded) endSuperseded(); });
       if (awaitSend) await sent;
     }
@@ -1087,7 +1090,7 @@ function createEngine({ pool, log = () => {}, now = () => new Date(), env = proc
     const staleS = whole('self_stale_s', s.self_stale_s);
     if (last && processStart.getTime() - new Date(last.at_utc).getTime() > staleS * 1000) {
       const prev = (await pool.request().input('id', sql.Int, selfSignalId).query('SELECT * FROM signal_state WHERE signal_id = @id')).recordset[0] || null;
-      const sig = (await pool.request().input('id', sql.Int, selfSignalId).query('SELECT s.id, s.target_id, s.metric, s.name, s.config_version, t.name AS target_name FROM signal s JOIN target t ON t.id = s.target_id WHERE s.id = @id')).recordset[0];
+      const sig = (await pool.request().input('id', sql.Int, selfSignalId).query('SELECT s.id, s.target_id, s.metric, s.name, s.config_version, t.name AS target_name FROM signal s JOIN target t ON t.id = s.target_id WHERE s.id = @id')).recordset[0]; sig.policy = SELF_POLICY;
       const gapS = Math.round((processStart.getTime() - new Date(last.at_utc).getTime()) / 1000);
       const p = prev || rag.initialState(processStart);
       await inTx(async (req, notes) => {
@@ -1098,7 +1101,6 @@ function createEngine({ pool, log = () => {}, now = () => new Date(), env = proc
     }
     // Nothing is sent from here: what an earlier run left queued (and the start-up alert above) goes out at the end of
     // the first cycle, which has applied the holds and maintenance windows of now first.
-    await requeueOnce();
     log({ event: 'engine_start', restart_count: restartCount });
     return { restart_count: restartCount };
   }

@@ -5,15 +5,18 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { t } from './strings';
 import { api, useApi, go, href, full, dur, until, displayTz, wallOf, typedRange } from './lib';
-import { Page, StateBadge, stateLabel, Loading, Reason } from './ui';
+import { Page, StateBadge, stateLabel, Loading, Reason, Value } from './ui';
 import { useSummary, useFilterDraft } from './board';
 import { windowName } from './maint';
+import { fmtVal } from './format.mjs';
 import { sortActive, mineOf, alertId, expiryChoices, alertWindow, timeline, foldClosed } from './alerts.mjs';
 
 const TABS = ['open', 'history', 'handover'];
-const ENDS = ['recovered', 'signal_disabled', 'target_disabled', 'source_disabled', 'key_changed', 'config_changed', 'hold_ended'];
+const ENDS = ['recovered', 'observed_again', 'turned_red', 'signal_disabled', 'target_disabled', 'source_disabled', 'key_changed', 'config_changed', 'hold_ended'];
 const NOTE_MAX = 2000; const PAGE = 50; const DAY = 86400e3;
 const endWord = a => t(`alerts.end.${ENDS.includes(a.resolved_reason) ? a.resolved_reason : 'other'}`);
+// what kind of alert: trouble, or nothing known for too long (another matter, with other things to do)
+const kindWord = a => t(`alerts.kind.${a.severity === 'unknown' ? 'unknown' : 'red'}`);
 const sameId = (a, id) => String(a.id) === String(id);
 // how the acknowledgement of an alert stands, in words
 function ackWord(a, now = Date.now()) {
@@ -70,9 +73,10 @@ function Queue({ act, rows, query, me, here, openId }) {
     {act.error && !act.data ? <p className="err" role="alert">{t('common.failed')}</p> : !act.data ? <Loading /> : !rows.length ? <p data-testid="alerts-none">{t('alerts.none')}</p>
       : !shown.length ? <p data-testid="alerts-none">{t('alerts.none_filtered')}</p> : <div className="scroll"><table data-testid="alerts">
         <caption>{t('alerts.caption', { n: shown.length, total: rows.length })}</caption>
-        <thead><tr>{['id', 'now', 'signal', 'reason', 'opened', 'ack', 'assignee', 'notes'].map(c => <th key={c} scope="col">{t(`alerts.col.${c}`)}</th>)}</tr></thead>
-        <tbody>{shown.map(a => <tr key={a.id} data-id={a.id} data-group={a.status === 'ack' ? 'ack' : a.ack_ended ? 'again' : 'new'} className={a.status === 'ack' ? 'acked' : undefined}>
+        <thead><tr>{['id', 'kind', 'now', 'signal', 'reason', 'opened', 'ack', 'assignee', 'notes'].map(c => <th key={c} scope="col">{t(`alerts.col.${c}`)}</th>)}</tr></thead>
+        <tbody>{shown.map(a => <tr key={a.id} data-id={a.id} data-group={a.status === 'ack' ? 'ack' : a.ack_ended ? 'again' : 'new'} data-kind={a.severity} className={a.status === 'ack' ? 'acked' : undefined}>
           <th scope="row"><a href={here({ open: a.id })} aria-current={openId && sameId(a, openId) ? 'true' : undefined} data-testid="alert-open" data-open={a.id}>#{a.id}</a></th>
+          <td>{kindWord(a)}</td>
           <td><StateBadge state={a.state} grayKind={a.gray_kind} /></td>
           <td><a href={href(['signals', String(a.signal_id)])}>{a.signal_name}</a> <span className="muted">{a.target_name}</span></td>
           <td><Reason code={a.reason_code} /></td>
@@ -80,6 +84,23 @@ function Queue({ act, rows, query, me, here, openId }) {
           <td>{ackWord(a, now)}</td><td>{a.assignee || ''}</td>
           <td>{a.note_count || ''}{(drafts.get(String(a.id)) || '').trim() ? <span className="muted"> {t('alerts.draft')}</span> : null}</td></tr>)}</tbody></table></div>}
   </section>;
+}
+
+// What was known when the alert opened: the value and the limit it crossed — or, of an unknown, since when nothing is known
+// and what was read last (two different times: the last answer is older than the moment MMP stopped taking it for the present).
+function Opened({ a, o, before }) {
+  const lines = [];
+  if (o) {
+    const last = o.last_ok_utc && o.last_value != null ? <>{t('alerts.op.last')} <Value v={o.last_value} unit={o.unit} /> ({full(o.last_ok_utc)})</> : a.severity === 'unknown' ? t('alerts.op.never') : null;
+    const limit = o.rule && o.rule.red_on != null ? t(`chart.rule.${o.rule.direction === 'low' ? 'low' : 'high'}${o.rule.inclusive ? '' : '_x'}`, { v: fmtVal(o.rule.red_on, o.unit), unit: '', state: t('state.red') }) : null;
+    if (a.severity === 'unknown') lines.push(<>{o.since_utc ? t('alerts.op.unknown_since', { at: full(o.since_utc) }) : null}{o.since_utc && last ? ' · ' : null}{last}</>);
+    else if (o.value != null) lines.push(<>{t('alerts.op.value')} <Value v={o.value} unit={o.unit} />{limit ? ` · ${limit}` : ''}</>);
+    else if (last) lines.push(last);
+    if (o.services.length) lines.push(t('signal.services', { list: o.services.join(', ') }));
+    if ((o.signal && o.signal !== a.signal_name) || (o.target && o.target !== a.target_name)) lines.push(t('alerts.op.name', { signal: o.signal || '', target: o.target || '' }));
+  }
+  return <>{lines.length ? <p data-testid="alert-opened">{lines.map((x, i) => <span key={i}>{i ? ' · ' : null}{x}</span>)}</p> : null}
+    {before ? <p data-testid="alert-previous">{t('alerts.previous')} <a href={href(['alerts'], { open: before.id })}>#{before.id}</a> · {kindWord(before)}{before.status === 'resolved' ? ` · ${endWord(before)}` : ''}{before.assignee ? ` · ${t('alerts.held_by', { who: before.assignee })}` : ''}{before.ack_by ? ` · ${t('handover.acked_by', { by: before.ack_by })}` : ''}</p> : null}</>;
 }
 
 // what a row of the alert's history says
@@ -115,10 +136,11 @@ function Panel({ id, row, active, listTick, me, can, reload, closeHref }) {
     if (document.activeElement && document.activeElement.closest && document.activeElement.closest('[data-open]') && head.current) head.current.focus();
     return () => { r.alive = false; r.ctl.abort(); };
   }, []);   // eslint-disable-line react-hooks/exhaustive-deps
-  // not among the open ones (it ended, or the address named it): read by itself — and again with every reading of
-  // the list until it is known to have ended (what was read while it was open is not kept as how it is)
-  const listed = !!row; const ended = !!one && one.status === 'resolved';
-  useEffect(() => { if (!listed && !ended) loadOne(); }, [listed, ended, listTick, loadOne]);
+  // read by itself once, for what the list does not say (what was known when it opened, which alert it follows). Not among
+  // the open ones (it ended, or the address named it): again with every reading of the list until it is known to have
+  // ended (what was read while it was open is not kept as how it is)
+  const listed = !!row; const ended = !!one && one.status === 'resolved'; const read = !!one;
+  useEffect(() => { if (!read || (!listed && !ended)) loadOne(); }, [read, listed, ended, listTick, loadOne]);
   const a = row || one;
   const unsure = !listed && !!one && !ended && !!listTick;   // the list no longer has it, and how it ended is not read yet
   // its story: what people did and what the signal showed, from when it opened to when it ended (or now). Read again
@@ -179,11 +201,12 @@ function Panel({ id, row, active, listTick, me, can, reload, closeHref }) {
   const other = a.assignee && a.assignee !== me.login ? a.assignee : null;
   const lines = story ? timeline(a, story.events, story.changes) : null;
   return <section className="widget alert-panel" data-testid="alert-panel" data-id={id} data-status={a.status} onKeyDown={onKey}>
-    <h2 tabIndex={-1} ref={head}>{t('alerts.panel', { id })} · {a.signal_name} <span className="muted">{a.target_name}</span></h2>
+    <h2 tabIndex={-1} ref={head}>{t('alerts.panel', { id })} · {kindWord(a)} · {a.signal_name} <span className="muted">{a.target_name}</span></h2>
     {oneErr && !listed ? <p className="warn" role="alert" data-testid="alert-stale">{t('alerts.one_failed')} <button type="button" onClick={loadOne}>{t('alerts.retry')}</button></p> : null}
-    <p><StateBadge state={a.state} grayKind={a.gray_kind} /> {t('alerts.now_state')} · {t('alerts.opened_at', { at: full(a.opened_utc), d: spanOf(a) })} · <Reason code={a.reason_code} full /></p>
+    <p><StateBadge state={a.state} grayKind={a.gray_kind} /> {t('alerts.now_state')} · {t('alerts.opened_at', { at: full(a.opened_utc), d: spanOf(a) })}{a.reason_code ? <> · <Reason code={a.reason_code} full /></> : null}</p>
     <p data-testid="alert-facts">{closed ? <b>{t('alerts.ended_at', { how: endWord(a), at: full(a.resolved_utc) })}</b> : <b>{ackWord(a)}</b>}
       {!closed ? ` · ${a.assignee ? t('alerts.held_by', { who: a.assignee }) : t('alerts.held_none')}` : ''}</p>
+    <Opened a={a} o={one && one.opened} before={one && one.previous} />
     {newer ? <p className="warn" data-testid="alert-newer">{t('alerts.newer')} <a href={href(['alerts'], { open: newer.id })}>{t('alerts.newer_link', { id: newer.id })}</a></p> : null}
     <p className="no-print"><a href={href(['signals', String(a.signal_id)], alertWindow(a, Date.now()))} data-testid="alert-chart">{t('alerts.chart')}</a> · <a href={closeHref} data-testid="alert-close">{t('alerts.close')}</a></p>
     {can ? <div className="alert-form no-print">
@@ -210,7 +233,7 @@ function Panel({ id, row, active, listTick, me, can, reload, closeHref }) {
       <div role="alert">{msg && msg.err ? <p className="err" data-testid="alert-err">{msg.err}</p> : null}
         {msg && 'conflict' in msg ? <p className="warn" data-testid="alert-conflict">{t('alerts.conflict', { by: msg.conflict })}
           {text.trim() ? <> {t('alerts.conflict_note')} <button type="button" disabled={busy} onClick={note} data-testid="alert-conflict-note">{t('alerts.do.note')}</button></> : null}</p> : null}</div>
-      {!closed ? <p className="muted hint">{t('alerts.help')}</p> : null}
+      {!closed ? <p className="muted hint">{t(a.severity === 'unknown' ? 'alerts.help_unknown' : 'alerts.help')}</p> : null}
       <p className="muted hint">{t('alerts.keys')}</p>
     </div> : null}
     <h3>{t('alerts.story')}</h3>
@@ -274,9 +297,10 @@ function History({ query, here, openId }) {
     <p className="row no-print"><button type="button" disabled={st.busy} onClick={() => load(null, [])} data-testid="history-reload">{t('alerts.reload')}</button><span className="muted">{t('alerts.history_hint')}</span></p>
     {st.error ? <p className="err" role="alert">{t(st.error.status === 400 ? 'audit.bad_filter' : 'common.failed')}</p> : null}
     {rows.length ? <div className="scroll"><table ref={table} data-testid="alerts-history">
-      <thead><tr>{['id', 'signal', 'opened_at', 'ended', 'length', 'how', 'notes'].map(c => <th key={c} scope="col">{t(`alerts.col.${c}`)}</th>)}</tr></thead>
+      <thead><tr>{['id', 'kind', 'signal', 'opened_at', 'ended', 'length', 'how', 'notes'].map(c => <th key={c} scope="col">{t(`alerts.col.${c}`)}</th>)}</tr></thead>
       <tbody>{rows.map(a => <tr key={a.id} data-id={a.id}>
         <th scope="row"><a href={here({ open: a.id })} aria-current={openId && sameId(a, openId) ? 'true' : undefined} data-open={a.id}>#{a.id}</a></th>
+        <td>{kindWord(a)}</td>
         <td><a href={href(['signals', String(a.signal_id)])}>{a.signal_name}</a> <span className="muted">{a.target_name}</span></td>
         <td className="nw">{full(a.opened_utc)}</td><td className="nw">{full(a.resolved_utc)}</td><td className="nw">{spanOf(a)}</td><td>{endWord(a)}</td><td>{a.note_count || ''}</td></tr>)}</tbody></table></div>
       : st.busy ? <Loading /> : null}
@@ -313,15 +337,15 @@ function Handover({ query, can }) {
   if (!st.at) return <section className="widget">{head}{st.error ? <p className="err" role="alert">{t('common.failed')} <button type="button" onClick={load}>{t('alerts.reload')}</button></p> : <Loading />}</section>;
   const now = st.at.getTime(); const hr = st.h;   // (the hours of what is on the screen — another choice is being read)
   const noteOf = a => (notes && a.last_note ? ` · ${t('handover.note', { by: a.last_note.by, at: until(a.last_note.at_utc), text: oneLine(a.last_note.text) })}` : '');
-  const closedLine = a => `#${a.id} ${a.signal_name} (${a.target_name}) · ${full(a.opened_utc)} ~ ${full(a.resolved_utc)} (${spanOf(a)}) · ${endWord(a)}${a.note_count ? ` · ${t('handover.notes', { n: a.note_count })}` : ''}${a.assignee ? ` · ${t('alerts.held_by', { who: a.assignee })}` : ''}${a.ack_by ? ` · ${t('handover.acked_by', { by: a.ack_by })}` : ''}${noteOf(a)}`;
+  const closedLine = a => `#${a.id} ${kindWord(a)} · ${a.signal_name} (${a.target_name}) · ${full(a.opened_utc)} ~ ${full(a.resolved_utc)} (${spanOf(a)}) · ${endWord(a)}${a.note_count ? ` · ${t('handover.notes', { n: a.note_count })}` : ''}${a.assignee ? ` · ${t('alerts.held_by', { who: a.assignee })}` : ''}${a.ack_by ? ` · ${t('handover.acked_by', { by: a.ack_by })}` : ''}${noteOf(a)}`;
   const foldLine = ({ many, total, longest }) => { const last = many[0]; const first = many[many.length - 1];
-    return `${last.signal_name} (${last.target_name}) · ${t('handover.fold', { n: many.length, first: first.id, last: last.id, from: full(first.opened_utc), to: full(last.resolved_utc), total: dur(total / 1000), longest: dur(longest / 1000), end: endWord(last) })}${st.more ? ` · ${t('handover.fold_cut', { n: st.closed.length })}` : ''}`; };
-  const p = st.platform;
+    return `${kindWord(last)} · ${last.signal_name} (${last.target_name}) · ${t('handover.fold', { n: many.length, first: first.id, last: last.id, from: full(first.opened_utc), to: full(last.resolved_utc), total: dur(total / 1000), longest: dur(longest / 1000), end: endWord(last) })}${st.more ? ` · ${t('handover.fold_cut', { n: st.closed.length })}` : ''}`; };
+  const p = st.platform; const unk = st.act.filter(a => a.severity === 'unknown').length;
   const parts = [
-    { key: 'open', title: t('handover.open', { n: st.act.length }), none: t('handover.open_none'),
-      lines: st.act.map(a => `#${a.id} ${a.signal_name} (${a.target_name}) · ${t('handover.opened', { at: full(a.opened_utc), d: spanOf(a, now) })} · ${ackWord(a, now)}${a.assignee ? ` · ${t('alerts.held_by', { who: a.assignee })}` : ''}${a.note_count ? ` · ${t('handover.notes', { n: a.note_count })}` : ''}${noteOf(a)}`) },
+    { key: 'open', title: `${t('handover.open', { n: st.act.length })}${unk ? ` (${t('handover.open_kinds', { red: st.act.length - unk, unknown: unk })})` : ''}`, none: t('handover.open_none'),
+      lines: st.act.map(a => `#${a.id} ${kindWord(a)} · ${a.signal_name} (${a.target_name}) · ${t('handover.opened', { at: full(a.opened_utc), d: spanOf(a, now) })} · ${ackWord(a, now)}${a.assignee ? ` · ${t('alerts.held_by', { who: a.assignee })}` : ''}${a.note_count ? ` · ${t('handover.notes', { n: a.note_count })}` : ''}${noteOf(a)}`) },
     { key: 'closed', title: t(st.more ? 'handover.closed_cut' : 'handover.closed', { h: hr, n: st.closed.length }), none: t('handover.closed_none'), more: st.more,
-      lines: foldClosed(st.closed).map(x => (x.one ? closedLine(x.one) : { key: x.many[0].dedup_key, text: foldLine(x), each: x.many.map(closedLine) })) },
+      lines: foldClosed(st.closed).map(x => (x.one ? closedLine(x.one) : { key: x.key, text: foldLine(x), each: x.many.map(closedLine) })) },
     { key: 'held', title: t('handover.held', { n: st.held.length }), none: t('handover.held_none'),
       lines: st.held.map(s => `${s.name} (${s.target}) · ${s.hold_kind === 'maintenance' ? t('signal.held_maintenance', { name: s.maintenance_window ? windowName(s.maintenance_window) : '' }) : t('signal.held')}`) },
     { key: 'platform', title: t('handover.platform'), none: t('handover.platform_none'),

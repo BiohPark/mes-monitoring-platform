@@ -12,6 +12,7 @@ const { build } = require('./build-info');
 const { inSea } = require('./assets');
 const { verdict, finalizeLag } = require('./diag-rules');
 const { isReason, isEventCode } = require('./reasons');
+const { WAITS_FOR_HOLD } = require('./outbox');
 
 const { LOOPBACK, validity } = require('./tlsconf');
 const ENV_NAMES = ['MMP_DB_CA_FILE', 'MMP_DB_SERVER', 'MMP_DB_PORT', 'MMP_DB_NAME', 'MMP_DB_USER', 'MMP_DB_PASSWORD', 'MMP_DB_TRUST_CERT', 'MMP_PORT', 'MMP_HOST', 'MMP_HOSTS', 'MMP_TLS_PFX', 'MMP_TLS_PFX_PASSWORD', 'MMP_PLAIN_HTTP', 'MMP_PROXY', 'MMP_HSTS', 'MMP_LDAP_URL', 'MMP_LDAP_DOMAIN', 'MMP_LDAP_CA_FILE', 'MMP_LDAP_MAX_FAILURES', 'MMP_LDAP_FAILURE_MINUTES', 'MMP_SECRETS_FILE', 'MMP_SETTINGS_FILE', 'MMP_LOG_DIR', 'MMP_RUN_DIR',
@@ -109,15 +110,16 @@ async function perfFacts(pool) {
     return { n: r.n, p50: r.p50 == null ? null : Math.round(r.p50), p95: r.p95 == null ? null : Math.round(r.p95), max: r.mx };
   });
   out.late_24h = await step(async () => (await pool.request().query('SELECT COUNT(*) AS n FROM late_samples WHERE received_utc >= DATEADD(hour, -24, SYSUTCDATETIME())')).recordset[0].n);
-  // notifications (S-34): waiting to be sent and for how long, given up or skipped in the last day
+  // notifications (S-34): waiting to be sent and for how long, waiting for the end of a hold (not late), given up or skipped in the last day
   // (times written by the platform are compared with the platform's clock, like the heartbeat age — not the server's)
   out.outbox = await step(async () => {
     const r = (await pool.request().input('since', sql.DateTime2(3), new Date(Date.now() - 24 * 3600e3)).query(`SELECT
-        (SELECT COUNT(*) FROM notify_outbox WHERE state = 'pending') AS pending,
-        (SELECT MIN(created_utc) FROM notify_outbox WHERE state = 'pending') AS oldest,
+        (SELECT COUNT(*) FROM notify_outbox o WHERE o.state = 'pending' AND NOT ${WAITS_FOR_HOLD}) AS pending,
+        (SELECT MIN(o.created_utc) FROM notify_outbox o WHERE o.state = 'pending' AND NOT ${WAITS_FOR_HOLD}) AS oldest,
+        (SELECT COUNT(*) FROM notify_outbox o WHERE o.state = 'pending' AND ${WAITS_FOR_HOLD}) AS held,
         (SELECT COUNT(*) FROM notify_outbox WHERE state = 'failed' AND done_utc >= @since) AS failed_24h,
         (SELECT COUNT(*) FROM notify_outbox WHERE state = 'skipped' AND done_utc >= @since) AS skipped_24h`)).recordset[0];
-    return { pending: r.pending, oldest_pending_s: r.oldest ? Math.max(0, Math.round((Date.now() - new Date(r.oldest).getTime()) / 1000)) : null, failed_24h: r.failed_24h, skipped_24h: r.skipped_24h };
+    return { pending: r.pending, held: r.held, oldest_pending_s: r.oldest ? Math.max(0, Math.round((Date.now() - new Date(r.oldest).getTime()) / 1000)) : null, failed_24h: r.failed_24h, skipped_24h: r.skipped_24h };
   });
   return out;
 }
@@ -181,8 +183,8 @@ async function collect({ pool, engine = null, log = null, env = process.env, log
     return { by_state: by, gray_reasons: gray };
   });
   out.alerts = await step(async () => {
-    const r = (await pool.request().query("SELECT status, reason_code, COUNT(*) AS n FROM alert WHERE status <> 'resolved' GROUP BY status, reason_code")).recordset;
-    return { unresolved: r.reduce((a, x) => a + x.n, 0), by_reason: Object.fromEntries(r.map(x => [`${x.status}:${x.reason_code || 'none'}`, x.n])) };
+    const r = (await pool.request().query("SELECT status, severity, reason_code, COUNT(*) AS n FROM alert WHERE status <> 'resolved' GROUP BY status, severity, reason_code")).recordset;
+    return { unresolved: r.reduce((a, x) => a + x.n, 0), by_reason: Object.fromEntries(r.map(x => [`${x.status}:${x.severity}:${x.reason_code || 'none'}`, x.n])) };
   });
   return done();
 }
@@ -200,6 +202,8 @@ const val = v => (v == null ? '-' : typeof v === 'object' ? JSON.stringify(v) : 
 const CODE = /^[A-Za-z0-9][A-Za-z0-9_]{0,63}$/;
 const TIME = /^\d{4}-\d\d-\d\d([T ]\d\d:\d\d(:\d\d(\.\d{1,7})?)?Z?)?$/;
 const NUM = /^-?\d{1,15}(\.\d{1,6})?$/;
+const ALERT_STATUS = ['open', 'ack', 'resolved']; const ALERT_SEVERITY = ['red', 'unknown'];
+const word = (list, v) => (list.includes(v) ? v : '?');
 const VERSION = /^\d{1,4}(\.\d{1,6}){1,3}([-+][0-9A-Za-z.]{1,24})?$/;   // ours (package.json), SQL Server's product version
 const ROUTE = /^\/api\/v1(\/(:?[a-z_]{1,32}))*$/;                        // our route patterns (":id"), never a requested URL
 const code = v => (v == null ? '-' : typeof v === 'number' || typeof v === 'boolean' ? String(v) : CODE.test(String(v)) ? String(v) : '?');
@@ -296,7 +300,7 @@ function shareText(d, { events = 100 } = {}) {
       + (st ? ` runs=${st.runs} fails=${st.fails} last=${code(st.last_quality)}/${reason(st.last_reason)} ${st.last_ms ?? '-'}ms at=${timeOr(st.last_utc)} last_ok=${timeOr(st.last_ok_utc)} overrun=${st.overrun_skips} queue=${st.queue_skips ?? 0} abandoned=${st.abandoned}` : ''));
   }
   if (d.perf_db) kv('perf', d.perf_db);
-  if (d.perf_db && d.perf_db.outbox && !d.perf_db.outbox.error) kv('outbox', d.perf_db.outbox, ['pending', 'oldest_pending_s', 'failed_24h', 'skipped_24h']);
+  if (d.perf_db && d.perf_db.outbox && !d.perf_db.outbox.error) kv('outbox', d.perf_db.outbox, ['pending', 'held', 'oldest_pending_s', 'failed_24h', 'skipped_24h']);
   if (d.engine && d.engine.health && d.engine.health.gate) kv('engine.gate', d.engine.health.gate, ['max', 'running', 'queued', 'abandoned']);
   if (d.finalize) kv('finalize', d.finalize);
   if (d.maintenance) kv('maintenance', d.maintenance);
@@ -306,7 +310,7 @@ function shareText(d, { events = 100 } = {}) {
   } else if (d.signals) kv('signals', d.signals);
   if (d.alerts && !d.alerts.error) {
     L.push(`alerts.unresolved: ${val(d.alerts.unresolved)}`);
-    L.push(`alerts.by_reason: ${JSON.stringify(tally(d.alerts.by_reason, k => { const i = k.indexOf(':'); const r = k.slice(i + 1); return `${code(k.slice(0, i))}:${r === 'none' ? 'none' : reason(r)}`; }))}`);
+    L.push(`alerts.by_reason: ${JSON.stringify(tally(d.alerts.by_reason, k => { const [st, sev, ...rest] = k.split(':'); const r = rest.join(':'); return `${word(ALERT_STATUS, st)}:${word(ALERT_SEVERITY, sev)}:${r === 'none' ? 'none' : reason(r)}`; }))}`);
   } else if (d.alerts) kv('alerts', d.alerts);
   for (const e of (d.events || []).slice(-events)) {
     if (!e || typeof e !== 'object') continue;

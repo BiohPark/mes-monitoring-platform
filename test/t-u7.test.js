@@ -31,6 +31,7 @@ async function setup(name, ageH = 33, over = {}) {
   t.shown = async id => (await t.q(`SELECT at_utc, from_state, to_state, reason_code FROM state_transition WHERE signal_id = ${id} AND kind = 'shown' ORDER BY at_utc, id`)).map(x => [(+new Date(x.at_utc) - t.T0) / 1000, x.from_state, x.to_state, x.reason_code]);
   t.self = async () => (await pool.request().query("SELECT st.state FROM signal_state st JOIN signal s ON s.id = st.signal_id JOIN signal_category c ON c.id = s.category_id WHERE c.code = 'platform' ORDER BY s.id")).recordset.map(x => x.state);
   t.q = async text => (await pool.request().query(text)).recordset;
+  t.alerts = async id => (await t.q(`SELECT severity, status, resolved_reason FROM alert WHERE signal_id = ${id} ORDER BY id`)).map(x => Object.values(x).filter(Boolean).join(':'));
   t.close = async () => { await t.app.close(); await fake.close(); await pool.close(); };
   return t;
 }
@@ -100,11 +101,18 @@ test('an hourly source after a weekend: the platform stays Green while the signa
     assert.strictEqual((await stateOf(t.pool, sig)).state, 'green');
     // unknown for too long before the absence: still so at once after it
     t.fake.setMode('auth'); await t.pool.request().query('UPDATE source SET interval_s = 300');
-    await t.run(12, 5 * MIN); assert.ok((await t.self()).includes('red'), 'blind for an hour');
-    t.clock += 5 * HOUR; await t.run(2, MIN); assert.ok((await t.self()).includes('red'), 'and still, five hours later');
-    // the heartbeats from before it are purged one day: then nothing says when it began to be looked at, and it keeps its time
-    await t.pool.request().input('b', sql.DateTime2(3), new Date(t.clock - HOUR)).query('DELETE heartbeat WHERE at_utc < @b');
-    await t.restart(); await t.run(2, MIN); assert.ok((await t.self()).includes('red'), 'and with those heartbeats purged');
+    await t.run(12, 5 * MIN); assert.deepStrictEqual(await t.alerts(sig), ['unknown:open'], 'blind for an hour');
+    t.clock += 5 * HOUR; await t.run(2, MIN); assert.deepStrictEqual(await t.alerts(sig), ['unknown:open'], 'and still, five hours later: the same alert');
+    // (nobody has been told by an alert yet: it is opened at once, not a quarter of an hour after the return)
+    await t.q('DELETE notify_outbox; DELETE alert; SELECT 1 AS x'); await t.run(1, MIN); assert.deepStrictEqual(await t.alerts(sig), ['unknown:open']);
+    // the heartbeats from before it are purged one day, and MMP was there all the time since: then nothing says when it began
+    // to be looked at, and it keeps its time
+    await t.q("DELETE heartbeat; UPDATE setting SET value = '1' WHERE [key] = 'heartbeat_days'; SELECT 1 AS x"); t.clock += 30 * HOUR;
+    await t.pool.request().input('f', sql.DateTime2(3), new Date(t.clock - 24 * HOUR + MIN)).input('l', sql.DateTime2(3), new Date(t.clock - MIN))
+      .query('INSERT heartbeat (at_utc, cycle_ms, sources_run, target_fail, collector_fail, skipped, process_start_utc, restart_count) VALUES (@f, 1, 0, 0, 0, 0, @f, 1), (@l, 1, 0, 0, 0, 0, @f, 1)');
+    await t.q('DELETE notify_outbox; DELETE alert; SELECT 1 AS x');
+    await t.restart(); await t.run(2, MIN); assert.deepStrictEqual(await t.alerts(sig), ['unknown:open'], 'and with those heartbeats purged');
+    assert.ok(!(await t.self()).includes('red'));
   } finally { await t.close(); }
 });
 
@@ -133,8 +141,8 @@ test('without a stale rule, a last collection that failed and ran out before the
     t.clock += 3 * MIN; await t.run(1); assert.strictEqual((await t.shown(sig)).length, k, 'a slow cycle is no absence');
     const left = (t.clock - t.T0) / 1000 - 60; await t.pool.request().query('UPDATE source SET interval_s = 1800');
     t.fake.setMode('auth'); t.clock += 60 * HOUR; await t.restart();
-    await t.run(10); assert.ok(!(await t.self()).includes('red'), 'unknown for too long counts from the return');
-    await t.run(8); assert.ok((await t.self()).includes('red'), 'and does count');
+    await t.run(10); assert.deepStrictEqual(await t.alerts(sig), [], 'unknown for too long counts from the return');
+    await t.run(8); assert.deepStrictEqual(await t.alerts(sig), ['unknown:open'], 'and does count');
     const h = (await t.shown(sig)).slice(k);
     assert.deepStrictEqual(h.map(x => x.slice(1)), [['green', 'gray', 'stale']]); assert.ok(Math.abs(h[0][0] - left) < 2, `${h[0][0]}, not ${left}`);
   } finally { await t.close(); }

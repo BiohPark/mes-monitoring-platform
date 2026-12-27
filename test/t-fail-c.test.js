@@ -1,7 +1,7 @@
 'use strict';
 // T-FAIL-C: collector failures (bad credentials, missing credential env, SQL syntax, row cap, body parse, size cap,
 // HTTP auth, adapter exception, no source) -> collector_fail, unknown Gray with the reason code, never Red.
-// Unknown Gray older than gray_escalate_s -> platform self signal Red + log alert. No secret value in logs / DB / API.
+// Unknown Gray older than gray_escalate_s -> an alert of the signal's own, of the kind 'unknown'; the platform stays Green. No secret value in logs / DB / API.
 // Classification is data: a source override or a failure_class_map edit turns the same DB outage Gray (no code change).
 const test = require('node:test');
 const assert = require('node:assert');
@@ -14,7 +14,7 @@ const { register } = require('../src/server/collectors');
 
 const closedPort = () => new Promise(r => { const s = net.createServer().listen(0, '127.0.0.1', () => { const p = s.address().port; s.close(() => r(p)); }); });
 
-test('T-FAIL-C: collector failures go unknown Gray, escalate the self signal, leak no secret', { skip: skipNoDb }, async () => {
+test('T-FAIL-C: collector failures go unknown Gray, each signal says so itself, no secret leaks', { skip: skipNoDb }, async () => {
   const pool = await freshDb('failc');
   const BAD = 'wrong-reader-pw-Zq81x';
   const env = { ...(await ensureReader('failc')), MMP_SRC_BAD_PASSWORD: BAD };
@@ -69,7 +69,8 @@ test('T-FAIL-C: collector failures go unknown Gray, escalate the self signal, le
     assert.strictEqual((await stateOf(pool, dbOut.plain.id)).state, 'red', 'DB outage on a DB signal is a target failure');
     assert.deepStrictEqual([(await stateOf(pool, dbOut.override.id)).state, (await stateOf(pool, dbOut.override.id)).last_reason_code], ['gray', 'sql_conn_fail'], 'source override -> Gray');
     const self = app.engine.selfSignalId;
-    assert.strictEqual((await stateOf(pool, self)).state, 'green', 'not escalated yet');
+    const said = async () => (await pool.request().query("SELECT signal_id, severity, status, reason_code FROM alert WHERE severity = 'unknown' ORDER BY signal_id")).recordset;
+    assert.deepStrictEqual([(await stateOf(pool, self)).state, await said()], ['green', []], 'too early');
 
     // classification table edit (data only): sql_conn_fail no longer a target failure for DB signals
     await pool.request().query("UPDATE failure_class_map SET [rule] = NULL WHERE source_type = 'sql_scan' AND reason_code = 'sql_conn_fail'");
@@ -77,15 +78,15 @@ test('T-FAIL-C: collector failures go unknown Gray, escalate the self signal, le
     await cycle();
     assert.deepStrictEqual([(await stateOf(pool, dbOut.plain.id)).state, (await stateOf(pool, dbOut.plain.id)).gray_kind], ['gray', 'unknown'], 'table edit -> same outage is Gray');
 
-    // never Red for collector failures; the self signal carries the monitoring failure
+    // never Red for collector failures, neither the signal nor the platform: each signal has an alert of its own
     const red = (await pool.request().input('self', self).query("SELECT signal_id FROM signal_state WHERE state = 'red' AND signal_id <> @self")).recordset;
     assert.deepStrictEqual(red, [], 'no monitored signal is Red');
-    const selfSt = await stateOf(pool, self);
-    assert.strictEqual(selfSt.state, 'red', 'unknown Gray older than gray_escalate_s -> self signal Red');
-    assert.ok((await transitionsOf(pool, self)).some(t => t.to_state === 'red' && t.reason_code === 'gray_escalated'));
+    assert.strictEqual((await stateOf(pool, self)).state, 'green');
+    const want = [...Object.entries(sigs).filter(([reason]) => reason !== 'not_collectable'), ['sql_conn_fail', dbOut.override]].map(([reason, s]) => [s.id, 'open', reason]).sort((x, y) => x[0] - y[0]);
+    assert.deepStrictEqual((await said()).map(x => [x.signal_id, x.status, x.reason_code]), want, 'one for each that is collected and cannot be read');
     for (const s of Object.values(sigs)) assert.ok(!(await transitionsOf(pool, s.id)).some(t => t.to_state === 'red'), `${s.name} never Red`);
     const alertLines = fs.readFileSync(path.join(app.logDir, 'alerts.log'), 'utf8').trim().split('\n').map(JSON.parse);
-    assert.ok(alertLines.some(a => a.dedup_key && a.dedup_key.startsWith(`${self}:`)), 'log alert for the self signal');
+    assert.deepStrictEqual(alertLines.filter(a => a.kind === 'alert_open' && a.severity === 'unknown').map(a => [a.state, a.value, a.reason_code]).sort(), want.map(([, , reason]) => ['gray', null, reason]).sort(), 'and each is told');
     const s = await c.get('/api/v1/summary');
     assert.ok(JSON.stringify(s).includes('sql_login_fail'), 'reason code shown');
 

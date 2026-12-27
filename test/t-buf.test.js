@@ -43,7 +43,7 @@ async function setup(name, { engine: opts = {} } = {}) {
   const notes = () => { const f = path.join(logDir, 'alerts.log'); return fs.existsSync(f) ? fs.readFileSync(f, 'utf8').trim().split('\n').filter(Boolean).map(JSON.parse) : []; };
   const cyc = (e = engine) => e.runCycle({ force: true });
   const close = async () => { await engine.stop(); await pool.close().catch(() => {}); await px.down().catch(() => {}); for (const f of targets) await f.close(); await direct.close(); };
-  return { direct, px, pool, engine, mkEngine, events, mk, raws, trs, notes, cyc, close, logDir };
+  return { direct, px, pool, engine, mkEngine, events, mk, raws, trs, notes, cyc, close, logDir, q: text => q(direct, text) };
 }
 const ordered = rows => rows.every((r, i) => i === 0 || rows[i - 1].observed_utc <= r.observed_utc);
 
@@ -473,12 +473,13 @@ test('A changed target starts from nothing: not the old Gray age, not the old sa
     clock += 2 * 3600e3;
     await t.direct.request().query(`UPDATE signal SET target_id = ${t2} WHERE id = ${sid}; UPDATE source SET interval_s = 86400 WHERE id = ${src.src}`);
     src.f.setMode('hang');
-    // it is collected at once, but there is no answer yet in this cycle (and a signal keeps its source: one without is never escalated, which would prove nothing here)
+    // it is collected at once, but there is no answer yet in this cycle (and a signal keeps its source: one without never counts as unknown for too long, which would prove nothing here)
     const r = await t.engine.runCycle();
     const st1 = await one(t.direct, `SELECT since_utc, last_sample_utc, last_ok_utc FROM signal_state WHERE signal_id = ${sid}`);
     assert.strictEqual(st1.since_utc.getTime(), clock, 'the new target has been unknown since now, not for two hours');
     assert.deepStrictEqual([st1.last_sample_utc, st1.last_ok_utc], [null, null], 'the old target\'s sample times are gone');
-    assert.strictEqual(r.escalated, 0, 'and is not escalated at once');
+    assert.strictEqual(r.escalated, 0, 'and does not count as unknown for too long at once');
+    assert.strictEqual((await t.q(`SELECT 1 AS x FROM alert WHERE signal_id = ${sid}`)).length, 0);
   } finally { await t.close(); }
 });
 
@@ -488,11 +489,17 @@ test('The platform signal does not recover while a signal is still catching up; 
   try {
     const a = await t.mk('a');
     const self = async () => (await one(t.direct, `SELECT state, last_reason_code FROM signal_state WHERE signal_id = ${t.engine.selfSignalId}`));
+    const alerts = async () => (await t.q(`SELECT severity, status, resolved_reason FROM alert WHERE signal_id = ${a.ids[0]} ORDER BY id`)).map(x => [x.severity, x.status, x.resolved_reason]);
     a.f.setMode('auth');   // our credentials refused: the collector's fault, unknown Gray
     await t.cyc();
     clock += 1000e3;       // longer than gray_escalate_s (900)
     await t.cyc();
-    assert.deepStrictEqual(Object.values(await self()), ['red', 'gray_escalated']);
+    assert.deepStrictEqual([(await self()).state, await alerts()], ['green', [['unknown', 'open', null]]], 'said of the signal, not of the platform');
+    // the platform turns Red by what is its own: something could not be stored
+    await t.direct.request().query(`ALTER TABLE signal_state WITH NOCHECK ADD CONSTRAINT ck_no CHECK (signal_id <> ${a.ids[0]} OR last_sample_utc IS NULL)`);
+    clock += 1000; await t.cyc();
+    await t.direct.request().query('ALTER TABLE signal_state DROP CONSTRAINT ck_no');
+    assert.deepStrictEqual(Object.values(await self()), ['red', 'plat_save_failed']);
     await t.px.down();
     for (let i = 0; i < 505; i++) { clock += 1000; await t.cyc(); }
     a.f.setMode('ok');
@@ -501,11 +508,13 @@ test('The platform signal does not recover while a signal is still catching up; 
     clock += 1000;
     const part = await t.cyc();
     assert.strictEqual(part.unfinished, 1);
-    assert.strictEqual((await self()).state, 'red', 'the one escalated signal is only partly evaluated: no recovery yet');
+    assert.strictEqual((await self()).state, 'red', 'the signal is only partly evaluated: no recovery yet');
+    assert.deepStrictEqual(await alerts(), [['unknown', 'open', null]]);
     clock += 1000;
     await t.cyc();
     assert.strictEqual((await one(t.direct, `SELECT state FROM signal_state WHERE signal_id = ${a.ids[0]}`)).state, 'green');
     assert.strictEqual((await self()).state, 'green');
+    assert.deepStrictEqual(await alerts(), [['unknown', 'resolved', 'observed_again']]);
 
     // the heartbeat's commit loses its answer: the retry finds the row
     const hb = async () => (await one(t.direct, 'SELECT COUNT(*) AS n FROM heartbeat')).n;
@@ -524,7 +533,6 @@ for (const gap of [1, 600]) test(`unknown by a failure the engine saw while the 
   const t = await setup(`buf_own${gap}`, { engine: { now: () => new Date(clock) } });
   try {
     const a = await t.mk('a');
-    const self = async () => (await one(t.direct, `SELECT state FROM signal_state WHERE signal_id = ${t.engine.selfSignalId}`)).state;
     for (let i = 0; i < 3; i++) { clock += 1000; await t.cyc(); }
     assert.strictEqual((await one(t.direct, `SELECT state FROM signal_state WHERE signal_id = ${a.ids[0]}`)).state, 'green');
     await t.px.down(); a.f.setMode('auth'); clock += (gap - 1) * 1000;   // 600: too old already when the first failure is in
@@ -532,7 +540,7 @@ for (const gap of [1, 600]) test(`unknown by a failure the engine saw while the 
     await t.px.up(); clock += 1000; await t.cyc();
     const s = await one(t.direct, `SELECT state, last_reason_code FROM signal_state WHERE signal_id = ${a.ids[0]}`);
     assert.strictEqual(s.state, 'gray');
-    assert.strictEqual(await self(), 'red');
+    assert.deepStrictEqual((await t.q(`SELECT severity, status, notify_held FROM alert WHERE signal_id = ${a.ids[0]}`)).map(x => Object.values(x)), [['unknown', 'open', false]], 'at the return, not after another quarter of an hour');
   } finally { await t.close(); }
 });
 

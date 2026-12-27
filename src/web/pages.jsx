@@ -112,7 +112,7 @@ export function Signal({ id, query = {}, me = { role: 'viewer' } }) {
           {' '}{own ? <WindowActions key={own.id} w={own} onActed={(text, kind, w, nth) => { if (nth > lastAct.current) { lastAct.current = nth; setActed({ text, kind, id: w.id }); } }} /> : null} <a href={href(['maintenance'])}>{t('nav.maintenance')}</a>{said ? <> · {said}</> : null}</p>;
       })()}
       {can && !r.hold_kind && !(r.category === 'platform' && r.target === 'platform' && r.metric === 'self') ? <div className="no-print">{quick ? <QuickForm me={me} fixed={{ id: r.id, name: r.name, state: r.state }} /> : <button type="button" onClick={() => setQuick(true)} data-testid="signal-quick">{t('mw.start_here')}</button>}</div> : null}
-      {r.alert && <p data-testid="signal-alert"><a href={href(['alerts'], { open: r.alert.id })}>{t('signal.alert', { id: r.alert.id })}</a> · {r.alert.status === 'ack'
+      {r.alert && <p data-testid="signal-alert"><a href={href(['alerts'], { open: r.alert.id })}>{t('signal.alert', { id: r.alert.id })}</a> · {t(`alerts.kind.${r.alert.severity === 'unknown' ? 'unknown' : 'red'}`)} · {r.alert.status === 'ack'
         ? t(r.alert.ack_expires_utc ? 'alerts.acked_until' : 'alerts.acked_never', { by: r.alert.ack_by || '', until: until(r.alert.ack_expires_utc) }) : t('alerts.unacked')}</p>}
       {past}
     </section>}

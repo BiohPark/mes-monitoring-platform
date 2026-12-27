@@ -87,7 +87,7 @@ test('U4: report coverage and alert outcomes as of; kept history; default month;
     }
     const s = await c.get('/api/v1/summary');
     assert.deepStrictEqual([s.red.map(x => x.id), s.amber.map(x => x.id), s.unknown_gray.map(x => x.id)], [[a], [b], [u]]);
-    assert.deepStrictEqual(s.red[0].alert, { id: al, acked: true, ack_by: 'admin' });
+    assert.deepStrictEqual(s.red[0].alert, { id: al, severity: 'red', acked: true, ack_by: 'admin' });
     assert.deepStrictEqual([s.amber[0].alert.acked, s.amber[0].alert.ack_by, s.unknown_gray[0].alert.ack_by], [true, 'admin', 'admin']);
     assert.deepStrictEqual([s.verdict.red, s.verdict.amber, s.verdict.unknown, s.verdict.hold, s.verdict.total], [1, 1, 1, 0, 5]);
     assert.ok(Math.abs(Date.parse(s.verdict.oldest_red_since_utc) - (t0 - 3 * 3600e3)) < 60e3);

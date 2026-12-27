@@ -474,9 +474,9 @@ function createApi({ pool, engine, log = () => {}, cookieSecure: cookieSecureOpt
         AND NOT (c.code = 'platform' AND t.name = 'platform' AND s.metric = 'capacity_pct')   -- an alarm shown in the platform block, not a site signal
       ORDER BY c.sort, t.name, s.name;
       ${maintView.LINKS}; SELECT id, name FROM service_group;
-      ${alerts ? "SELECT id, signal_id, status, ack_by, ack_expires_utc FROM alert WHERE status <> 'resolved'" : ''}`);
+      ${alerts ? "SELECT id, signal_id, status, severity, ack_by, ack_expires_utc FROM alert WHERE status <> 'resolved'" : ''}`);
     // (the newest of a signal's open alerts wins: ordered here, the set is small)
-    const by = alerts ? new Map([...rs.recordsets[3]].sort((x, y) => Number(x.id) - Number(y.id)).map(a => [a.signal_id, { id: a.id, status: a.status, ack_by: a.ack_by, ack_expires_utc: a.ack_expires_utc }])) : null;
+    const by = alerts ? new Map([...rs.recordsets[3]].sort((x, y) => Number(x.id) - Number(y.id)).map(a => [a.signal_id, { id: a.id, status: a.status, severity: a.severity, ack_by: a.ack_by, ack_expires_utc: a.ack_expires_utc }])) : null;
     // the services a signal counts for: its own, or every one its system is part of (services.js)
     const names = new Map(rs.recordsets[2].map(g => [g.id, g.name])); withServices(rs.recordsets[0], rs.recordsets[1]);
     return rs.recordsets[0].map(({ maintenance_window_id: mwId, maintenance_window: mwName, eval_key: builtOn, config_version: version, ...row }) => {
@@ -517,7 +517,7 @@ function createApi({ pool, engine, log = () => {}, cookieSecure: cookieSecureOpt
     // name is for people: a wall's answer leaves it out, forWall)
     const nowValue = s => (s.value_current ? s.last_value : null);
     const item = s => ({ id: s.id, name: s.name, target: s.target, metric: s.metric, unit: s.unit, since_utc: s.since_utc, duration_s: s.since_utc ? Math.round((nowMs - new Date(s.since_utc)) / 1000) : null, reason_code: s.last_reason_code,
-      alert: s.alert ? { id: s.alert.id, acked: s.alert.status === 'ack', ack_by: s.alert.status === 'ack' ? s.alert.ack_by : null } : null });
+      alert: s.alert ? { id: s.alert.id, severity: s.alert.severity, acked: s.alert.status === 'ack', ack_by: s.alert.status === 'ack' ? s.alert.ack_by : null } : null });
     const self = sys.recordset.find(s => s.metric === 'self'); const cap = sys.recordset.find(s => s.metric === 'capacity_pct');
     const h = hb.recordset[0];
     return {

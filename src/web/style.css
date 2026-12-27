@@ -160,7 +160,7 @@ details.adv { margin: 12px 0; } details.adv > summary { cursor: pointer; color: 
 
 /* U3b: the audit trail, change marks on the chart */
 .audit .filters, .hist .filters { display: grid; grid-template-columns: repeat(auto-fit, minmax(170px, 1fr)); gap: 8px 12px; align-items: end; }
-.audit .filters label, .hist .filters label { display: grid; gap: 2px; } .audit .filters .row, .hist .filters .row { grid-column: 1 / -1; align-items: center; }
+.audit .filters label, .hist .filters label { display: grid; grid-template-columns: minmax(0, 1fr); gap: 2px; min-width: 0; } .audit .filters .row, .hist .filters .row { grid-column: 1 / -1; align-items: center; }
 .audit-rows { list-style: none; margin: 0; padding: 0; } .audit-rows > li { border-top: 1px solid var(--line); padding: 6px 0; }
 .audit-rows summary { cursor: pointer; } .audit-rows .line { padding-left: 1em; } .audit-rows .when { color: var(--muted); font-variant-numeric: tabular-nums; }
 .audit-rows .was { text-decoration: line-through; color: var(--muted); } .audit-rows button { margin: 4px 0 0 1em; }
@@ -172,7 +172,7 @@ table.diff button { margin: 4px 0 0; } .hist button { white-space: nowrap; }
 @media print { .audit .filters, .audit-rows button { display: none; } }
 
 /* alert console (U2a) */
-.chip { border: 1px solid var(--line); border-radius: 999px; padding: 1px 10px; text-decoration: none; } .chip[aria-current] { font-weight: 700; border-color: var(--text); color: var(--text); }
+.chip { border: 1px solid var(--line); border-radius: 999px; padding: 1px 10px; text-decoration: none; } .chip[aria-current] { font-weight: 700; border-color: var(--text); color: var(--text); } .tabs .chip { padding: 4px 12px; }
 tr.acked td, tr.acked th { color: var(--muted); }
 .alert-panel { border: 1px solid var(--line); } .alert-panel h3, .handover h3 { font-size: 13px; margin: 12px 0 4px; }
 .alert-form label { display: grid; gap: 2px; } .alert-form textarea, .handover textarea { width: 100%; max-width: 720px; box-sizing: border-box; } .alert-form .row { flex-wrap: wrap; align-items: end; }

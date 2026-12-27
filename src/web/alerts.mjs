@@ -3,10 +3,12 @@
 const MIN = 60e3; const HOUR = 3600e3; const DAY = 86400e3;
 export const FIXED_MAX = 60 * DAY;   // hourly values for that long fit one answer (the chart draws raw or hourly values)
 
-// never acknowledged -> unacknowledged again (an acknowledgement ran out) -> acknowledged; the oldest first in each
+// never acknowledged -> unacknowledged again (an acknowledgement ran out) -> acknowledged; in each what is in trouble
+// before what nothing is known about, the oldest first
 export const group = a => (a.status === 'ack' ? 2 : a.ack_ended ? 1 : 0);
 const idNum = a => Number(a.id);
-export const sortActive = rows => [...rows].sort((a, b) => group(a) - group(b) || Date.parse(a.opened_utc) - Date.parse(b.opened_utc) || idNum(a) - idNum(b));
+const kindRank = a => (a.severity === 'unknown' ? 1 : 0);
+export const sortActive = rows => [...rows].sort((a, b) => group(a) - group(b) || kindRank(a) - kindRank(b) || Date.parse(a.opened_utc) - Date.parse(b.opened_utc) || idNum(a) - idNum(b));
 export const mineOf = (a, login) => a.ack_by === login || a.assignee === login;
 export const alertId = v => (/^[1-9]\d{0,15}$/.test(String(v ?? '')) ? String(v) : null);
 
@@ -74,7 +76,8 @@ export function periodsOf(band, sliding = true) {
 }
 
 // The handover's closed alerts, the newest end first, with a signal that went Red and came back over and over in one
-// entry. Only what nobody touched and what simply recovered is folded: a note, somebody's name on it (an
+// entry — or one that was unknown again and again; never the two together: what is to be done about them differs. Only
+// what nobody touched and what simply recovered (was seen again) is folded: a note, somebody's name on it (an
 // acknowledgement, an assignee at the end) or another way of ending is what the next shift has to read, line by line.
 // dedup_key is signal + target + metric, so alerts from before a signal was pointed elsewhere are never counted in.
 // An entry is { one } or { many (newest first), total, longest } — in milliseconds.
@@ -82,14 +85,15 @@ export const FOLD_MIN = 3;
 export function foldClosed(list) {
   const end = a => Date.parse(a.resolved_utc); const long = a => Math.max(0, end(a) - Date.parse(a.opened_utc));
   const sorted = [...list].sort((a, b) => end(b) - end(a) || Number(b.id) - Number(a.id));
-  const plain = a => a.resolved_reason === 'recovered' && !(a.note_count > 0) && !a.ack_by && !a.assignee;
+  const key = a => `${a.severity === 'unknown' ? 'unknown' : 'red'} ${a.dedup_key}`;
+  const plain = a => ['recovered', 'observed_again'].includes(a.resolved_reason) && !(a.note_count > 0) && !a.ack_by && !a.assignee;
   const by = new Map();
-  for (const a of sorted) if (plain(a)) by.set(a.dedup_key, [...(by.get(a.dedup_key) || []), a]);
+  for (const a of sorted) if (plain(a)) by.set(key(a), [...(by.get(key(a)) || []), a]);
   const out = [];
   for (const a of sorted) {
-    const many = plain(a) ? by.get(a.dedup_key) : null;
+    const many = plain(a) ? by.get(key(a)) : null;
     if (!many || many.length < FOLD_MIN) out.push({ one: a });
-    else if (many[0] === a) out.push({ many, total: many.reduce((s, x) => s + long(x), 0), longest: Math.max(...many.map(long)) });
+    else if (many[0] === a) out.push({ key: key(a), many, total: many.reduce((s, x) => s + long(x), 0), longest: Math.max(...many.map(long)) });
   }
   return out;
 }

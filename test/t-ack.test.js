@@ -211,7 +211,7 @@ test('Ack: against a close in the same instant — it ends closed; a closed aler
   } finally { await app.close(); await pool.close(); }
 });
 
-test('Ack: the role is read again and held while an action waits; a renamed account keeps what it took; no late "opened" for an alert that was acknowledged', { skip: skipNoDb, timeout: 120e3 }, async () => {
+test('Ack: the role is read again and held while an action waits; a renamed account keeps what it took; nothing is announced later of an alert that was acknowledged', { skip: skipNoDb, timeout: 120e3 }, async () => {
   const pool = await freshDb('ack_who');
   let app = await startApp(pool);
   try {
@@ -260,16 +260,20 @@ test('Ack: the role is read again and held while an action waits; a renamed acco
     await op1.post(`/api/v1/alerts/${b}/release`, {});   // the same person, same session, new name
     assert.strictEqual((await row(b)).assignee, null);
 
-    // --- at a start, an open alert that was never notified gets its "opened" queued — not one that somebody
-    // acknowledged and whose acknowledgement has ended since
+    // --- an alert that nobody has been told of yet (opened by results that are not all read): that somebody has acknowledged
+    // it stays known when the acknowledgement has ended, also over a restart, and it is not told as opened any more
     const seen = await open(); const bare = await open();
+    await pool.request().query(`UPDATE alert SET notify_held = 1 WHERE id IN (${seen}, ${bare})`);
     await other.post(`/api/v1/alerts/${seen}/ack`, { expires_in_h: 1 });
     await pool.request().input('id', sql.BigInt, seen).query('UPDATE alert SET ack_expires_utc = DATEADD(second, -1, SYSUTCDATETIME()) WHERE id = @id');
     await app.engine.runCycle();
     assert.strictEqual((await row(seen)).status, 'open');
     await app.close();
     app = await startApp(pool);
+    await app.engine.runCycle();
+    const rows = (await pool.request().query('SELECT id, CAST(CASE WHEN first_ack_utc IS NOT NULL AND ack_utc IS NULL THEN 1 ELSE 0 END AS bit) AS seen FROM alert')).recordset;
     const queued = (await pool.request().query("SELECT alert_id FROM notify_outbox WHERE kind = 'alert_open'")).recordset.map(r => String(r.alert_id));
-    assert.ok(queued.includes(String(bare)) && !queued.includes(String(seen)), `queued: ${queued.join(' ')}`);
+    assert.deepStrictEqual(queued.filter(x => [seen, bare].map(String).includes(x)), []);
+    assert.deepStrictEqual([seen, bare].map(id => rows.find(x => String(x.id) === String(id)).seen), [true, false]);
   } finally { await app.close(); await pool.close(); }
 });

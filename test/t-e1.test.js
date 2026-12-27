@@ -33,6 +33,7 @@ async function setup(name, { ageH = 33, ...over } = {}) {
   t.set = (key, v) => pool.request().input('k', key).input('v', v).query('UPDATE setting SET value = @v WHERE [key] = @k; IF @@ROWCOUNT = 0 INSERT setting ([key], value) VALUES (@k, @v)');
   t.get = async key => ((await pool.request().input('k', key).query('SELECT value FROM setting WHERE [key] = @k')).recordset[0] || {}).value;
   t.self = async () => stateOf(pool, t.app.engine.selfSignalId);
+  t.alerts = async id => (await t.q(`SELECT severity, status FROM alert WHERE signal_id = ${id} ORDER BY id`)).map(x => `${x.severity}:${x.status}`);
   t.rows = async (table, where = '1 = 1') => (await t.q(`SELECT COUNT(*) AS n FROM ${table} WHERE ${where}`))[0].n;
   // the state through a time, as the API answers it: [minutes after T0, state]
   t.states = async (id, from, to) => { const r = await reads.states(pool, id, { from: new Date(from).toISOString(), to: new Date(to).toISOString() }); return { start: r.start && r.start.key, changes: r.changes.map(x => [Math.round((Date.parse(new Date(x.at_utc).toISOString()) - t.T0) / MIN), x.key]) }; };
@@ -134,10 +135,10 @@ test('the clock behind the closed hours: judged and alerted all the same, the pl
 test('unknown for too long counts from the correction of the clock, not from a time still to come', { skip: skipNoDb, timeout: 180e3 }, async () => {
   const t = await setup('e1c'); t.policy = { gray_escalate_s: 1800 };
   try {
-    t.fake.setMode('auth'); await t.signal(await t.source(), 's');
+    t.fake.setMode('auth'); const sig = await t.signal(await t.source(), 's');
     t.clock = t.T0 + 6 * HOUR; await t.run(3);
-    t.clock = t.T0 + HOUR; await t.run(20); assert.notStrictEqual((await t.self()).last_reason_code, 'gray_escalated');
-    await t.run(16); assert.deepStrictEqual([(await t.self()).state, (await t.self()).last_reason_code], ['red', 'gray_escalated']);
+    t.clock = t.T0 + HOUR; await t.run(20); assert.deepStrictEqual(await t.alerts(sig), []);
+    await t.run(16); assert.deepStrictEqual(await t.alerts(sig), ['unknown:open']);
     const cap = (await t.q("SELECT st.since_utc, st.raw_since_utc FROM signal_state st JOIN signal s ON s.id = st.signal_id JOIN target g ON g.id = s.target_id WHERE s.metric = 'capacity_pct'"))[0];
     assert.ok(cap && +cap.since_utc <= t.T0 + HOUR && +cap.raw_since_utc <= t.T0 + HOUR, `the capacity signal holds from the correction too: ${JSON.stringify(cap)}`);
   } finally { await t.close(); }
@@ -468,11 +469,11 @@ for (const [db, n, want, why] of [['e1h3', 4, 125, 'all of them of a closed hour
 test('back from an absence after a wrong clock was corrected: "unknown for too long" counts from the return, not from what was written ahead', { skip: skipNoDb, timeout: 180e3 }, async () => {
   const t = await setup('e1x2'); t.policy = { gray_escalate_s: 1800 };
   try {
-    await t.signal(await t.source(), 's'); await t.run(5);
+    const sig = await t.signal(await t.source(), 's'); await t.run(5);
     t.clock = t.T0 + 30 * MIN; await t.run(1); t.clock = t.T0 + 5 * MIN; await t.run(5);
     t.fake.setMode('auth'); t.clock = t.T0 + 120 * MIN; await t.run(2);
-    assert.notStrictEqual((await t.self()).last_reason_code, 'gray_escalated');
-    await t.run(31); assert.strictEqual((await t.self()).last_reason_code, 'gray_escalated');
+    assert.deepStrictEqual(await t.alerts(sig), []);
+    await t.run(31); assert.deepStrictEqual(await t.alerts(sig), ['unknown:open']);
   } finally { await t.close(); }
 });
 
@@ -528,7 +529,7 @@ test('acknowledged while the row before it was being sent: its open is not sent;
     let seenB = false; const query = sql.Request.prototype.query;
     sql.Request.prototype.query = async function (text, ...r) {
       const out = await query.call(this, text, ...r);
-      if (!seenB && sent.length === 1 && /^SELECT a\.status, a\.notify_count, st\.hold_kind/.test(text)) { seenB = true; await query.call(t.pool.request(), "UPDATE alert SET status = 'ack' WHERE status = 'open' AND notify_count = 0"); }
+      if (!seenB && sent.length === 1 && /^SELECT a\.status, a\.severity, a\.first_ack_utc, a\.notify_count/.test(text)) { seenB = true; await query.call(t.pool.request(), "UPDATE alert SET status = 'ack', first_ack_utc = SYSUTCDATETIME() WHERE status = 'open' AND notify_count = 0"); }
       return out;
     };
     try { t.fake.setMode('down500'); await t.run(3); await t.run(1); } finally { sql.Request.prototype.query = query; sql.Transaction.prototype.begin = engineTx; }
@@ -591,7 +592,7 @@ test('a stop that begins while the next channel is being asked about sends nothi
       t.app.engine.alerts.send = async ch => { sent.push(ch.name); if (fails) throw Object.assign(new Error('x'), { code: 'EPIPE' }); };
       sql.Request.prototype.query = async function (text, ...r) {
         const out = await query.call(this, text, ...r);
-        if (!stopping && sent.length === 1 && /^SELECT a\.status, a\.notify_count, st\.hold_kind/.test(text)) stopping = t.app.engine.stop();
+        if (!stopping && sent.length === 1 && /^SELECT a\.status, a\.first_ack_utc, a\.signal_id/.test(text)) stopping = t.app.engine.stop();
         return out;
       };
       t.fake.setMode('down500'); await t.run(3); await stopping;

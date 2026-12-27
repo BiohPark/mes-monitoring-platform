@@ -196,11 +196,11 @@ test('share text: new fields keep only known forms; stored reasons only when the
       ops: { encrypted: 'TRUE', view_server_state: 0, options: { recovery: `${C}.example`, log_reuse_wait: 'NOTHING', auto_close: false, auto_shrink: false }, files: { data: { files: 1, size_mb: 8, max_mb: 'unlimited', growth: 'mb64' } }, volume_free_pct: 'no_permission', backup: 'no_permission' } },
     settings: { finalize_pending_utc: '2026-12-11T00:00:00.000Z' },
     engine: { perf: { n: 3, tx_ms: { p50: 1, p95: 2, max: 3 }, lock_ms: { p95: 0, max: 0 }, failed: { [`${C}.lan`]: 1, 1205: 2 }, gave_up: 0 } },
-    perf_db: { cycle: { n: 10, p50: 100, p95: 200, max: 300 }, late_24h: 0 }, finalize: { behind_h: 0, pending_age_h: null },
+    perf_db: { cycle: { n: 10, p50: 100, p95: 200, max: 300 }, late_24h: 0, outbox: { pending: 2, held: 2, oldest_pending_s: null, failed_24h: 0, skipped_24h: 0 } }, finalize: { behind_h: 0, pending_age_h: null },
     maintenance: { finalize: { at_utc: '2026-12-11T00:00:00.000Z', ms: 12, rows: 3, hours: 1 }, purge: null },
     sources: [{ id: 1, type: 'http_check', host: `${C}.lan`, enabled: true, interval_s: 10, timeout_ms: 1000, secrets: [], stats: { runs: 1, fails: 1, last_quality: 'target_fail', last_reason: 'SITEHOST01', last_ms: 1 } }],
     signals: { by_state: { gray: 4, green: 1 }, gray_reasons: { SITEHOST01: 2, OTHERHOST: 1, stale: 1, none: 1 } },
-    alerts: { unresolved: 3, by_reason: { 'open:SITEHOST01': 1, 'open:http_5xx': 1, 'acknowledged:none': 1 } },
+    alerts: { unresolved: 3, by_reason: { 'open:red:SITEHOST01': 1, 'open:red:http_5xx': 1, 'ack:unknown:none': 1, [`${C}:${C}:stale`]: 1 } },
     verdict: [{ level: 'fail', code: 'dpapi_blocked' }, { level: 'info', code: `${C}.x` }],
     events: [{ at: '2026-12-11T00:00:00.000Z', event: 'db_connect_failed', code: 'SITEACCOUNT01', reason: 'SITEHOST01' }, { at: '2026-12-11T00:00:00.000Z', event: 'shutdown_start', reason: 'SIGTERM', code: 'ESOCKET' }],
   };
@@ -217,7 +217,8 @@ test('share text: new fields keep only known forms; stored reasons only when the
   assert.match(text, /^db\.ops\.backup: no_permission$/m);
   assert.match(text, /^engine\.perf\.failed: \{"1205":2,"\?":1\}$/m);
   assert.match(text, /^signals\.gray_reasons: \{"\?":3,"stale":1,"none":1\}$/m, 'masked reasons add up');
-  assert.match(text, /^alerts\.by_reason: \{"open:\?":1,"open:http_5xx":1,"acknowledged:none":1\}$/m);
+  assert.match(text, /^alerts\.by_reason: \{"open:red:\?":1,"open:red:http_5xx":1,"ack:unknown:none":1,"\?:\?:stale":1\}$/m);
+  assert.match(text, /^outbox\.held: 2$/m);
   assert.match(text, /last=target_fail\/\? /);
   assert.match(text, /^settings: finalize_pending_utc=2026-12-11T00:00:00.000Z$/m);
   assert.match(shareText({ ...d, db: { error: `C:\\${C}` } }), /^db\.error: \?$/m);

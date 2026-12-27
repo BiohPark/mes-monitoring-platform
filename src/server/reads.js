@@ -7,7 +7,7 @@ const { sql } = require('./db');
 const { keyOf, localParts, HOUR, SYSTEM_SIGNAL, SHOWN_COLS, inForce, closedFor, liveSeconds } = require('./retention');
 const { localToUtc } = require('./maintenance');
 const { LINKS } = require('./maint-view');
-const { ofBefore } = require('./alerts');
+const { ofBefore, factsIn } = require('./alerts');
 const { withServices } = require('./services');
 const { whole, zoneOr } = require('./settings');
 const { staleAfterMs, silenceLimitMs } = require('./rag');
@@ -160,7 +160,7 @@ async function transitions(pool, reply, id, q) {
 // alerts: the active ones (open, ack) are always listed in full, however old — the queue a shift hands over. Resolved
 // ones are paged. status=all: every active alert, then the first page of resolved ones; with before_id, resolved only
 // (the next pages). A list is read again from its first page to see changes.
-const ALERT_COLS = `a.id, a.dedup_key, a.signal_id, a.status, a.reason_code, a.opened_utc, a.ack_utc, a.ack_by, a.ack_expires_utc, a.assignee, a.note_count,
+const ALERT_COLS = `a.id, a.dedup_key, a.signal_id, a.status, a.severity, a.reason_code, a.opened_utc, a.ack_utc, a.ack_by, a.ack_expires_utc, a.assignee, a.note_count,
   a.resolved_utc, a.resolved_reason, a.notify_count, a.repeat_count, a.last_channel_result, s.name AS signal_name, s.target_id AS target_now, t.name AS target_name,
   s.enabled AS signal_enabled, s.metric AS s_metric, s.instance AS s_instance, s.config_version AS s_version, st.eval_key AS s_built_on, st.state, st.gray_kind, st.hold_kind, e.action AS e_action, e.at_utc AS e_at, e.before_json AS e_before`;
 // (the signal as it is shown now; and, for an alert that is open, the newest of ack / unack / ack_expired in its trail:
@@ -243,11 +243,28 @@ async function alertList(pool, reply, q, notes = false) {
   rows = (await ofItsTarget(pool, rows)).map(alertRow);
   return notes && q.include === 'last_note' ? lastNotes(pool, rows) : rows;
 }
-// one alert, as the list gives it (with its last note for those who work the alerts)
+// What was known when an alert opened (opened_json, alerts.js openedOf): named fields only, each of its own form. null: it
+// opened before this was kept.
+function openedRow(json) {
+  const o = factsIn(json); if (!o) return null;
+  const text = v => (typeof v === 'string' && !jsonText(v) ? v.slice(0, 200) : null); const num = v => (typeof v === 'number' && Number.isFinite(v) ? v : null);
+  const time = v => (typeof v === 'string' && v.length <= 40 && Number.isFinite(Date.parse(v)) ? v : null);
+  const p = o.rule && typeof o.rule === 'object' ? o.rule : null;
+  return { signal: text(o.signal), target: text(o.target), services: (Array.isArray(o.services) ? o.services : []).slice(0, 50).map(s => (s && text(s.name)) || null).filter(Boolean),
+    value: num(o.value), unit: text(o.unit), reason_code: text(o.reason_code), since_utc: time(o.since_utc), last_value: num(o.last_value), last_ok_utc: time(o.last_ok_utc),
+    rule: p ? { direction: text(p.direction), amber_on: num(p.amber_on), red_on: num(p.red_on), inclusive: p.inclusive === true, gray_escalate_s: num(p.gray_escalate_s) } : null };
+}
+// one alert, as the list gives it (with its last note for those who work the alerts), with what was known when it opened
+// and the alert it follows (an unknown that turned Red: who had it is who knows)
 async function alertOne(pool, id, notes = false) {
-  const rows = (await ofItsTarget(pool, (await pool.request().input('id', sql.BigInt, id).query(`SELECT ${ALERT_COLS} ${ALERT_FROM} WHERE a.id = @id`)).recordset)).map(alertRow);
-  if (!rows.length) throw new Bad(404, { error: 'not found' });
-  return (notes ? await lastNotes(pool, rows) : rows)[0];
+  const found = (await pool.request().input('id', sql.BigInt, id).query(`SELECT ${ALERT_COLS}, a.opened_json ${ALERT_FROM} WHERE a.id = @id`)).recordset;
+  if (!found.length) throw new Bad(404, { error: 'not found' });
+  const json = found[0].opened_json; delete found[0].opened_json;
+  const rows = (await ofItsTarget(pool, found)).map(alertRow);
+  const was = (factsIn(json) || {}).previous;
+  const previous = typeof was === 'string' && /^[1-9]\d{0,15}$/.test(was) ? (await pool.request().input('id', sql.BigInt, was).input('s', sql.Int, rows[0].signal_id)
+    .query('SELECT id, severity, status, assignee, ack_by, opened_utc, resolved_utc, resolved_reason FROM alert WHERE id = @id AND signal_id = @s')).recordset[0] || null : null;
+  return { ...(notes ? await lastNotes(pool, rows) : rows)[0], opened: openedRow(json), previous };
 }
 
 // one alert's history: its rows of the audit trail, newest first (trail() above). whole: notes as they were written
@@ -401,7 +418,8 @@ async function monthly(pool, month) {
     for (const [id, hours] of await liveSeconds(pool, liveFrom, liveTo)) if (sec.has(id)) for (const x of hours) addSec(sec.get(id), x.secs);
   }
   // the alerts opened in the month (by their times, as of the report — not by what their status is by the time it is
-  // read again), and those opened before it that were still open when it began
+  // read again), and those opened before it that were still open when it began. Of trouble (Red) only: how long nothing was
+  // known is in the hours above, and an alert about that is not a breakdown to be counted, nor its length a time to repair
   const al = new Map((await req().input('a', sql.DateTime2(3), start).input('b', sql.DateTime2(3), next).input('n', sql.DateTime2(3), dbNow).query(`SELECT signal_id,
       SUM(CASE WHEN opened_utc >= @a THEN 1 ELSE 0 END) AS n,
       SUM(CASE WHEN opened_utc >= @a AND resolved_utc <= @n AND resolved_reason = 'recovered' THEN 1 ELSE 0 END) AS rec,
@@ -409,7 +427,7 @@ async function monthly(pool, month) {
       SUM(CASE WHEN opened_utc >= @a AND resolved_utc <= @n AND ISNULL(resolved_reason, '') <> 'recovered' THEN 1 ELSE 0 END) AS other,
       SUM(CASE WHEN opened_utc >= @a AND (resolved_utc IS NULL OR resolved_utc > @n) THEN 1 ELSE 0 END) AS [open],
       SUM(CASE WHEN opened_utc < @a THEN 1 ELSE 0 END) AS carried
-    FROM alert WHERE (opened_utc >= @a AND opened_utc < @b AND opened_utc <= @n) OR (opened_utc < @a AND (resolved_utc IS NULL OR resolved_utc > @a)) GROUP BY signal_id`)).recordset.map(r => [r.signal_id, r]));
+    FROM alert WHERE severity = 'red' AND ((opened_utc >= @a AND opened_utc < @b AND opened_utc <= @n) OR (opened_utc < @a AND (resolved_utc IS NULL OR resolved_utc > @a))) GROUP BY signal_id`)).recordset.map(r => [r.signal_id, r]));
   const rows = []; const byCat = new Map(); const byGroup = new Map(); const total = { sec: zero(), al: noAlerts() };
   const fold = (map, key, label, s, a) => { if (!map.has(key)) map.set(key, { key, label, sec: zero(), al: noAlerts() }); const o = map.get(key); addSec(o.sec, s); addAl(o.al, a); };
   for (const s of sigs) {

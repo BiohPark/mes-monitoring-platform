@@ -105,7 +105,7 @@ test('U2b: quick maintenance from the signal page, the banner, the screen (later
     const al = await alerts();
     assert.deepStrictEqual([al.length, al[0].id, al[0].resolved_reason, al[1].status], [2, A.id, 'hold_ended', 'open']);
     await go(`#/signals/${sig.id}`); await seen('[data-testid=signal-alert]');
-    assert.strictEqual(await page.innerText('[data-testid=signal-alert]'), `열린 알림 #${al[1].id} · 미확인`);
+    assert.strictEqual(await page.innerText('[data-testid=signal-alert]'), `열린 알림 #${al[1].id} · 위험 · 미확인`);
     assert.strictEqual(await page.locator('[data-testid=signal-head] [data-state]').first().getAttribute('data-state'), 'red');
     await seen('[data-testid=signal-quick]');
 

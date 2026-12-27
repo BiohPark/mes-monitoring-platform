@@ -73,7 +73,7 @@ test('U5: the month an instant is in, in the site\'s zone', async () => {
   assert.deepStrictEqual([monthOf('2026-12-31T15:30:00Z', 'Asia/Seoul'), monthOf('2026-12-31T15:30:00Z', 'UTC')], ['2027-01', '2026-12']);
 });
 
-test('U5: a signal without a source stays unknown and does not turn the platform Red; one whose collection fails does', { skip: skipNoDb, timeout: 90e3 }, async () => {
+test('U5: a signal without a source stays unknown and nobody is told; one whose collection fails gets an alert', { skip: skipNoDb, timeout: 90e3 }, async () => {
   const pool = await freshDb('u5');
   let clock = Date.now();
   const app = await startApp(pool, { now: () => new Date(clock) });
@@ -84,14 +84,14 @@ test('U5: a signal without a source stays unknown and does not turn the platform
     await c.post('/api/v1/admin/policies', { signal_id: lone.id, red_on: 90, gray_escalate_s: 60 });
     const self = () => stateOf(pool, app.engine.selfSignalId);
     const cyc = async ms => { clock += ms; return app.engine.runCycle({ force: true }); };
+    const alerts = async () => (await pool.request().query(`SELECT severity, status, reason_code FROM alert WHERE signal_id = ${lone.id}`)).recordset.map(x => Object.values(x));
     await cyc(0); let r = await cyc(3600e3);
     assert.deepStrictEqual([(await stateOf(pool, lone.id)).state, (await stateOf(pool, lone.id)).last_reason_code], ['gray', 'not_collectable'], 'unknown, and it says why');
     assert.strictEqual(r.escalated, 0);
-    assert.notStrictEqual((await self()).state, 'red');
-    assert.ok(!(await transitionsOf(pool, app.engine.selfSignalId)).some(t => t.reason_code === 'gray_escalated'));
+    assert.deepStrictEqual(await alerts(), []);
     assert.strictEqual((await c.get('/api/v1/summary')).unknown_gray.filter(x => x.id === lone.id).length, 1, 'still listed as unknown');
 
-    // the same signal with a source that cannot be read (its secret is not set): counted from the attachment on, then Red
+    // the same signal with a source that cannot be read (its secret is not set): counted from the attachment on, then said
     const s = await c.post('/api/v1/admin/sources', { source_type: 'http_check', path: 'agentless', name: 'gate', config_json: { url: 'http://127.0.0.1:9/x', auth: { type: 'bearer', token_env: 'MMP_SRC_U5_NOT_SET' } }, interval_s: 10, timeout_ms: 1000 });
     await c.put(`/api/v1/admin/signals/${lone.id}`, { source_id: s.id });
     r = await cyc(1000);
@@ -99,7 +99,8 @@ test('U5: a signal without a source stays unknown and does not turn the platform
     r = await cyc(120e3);
     assert.strictEqual((await stateOf(pool, lone.id)).state, 'gray');
     assert.strictEqual(r.escalated, 1);
-    assert.deepStrictEqual([(await self()).state, (await self()).last_reason_code], ['red', 'gray_escalated']);
+    assert.deepStrictEqual(await alerts(), [['unknown', 'open', 'secret_env_missing']]);
+    assert.notStrictEqual((await self()).state, 'red', 'the platform itself is well');
     // a source of a type this build has no collector for: another reason, and it counts — somebody expects values
     await pool.request().query(`ALTER TABLE source NOCHECK CONSTRAINT ALL; UPDATE source SET source_type = 'from_later' WHERE id = ${s.id}`);
     r = await cyc(120e3);

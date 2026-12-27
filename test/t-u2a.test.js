@@ -229,7 +229,7 @@ test('U2a: the console — order, one alert (acknowledge, note, take back, take)
     assert.strictEqual((await page.locator('[data-testid=periods] tbody tr >> nth=0').innerText()).includes('지금'), true, 'a sliding range reaches now');
     // the head names the signal's open alert
     await seen('[data-testid=signal-alert]');
-    assert.strictEqual(await page.innerText('[data-testid=signal-alert]'), `열린 알림 #${A2} · 미확인`);
+    assert.strictEqual(await page.innerText('[data-testid=signal-alert]'), `열린 알림 #${A2} · 위험 · 미확인`);
     // an address that cannot be used says so and shows the usual range
     await go(`#/signals/${sigs[A]}?from=yesterday&to=2026-01-01T00:00:00Z`); await seen('[data-testid=chart-fixed-bad]');
     assert.strictEqual(await page.locator('[data-testid=range] a[aria-current]').innerText(), '24시간');
@@ -239,13 +239,13 @@ test('U2a: the console — order, one alert (acknowledge, note, take back, take)
     assert.match(await page.innerText('[data-testid=handover-title]'), /^인계 · .* 기준 \(Asia\/Seoul\) · 지난 12시간$/);
     const openLines = await page.locator('[data-testid=handover-open] li').allInnerTexts();
     assert.deepStrictEqual(openLines.map(l => /^#(\d+)/.exec(l)[1]), [B, A2, C], 'the order of the console');
-    assert.match(openLines[2], /^#\d+ pump-c \(line-1\) · .*에 열림\(.*\) · 확인됨 · op2 · .*까지 \(.* 남음\) · 메모 1건$/);
+    assert.match(openLines[2], /^#\d+ 위험 · pump-c \(line-1\) · .*에 열림\(.*\) · 확인됨 · op2 · .*까지 \(.* 남음\) · 메모 1건$/);
     assert.match(openLines[0], /미확인 · 담당 admin · 메모 1건$/);
-    assert.match(await page.innerText('[data-testid=handover-closed]'), new RegExp(`지난 12시간 안에 끝난 알림 1건\\s+#${A} pump-a \\(line-1\\) · .* ~ .* \\(2시간 0분\\) · 해결\\(회복\\) · 메모 1건`));
+    assert.match(await page.innerText('[data-testid=handover-closed]'), new RegExp(`지난 12시간 안에 끝난 알림 1건\\s+#${A} 위험 · pump-a \\(line-1\\) · .* ~ .* \\(2시간 0분\\) · 해결\\(회복\\) · 메모 1건`));
     assert.ok(!(await page.innerText('[data-testid=handover]')).includes('밸브 교체 중'));
     await page.click('[data-testid=handover-copy]'); await seen('[data-testid=handover-copied]');
     let text = await page.evaluate(() => navigator.clipboard.readText());
-    assert.match(text, /^인계 · .*\n사람 이름과 .*사이트 안에서만 쓰세요\.\n\n■ 지금 열린 알림 3건\n- #\d+ pump-b/); assert.match(text, /■ 플랫폼\n- 상태 /); assert.ok(!text.includes('밸브'));
+    assert.match(text, /^인계 · .*\n사람 이름과 .*사이트 안에서만 쓰세요\.\n\n■ 지금 열린 알림 3건\n- #\d+ 위험 · pump-b/); assert.match(text, /■ 플랫폼\n- 상태 /); assert.ok(!text.includes('밸브'));
     await page.check('[data-testid=handover-notes]');
     assert.match((await page.locator('[data-testid=handover-open] li').allInnerTexts())[2], / · 마지막 메모\(op1, .*\): 밸브 교체 중 14시에 부품 도착$/, 'one line');
     // the clipboard refuses, or is not there: the text is shown, selected

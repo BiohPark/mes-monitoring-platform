@@ -8,6 +8,7 @@ const os = require('node:os');
 const path = require('node:path');
 const { sql, skipNoDb, freshDb, runtimeLogin, sleep } = require('./helpers');
 const { createEngine } = require('../src/server/engine');
+const { backoffMs, GIVE_UP_AFTER } = require('../src/server/outbox');
 const { purge } = require('../src/server/retention');
 const { createFakeTarget } = require('../tools/fake-target');
 
@@ -130,7 +131,7 @@ test('T-OUTBOX: the row is written with the alert; sent once with its notificati
   } finally { await t.close(); }
 });
 
-test('T-OUTBOX: a failing channel is retried with back-off, counted once; newer notifications are not held up; 24 hours, then given up', { skip: skipNoDb, timeout: 120e3 }, async () => {
+test('T-OUTBOX: a failing channel is retried with back-off, counted once; newer notifications are not held up; given up after as many attempts as fill 24 hours', { skip: skipNoDb, timeout: 120e3 }, async () => {
   const t = await setup('outbox_retry');
   try {
     const a = await t.mk('a'); const b = await t.mk('b');
@@ -185,12 +186,22 @@ test('T-OUTBOX: a failing channel is retried with back-off, counted once; newer 
     assert.deepStrictEqual((await t.rows(b.id)).slice(-1).map(x => [x.state, x.attempts]), [['sent', 1]], 'sent by the first cycle after the start, 30 hours later');
     await t.green(b);
 
-    // given up after 24 hours, and said so; the alert keeps the outcome
+    // given up after as many attempts as fill 24 hours, and said so; the alert keeps the outcome. By attempts, not by age:
+    // one that failed once and then waited (a hold, a stop) has not been tried for a day
+    let days = 0; for (let n = 0; n < GIVE_UP_AFTER; n++) days += backoffMs(n) / 86400e3;
+    assert.ok(days >= 1 && days < 1.01, String(days));
     restore = t.breakSend(t.engine, () => true);
     await t.red(b);
     t.clock += 25 * 3600e3; await t.cyc();
     r = (await t.rows(b.id)).pop();
-    assert.strictEqual(r.state, 'failed');
+    assert.deepStrictEqual([r.state, r.attempts], ['pending', 2]);
+    await t.pool.request().query(`UPDATE notify_outbox SET attempts = ${GIVE_UP_AFTER - 1} WHERE id = ${r.id}`);
+    t.clock += 700e3; await t.cyc();
+    r = (await t.rows(b.id)).pop();
+    assert.deepStrictEqual([r.state, r.attempts], ['pending', GIVE_UP_AFTER]);
+    t.clock += 700e3; await t.cyc();
+    r = (await t.rows(b.id)).pop();
+    assert.deepStrictEqual([r.state, r.attempts], ['failed', GIVE_UP_AFTER]);
     assert.ok(t.events.some(e => e.event === 'notify_gave_up' && e.kind === 'alert_open'));
     assert.match((await t.alerts(b.id)).pop().last_channel_result, /^failed:/);
     restore();
@@ -213,7 +224,7 @@ test('T-OUTBOX: an open that no longer means anything is not sent (acknowledged,
     restore();
     t.clock += 700e3; await t.cyc();
     assert.deepStrictEqual((await t.rows(a.id)).map(x => [x.state, x.last_result]), [['skipped', 'obsolete']]);
-    assert.deepStrictEqual((await t.rows(b.id)).map(x => [x.state, x.last_result]), [['skipped', 'obsolete']]);
+    assert.deepStrictEqual((await t.rows(b.id)).map(x => [x.state, x.last_result]), [['pending', 'log:failed:ENOSPC']], 'waits for the end of the hold (the alert may outlive it), without being in the way of the others');
     assert.deepStrictEqual(t.lines(), []);
     assert.match((await t.alerts(a.id))[0].last_channel_result, /^skipped:obsolete/);
 
@@ -237,13 +248,13 @@ test('T-OUTBOX: an open that no longer means anything is not sent (acknowledged,
     restore();
     await t.green(d);
     t.clock += 700e3; await t.cyc();
-    assert.deepStrictEqual((await t.rows(d.id)).map(x => [x.kind, x.state]), [['alert_open', 'skipped'], ['alert_resolved', 'sent']]);
+    assert.deepStrictEqual((await t.rows(d.id)).map(x => [x.kind, x.state]), [['alert_open', 'sent'], ['alert_resolved', 'sent']], 'one channel has the open: it was sent, though not to both');
     assert.deepStrictEqual(t.lines().filter(n => n.signal === 'd').map(n => n.kind), ['alert_open', 'alert_resolved']);
     assert.deepStrictEqual(t.lines('second.log').map(n => n.kind), ['alert_resolved']);
   } finally { await t.close(); }
 });
 
-test('T-OUTBOX: what a dead process left is sent by the next one; a bare open alert is queued once at start; a replaced engine sends nothing', { skip: skipNoDb, timeout: 120e3 }, async () => {
+test('T-OUTBOX: what a dead process left is sent by the next one; a replaced engine sends nothing', { skip: skipNoDb, timeout: 120e3 }, async () => {
   const t = await setup('outbox_next');
   try {
     const a = await t.mk('a'); const b = await t.mk('b');
@@ -255,25 +266,19 @@ test('T-OUTBOX: what a dead process left is sent by the next one; a bare open al
     assert.deepStrictEqual((await t.rows(a.id)).map(x => [x.kind, x.state]), [['alert_open', 'sent'], ['alert_resolved', 'pending']]);
     restore();
     await t.engine.stop();
-    // an alert opened without a notification row (its open was held back for a backlog when the process died), and one
-    // whose notification ended unsent long ago (its row purged since): only the first is queued
-    const bare = (await one(t.pool, `INSERT alert (dedup_key, signal_id, status, reason_code, opened_utc) OUTPUT inserted.id VALUES ('bare', ${b.id}, 'open', 'http_5xx', '2026-12-01T00:00:00')`)).id;
-    await t.pool.request().query(`INSERT alert (dedup_key, signal_id, status, reason_code, opened_utc, last_channel_result) VALUES ('ended', ${b.id}, 'open', 'http_5xx', '2026-12-01T00:00:00', 'skipped:no_channel')`);
+    // an alert that was told long ago, its row purged since: a start queues nothing for it
+    const told = (await one(t.pool, `INSERT alert (dedup_key, signal_id, status, reason_code, opened_utc, notify_count) OUTPUT inserted.id VALUES ('told', ${b.id}, 'open', 'http_5xx', '2026-12-01T00:00:00', 1)`)).id;
     t.clock += 700e3;
-    const next = await t.mkEngine();   // start-up: requeue; the queue is worked through at the end of the first cycle
+    const next = await t.mkEngine();   // the queue is worked through at the end of the first cycle
     assert.deepStrictEqual((await t.rows(a.id)).map(x => x.state), ['sent', 'pending'], 'nothing is sent from the start itself');
     await next.outbox.drain();
     assert.deepStrictEqual((await t.rows(a.id)).map(x => x.state), ['sent', 'sent'], 'the resolved left behind went out');
-    const mine = t.lines().filter(n => n.alert_id === String(bare));
-    assert.deepStrictEqual(mine.map(n => [n.kind, n.late]), [['alert_open', true]]);
-    assert.strictEqual((await q(t.pool, "SELECT 1 AS x FROM notify_outbox o JOIN alert a ON a.id = o.alert_id WHERE a.dedup_key = 'ended'")).length, 0);
-    assert.ok(t.events.some(e => e.event === 'alerts_requeued' && e.count === 1));
+    assert.strictEqual((await q(t.pool, `SELECT 1 AS x FROM notify_outbox WHERE alert_id = ${told}`)).length, 0);
     const again = await t.mkEngine();   // a second engine starts on the database while the first still runs
-    assert.strictEqual(t.lines().filter(n => n.alert_id === String(bare)).length, 1, 'once');
 
     // the older engine has been replaced: it finds out before it sends anything
     const lines = t.lines().length;
-    await t.pool.request().input('a', sql.BigInt, bare).query("INSERT notify_outbox (alert_id, kind, payload_json) VALUES (@a, 'alert_resolved', '{\"kind\":\"alert_resolved\"}')");
+    await t.pool.request().input('a', sql.BigInt, told).query("INSERT notify_outbox (alert_id, kind, payload_json) VALUES (@a, 'alert_resolved', '{\"kind\":\"alert_resolved\"}')");
     await next.outbox.drain();
     assert.strictEqual(t.lines().length, lines, 'nothing sent by the engine that no longer owns the database');
     assert.strictEqual(next.superseded, true);
@@ -308,35 +313,23 @@ test('T-OUTBOX: done rows are purged after 30 days, pending ones never; the runt
   } finally { await pool.close(); await sa.close(); }
 });
 
-test('T-OUTBOX: a start whose sweep for bare alerts failed tries again; a full batch of retries does not hold up the rows behind it', { skip: skipNoDb, timeout: 180e3 }, async () => {
-  const t = await setup('outbox_sweep');
+test('T-OUTBOX: a full batch of retries does not hold up the rows behind it', { skip: skipNoDb, timeout: 180e3 }, async () => {
+  const t = await setup('outbox_many');
   try {
     const a = await t.mk('a');
     await t.green(a);
     await t.engine.stop();
-    const key = (await one(t.pool, `SELECT CONCAT(s.id, ':', s.target_id, ':', s.metric) AS k FROM signal s WHERE s.id = ${a.id}`)).k;
-    const bare = (await one(t.pool, `INSERT alert (dedup_key, signal_id, status, reason_code, opened_utc) OUTPUT inserted.id VALUES ('${key}', ${a.id}, 'open', 'http_5xx', '2026-12-01T00:00:00')`)).id;
-    const query = sql.Request.prototype.query; let hit = 0;
-    sql.Request.prototype.query = function (text, ...rest) { if (typeof text === 'string' && /JOIN signal s ON s.id = a.signal_id JOIN target t/.test(text) && !hit) { hit++; return Promise.reject(Object.assign(new Error('deadlocked'), { number: 1205, code: 'EREQUEST' })); } return query.call(this, text, ...rest); };
-    try { t.engine = await t.mkEngine(); } finally { sql.Request.prototype.query = query; }
-    assert.strictEqual(hit, 1);
-    assert.ok(t.events.some(e => e.event === 'alert_requeue_failed'));
-    assert.strictEqual((await q(t.pool, `SELECT 1 AS x FROM notify_outbox WHERE alert_id = ${bare}`)).length, 0);
-    a.f.setMode('down500');   // the signal stays as it is (two good results so far: one bad one changes nothing)
-    await t.cyc();
-    assert.ok(t.events.some(e => e.event === 'alerts_requeued' && e.count === 1), 'the sweep was made up for by the first cycle that could');
-    assert.deepStrictEqual(t.lines().filter(n => n.alert_id === String(bare)).map(n => [n.kind, n.late]), [['alert_open', true]]);
-    await t.engine.stop();
-
     // 201 notifications due, every send failing: all are tried in one drain (the 201st is not left for the next cycle)
+    // (each of a signal of its own: a signal has one open alert, under the key of what it is now)
     await t.pool.request().query(`DECLARE @i int = 0; WHILE @i < 201 BEGIN
-      INSERT alert (dedup_key, signal_id, status, reason_code, opened_utc) VALUES (CONCAT('many-', @i), ${a.id}, 'open', 'http_5xx', '2026-12-01T00:00:00');
+      INSERT signal (name, category_id, target_id, metric, source_id) SELECT CONCAT('many-', @i), category_id, target_id, CONCAT('many-', @i), source_id FROM signal WHERE id = ${a.id};
+      INSERT alert (dedup_key, signal_id, status, reason_code, opened_utc) SELECT CONCAT(id, ':', target_id, ':', metric), id, 'open', 'http_5xx', '2026-12-01T00:00:00' FROM signal WHERE id = SCOPE_IDENTITY();
       INSERT notify_outbox (alert_id, kind, payload_json) VALUES (SCOPE_IDENTITY(), 'alert_open', '{"kind":"alert_open"}'); SET @i += 1; END`);
     const e2 = await t.mkEngine();
     const restore = t.breakSend(e2, () => true);
     await e2.outbox.drain();
     restore();
-    const left = await q(t.pool, "SELECT o.attempts, COUNT(*) AS n FROM notify_outbox o JOIN alert a ON a.id = o.alert_id WHERE a.dedup_key LIKE 'many-%' GROUP BY o.attempts");
+    const left = await q(t.pool, "SELECT o.attempts, COUNT(*) AS n FROM notify_outbox o JOIN alert a ON a.id = o.alert_id WHERE a.dedup_key LIKE '%:many-%' GROUP BY o.attempts");
     assert.deepStrictEqual(left.map(x => [x.attempts, x.n]), [[1, 201]]);
   } finally { await t.close(); }
 });

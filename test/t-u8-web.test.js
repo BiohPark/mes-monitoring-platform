@@ -129,7 +129,7 @@ test('U8: phone lists, wall lists, the chart line, words for codes, diagnostics,
     assert.match(await page.innerText('[data-testid=handover-closed] h3'), /끝난 알림 6건$/);
     const top = await page.locator('[data-testid=handover-closed] > ul > li').allInnerTexts();
     assert.strictEqual(top.length, 2);
-    assert.match(top[0], new RegExp(`^${LONG} \\(.*\\) · 5번 되풀이\\(#\\d+ ~ #\\d+\\) · .* ~ .* · 열려 있던 시간 합계 10분, 가장 긴 것 2분 · 모두 해결\\(회복\\)`));
+    assert.match(top[0], new RegExp(`^위험 · ${LONG} \\(.*\\) · 5번 되풀이\\(#\\d+ ~ #\\d+\\) · .* ~ .* · 열려 있던 시간 합계 10분, 가장 긴 것 2분 · 모두 해결\\(회복\\)`));
     assert.match(top[1], /· 확인 op1$/);
     assert.ok(top[0].includes(`(#${ids[0]} ~ #${ids[5]})`), top[0]);
     const [, from, to] = /#\d+\) · (.+?) ~ (.+?) · 열려/.exec(top[0]); assert.ok(from < to, `${from} ${to}`);
@@ -138,7 +138,7 @@ test('U8: phone lists, wall lists, the chart line, words for codes, diagnostics,
     await page.evaluate(() => { Object.defineProperty(navigator, 'clipboard', { value: undefined, configurable: true }); });
     await page.click('[data-testid=handover-copy]'); await seen('[data-testid=handover-box]');
     const copied = await page.inputValue('[data-testid=handover-box]');
-    assert.match(copied, /- PACKING.*5번 되풀이/); assert.doesNotMatch(copied, /object Object/);
+    assert.match(copied, /- 위험 · PACKING.*5번 되풀이/); assert.doesNotMatch(copied, /object Object/);
     // paper says what the copied text says, also with the entry unfolded
     assert.ok(await page.locator('[data-testid=handover-closed] details[open]').isVisible());
     await page.emulateMedia({ media: 'print' }); assert.ok(!(await page.locator('[data-testid=handover-closed] details').isVisible())); await page.emulateMedia({ media: null });
@@ -150,7 +150,7 @@ test('U8: phone lists, wall lists, the chart line, words for codes, diagnostics,
       SELECT '${big}:${other.id}:m2', ${big}, 'resolved', DATEADD(second, -400 + i, SYSUTCDATETIME()), DATEADD(second, -399 + i, SYSUTCDATETIME()), 'recovered', 0 FROM h ORDER BY i`);
     await page.click('[data-testid=handover-reload]'); await page.locator('[data-testid=handover-closed] h3', { hasText: '200건 넘음' }).waitFor({ timeout: 10000 });
     const cut = await page.locator('[data-testid=handover-closed] > ul > li').allInnerTexts();
-    assert.strictEqual(cut.length, 1); assert.match(cut[0], /^COUNTER \(옛 대상\) · 200번 되풀이.* · 읽은 200건 안에서 셈/);
+    assert.strictEqual(cut.length, 1); assert.match(cut[0], /^위험 · COUNTER \(옛 대상\) · 200번 되풀이.* · 읽은 200건 안에서 셈/);
     assert.strictEqual(await page.locator('[data-testid=handover-closed] details[open]').count(), 0);
     await page.click('[data-testid=handover-copy]'); await seen('[data-testid=handover-box]');
     assert.match(await page.inputValue('[data-testid=handover-box]'), /200건 넘음\(번호가 큰 200건만\)[\s\S]*읽은 200건 안에서 셈/);
