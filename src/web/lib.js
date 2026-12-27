@@ -20,8 +20,9 @@ export async function api(path, opts = {}) {
   const ctl = new AbortController();
   reg.fetches.add(ctl);
   const tm = setTimeout(() => ctl.abort(), opts.timeoutMs || 10000);   // the time limit holds even when the caller passes its own signal
+  const stop = () => ctl.abort();
   try {
-    if (opts.signal) { if (opts.signal.aborted) ctl.abort(); else opts.signal.addEventListener('abort', () => ctl.abort(), { once: true }); }   // AbortSignal.any is not everywhere yet
+    if (opts.signal) { if (opts.signal.aborted) stop(); else opts.signal.addEventListener('abort', stop); }   // AbortSignal.any is not everywhere yet
     const signal = ctl.signal;
     // every request that changes something is JSON, body or not: the server takes nothing else (a page of another origin cannot send it)
     const changing = opts.method && opts.method !== 'GET';
@@ -34,7 +35,7 @@ export async function api(path, opts = {}) {
     if (r.status === 403) window.dispatchEvent(new Event('mmp-recheck'));
     if (!r.ok) throw Object.assign(new Error((body && (body.errors || [body.error]).join('\n')) || `HTTP ${r.status}`), { status: r.status, body });
     return body;
-  } finally { clearTimeout(tm); reg.fetches.delete(ctl); }
+  } finally { clearTimeout(tm); reg.fetches.delete(ctl); if (opts.signal) opts.signal.removeEventListener('abort', stop); }   // (a screen's signal outlives its requests)
 }
 
 // data tied to a component's life and to its path: a new path (or unmount) cancels the request in flight, and an answer

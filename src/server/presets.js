@@ -11,15 +11,37 @@ const BOARDS = [
   { uid: 'wall-rotate', kind: 'rotation', title: 'Wall', definition: { boards: ['t1-summary'], interval_s: 30, kiosk: true } },
 ];
 
-// Needs VIEW SERVER STATE for the read-only login. Each query is a plain SELECT (passes the statement guard).
+// One file for each folder that holds a file of a database that is up: the volume is asked about a folder once, not once
+// for each of what can be thousands of files. (The rows of sys.master_files are visible to VIEW ANY DEFINITION only.)
+const FOLDERS = `(SELECT mf.database_id, mf.file_id, p.folder, ROW_NUMBER() OVER (PARTITION BY p.folder ORDER BY mf.database_id, mf.file_id) AS n
+  FROM sys.master_files AS mf JOIN sys.databases AS d ON d.database_id = mf.database_id
+  CROSS APPLY (SELECT LEFT(mf.physical_name, LEN(mf.physical_name) - CHARINDEX(N'\\', REVERSE(REPLACE(mf.physical_name, N'/', N'\\')))) AS folder) AS p
+  WHERE mf.state = 0 AND d.state = 0) AS f CROSS APPLY sys.dm_os_volume_stats(f.database_id, f.file_id) AS vs`;
+// Without that right the server gives fewer rows and no error, and a login that sees some of the files would leave out a full
+// drive: the query makes the error itself (a word that is no number), and the collector reads it as sql_permission. 0 otherwise.
+const MAY_SEE = "CONVERT(int, CASE WHEN HAS_PERMS_BY_NAME(NULL, NULL, N'VIEW ANY DEFINITION') = 1 THEN N'0' ELSE N'MMP_NO_PERMISSION' END)";
+
+// All need VIEW SERVER STATE for the read-only login, the two about disks VIEW ANY DEFINITION as well. Each query is a plain SELECT.
 const DMV = {
   os_memory: {
     query: 'SELECT total_physical_memory_kb / 1024 AS mem_total_mb, available_physical_memory_kb / 1024 AS mem_avail_mb, CAST(100.0 - 100.0 * available_physical_memory_kb / NULLIF(total_physical_memory_kb, 0) AS float) AS mem_used_pct FROM sys.dm_os_sys_memory',
     values: { mem_used_pct: 'mem_used_pct', mem_avail_mb: 'mem_avail_mb' },
   },
   os_disk: {
-    query: 'SELECT CAST(MAX(100.0 - 100.0 * vs.available_bytes / NULLIF(vs.total_bytes, 0)) AS float) AS disk_used_pct_max, CAST(MIN(vs.available_bytes) / 1048576 AS float) AS disk_free_mb_min FROM sys.master_files AS mf CROSS APPLY sys.dm_os_volume_stats(mf.database_id, mf.file_id) AS vs',
+    query: `SELECT CAST(MAX(100.0 - 100.0 * vs.available_bytes / NULLIF(vs.total_bytes, 0)) AS float) + ${MAY_SEE} AS disk_used_pct_max, CAST(MIN(vs.available_bytes) / 1048576 AS float) AS disk_free_mb_min
+FROM ${FOLDERS}
+WHERE f.n = 1`,
     values: { disk_used_pct_max: 'disk_used_pct_max', disk_free_mb_min: 'disk_free_mb_min' },
+  },
+  // a row for each volume that holds a database file: a signal per drive (its instance: `C:`, or the mount point; the folder
+  // where the server does not name the volume, which is so on Linux)
+  os_disk_each: {
+    query: `SELECT v.volume, CAST(MAX(100.0 - 100.0 * v.available_bytes / NULLIF(v.total_bytes, 0)) AS float) AS disk_used_pct, CAST(MIN(v.available_bytes) / 1048576 AS float) AS disk_free_mb
+FROM (SELECT CASE WHEN vs.volume_mount_point LIKE N'_:\\' THEN LEFT(vs.volume_mount_point, 2) ELSE COALESCE(vs.volume_mount_point, f.folder) END AS volume, vs.available_bytes, vs.total_bytes
+FROM ${FOLDERS}
+WHERE f.n = 1) AS v GROUP BY v.volume
+UNION ALL SELECT NULL, NULL, NULL WHERE ${MAY_SEE} = 1`,
+    values: { disk_used_pct: 'disk_used_pct', disk_free_mb: 'disk_free_mb' }, instance_column: 'volume',
   },
   os_cpu: {
     query: "WITH rb AS (SELECT TOP (1) CONVERT(xml, record) AS x FROM sys.dm_os_ring_buffers WHERE ring_buffer_type = N'RING_BUFFER_SCHEDULER_MONITOR' AND record LIKE N'%<SystemHealth>%' ORDER BY [timestamp] DESC) SELECT CAST(100 - x.value('(//SystemHealth/SystemIdle)[1]', 'int') AS float) AS cpu_used_pct, CAST(x.value('(//SystemHealth/ProcessUtilization)[1]', 'int') AS float) AS cpu_sql_pct FROM rb",

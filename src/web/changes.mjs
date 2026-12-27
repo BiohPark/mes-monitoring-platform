@@ -1,7 +1,7 @@
 // What differs between the "before" and "after" of an audit row, for the screen (U3b). Pure (tested in Node).
 // Fields the server keeps for itself (identity, counters, who and when) are not changes somebody made. A field that
 // holds an object (a JSON column) is compared one level down: "config_json.url".
-export const TABS = { target: 'targets', source: 'sources', signal: 'signals', rag_policy: 'policies', service_group: 'service_groups', maintenance_window: 'maintenance', channel: 'channels', board: 'boards', app_user: 'users' };
+export const TABS = { target: 'targets', source: 'sources', signal: 'signals', rag_policy: 'policies', service_group: 'service_groups', service_target: 'service_targets', maintenance_window: 'maintenance', channel: 'channels', board: 'boards', app_user: 'users' };
 export const ENTITY_OF = Object.fromEntries(Object.entries(TABS).map(([e, tab]) => [tab, e]));
 const SKIP = new Set(['id', 'uid', 'version', 'config_version', 'updated_utc', 'updated_by', 'created_utc', 'created_by', 'origin', 'reverted_to']);
 export const isObj = v => !!v && typeof v === 'object' && !Array.isArray(v);

@@ -1,6 +1,6 @@
 'use strict';
 // I1: configuration bundles. A bundle is JSON that names what to monitor by natural keys (no database ids): service
-// groups, targets, sources, signals with their policy, boards. It is written here (or anywhere) with placeholders, and
+// groups, targets, which target belongs to which service, sources, signals with their policy, boards. It is written here (or anywhere) with placeholders, and
 // a values file that exists only at the site fills them in. An import goes through the same row write as the admin
 // forms (api.js, writeRow): one transaction, the same checks, the same audit.
 //
@@ -13,30 +13,33 @@
 const crypto = require('node:crypto');
 const { sql } = require('./db');
 const { DMV } = require('./presets');
+const { instanceKey, instanceError } = require('./services');
+const { withoutBody } = require('./collectors/http');
 
 const VERSION = 1;
-const KINDS = ['service_groups', 'targets', 'sources', 'signals', 'boards'];
+const KINDS = ['service_groups', 'targets', 'service_targets', 'sources', 'signals', 'boards'];
 const TOP = new Set(['mmp_bundle', 'name', 'site_local', 'requires_schema', ...KINDS]);
 const FIELDS = {
-  service_groups: ['name', 'enabled'],
-  targets: ['name', 'kind', 'enabled'],
+  service_groups: ['name', 'contact', 'enabled'],
+  targets: ['name', 'kind', 'contact', 'enabled'],
+  service_targets: ['service_group', 'target', 'role', 'enabled'],
   sources: ['name', 'source_type', 'interval_s', 'timeout_ms', 'max_rows', 'max_bytes', 'enabled', 'config_json', 'failure_overrides_json'],
-  signals: ['name', 'category', 'target', 'source', 'metric', 'service_group', 'stale_after_s', 'unit', 'enabled', 'policy'],
+  signals: ['name', 'category', 'target', 'source', 'metric', 'instance', 'service_group', 'required', 'stale_after_s', 'unit', 'enabled', 'policy'],
   boards: ['uid', 'kind', 'title', 'definition', 'enabled'],
 };
 const POLICY_FIELDS = ['direction', 'amber_on', 'red_on', 'inclusive', 'enter_n', 'exit_n', 'target_fail_state', 'gray_escalate_s'];
 // where a placeholder may stand (the whole value, nowhere else): names and addresses — never a query, a request body,
 // a variable name or a key
 const PLACE = {
-  service_groups: /^name$/, targets: /^name$/,
+  service_groups: /^(name|contact)$/, targets: /^(name|contact)$/, service_targets: /^(service_group|target)$/,
   sources: /^(name|config_json\.(server|port|database|url))$/,
-  signals: /^(name|target|source|service_group)$/,
+  signals: /^(name|target|source|service_group|instance)$/,   // (an instance can be the name of the site's own job)
   boards: /^title$/,
 };
-const TYPE = { name: 'string', kind: 'string', enabled: 'boolean', source_type: 'string', interval_s: 'int', timeout_ms: 'int', max_rows: 'int', max_bytes: 'int', config_json: 'object', failure_overrides_json: 'object',
-  category: 'string', target: 'string', source: 'string', metric: 'string', service_group: 'string', stale_after_s: 'int', unit: 'string', uid: 'string', title: 'string', definition: 'object',
+const TYPE = { name: 'string', kind: 'string', contact: 'string', enabled: 'boolean', source_type: 'string', interval_s: 'int', timeout_ms: 'int', max_rows: 'int', max_bytes: 'int', config_json: 'object', failure_overrides_json: 'object',
+  category: 'string', target: 'string', source: 'string', metric: 'string', instance: 'string', service_group: 'string', role: 'string', required: 'boolean', stale_after_s: 'int', unit: 'string', uid: 'string', title: 'string', definition: 'object',
   direction: 'string', amber_on: 'number', red_on: 'number', inclusive: 'boolean', enter_n: 'int', exit_n: 'int', target_fail_state: 'string', gray_escalate_s: 'int' };
-const NULLABLE = new Set(['source', 'service_group', 'unit', 'amber_on', 'red_on', 'failure_overrides_json']);
+const NULLABLE = new Set(['source', 'service_group', 'contact', 'unit', 'amber_on', 'red_on', 'failure_overrides_json']);
 // a values-file name that says "secret" anywhere between its underscores (a values file holds names and addresses)
 const SECRET_NAME = /(^|_)(PASS(WORD|WD|PHRASE)?S?|PWD|PW|SECRETS?|TOKENS?|CRED(ENTIAL)?S?|AUTH(ORIZATION)?|COOKIES?|(API|PRIVATE|SECRET|ACCESS|SIGNING|MASTER|CLIENT)_?KEYS?)(_|$)/;
 const PH = /^\$\{([A-Z][A-Z0-9_]{0,63})\}$/;
@@ -94,7 +97,7 @@ function prepare(bundle, values, { schemaVersion = null } = {}) {
       if (kind === 'signals' && e.policy != null) { if (!isObj(e.policy)) errors.push(err(`${at}.policy`, 'not_an_object')); else for (const k of Object.keys(e.policy)) if (!POLICY_FIELDS.includes(k)) errors.push(err(`${at}.policy.${k.slice(0, 40)}`, 'unknown_field')); }
       // the entity's name for the plan, as the bundle writes it (a placeholder stays a placeholder: the plan may be
       // shown and kept where the values may not)
-      labels[kind].push(kind === 'signals' ? `${raw.target}/${raw.category}/${raw.metric}` : String(raw[kind === 'boards' ? 'uid' : 'name']));
+      labels[kind].push(kind === 'signals' ? `${raw.target}/${raw.category}/${raw.metric}${raw.instance ? `/${raw.instance}` : ''}` : kind === 'service_targets' ? `${raw.service_group}/${raw.target}` : String(raw[kind === 'boards' ? 'uid' : 'name']));
       for (const k of Object.keys(e)) walk(kind, `${at}.${k}`, k, e[k], y => { e[k] = y; });
       // types, after the values are in: the comparison with what is stored is strict, so a wrong type is said here
       for (const [k, v] of [...Object.entries(e), ...(isObj(e.policy) ? Object.entries(e.policy).map(([pk, pv]) => [`policy.${pk}`, pv]) : [])]) {
@@ -106,8 +109,8 @@ function prepare(bundle, values, { schemaVersion = null } = {}) {
       if (kind === 'sources' && isObj(e.config_json) && 'preset' in e.config_json) {
         const p = DMV[e.config_json.preset];
         if (!p || e.source_type !== 'sql_scan') errors.push(err(`${at}.config_json.preset`, 'unknown_preset', Object.keys(DMV).join(', ')));
-        else if ('query' in e.config_json || 'values' in e.config_json) errors.push(err(`${at}.config_json.preset`, 'preset_with_query'));
-        else { const { preset, ...rest } = e.config_json; e.config_json = { ...rest, query: p.query, values: p.values }; }
+        else if (['query', 'values', 'instance_column'].some(k => k in e.config_json)) errors.push(err(`${at}.config_json.preset`, 'preset_with_query'));
+        else { const { preset, ...rest } = e.config_json; e.config_json = { ...rest, query: p.query, values: p.values, ...(p.instance_column ? { instance_column: p.instance_column } : {}) }; }
       }
       resolved[kind].push(e);
     });
@@ -133,7 +136,7 @@ const same = (a, b) => {
 // The import, inside the caller's transaction (admin lock held, actor checked, storage lock taken).
 //   ctx: { ENTITIES, txReq, fromRow, actor, Invalid, values, labels }   mode: 'create_only' | 'update'
 // Returns { plan, errors, counts, impact }. Nothing is committed here.
-// A plan entry: { kind, path, key (as the bundle writes it), action, fields?, errors? } and, kept out of the answer,
+// A plan entry: { kind, path, key (as the bundle writes it), action, fields?, notes?, errors? } and, kept out of the answer,
 // base: what the entry read (rows and their change times) — part of the fingerprint.
 // action: create | same | update | skip_differs (create_only: the row exists and differs — left as it is) | error
 async function run(ctx, resolved, { mode = 'create_only' } = {}) {
@@ -158,20 +161,23 @@ async function run(ctx, resolved, { mode = 'create_only' } = {}) {
   // written: what the bundle does not say, and the row's identity, stay as they are.
   const put = async (entry, specName, before, body, named, { table }) => {
     const spec = ENTITIES[specName];
+    // what the write lets pass but says (a signal that finds no value in its source: Gray here as it is where it came from)
+    const notes = []; const noted = () => { if (notes.length) entry.notes = notes.map(m => scrub(m, values)); };
     try {
       if (before) {
         entry.base.push(stamp(table, before, spec.keyName)); origin.set(`${table}#${before[spec.keyName]}`, stamp(table, before, spec.keyName));
         const cur = fromRow(spec, before);
+        if (table === 'source' && cur.source_type === 'http_check') cur.config_json = withoutBody(cur.config_json);   // (as the bundle has it: not a difference)
         const diff = named.filter(f => !same(body[f], cur[f]));
         if (!diff.length) { entry.action = 'same'; return before; }
         entry.fields = diff;
         if (mode !== 'update') { entry.action = 'skip_differs'; return before; }
-        const w = await spec.writeRow(txReq, { before, body: Object.fromEntries(diff.map(f => [f, body[f]])), actor });
-        entry.action = 'update';
+        const w = await spec.writeRow(txReq, { before, body: Object.fromEntries(diff.map(f => [f, body[f]])), actor, notes });
+        entry.action = 'update'; noted();
         return w.after;
       }
-      const w = await spec.writeRow(txReq, { before: null, body, actor });
-      entry.action = 'create';
+      const w = await spec.writeRow(txReq, { before: null, body, actor, notes });
+      entry.action = 'create'; noted();
       seen.add(`${table}#${table === 'board' ? String(w.after.uid).toLowerCase() : w.after.id}`);
       fresh.add(`${table}#${w.after.id}`);
       return w.after;
@@ -181,24 +187,44 @@ async function run(ctx, resolved, { mode = 'create_only' } = {}) {
       return null;
     }
   };
-  const pick = (e, fields) => Object.fromEntries(fields.filter(f => f in e).map(f => [f, e[f]]));
+  const pick = (e, fields) => Object.fromEntries(fields.filter(f => f in e).map(f => [f, f === 'contact' && e[f] === '' ? null : e[f]]));   // (an empty contact is none: stored so, compared so)
   const others = (e, key) => Object.keys(e).filter(f => f !== key);
+
+  // the row a name of the bundle stands for; what it was when it was read is part of the entry's base
+  const refer = async (entry, e, field, table) => {
+    const row = await byName(table, e[field]);
+    // (a row this import has just made has no state of its own to hold on to: its id and time differ on every run)
+    if (!row) fail(entry, 'unresolved_reference', field); else if (!fresh.has(`${table}#${row.id}`)) entry.base.push(origin.get(`${table}#${row.id}`) || stamp(table, row));   // (as it was before this import wrote it)
+    return row;
+  };
 
   for (const [i, e] of resolved.service_groups.entries()) {
     const entry = start('service_groups', i); const before = await byName('service_group', e.name);
     if (!once(entry, 'service_group', before, e.name)) continue;
-    await put(entry, 'service_groups', before, pick(e, ['name', 'enabled']), others(e, 'name'), { table: 'service_group' });
+    await put(entry, 'service_groups', before, pick(e, FIELDS.service_groups), others(e, 'name'), { table: 'service_group' });
   }
   for (const [i, e] of resolved.targets.entries()) {
     const entry = start('targets', i); const before = await byName('target', e.name);
     if (!once(entry, 'target', before, e.name)) continue;
     if (await ownName(e.name)) { fail(entry, 'reserved', 'the platform target is the engine\'s own'); continue; }
-    await put(entry, 'targets', before, pick(e, ['name', 'kind', 'enabled']), others(e, 'name'), { table: 'target' });
+    await put(entry, 'targets', before, pick(e, FIELDS.targets), others(e, 'name'), { table: 'target' });
+  }
+  for (const [i, e] of resolved.service_targets.entries()) {
+    const entry = start('service_targets', i);
+    if (e.target != null && await ownName(e.target)) { fail(entry, 'reserved', 'the platform target is the engine\'s own'); continue; }
+    const group = await refer(entry, e, 'service_group', 'service_group'); const target = await refer(entry, e, 'target', 'target');
+    if (entry.action === 'error') continue;
+    const before = (await q('SELECT * FROM service_target WHERE service_group_id = @g AND target_id = @t', r => r.input('g', sql.Int, group.id).input('t', sql.Int, target.id)))[0] || null;
+    if (!once(entry, 'service_target', before, `${group.id}/${target.id}`)) continue;
+    const named = Object.keys(e).filter(f => ['role', 'enabled'].includes(f));
+    await put(entry, 'service_targets', before, { ...pick(e, named), ...(before ? {} : { service_group_id: group.id, target_id: target.id }) }, named, { table: 'service_target' });
   }
   for (const [i, e] of resolved.sources.entries()) {
     const entry = start('sources', i); const before = await byName('source', e.name);
     if (!once(entry, 'source', before, e.name)) continue;
-    await put(entry, 'sources', before, pick(e, FIELDS.sources), others(e, 'name'), { table: 'source' });
+    const body = pick(e, FIELDS.sources);
+    if ((e.source_type ?? (before && before.source_type)) === 'http_check' && 'config_json' in body) body.config_json = withoutBody(body.config_json);
+    await put(entry, 'sources', before, body, others(e, 'name'), { table: 'source' });
   }
   for (const [i, e] of resolved.signals.entries()) {
     const entry = start('signals', i);
@@ -206,21 +232,23 @@ async function run(ctx, resolved, { mode = 'create_only' } = {}) {
     // (before anything is looked up: a signal that sits there already is not the bundle's to repeat either)
     if (e.target != null && await ownName(e.target)) { fail(entry, 'reserved', 'the platform target is the engine\'s own'); continue; }
     if (!/^[A-Za-z0-9_.]{1,64}$/.test(e.metric || '')) { fail(entry, 'invalid', 'metric must be letters, digits, _ or .'); continue; }
+    // (a bundle written before there were instances means the metric's one value; normalized as the form does, or the same
+    // name written on a Mac would be looked up as another one)
+    const instance = (e.instance ?? '').normalize('NFC');
+    { const no = instanceError(instance); if (no) { fail(entry, 'invalid', no); continue; } }
     const cat = cats.get(e.category);
     if (cat == null) fail(entry, 'unresolved_reference', 'category');
     const refs = {};
     for (const [field, table] of [['target', 'target'], ['source', 'source'], ['service_group', 'service_group']]) {
       if (e[field] == null) { if (field === 'target') fail(entry, 'unresolved_reference', field); continue; }
-      refs[field] = await byName(table, e[field]);
-      // (a row this import has just made has no state of its own to hold on to: its id and time differ on every run)
-      if (!refs[field]) fail(entry, 'unresolved_reference', field); else if (!fresh.has(`${table}#${refs[field].id}`)) entry.base.push(origin.get(`${table}#${refs[field].id}`) || stamp(table, refs[field]));   // (as it was before this import wrote it)
+      refs[field] = await refer(entry, e, field, table);
     }
     if (entry.action === 'error') continue;
-    const before = (await q('SELECT * FROM signal WHERE category_id = @c AND target_id = @t AND metric = @m', r => r.input('c', sql.Int, cat).input('t', sql.Int, refs.target.id).input('m', sql.NVarChar(64), e.metric)))[0] || null;
-    if (!once(entry, 'signal', before, `${refs.target.id}/${cat}/${e.metric}`)) continue;
-    // (an existing signal keeps its identity as stored — target, category, metric — whatever the letter case here)
-    const body = { ...pick(e, ['name', 'stale_after_s', 'unit', 'enabled']), ...(before ? {} : { metric: e.metric, category_id: cat, target_id: refs.target.id }) };
-    const named = Object.keys(e).filter(f => ['name', 'stale_after_s', 'unit', 'enabled'].includes(f));
+    const before = (await q('SELECT * FROM signal WHERE category_id = @c AND target_id = @t AND metric = @m AND instance = @i', r => r.input('c', sql.Int, cat).input('t', sql.Int, refs.target.id).input('m', sql.NVarChar(64), e.metric).input('i', sql.NVarChar(64), instance)))[0] || null;
+    if (!once(entry, 'signal', before, `${refs.target.id}/${cat}/${e.metric}/${instanceKey(instance)}`)) continue;
+    // (an existing signal keeps its identity as stored — target, category, metric, instance — whatever the letter case here)
+    const body = { ...pick(e, ['name', 'stale_after_s', 'unit', 'enabled', 'required']), ...(before ? {} : { metric: e.metric, instance, category_id: cat, target_id: refs.target.id }) };
+    const named = Object.keys(e).filter(f => ['name', 'stale_after_s', 'unit', 'enabled', 'required'].includes(f));
     if ('source' in e) { body.source_id = refs.source ? refs.source.id : null; named.push('source_id'); }
     if ('service_group' in e) { body.service_group_id = refs.service_group ? refs.service_group.id : null; named.push('service_group_id'); }
     const sig = await put(entry, 'signals', before, body, named, { table: 'signal' });
@@ -267,6 +295,7 @@ async function exportAll({ txReq, fromRow, ENTITIES, presetUids = new Set() }) {
   const J = v => { if (v == null) return null; try { return JSON.parse(v); } catch { return null; } };
   const groups = await q('SELECT * FROM service_group ORDER BY name');
   const targets = await q("SELECT * FROM target WHERE name <> N'platform' ORDER BY name");
+  const links = await q('SELECT * FROM service_target ORDER BY service_group_id, target_id');
   const sources = await q('SELECT * FROM source ORDER BY name');
   const cats = new Map((await q('SELECT id, code FROM signal_category')).map(r => [r.id, r.code]));
   const pols = new Map((await q('SELECT * FROM rag_policy')).map(r => [r.signal_id, r]));
@@ -275,17 +304,21 @@ async function exportAll({ txReq, fromRow, ENTITIES, presetUids = new Set() }) {
   const boards = (await q('SELECT * FROM board ORDER BY kind, uid')).filter(b => !(b.origin === 'preset' && b.enabled && presetUids.has(String(b.uid).toLowerCase())));
   void fromRow; void ENTITIES;
   const need = v => { if (v === undefined) throw Object.assign(new Error('a reference could not be resolved'), { code: 'export_inconsistent' }); return v; };
+  // (an export that uses nothing of a later schema can still be read by an earlier release)
+  const later = links.length > 0 || [...groups, ...targets].some(x => x.contact != null) || signals.some(s => s.instance !== '' || !s.required)
+    || sources.some(s => (J(s.config_json) || {}).instance_column != null);
   return {
-    mmp_bundle: VERSION,
+    mmp_bundle: VERSION, ...(later ? { requires_schema: 4 } : {}),
     site_local: 'This file names this site (targets, addresses, queries). Keep it at the site: never commit it, send it or paste it anywhere outside.',
-    service_groups: groups.map(g => ({ name: g.name, enabled: !!g.enabled })),
-    targets: targets.map(t => ({ name: t.name, kind: t.kind, enabled: !!t.enabled })),
-    sources: sources.map(s => ({ name: s.name, source_type: s.source_type, interval_s: s.interval_s, timeout_ms: s.timeout_ms, max_rows: s.max_rows, max_bytes: s.max_bytes, enabled: !!s.enabled, config_json: J(s.config_json) || {},
+    service_groups: groups.map(g => ({ name: g.name, ...(g.contact != null ? { contact: g.contact } : {}), enabled: !!g.enabled })),
+    targets: targets.map(t => ({ name: t.name, kind: t.kind, ...(t.contact != null ? { contact: t.contact } : {}), enabled: !!t.enabled })),
+    ...(links.length ? { service_targets: links.filter(l => tName.has(l.target_id)).map(l => ({ service_group: need(gName.get(l.service_group_id)), target: tName.get(l.target_id), role: l.role, enabled: !!l.enabled })) } : {}),
+    sources: sources.map(s => ({ name: s.name, source_type: s.source_type, interval_s: s.interval_s, timeout_ms: s.timeout_ms, max_rows: s.max_rows, max_bytes: s.max_bytes, enabled: !!s.enabled, config_json: (s.source_type === 'http_check' ? withoutBody(J(s.config_json)) : J(s.config_json)) || {},
       ...(s.failure_overrides_json ? { failure_overrides_json: J(s.failure_overrides_json) } : {}) })),
     signals: signals.map(s => {
       const p = pols.get(s.id);
-      return { name: s.name, category: cats.get(s.category_id), target: tName.get(s.target_id), source: s.source_id == null ? null : need(sName.get(s.source_id)), metric: s.metric,
-        ...(s.service_group_id != null ? { service_group: need(gName.get(s.service_group_id)) } : {}), stale_after_s: s.stale_after_s, ...(s.unit != null ? { unit: s.unit } : {}), enabled: !!s.enabled,
+      return { name: s.name, category: cats.get(s.category_id), target: tName.get(s.target_id), source: s.source_id == null ? null : need(sName.get(s.source_id)), metric: s.metric, ...(s.instance !== '' ? { instance: s.instance } : {}),
+        ...(s.service_group_id != null ? { service_group: need(gName.get(s.service_group_id)) } : {}), stale_after_s: s.stale_after_s, ...(s.unit != null ? { unit: s.unit } : {}), enabled: !!s.enabled, ...(s.required ? {} : { required: false }),
         ...(p ? { policy: { direction: p.direction, amber_on: p.amber_on, red_on: p.red_on, inclusive: !!p.inclusive, enter_n: p.enter_n, exit_n: p.exit_n, target_fail_state: p.target_fail_state, gray_escalate_s: p.gray_escalate_s } } : {}) };
     }),
     boards: boards.map(b => ({ uid: b.uid, kind: b.kind, title: b.title, definition: J(b.definition_json) || {}, enabled: !!b.enabled })),

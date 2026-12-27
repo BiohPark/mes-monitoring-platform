@@ -145,8 +145,9 @@ test('U9: boards without JSON', { skip: skipNoDb || skipNoBrowser, timeout: 240e
     await at('widgets.2.options.max').fill('99'); await page.keyboard.press('End'); await page.keyboard.type('e'); await save(); await seen(`#${err}`);
     assert.strictEqual((await page.locator(`#${err}`).innerText()).split('\n').length, 1); await at('widgets.2.options.max').fill('7'); await saved();
 
-    // --- a source's method takes the body away, not the number being typed next to it
-    await c.post('/api/v1/admin/sources', { source_type: 'http_check', name: 'post-src', interval_s: 60, timeout_ms: 5000, config_json: { url: 'http://127.0.0.1:9/', method: 'POST', body: 'x' } });
+    // --- a source's method takes the body away, not the number being typed next to it (a source saved when POST was allowed)
+    await c.post('/api/v1/admin/sources', { source_type: 'http_check', name: 'post-src', interval_s: 60, timeout_ms: 5000, config_json: { url: 'http://127.0.0.1:9/' } });
+    await pool.request().query(`UPDATE source SET config_json = N'{"url":"http://127.0.0.1:9/","method":"POST","body":"x"}' WHERE name = N'post-src'`);
     await page.goto('about:blank'); await page.goto(`${app.base}/#/admin/sources`); await seen('[data-testid=admin-sources] table'); await edit('post-src');
     await page.locator('details.adv').evaluate(e => { e.open = true; });
     await page.focus('#fld-timeout_ms'); await page.keyboard.press('End'); await page.keyboard.type('e'); await seen('#fld-timeout_ms-err');

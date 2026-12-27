@@ -11,8 +11,8 @@ const { register } = require('../src/server/collectors');
 test('T-ISO: a misbehaving source does not hold up the others', { skip: skipNoDb }, async () => {
   const pool = await freshDb('iso');
   const env = await ensureReader('iso');
-  register({ type: 'throw_test', validate: () => [], collect: async () => { throw new Error('boom'); } });
-  register({ type: 'never_test', validate: () => [], collect: () => new Promise(() => {}) });
+  register({ type: 'throw_test', validate: () => [], readOnly: () => null, denied: 'http_method_denied', collect: async () => { throw new Error('boom'); } });
+  register({ type: 'never_test', validate: () => [], readOnly: () => null, denied: 'http_method_denied', collect: () => new Promise(() => {}) });
   const ok = createFakeTarget(), hang = createFakeTarget(), big = createFakeTarget();
   const pOk = await ok.listen(), pHang = await hang.listen(), pBig = await big.listen();
   hang.setMode('hang'); big.setMode('big');
@@ -70,7 +70,7 @@ test('T-ISO: late results are evaluated exactly once, in order', { skip: skipNoD
   const { sql } = require('./helpers');
   const pool = await freshDb('iso2');
   let calls = 0;
-  register({ type: 'seq_test', validate: () => [], collect: () => { const n = ++calls; return new Promise(r => setTimeout(() => r([{ metric: 'v', value: n, quality: 'ok' }]), n === 1 ? 900 : 0)); } });
+  register({ type: 'seq_test', validate: () => [], readOnly: () => null, denied: 'http_method_denied', collect: () => { const n = ++calls; return new Promise(r => setTimeout(() => r([{ metric: 'v', value: n, quality: 'ok' }]), n === 1 ? 900 : 0)); } });
   const app = await startApp(pool, { budgetMs: 300, graceMs: 2000 });
   try {
     const c = await client(app.base);

@@ -11,6 +11,7 @@ import { flat } from './flat.mjs';
 import { useMaint, QuickForm, WindowActions, windowName } from './maint';
 import { AdminTab, ProbeResult } from './admin';
 import { SettingsPage } from './settings';
+import { applies } from '../server/maintenance';   // (what a window holds: the engine's own rule)
 
 const STATES = ['red', 'amber', 'green', 'gray', 'hold'];
 
@@ -20,9 +21,9 @@ export function Signals({ query }) {
   const rows = s.data || [];
   const cats = [...new Map(rows.map(r => [r.category, r.category_name || r.category])).entries()];   // (in the order of the list: the categories' own)
   const q = (query.q || '').toLowerCase();
-  const svcs = [...new Map(rows.filter(r => r.service_group_id != null).map(r => [String(r.service_group_id), r.service_group])).entries()].sort((a, b) => a[1].localeCompare(b[1]));
+  const svcs = [...new Map(rows.flatMap(r => r.services.map(g => [String(g.id), g.name]))).entries()].sort((a, b) => a[1].localeCompare(b[1]));
   const shown = rows.filter(r => (!query.state || stateKey(r.state, r.gray_kind) === query.state) && (!query.cat || r.category === query.cat)
-    && (!query.svc || (query.svc === 'none' ? r.service_group_id == null : String(r.service_group_id) === query.svc))
+    && (!query.svc || (query.svc === 'none' ? !r.services.length : r.services.some(g => String(g.id) === query.svc)))
     && (!q || `${r.name} ${r.target}`.toLowerCase().includes(q)));
   return <Page title={t('page.signals')}>
     <form className="filters" role="search" aria-label={t('signals.filter')} onSubmit={e => e.preventDefault()}>
@@ -89,7 +90,7 @@ export function Signal({ id, query = {}, me = { role: 'viewer' } }) {
   useEffect(() => { if (unitNow === undefined || !daily.data || !daily.data.length || (unit || null) === unitNow || askedFor.current === unitNow) return; askedFor.current = unitNow; daily.reload(); }, [id, unitNow, daily.data]);   // eslint-disable-line react-hooks/exhaustive-deps
   // the windows running over it. What was done to one is said while it is about what runs now: a longer end while that window
   // does, an end until another window begins
-  const over = r && maint.data ? maint.data.windows.filter(x => x.phase === 'active' && (x.scope === 'all' || (x.scope === 'signal' && x.scope_id === r.id) || (x.scope === 'target' && x.scope_id === r.target_id) || (x.scope === 'service_group' && x.scope_id === r.service_group_id))) : [];
+  const over = r && maint.data ? maint.data.windows.filter(x => x.phase === 'active' && applies(x, { ...r, services: r.services.map(g => g.id) })) : [];
   const gone = !!acted && !!r && !!maint.data && (acted.kind === 'end' ? over.some(x => x.id !== acted.id) : !over.some(x => x.id === acted.id));
   useEffect(() => { if (gone) setActed(null); }, [gone]);
   const past = <p><a href={href(['alerts'], { tab: 'history', signal_id: id })} data-testid="signal-past">{t('signal.past_alerts')}</a></p>;
@@ -98,7 +99,7 @@ export function Signal({ id, query = {}, me = { role: 'viewer' } }) {
     {sig.error && !sig.data ? <p className="err" role="alert">{t('common.failed')}</p> : sig.data && !r && off ? <section className="widget" data-testid="signal-head">
       <p><b>{off.name}</b> · {t('signal.meta', { category: off.category_name || off.category, target: off.target })}</p><p data-testid="signal-off">{t('signal.off')}</p>{past}</section>
       : sig.data && !r && win.missing ? <p className="err" role="alert">{t('signal.notfound', { id })}</p> : sig.data && !r && win.seriesError ? <p className="err" role="alert">{t('common.failed')}</p> : !r ? <Loading /> : <section className="widget" data-testid="signal-head">
-      <p><StateBadge state={r.state} grayKind={r.gray_kind} /> <b>{r.name}</b> · {t('signal.meta', { category: r.category_name || r.category, target: r.target })}</p>
+      <p><StateBadge state={r.state} grayKind={r.gray_kind} /> <b>{r.name}</b> · {t('signal.meta', { category: r.category_name || r.category, target: r.target })}{r.instance ? ` · ${t('signal.instance', { v: r.instance })}` : ''}{r.services.length ? ` · ${t('signal.services', { list: r.services.map(g => g.name).join(', ') })}` : ''}</p>
       <p data-testid="signal-now">{t(r.value_current || r.last_value == null ? 'col.value' : 'signal.last_good')} {r.last_value == null ? t('common.none') : <Value v={r.last_value} unit={r.unit} />} · {t('col.reason')} {r.last_reason_code ? <Reason code={r.last_reason_code} full /> : t('common.none')} · {t('col.last_sample')} {full(r.last_sample_utc)}</p>
       {r.hold_kind && <p data-testid="signal-hold">{r.hold_kind === 'maintenance' ? t('signal.held_maintenance', { name: r.maintenance_window ? windowName(r.maintenance_window) : '' }) : t('signal.held')}
         {' · '}{t('signal.raw_state')} <StateBadge state={r.raw_state || 'gray'} grayKind={r.raw_state === 'gray' || !r.raw_state ? 'unknown' : null} /></p>}
@@ -137,7 +138,7 @@ export function Signal({ id, query = {}, me = { role: 'viewer' } }) {
   </Page>;
 }
 
-export const ADMIN_TABS = ['targets', 'sources', 'signals', 'policies', 'service_groups', 'maintenance', 'channels', 'boards', 'users', 'settings', 'audit', 'diagnostics'];
+export const ADMIN_TABS = ['targets', 'sources', 'signals', 'policies', 'service_groups', 'service_targets', 'maintenance', 'channels', 'boards', 'users', 'settings', 'audit', 'diagnostics'];
 export function Admin({ tab, query = {} }) {
   return <Page title={t('page.admin', { tab: t(`admin.tab.${tab}`) })}>
     <nav aria-label={t('admin.tabs')} className="tabs">{ADMIN_TABS.map(k => <a key={k} href={href(['admin', k])} aria-current={k === tab ? 'page' : undefined}>{t(`admin.tab.${k}`)}</a>)}</nav>
@@ -164,29 +165,32 @@ const line = v => flat(v, t('diag.empty'));
 function Diagnostics() {
   const d = useApi('/api/v1/admin/diagnostics', 0);
   const [msg, setMsg] = useState(null); const [probes, setProbes] = useState({}); const [busy, setBusy] = useState(null);
+  // what was asked for here ends with the page: a collection may take two minutes, and nobody waits for it any more
+  const gone = useRef(null);
+  useEffect(() => { const c = new AbortController(); gone.current = c; return () => c.abort(); }, []);
+  const ask = (path, opts) => api(`/api/v1/admin/diagnostics/${path}`, { signal: gone.current.signal, ...opts });
+  const left = () => gone.current.signal.aborted;
   const copy = async () => {
     try {
-      const r = await fetch('/api/v1/admin/diagnostics/share', { credentials: 'same-origin' });
-      if (!r.ok) throw new Error(`HTTP ${r.status}`);
-      const text = await r.text();
-      try { await navigator.clipboard.writeText(text); setMsg({ err: false, text: t('diag.copied') }); } catch { setMsg({ err: false, text: t('diag.copy_manual') }); setProbes(p => ({ ...p, share: text })); }
-    } catch (e) { setMsg({ err: true, text: e.message }); }
+      const text = await (await ask('share', { raw: 'blob' })).data.text();
+      let done = true; try { await navigator.clipboard.writeText(text); } catch { done = false; }
+      if (left()) return;
+      setMsg({ err: false, text: t(done ? 'diag.copied' : 'diag.copy_manual') }); if (!done) setProbes(p => ({ ...p, share: text }));
+    } catch (e) { if (!left()) setMsg({ err: true, text: e.message }); }
   };
   const probe = async id => {
     setBusy(id);
-    const run = confirm => api(`/api/v1/admin/diagnostics/sources/${id}/probe`, { method: 'POST', body: JSON.stringify({ confirm }), timeoutMs: 130000 });   // a source may take 120 s
-    try { setProbes(p => ({ ...p, [id]: null })); const r = await run(false); setProbes(p => ({ ...p, [id]: r })); }
-    catch (e) {
-      if (e.status === 409 && e.body && e.body.error === 'confirm_required' && window.confirm(t('diag.confirm_post', { method: e.body.method }))) {
-        try { const r = await run(e.body.confirm); setProbes(p => ({ ...p, [id]: r })); } catch (e2) { setProbes(p => ({ ...p, [id]: { error: e2.message } })); }
-      } else setProbes(p => ({ ...p, [id]: { error: e.message } }));
-    } finally { setBusy(null); }
+    setProbes(p => ({ ...p, [id]: null }));
+    try {
+      const r = await ask(`sources/${id}/probe`, { method: 'POST', body: '{}', timeoutMs: 130000 });   // a source may take 120 s
+      if (!left()) setProbes(p => ({ ...p, [id]: r }));
+    } catch (e) { if (!left()) setProbes(p => ({ ...p, [id]: { error: e.message } })); } finally { if (!left()) setBusy(null); }
   };
   // D2: the PowerShell host check runs only when asked (a security product may watch it); its result stays on the server
   const hostCheck = async () => {
     setBusy('host');
-    try { await api('/api/v1/admin/diagnostics/host-check', { method: 'POST', body: '{}', timeoutMs: 60000 }); d.reload(); setMsg(null); }
-    catch (err) { setMsg({ err: true, text: err.message }); } finally { setBusy(null); }
+    try { await ask('host-check', { method: 'POST', body: '{}', timeoutMs: 60000 }); if (!left()) { d.reload(); setMsg(null); } }
+    catch (err) { if (!left()) setMsg({ err: true, text: err.message }); } finally { if (!left()) setBusy(null); }
   };
   if (d.error && !d.data) return <p className="err" role="alert">{t('common.failed')}</p>;
   if (!d.data) return <Loading />;

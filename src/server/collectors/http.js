@@ -24,6 +24,10 @@ const HEADERS = ['accept', 'accept-language', 'cache-control', 'user-agent', 'x-
 const HEADER_MAX = 200;
 const FIELD = /^(status|response_ms|body(\.[A-Za-z0-9_]+)*)$/;
 
+const METHODS = ['GET', 'HEAD'];
+// A body beside one of them is left from when POST was allowed: it was never sent. Without it the source asks the same.
+const withoutBody = cfg => { if (!isObj(cfg) || !('body' in cfg) || !(cfg.method == null || cfg.method === '' || METHODS.includes(cfg.method))) return cfg; const { body: _, ...rest } = cfg; return rest; };
+
 const isObj = v => v != null && typeof v === 'object' && !Array.isArray(v);
 function validate(cfg) {
   if (!isObj(cfg)) return ['config must be an object'];
@@ -39,8 +43,9 @@ function validate(cfg) {
     const host = u.hostname.replace(/^\[|\]$/g, '');
     if (net.isIP(host) && denied(parsePolicy('0.0.0.0/0,::/0'), host)) errs.push('url points at an address that is never collected (unspecified, link-local, multicast or reserved)');
   } catch { errs.push('url is not valid'); }
-  if (cfg.method && !['GET', 'HEAD', 'POST'].includes(cfg.method)) errs.push('method must be GET, HEAD or POST');
-  if (cfg.body != null && typeof cfg.body !== 'string') errs.push('body must be a string');
+  // what MMP sends to a target only asks: a site approves the collector on that promise, so no configuration can break it
+  if (cfg.method != null && cfg.method !== '' && !METHODS.includes(cfg.method)) errs.push('method must be GET or HEAD');
+  if (cfg.body != null) errs.push('body is not allowed: only GET and HEAD are sent');
   if (cfg.conditions != null && !Array.isArray(cfg.conditions)) errs.push('conditions must be a list');
   else for (const c of cfg.conditions || []) {
     if (!isObj(c)) { errs.push('a condition must be an object with field, op and value'); continue; }
@@ -64,9 +69,9 @@ function validate(cfg) {
   errs.push(...envErrors(cfg));
   return errs;
 }
-// the read-only rule of a test collection: only requests that ask and change nothing
+// the read-only rule: only requests that ask and change nothing, in a test and in the cycle alike
 // (null for a configuration that is not well formed: validation names that)
-const readOnly = cfg => (isObj(cfg) && typeof cfg.method === 'string' && cfg.method !== 'GET' && cfg.method !== 'HEAD' ? `method ${cfg.method.slice(0, 16)} is not GET or HEAD` : null);
+const readOnly = cfg => (isObj(cfg) && typeof cfg.method === 'string' && cfg.method !== '' && !METHODS.includes(cfg.method) ? `method ${cfg.method.slice(0, 16)} is not GET or HEAD` : null);
 
 const pick = (obj, dotted) => dotted.split('.').slice(1).reduce((o, k) => (o == null ? undefined : o[k]), obj);
 
@@ -168,7 +173,7 @@ function decoders(header) {
 // One request to one checked address. Resolves { status, text } | { status, tooLarge } | { status, failed: true }
 // (a failing status: the body is not read); rejects with the transport error. `state` is shared with the caller's
 // deadline: once state.done is set nothing here settles any more, and state.kill() tears everything down.
-function requestOnce(u, ip, { method, headers, body, maxBytes, connectMs }, state) {
+function requestOnce(u, ip, { method, headers, maxBytes, connectMs }, state) {
   return new Promise((resolve, reject) => {
     const secure = u.protocol === 'https:';
     const host = u.hostname.replace(/^\[|\]$/g, '');
@@ -195,7 +200,7 @@ function requestOnce(u, ip, { method, headers, body, maxBytes, connectMs }, stat
     };
     let req;
     try {
-      req = (secure ? https : http).request(u, { agent, method, headers: { ...headers, ...(body != null ? { 'content-type': 'text/plain;charset=UTF-8', 'content-length': Buffer.byteLength(body, 'utf8') } : {}) } });
+      req = (secure ? https : http).request(u, { agent, method, headers });
     } catch (e) { return end(reject, Object.assign(e, { code: e.code && /^ERR_/.test(e.code) ? 'ERR_REQUEST' : e.code })); }   // a header Node refuses: nothing was opened, not a failure of the target
     streams.push(req);
     req.on('error', e => { end(reject, e); });
@@ -223,7 +228,7 @@ function requestOnce(u, ip, { method, headers, body, maxBytes, connectMs }, stat
       out.on('data', c => { n += c.length; if (n > maxBytes) return tooLarge(); chunks.push(c); });
       out.on('end', () => { end(resolve, { status, text: Buffer.concat(chunks).toString('utf8') }); });
     });
-    if (body != null) req.end(body); else req.end();
+    req.end();
   });
 }
 
@@ -251,7 +256,7 @@ async function exchange(cfg, ctx, headers) {
       if (state.done) break;
       // while another address is left, this one gets its share of the remaining time to accept the connection
       const left = ips.length - i; const connectMs = left > 1 ? Math.max(1, Math.floor((ctx.timeout_ms - (Date.now() - t0)) / left)) : 0;
-      try { return await requestOnce(u, ips[i], { method, headers, body: method === 'POST' ? String(cfg.body ?? '') : null, maxBytes: ctx.max_bytes, connectMs }, state); } catch (e) {
+      try { return await requestOnce(u, ips[i], { method, headers, maxBytes: ctx.max_bytes, connectMs }, state); } catch (e) {
         last = e;
         if (!e.connecting && !['ECONNREFUSED', 'EHOSTUNREACH', 'ENETUNREACH', 'EADDRNOTAVAIL', 'EAFNOSUPPORT'].includes(e.code)) throw e;
       }
@@ -268,6 +273,8 @@ async function exchange(cfg, ctx, headers) {
 // -> [{ metric, value, quality, reason_code }]; metric '*' = applies to every signal of this source.
 async function collect(cfg, ctx) {
   const fail = (quality, reason_code, extra = {}) => [{ metric: '*', value: null, quality, reason_code, ...extra }];
+  // a source saved before only GET and HEAD were allowed, or a row written around the API: nothing is sent
+  if (cfg.method != null && cfg.method !== '' && !METHODS.includes(cfg.method)) return fail('collector_fail', 'http_method_denied');
   const { h, reason } = headersFor(cfg, ctx.env || process.env);
   if (reason) return fail('collector_fail', reason);
   const t0 = performance.now();
@@ -300,4 +307,4 @@ async function collect(cfg, ctx) {
   return out;
 }
 
-module.exports = { type: 'http_check', validate, collect, readOnly, failReason, numberOf, addressesOf, HEADERS, Inflate };
+module.exports = { type: 'http_check', validate, collect, readOnly, withoutBody, denied: 'http_method_denied', failReason, numberOf, addressesOf, HEADERS, Inflate };

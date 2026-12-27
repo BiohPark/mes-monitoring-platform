@@ -6,7 +6,8 @@
 //           A local start that does not exist (spring forward: 02:30 on that day) starts as much later as the clock
 //           jumped (03:30); one that happens twice (fall back) starts at the first. A window that crosses midnight belongs to the
 //           day it started on.
-// Scope: all | service_group (signal.service_group_id) | target (signal.target_id) | signal (signal.id).
+// Scope: all | service_group (the signals of that service alone: the ones that name it, and the ones of a system linked to
+//        it and to no other; what several services share is held only by a window on the system or the signal) | target (signal.target_id) | signal (signal.id).
 
 const DAY = 86400000;
 const fmts = new Map();
@@ -77,7 +78,8 @@ function occurrences(w, fromMs, n = 3, days = 8) {
 function applies(w, signal) {
   switch (w.scope) {
     case 'all': return true;
-    case 'service_group': return signal.service_group_id != null && signal.service_group_id === w.scope_id;
+    // (signal.services: services.js withServices)
+    case 'service_group': return signal.service_group_id != null ? signal.service_group_id === w.scope_id : !!signal.services && signal.services.length === 1 && signal.services[0] === w.scope_id;
     case 'target': return signal.target_id === w.scope_id;
     case 'signal': return signal.id === w.scope_id;
     default: return false;

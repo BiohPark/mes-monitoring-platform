@@ -12,7 +12,7 @@ const demoValues = () => JSON.parse(fs.readFileSync(path.join(__dirname, '../exa
 const codes = r => r.errors.map(e => `${e.path}:${e.code}`);
 
 test('I1 prepare: shape, placeholders, values (no database)', () => {
-  const ok = prepare(demo(), demoValues(), { schemaVersion: 1 });
+  const ok = prepare(demo(), demoValues(), { schemaVersion: 4 });
   assert.deepStrictEqual(ok.errors, []);
   // a placeholder takes the typed value; a preset is written out
   const mem = ok.resolved.sources.find(s => s.name === 'demo-db-os-memory').config_json;
@@ -23,10 +23,10 @@ test('I1 prepare: shape, placeholders, values (no database)', () => {
   assert.strictEqual(prepare(demo(), demoValues()).digest, ok.digest, 'the same input, the same digest');
   assert.notStrictEqual(prepare(demo(), { ...demoValues(), DB_PORT: 1433 }).digest, ok.digest, 'other values, another digest');
 
-  const bad = (edit, values = demoValues()) => { const b = demo(); edit(b); return codes(prepare(b, values, { schemaVersion: 1 })); };
+  const bad = (edit, values = demoValues()) => { const b = demo(); edit(b); return codes(prepare(b, values, { schemaVersion: 4 })); };
   assert.deepStrictEqual(bad(b => { b.mmp_bundle = 2; }), ['mmp_bundle:bundle_version']);
   assert.deepStrictEqual(bad(b => { b.users = []; }), ['users:unknown_key']);
-  assert.deepStrictEqual(bad(b => { b.requires_schema = 2; }), ['requires_schema:bundle_needs_newer_release']);
+  assert.deepStrictEqual(bad(b => { b.requires_schema = 5; }), ['requires_schema:bundle_needs_newer_release']);
   assert.deepStrictEqual(bad(b => { b.targets[0].address = 'x'; }), ['targets[0].address:unknown_field']);
   assert.deepStrictEqual(bad(b => { b.signals[0].policy.colour = 'red'; }), ['signals[0].policy.colour:unknown_field']);
   // placeholders: only whole values, only at names and addresses — never in a query, a body, a variable name, a key
@@ -44,7 +44,7 @@ test('I1 prepare: shape, placeholders, values (no database)', () => {
   assert.deepStrictEqual(bad(b => { b.sources[1].config_json.preset = 'nope'; }), ['sources[1].config_json.preset:unknown_preset']);
   assert.deepStrictEqual(bad(b => { b.sources[1].config_json.query = 'SELECT 1'; }), ['sources[1].config_json.preset:preset_with_query']);
   // the trial kit's bundle (examples/trial.mmp.json) with values as the kit generates them
-  const trial = prepare(JSON.parse(fs.readFileSync(path.join(__dirname, '../examples/trial.mmp.json'), 'utf8')), { SQL_HOST: '127.0.0.1', SQL_PORT: 1433, HEALTH_URL: 'http://127.0.0.1:8480/api/v1/health' }, { schemaVersion: 1 });
+  const trial = prepare(JSON.parse(fs.readFileSync(path.join(__dirname, '../examples/trial.mmp.json'), 'utf8')), { SQL_HOST: '127.0.0.1', SQL_PORT: 1433, HEALTH_URL: 'http://127.0.0.1:8480/api/v1/health' }, { schemaVersion: 4 });
   assert.deepStrictEqual(trial.errors, []);
   // no error carries a value of the values file
   const all = JSON.stringify(prepare({ ...demo(), targets: [{ name: 'x${DB_HOST}' }] }, { ...demoValues(), DB_HOST: 'plant-db-canary-01' }).errors);
@@ -69,7 +69,7 @@ test('I1 preview, apply, update, export', { skip: skipNoDb, timeout: 240000 }, a
     const p1 = await post('/api/v1/admin/config/preview', body);
     assert.strictEqual(p1.status, 200, JSON.stringify(p1.body));
     assert.strictEqual(p1.body.applied, false); assert.strictEqual(p1.body.ok, true);
-    assert.deepStrictEqual(p1.body.counts, { create: 17, update: 0, same: 0, skip_differs: 0, error: 0 });   // 1 group + 1 target + 3 sources + 6 signals + 5 policies + 1 board
+    assert.deepStrictEqual(p1.body.counts, { create: 18, update: 0, same: 0, skip_differs: 0, error: 0 });   // 1 group + 1 target + 1 link + 3 sources + 6 signals + 5 policies + 1 board
     assert.deepStrictEqual(await snap(), before, 'a preview leaves the database as it was');
     assert.match(p1.body.fingerprint, /^[0-9a-f]{64}$/);
     assert.ok(!JSON.stringify(p1.body).includes(canary), 'the plan names entities, not values');
@@ -99,7 +99,7 @@ test('I1 preview, apply, update, export', { skip: skipNoDb, timeout: 240000 }, a
     const ver = async () => (await pool.request().query('SELECT (SELECT SUM(config_version) FROM signal) AS cv, (SELECT SUM(version) FROM rag_policy) AS pv, (SELECT SUM(version) FROM board) AS bv, (SELECT MAX(updated_utc) FROM source) AS su')).recordset[0];
     const v0 = await ver(); const s0 = await snap();
     const p2 = await post('/api/v1/admin/config/preview', body);
-    assert.deepStrictEqual(p2.body.counts, { create: 0, update: 0, same: 17, skip_differs: 0, error: 0 });
+    assert.deepStrictEqual(p2.body.counts, { create: 0, update: 0, same: 18, skip_differs: 0, error: 0 });
     assert.deepStrictEqual(p2.body.impact, { resets_signals: 0, switches_off_signals: 0, closes_alerts: 0 });
     const a2 = await post('/api/v1/admin/config/apply', { ...body, plan: p2.body.fingerprint });
     assert.strictEqual(a2.status, 200);
@@ -111,7 +111,7 @@ test('I1 preview, apply, update, export', { skip: skipNoDb, timeout: 240000 }, a
     await pool.request().query("UPDATE rag_policy SET red_on = 5 WHERE signal_id = (SELECT id FROM signal WHERE metric = 'dbs_not_online'); UPDATE signal SET enabled = 0 WHERE metric = 'queue'");
     const moved = { bundle: demo(), values: { ...values, DB_HOST: 'other-' + canary } };
     const p3 = await post('/api/v1/admin/config/preview', moved);
-    assert.deepStrictEqual(p3.body.counts, { create: 0, update: 0, same: 14, skip_differs: 3, error: 0 });
+    assert.deepStrictEqual(p3.body.counts, { create: 0, update: 0, same: 15, skip_differs: 3, error: 0 });
     const diff = Object.fromEntries(p3.body.plan.filter(x => x.action === 'skip_differs').map(x => [`${x.kind} ${x.key}`, x.fields]));
     assert.deepStrictEqual(diff, { 'sources demo-db-os-memory': ['config_json'], 'sources demo-db-health': ['config_json'], 'policies demo-app/db/dbs_not_online': ['red_on'] });
     assert.ok(p3.body.plan.filter(x => x.key === 'demo-app/app/queue').every(x => x.action === 'same'), 'enabled is not named in the bundle: the site\'s switch is not a difference');
@@ -121,7 +121,7 @@ test('I1 preview, apply, update, export', { skip: skipNoDb, timeout: 240000 }, a
 
     // 6. update is asked for explicitly; the preview says what it does to the running site
     const p4 = await post('/api/v1/admin/config/preview', { ...moved, mode: 'update' });
-    assert.deepStrictEqual(p4.body.counts, { create: 0, update: 3, same: 14, skip_differs: 0, error: 0 });
+    assert.deepStrictEqual(p4.body.counts, { create: 0, update: 3, same: 15, skip_differs: 0, error: 0 });
     assert.strictEqual(p4.body.impact.resets_signals, 2, 'the two signals fed by the two re-addressed sources');
     //    the plan is bound to the rows it read: one of them saved again in between (same content, a later change time)
     //    and the apply is refused
@@ -176,7 +176,7 @@ test('I1 preview, apply, update, export', { skip: skipNoDb, timeout: 240000 }, a
       const { site_local, ...clean } = ex;
       const pv = await c2.post('/api/v1/admin/config/preview', { bundle: clean, values: {} });
       assert.strictEqual(pv.ok, true, JSON.stringify(pv.plan.filter(x => x.action === 'error')));
-      assert.strictEqual(pv.counts.create, ex.service_groups.length + ex.targets.length + ex.sources.length + ex.signals.length + ex.signals.filter(x => x.policy).length + ex.boards.length);
+      assert.strictEqual(pv.counts.create, ex.service_groups.length + ex.targets.length + ex.service_targets.length + ex.sources.length + ex.signals.length + ex.signals.filter(x => x.policy).length + ex.boards.length);
       await c2.post('/api/v1/admin/config/apply', { bundle: clean, values: {}, plan: pv.fingerprint });
       const ex2 = await c2.post('/api/v1/admin/config/export', {});
       assert.deepStrictEqual(ex2, ex, 'the same configuration, whatever the ids');
@@ -237,10 +237,10 @@ test('I1 preview, apply, update, export', { skip: skipNoDb, timeout: 240000 }, a
       const tp = await post('/api/v1/admin/config/preview', { bundle: np2, values: {} });
       await pool.request().query("UPDATE target SET updated_utc = DATEADD(second, 7, updated_utc) WHERE name = 'demo-app'");
       assert.strictEqual((await post('/api/v1/admin/config/apply', { bundle: np2, values: {}, plan: tp.body.fingerprint })).status, 409);
-      // a credential in a URL's query is refused by the shared check (forms and import alike); "${" in a body is text
+      // a credential in a URL's query is refused by the shared check (forms and import alike); "${" in a query is text
       const q1 = await post('/api/v1/admin/config/preview', { bundle: { mmp_bundle: 1, sources: [{ name: 'q', source_type: 'http_check', config_json: { url: 'http://127.0.0.1:1/h?api_key=abcdef' } }] }, values: {} });
       assert.match(q1.body.plan[0].errors[0].detail, /credential in its query/);
-      const lit = await post('/api/v1/admin/config/preview', { bundle: { mmp_bundle: 1, sources: [{ name: 'lit', source_type: 'http_check', config_json: { url: 'http://127.0.0.1:1/h', method: 'POST', body: '{"q":"${literal}"}' } }] }, values: {} });
+      const lit = await post('/api/v1/admin/config/preview', { bundle: { mmp_bundle: 1, sources: [{ name: 'lit', source_type: 'sql_scan', config_json: { server: '127.0.0.1', database: 'x', user_env: 'MMP_SRC_READER_USER', password_env: 'MMP_SRC_READER_PASSWORD', query: "SELECT COUNT(*) AS n FROM t WHERE q = '${literal}'", values: { n: 'n' } } }] }, values: {} });
       assert.deepStrictEqual(lit.body.plan.map(x => x.action), ['create']);
       assert.deepStrictEqual(codes(prepare({ mmp_bundle: 1, targets: [{ name: 't' }] }, { DB_PASSWORD_ENV: 'x' })), ['(values).DB_PASSWORD_ENV:value_looks_like_secret']);
     }
@@ -279,7 +279,7 @@ test('I1 the command line client: preview, apply with the plan, export; exit cod
     const p = await cli(['--config-preview', bundleFile, '--values', valuesFile]);
     assert.strictEqual(p.code, 0, p.text);
     assert.match(p.text, /^create\s+targets\s+demo-app$/m);
-    assert.match(p.text, /counts: create 17 · update 0 · same 0 · skip_differs 0 · error 0/);
+    assert.match(p.text, /counts: create 18 · update 0 · same 0 · skip_differs 0 · error 0/);
     const print = /^fingerprint: ([0-9a-f]{64})$/m.exec(p.text)[1];
     assert.ok(!p.text.includes(canary));
     assert.strictEqual(await sessions(), 0, 'signed out again');
@@ -327,7 +327,7 @@ test('I1 the command line client: preview, apply with the plan, export; exit cod
     const e = spawnMmp({ ...dbEnv(), MMP_PORT: port, MMP_ADMIN_PASSWORD: ADMIN_PW }, ['--config-preview', bundleFile, '--values', valuesFile]);
     let outText = ''; e.child.stdout.on('data', d => { outText += d; });
     assert.strictEqual(await e.exited, 0, outText);
-    assert.match(outText, /counts: create 0 · update 0 · same 17/);
+    assert.match(outText, /counts: create 0 · update 0 · same 18/);
     assert.ok(!fs.existsSync(path.join(e.dir, 'logs')), 'a client run writes no log');
   } finally { await engine.stop(); await app.close(); await pool.close(); }
 });

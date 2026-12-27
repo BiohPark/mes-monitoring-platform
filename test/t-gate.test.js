@@ -18,7 +18,7 @@ const one = async (pool, text) => (await q(pool, text))[0];
 // cfg.deaf, cancelled)
 const ctl = { active: 0, peak: 0, calls: {}, release: {} };
 const T_GATE = {
-  type: 't_gate', validate: () => [], readOnly: () => null,
+  type: 't_gate', validate: () => [], readOnly: cfg => (cfg.deny ? 'would change something' : null), denied: 'http_method_denied',
   async collect(cfg, ctx) {
     ctl.calls[cfg.n] = (ctl.calls[cfg.n] || 0) + 1;
     ctl.active++; ctl.peak = Math.max(ctl.peak, ctl.active);
@@ -183,6 +183,24 @@ test('T-GATE: waiting counts as running; a call that never ends keeps its place;
     assert.strictEqual(ctl.calls.b2, callsB, 'nothing started after the stop began');
     assert.strictEqual((await t.raws(b.id)).length, rowsB);
     assert.strictEqual(out.abandoned, 0, 'the blocked call was cancelled and returned');
+  } finally { await t.close(); adapters.delete('t_gate'); }
+});
+
+test('A collector that says a configuration would change something is never called with it: by no cycle and no test', { skip: skipNoDb, timeout: 60e3 }, async () => {
+  assert.throws(() => register({ ...T_GATE, readOnly: undefined }), /read-only/, 'a collector without the rule cannot be registered');
+  assert.throws(() => register({ ...T_GATE, denied: undefined }), /read-only/);
+  register(T_GATE); reset();
+  const t = await setup('gate_deny');
+  try {
+    await t.pool.request().query("INSERT failure_class_map (source_type, reason_code, default_class) VALUES ('t_gate', 'http_method_denied', 'collector')");
+    const a = await t.mk('a', { deny: true }); await t.mk('b');
+    await t.cyc();
+    assert.deepStrictEqual([ctl.calls.a, ctl.calls.b], [undefined, 1]);
+    assert.deepStrictEqual((await t.raws(a.id)).map(x => x.reason_code), ['http_method_denied'], 'unknown, with the collector\'s own word for it');
+    assert.strictEqual((await one(t.pool, `SELECT state FROM signal_state WHERE signal_id = ${a.id}`)).state, 'gray');
+    const src = { id: a.src, source_type: 't_gate', config_json: '{"n":"a","deny":true}', timeout_ms: 1000, max_rows: 1, max_bytes: 1024 };
+    for (const x of [src, { ...src, id: -1 }]) assert.deepStrictEqual((await t.engine.probe(x)).samples.map(s => s.reason_code), ['http_method_denied']);
+    assert.strictEqual(ctl.calls.a, undefined);
   } finally { await t.close(); adapters.delete('t_gate'); }
 });
 

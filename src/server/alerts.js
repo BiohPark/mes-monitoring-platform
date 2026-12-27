@@ -1,12 +1,20 @@
 'use strict';
-// Alerts: dedup_key = signal + target + metric; open -> ack -> resolved (an acknowledgement can end: back to open). Red attaches to an active alert,
+// Alerts: dedup_key = signal + target + metric (+ instance); open -> ack -> resolved (an acknowledgement can end: back to open). Red attaches to an active alert,
 // ack suppresses re-notification, a red after resolve opens a new alert. Disabling a signal/target or changing its key
 // closes its open alerts. Channels are data; only the log channel can be enabled yet. Notifications are rows of
 // notify_outbox written with the alert change (enqueue); outbox.js sends them.
 const { sql } = require('./db');
 const { createAlertLog } = require('./alertlog');
+const { instanceKey } = require('./services');
 
-const dedupKey = s => `${s.id}:${s.target_id}:${s.metric}`;
+// (a signal without an instance keeps the key it had before there were instances: its open alert and its state go on)
+const dedupKey = s => `${s.id}:${s.target_id}:${s.metric}${s.instance ? `:${instanceKey(s.instance)}` : ''}`;
+// what a state was built on: the key and the version of the signal's meaning (signal_state.eval_key). A state with another
+// one is of what the signal was before it was changed
+const evalKeyOf = s => `${dedupKey(s)}#v${s.config_version ?? 1}`;
+// so what a stored state says is not shown for what the signal is now (the engine starts it over at its next cycle).
+// (a state from before keys were stored counts as the signal's own)
+const ofBefore = (s, evalKey) => evalKey != null && evalKey !== evalKeyOf(s);
 
 function createAlerts({ pool, logDir, log = () => {} }) {
   const appendLog = createAlertLog({ logDir, log });
@@ -129,4 +137,4 @@ function createAlerts({ pool, logDir, log = () => {} }) {
   return { onTransition, closeFor, openKeys, enqueue, send, channels, ack, unack, take, release, note, facts, expireAcks, dedupKey };
 }
 
-module.exports = { createAlerts, dedupKey };
+module.exports = { createAlerts, dedupKey, evalKeyOf, ofBefore };

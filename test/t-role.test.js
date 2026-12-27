@@ -7,7 +7,7 @@ const assert = require('node:assert');
 const { sql, skipNoDb, freshDb, startApp, client, catIds, ADMIN_PW } = require('./helpers');
 
 const ALL = ['wall', 'viewer', 'operator', 'admin']; const PEOPLE = ['viewer', 'operator', 'admin']; const ADMIN = ['admin'];
-const ENTITIES = ['targets', 'sources', 'signals', 'policies', 'channels', 'boards', 'users', 'service_groups', 'maintenance'];
+const ENTITIES = ['targets', 'sources', 'signals', 'policies', 'channels', 'boards', 'users', 'service_groups', 'service_targets', 'maintenance'];
 // method + route -> the roles that may use it ('public': no sign-in needed)
 const TABLE = {
   'GET /api/v1/health': 'public', 'POST /api/v1/login': 'public', 'POST /api/v1/logout': 'public', 'GET /*': 'public',
@@ -30,7 +30,9 @@ test('T-ROLE: every route answers each role as the table says; a wall account ge
   try {
     const c = await client(app.base);
     const cats = await catIds(c);
-    const tg = await c.post('/api/v1/admin/targets', { name: 'role-t' });
+    const tg = await c.post('/api/v1/admin/targets', { name: 'role-t', contact: 'role-contact-t' });
+    const group = await c.post('/api/v1/admin/service_groups', { name: 'role-service', contact: 'role-contact-g' });
+    await c.post('/api/v1/admin/service_targets', { service_group_id: group.id, target_id: tg.id, role: 'app' });
     const sig = await c.post('/api/v1/admin/signals', { name: 'role-s', category_id: cats.app, target_id: tg.id, metric: 'm1' });
     await c.post('/api/v1/admin/boards', { uid: 'wall-table', kind: 'board', title: 'Wall with a table', definition_json: { widgets: [{ id: 'a', kind: 'signal_table' }, { id: 'b', kind: 'red_list' }] } });
     await c.post('/api/v1/admin/boards', { uid: 'wall-tiles', kind: 'board', title: 'Wall with tiles', definition_json: { widgets: [{ id: 'a', kind: 'category_tiles' }] } });
@@ -84,6 +86,9 @@ test('T-ROLE: every route answers each role as the table says; a wall account ge
     const rows = (await wget('/api/v1/signals')).body;
     assert.ok(rows.length && rows.every(r => !('source_id' in r) && !('pending_state' in r) && !('raw_state' in r) && !('maintenance_window' in r) && 'state' in r && 'name' in r), 'the table\'s columns only');
     assert.ok('source_id' in (await wget('/api/v1/signals', 'viewer')).body[0], 'a person gets the full rows');
+    // which service runs on what is for people; whom to call stays with the administrators
+    const said = JSON.stringify(rows); assert.ok(!said.includes('role-service') && !said.includes('role-contact') && rows.every(r => !('services' in r) && !('service_group' in r)));
+    const read = JSON.stringify((await wget('/api/v1/signals', 'viewer')).body); assert.ok(read.includes('role-service') && !read.includes('role-contact'));
     // its board changes (saved under 관리): the new widgets decide at once
     const wallUser = (await c.get('/api/v1/admin/users')).find(u => u.login === 'r-wall');
     await c.put(`/api/v1/admin/users/${wallUser.id}`, { wall_board_uid: 'wall-tiles' });

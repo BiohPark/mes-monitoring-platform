@@ -11,10 +11,12 @@ import { useMaint, weekly, span } from './maint';
 import { Widgets, RotationBoards } from './boardform';
 import { NumberInput } from './number';
 import { word } from './boards.mjs';
+import { applies } from '../server/maintenance';   // the engine's own rules: what a window holds, whose signal it is
+import { byTarget, servicesOf } from '../server/services';
 import { FORMS, NEEDS, REF, SCOPE_LIST, WEEKDAY_BITS, OPS, getAt, setAt, emptyOf, stripManaged, activeSignal, systemSignal, reservedRow } from './forms';
 
 const NONE = [];   // no paths: what an error of before was about says nothing about a number half typed now
-const LISTS = ['targets', 'sources', 'signals', 'policies', 'service_groups', 'categories', 'boards'];
+const LISTS = ['targets', 'sources', 'signals', 'policies', 'service_groups', 'service_targets', 'categories', 'boards'];
 const fid = key => `fld-${key.replace(/\./g, '-')}`;
 const same = (a, b) => JSON.stringify(a) === JSON.stringify(b);
 const blankOf = v => v == null || v === '' || (Array.isArray(v) && !v.length);
@@ -48,10 +50,14 @@ export function ProbeResult({ r }) {
   if (r.error) return <p className="err">{r.error}</p>;
   return <div className="probe-result">
     {r.samples.map((q, i) => <div key={i}>
-      <code>{q.metric}</code> {q.quality === 'ok' ? <b>{q.value != null ? String(q.value) : t('probe.ok')}</b> : <><span className="err">{t(`probe.${q.quality}`)}</span> <Reason code={q.reason_code} full /></>}
+      <code>{q.metric}{q.instance ? `[${q.instance}]` : ''}</code>{q.instance === null ? <span className="warn"> {t('probe.no_instance')}</span> : null} {q.quality === 'ok' ? <b>{q.value != null ? String(q.value) : t('probe.ok')}</b> : <><span className="err">{t(`probe.${q.quality}`)}</span> <Reason code={q.reason_code} full /></>}
       {(q.would || []).length > 0 && <ul className="would" aria-label={t('probe.would')}>{q.would.map(w => <li key={w.signal_id}>{t('probe.would')} <StateBadge state={w.state} /> {w.name}
         {w.default ? <span className="muted"> {t('probe.default')}</span> : null}{w.held ? <span className="muted"> {t('probe.held')}</span> : null}</li>)}</ul>}
     </div>)}
+    {r.more ? <p className="muted">{t('probe.more', { n: r.more })}</p> : null}
+    {(r.missing || []).length > 0 && <div data-testid="probe-missing"><p className="warn">{t('probe.missing')}</p>
+      <ul className="would">{r.missing.map(m => <li key={m.signal_id}>{m.name} <code>{m.metric}{m.instance ? `[${m.instance}]` : ''}</code> <Reason code={m.reason_code} full /></li>)}</ul>
+      {r.missing_more ? <p className="muted">{t('probe.missing_more', { n: r.missing_more })}</p> : null}</div>}
     <span className="muted">{t('probe.ms', { ms: r.ms })}{r.timed_out ? ` · ${t('probe.timed_out')}` : ''}</span>
   </div>;
 }
@@ -106,7 +112,8 @@ function ZonedTime({ value, write, bad, ...rest }) {
 
 function Field({ f, draft, set, errors, wrong, lists, spec, editing, creating, secret, setSecret, setLocal, bump, swap, forget }) {
   useEffect(() => () => setLocal(f.key, null), []);   // eslint-disable-line react-hooks/exhaustive-deps -- gone from the form: its complaint goes with it
-  const v = getAt(draft, f.key); const id = fid(f.key); const first = useRef(v);
+  const v = getAt(draft, f.key); const id = fid(f.key);
+  const list = f.kind === 'ref' ? (typeof f.ref === 'function' ? f.ref(draft) : f.ref) : null; const first = useRef({ list, v });   // (what it had when the form opened, and of which list: the number means nothing in another)
   const errId = `${id}-err`; const hintId = `${id}-hint`;
   const bad = errors && errors.length > 0;
   const described = [f.hint ? hintId : null, bad ? errId : null].filter(Boolean).join(' ') || undefined;
@@ -119,11 +126,11 @@ function Field({ f, draft, set, errors, wrong, lists, spec, editing, creating, s
   else if (f.kind === 'int' || f.kind === 'float') control = <NumberInput inputMode={f.kind === 'int' ? 'numeric' : 'decimal'} step={f.kind === 'int' ? 1 : 'any'} min={f.min} max={f.max} {...a11y} value={v}
     onHalf={() => setLocal(f.key, t('form.bad_number'))} onNumber={n => { setLocal(f.key, null); write(n === undefined ? emptyOf(f) : n); }} />;   // (half a number is not a wish to clear the field)
   else if (f.kind === 'textarea') control = <textarea {...a11y} className="short" spellCheck={false} value={word(v)} onChange={text} />;
-  else if (f.kind === 'select') control = <select {...a11y} disabled={locked} value={word(v)} onChange={e => { if (f.swaps) { swap(f, e.target.value); return; } let d = e.target.value === '' ? emptyOf(f) : e.target.value; write(d); for (const k of f.clears || []) set(k, null); if (f.resets) { for (const [k, x] of Object.entries(f.resets(d))) set(k, x); bump(Object.keys(f.resets(d))); } }}>
+  else if (f.kind === 'select') control = <select {...a11y} disabled={locked} value={word(v)} onChange={e => { if (f.swaps) { swap(f, e.target.value); return; } let d = e.target.value === '' ? emptyOf(f) : e.target.value; write(d); for (const k of f.clears || []) set(k, null); if (f.resets) { const to = f.resets(d, draft); for (const [k, x] of Object.entries(to)) set(k, x); bump(Object.keys(to)); } }}>
     {f.none ? <option value="">{t(f.none)}</option> : null}{(v == null || v === '' ? !f.none : !f.options.some(o => o.v === v)) ? <option value={word(v)}>{word(v) || t('o.choose')}</option> : null}{f.options.map(o => <option key={o.v} value={o.v}>{t(o.label)}</option>)}</select>;
   else if (f.kind === 'ref') {
-    const name = typeof f.ref === 'function' ? f.ref(draft) : f.ref; const m = REF[name] || { value: 'id' };
-    const rows = refRows(name, lists, spec, f, editing, [v, first.current]);
+    const name = list; const m = REF[name] || { value: 'id' };
+    const rows = refRows(name, lists, spec, f, editing, [v, first.current.list === name ? first.current.v : null]);
     const known = rows.some(o => String(o.v) === word(v));
     control = <select {...a11y} disabled={locked} value={word(v)} onChange={e => write(e.target.value === '' ? emptyOf(f) : m.value === 'id' ? Number(e.target.value) : e.target.value)}>
       <option value="">{t(f.none || 'o.choose')}</option>{v != null && !known ? <option value={word(v)}>{word(v)}</option> : null}{rows.map(o => <option key={o.v} value={o.v}>{o.label}</option>)}</select>;
@@ -230,6 +237,7 @@ export function AdminTab({ tab }) {
   useEffect(() => () => { mounted.current = false; if (probeCtl.current) probeCtl.current.abort(); }, []);
   useEffect(() => { if (r.error) setSummary([r.error.message]); }, [r.error]);
   const editing = base != null;
+  const draftOf = row => { const d = stripManaged(row); return spec.tidy ? spec.tidy(d) : d; };   // a saved row as the form takes it up
   const dirty = clean == null || !same(draft, clean) || jsonText != null || secret !== '' || Object.keys(local).length > 0;   // (a text that is not yet a value is unsaved work too)
   useLeaveGuard(dirty);
   const fieldsFor = useCallback(d => (spec.fields || []).filter(f => !f.showIf || f.showIf(d)), [spec]);
@@ -257,11 +265,11 @@ export function AdminTab({ tab }) {
   // on a narrow screen the form stands below the whole list: it is brought to who asked for it
   const [toForm, setToForm] = useState(0);
   useEffect(() => { if (!toForm || !window.matchMedia('(max-width: 900px)').matches) return; const h = document.getElementById('form-title'); if (h) { h.scrollIntoView({ block: 'start' }); h.focus({ preventScroll: true }); } }, [toForm]);
-  const edit = x => { if (confirmDiscard()) { const d = stripManaged(x); start(x, d, d); setToForm(n => n + 1); } };
+  const edit = x => { if (confirmDiscard()) { const d = draftOf(x); start(x, d, d); setToForm(n => n + 1); } };
   const copy = x => {
     if (!confirmDiscard()) return;
     const f = (spec.fields || []).find(q => q.key === spec.name); const tail = t('form.copy_suffix');
-    const d = { ...stripManaged(x), [spec.name]: `${String(x[spec.name] ?? '').slice(0, Math.max(0, ((f && f.max) || 128) - tail.length))}${tail}`, enabled: false };
+    const d = { ...draftOf(x), [spec.name]: `${String(x[spec.name] ?? '').slice(0, Math.max(0, ((f && f.max) || 128) - tail.length))}${tail}`, enabled: false };
     // (a copy is a new signal: it does not come to sit on the platform's own target or in its category)
     if (tab === 'signals') for (const [k, n] of [['target_id', 'targets'], ['category_id', 'categories']]) if ((lists[n] || []).some(q => q.id === d[k] && reservedRow(n, q))) d[k] = null;
     start(null, d, null); setToForm(n => n + 1);
@@ -305,7 +313,7 @@ export function AdminTab({ tab }) {
     if (jsonText == null) return draft;
     let o; try { o = JSON.parse(jsonText); } catch { o = null; }
     if (!o || typeof o !== 'object' || Array.isArray(o)) { setSummary([t('admin.bad_json')]); setErrs({}); setAdvOpen(true); setFocusTick(n => n + 1); return null; }
-    const was = editing ? stripManaged(base) : {}; const d = { ...was, ...stripManaged(o), ...(keyName in was ? { [keyName]: was[keyName] } : {}) };   // (which row it is: not the JSON's to say)
+    const was = editing ? draftOf(base) : {}; const d = { ...was, ...stripManaged(o), ...(keyName in was ? { [keyName]: was[keyName] } : {}) };   // (which row it is: not the JSON's to say)
     rev.current++; stash.current = {}; setDraft(d); setJsonText(null); setEpoch(e => e + 1); setLocalState({});
     return d;
   };
@@ -334,8 +342,10 @@ export function AdminTab({ tab }) {
     if (tab === 'maintenance') {
       const eff = k => (k in d ? d[k] : editing ? base[k] : undefined); const scope = eff('scope') ?? 'all';
       if (eff('enabled') !== false && (scope === 'all' || scope === 'service_group')) {
-        const n = (lists.signals || []).filter(s => activeSignal(s, lists) && !systemSignal(s, lists) && (scope === 'all' || Number(s.service_group_id) === Number(eff('scope_id')))).length;
-        if (!window.confirm(lists.ready ? t('mw.confirm_wide', { n }) : t('mw.confirm_wide_unknown'))) return;
+        const links = byTarget((lists.service_targets || []).filter(l => l.enabled)); const w = { scope, scope_id: Number(eff('scope_id')) };
+        const mine = (lists.signals || []).filter(s => activeSignal(s, lists) && !systemSignal(s, lists)).map(s => ({ ...s, services: servicesOf(s, links) })).filter(s => scope === 'all' || s.services.includes(w.scope_id));
+        const n = mine.filter(s => applies(w, s)).length; const m = mine.length - n;   // (m: another service has them too)
+        if (!window.confirm(lists.ready ? t(m ? 'mw.confirm_wide_shared' : 'mw.confirm_wide', { n, m }) : t('mw.confirm_wide_unknown'))) return;
       }
     }
     const body = { ...d };
@@ -347,7 +357,7 @@ export function AdminTab({ tab }) {
       const row = await api(editing ? `/api/v1/admin/${tab}/${encodeURIComponent(base[keyName])}` : `/api/v1/admin/${tab}`, { method: editing ? 'PUT' : 'POST', body: JSON.stringify(body) });
       if (!mounted.current) return;   // left the tab while saving: nothing more to do
       if (gen.current !== mine) { r.reload(); return; }   // another row was opened meanwhile: this answer is not about it
-      const saved = stripManaged(row);
+      const saved = draftOf(row);
       setBase(row); setClean(saved); setErrs({}); setSummary([]);
       if (rev.current === at) { stash.current = {}; setDraft(saved); setEpoch(e => e + 1); setSecret(''); setLocalState({}); }
       else if (keyName in saved) setDraft(d => ({ ...d, [keyName]: saved[keyName] }));   // typed on while it was saving: that stays, and stays unsaved — but the row has its name now
@@ -383,7 +393,7 @@ export function AdminTab({ tab }) {
     } finally { if (mounted.current && gen.current === mine) setBusy(false); }
   };
   const presetOf = editing && tab === 'boards' && base.origin !== 'preset' && rows.some(x => x.uid === base.uid && x.has_preset);
-  const takeCurrent = () => { const d = stripManaged(conflict); start(conflict, d, d); r.reload(); };
+  const takeCurrent = () => { const d = draftOf(conflict); start(conflict, d, d); r.reload(); };
 
   // collect the draft once, nothing saved (read-only requests only; the server refuses the rest)
   const test = async () => {
@@ -412,6 +422,7 @@ export function AdminTab({ tab }) {
   const cell = (x, c) => {
     const v = x[c.key];
     if (c.key === '@signals') return t('v.signals', { n: (lists.signals || []).filter(s => (tab === 'targets' ? s.target_id : s.source_id) === x.id).length });
+    if (c.key === '@systems') return t('v.systems', { n: (lists.service_targets || []).filter(l => l.service_group_id === x.id && l.enabled).length });
     if (c.key === '@policy') return (lists.policies || []).some(p => p.signal_id === x.id) ? t('v.policy_set') : t('v.policy_default');
     if (c.key === '@scope') {
       const o = x.scope === 'all' ? null : refRows(SCOPE_LIST[x.scope], { ...lists, signals: lists.signals || [] }, spec).find(q => q.v === x.scope_id);
@@ -425,7 +436,7 @@ export function AdminTab({ tab }) {
     if (c.ref) { const o = refRows(c.ref, { ...lists, signals: lists.signals || [] }, spec).find(q => q.v === v); return o ? o.label : v == null ? t('common.none') : String(v); }
     return String(v ?? '');
   };
-  const nameOf = x => (tab === 'policies' ? cell(x, spec.cols[0]) : x[spec.name]);
+  const nameOf = x => (tab === 'policies' ? cell(x, spec.cols[0]) : tab === 'service_targets' ? `${cell(x, spec.cols[0])} – ${cell(x, spec.cols[1])}` : x[spec.name]);
   const view = jsonText ?? JSON.stringify(draft, null, 2);
   const folded = fields.filter(f => f.fold);
 

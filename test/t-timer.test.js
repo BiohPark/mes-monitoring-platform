@@ -4,6 +4,7 @@
 // baseline, and the JS heap growth stays under a bound (after forced GC).
 const test = require('node:test');
 const assert = require('node:assert');
+const net = require('node:net');
 const { skipNoDb, freshDb, startApp, client, catIds, ADMIN_PW, sleep } = require('./helpers');
 const { skipNoBrowser, ensureBuilt, launch, loggedInPage } = require('./browser');
 
@@ -15,12 +16,16 @@ test('T-TIMER: no timer, fetch, DOM node, listener or memory left behind by any 
   const pool = await freshDb('timer');
   const app = await startApp(pool);
   const browser = await launch();
+  // a server that takes a request and never answers: what asks it is on its way until somebody gives up
+  const mute = net.createServer(s => { open.add(s); s.on('close', () => open.delete(s)); s.on('error', () => {}); s.resume(); }); const open = new Set();
+  await new Promise(r => mute.listen(0, '127.0.0.1', r));
   t.diagnostic(`browser ${browser.version()}`);
   try {
     const c = await client(app.base);
     const cats = await catIds(c);
     const tg = await c.post('/api/v1/admin/targets', { name: 't-timer' });
     const src = await c.post('/api/v1/admin/sources', { source_type: 'http_check', name: 'timer-http', interval_s: 5, timeout_ms: 500, config_json: { url: 'http://127.0.0.1:9/x' } });
+    await c.post('/api/v1/admin/sources', { source_type: 'http_check', name: 'timer-mute', interval_s: 3600, timeout_ms: 120000, enabled: false, config_json: { url: `http://127.0.0.1:${mute.address().port}/x` } });
     const sig = await c.post('/api/v1/admin/signals', { name: 'timer-sig', category_id: cats.app, target_id: tg.id, metric: 'up', source_id: src.id });
     await c.post('/api/v1/admin/boards', { uid: 't-b2', kind: 'board', title: 'B2', definition_json: { widgets: [{ id: 'p', kind: 'platform_status' }] } });
     await c.post('/api/v1/admin/boards', { uid: 't-rot', kind: 'rotation', title: 'Rot', definition_json: { boards: ['t1-summary', 't-b2'], interval_s: 5 } });
@@ -54,7 +59,16 @@ test('T-TIMER: no timer, fetch, DOM node, listener or memory left behind by any 
       await visit('#/admin/policies', '[data-testid=admin-policies] table');
       await page.locator(`#fld-signal_id option[value="${sig.id}"]`).waitFor({ state: 'attached', timeout: 10000 });
       await page.selectOption('#fld-signal_id', String(sig.id)); await seen('[data-testid=policy-preview]');
+      await visit('#/admin/service_targets', '[data-testid=admin-service_targets] table');
+      await visit('#/admin/audit', '[data-testid=audit-rows]');
+      // diagnostics, left while a collection of up to two minutes is on its way
+      await visit('#/admin/diagnostics', '[data-testid=diag-sources]');
+      await page.click('[data-testid=diag-sources] tr:has-text("timer-mute") button');
+      for (let i = 0; i < 100 && !open.size; i++) await sleep(20);
+      assert.strictEqual(open.size, 1, 'the server is collecting');
       await visit('#/admin/users', '[data-testid=admin-users] table');
+      for (let i = 0; i < 100 && open.size; i++) await sleep(20);
+      assert.strictEqual(open.size, 0, 'nobody waits for it any more: the server has given it up too');
     };
 
     await page.goto(`${app.base}/#/admin/users`);
@@ -78,5 +92,5 @@ test('T-TIMER: no timer, fetch, DOM node, listener or memory left behind by any 
     assert.ok(dom1.listeners <= dom0.listeners, `event listeners back to baseline (${dom0.listeners} -> ${dom1.listeners})`);
     assert.ok(dom1.nodes <= dom0.nodes + 10, `DOM nodes back to baseline (${dom0.nodes} -> ${dom1.nodes})`);
     assert.ok(growth < HEAP_LIMIT, `heap growth ${Math.round(growth / 1024)} KiB < ${HEAP_LIMIT / 1024} KiB`);
-  } finally { await browser.close(); await app.close(); await pool.close(); }
+  } finally { await browser.close(); await app.close(); await pool.close(); for (const s of open) s.destroy(); mute.close(); }
 });

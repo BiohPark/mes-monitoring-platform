@@ -83,7 +83,7 @@ test('U3b: the audit screen — address filters, sentences, the fields that diff
     rows = await lines();
     assert.strictEqual(rows.length, 56, '55 updates and the creation');
     assert.strictEqual(await page.locator('[data-testid=audit-more]').count(), 0);
-    assert.match(rows[55], /대상 「line-1」 만듦/);
+    assert.match(rows[55], /시스템 「line-1」 만듦/);
     const ids = await page.locator('[data-testid=audit-rows] > li').evaluateAll(els => els.map(e => e.dataset.id));
     assert.strictEqual(new Set(ids).size, 56, 'no row twice');
 

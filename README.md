@@ -42,8 +42,9 @@ The model, in the order you configure it:
 | Thing | Is |
 |---|---|
 | **target** | what is watched (a server, a system) — a name, no address |
+| **service** | a business service: what stops when something fails. It runs on targets; a target can be part of several services |
 | **source** | one way of asking: type, address, interval, timeout; credentials only as *names* of variables (`MMP_SRC_…`) |
-| **signal** | one number from a source, for a target, in a category (`web_was`, `os`, `db`, `app`), optionally in a service group |
+| **signal** | one number from a source, for a target, in a category (`web_was`, `os`, `db`, `app`); where a query answers a row per drive or line, also which row. It counts for every service its target is part of, or for the one it names |
 | **policy** | when that number is Amber or Red |
 | **state / alert** | what the engine derives; never edited by hand |
 | **board / wall** | which widgets a page shows; a wall account rotates its boards |
@@ -104,9 +105,8 @@ to leave the site.
 
 - Three database logins: a schema owner used only to migrate, a runtime login that is a member of one role and is
   **refused if it has more**, read-only logins for collectors. History tables cannot be updated or deleted by the runtime.
-- SQL collectors run one `SELECT` with a read-only login; HTTP collectors connect only where the allow-list permits
-  (a source configured to `POST` can change its target; a draft test refuses to send one); no collector can
-  name the platform's own secrets.
+- SQL collectors run one `SELECT` with a read-only login; HTTP collectors send `GET` or `HEAD` and nothing else, and
+  connect only where the allow-list permits; no collector can name the platform's own secrets.
 - HTTPS inside the executable; plain HTTP only on loopback or for one named reverse proxy.
 - Sessions in the database, login throttling, same-origin checks on every change, every admin change audited.
 - The build fails on a dependency outside MIT / Apache-2.0 / BSD / ISC; the release carries an SBOM and checksums.

@@ -8,6 +8,7 @@ const fs = require('node:fs');
 const path = require('node:path');
 const { adapters } = require('../src/server/collectors');
 const sqlc = require('../src/server/collectors/sql');
+const { DMV } = require('../src/server/presets');
 const { isReason } = require('../src/server/reasons');
 const { makeClassifier } = require('../src/server/classify');
 const { skipNoDb, freshDb, startApp, client, ensureReader, sql, sleep } = require('./helpers');
@@ -106,6 +107,15 @@ test('T-ADAPTER: validators, result shape, reasons, secrets, limits, deadline an
       const classify = makeClassifier((await lockDb.request().query('SELECT * FROM failure_class_map')).recordset);
       for (const r of literals) if (!/_env$/.test(r) && !adapters.has(r)) assert.strictEqual(classify(type, r, null, null).reason_code, r, `${type}: ${r} is classified as itself`);
     }
+    // a query that meets a lock gives up by itself before its time is out, and says so: the writers are not kept waiting behind it
+    const locked = { ...db, database: 'mmp_t_adapter_lock', query: 'SELECT v FROM lockme', values: { v: 'v' } };
+    const t1 = Date.now();
+    assert.deepStrictEqual((await sqlc.collect(locked, ctx(env, { timeout_ms: 2500 }))).map(x => [x.metric, x.quality, x.reason_code]), [['*', 'collector_fail', 'sql_blocked']]);
+    assert.ok(Date.now() - t1 < 2500, 'before the deadline');
+    // a second statement the guard cannot tell from the first: its rows are not taken for the answer
+    const two = 'SELECT 1 AS v (SELECT 0 AS v)';
+    assert.strictEqual(sqlc.guard(two), null, 'if the guard refuses this one day, find another that gets through');
+    assert.deepStrictEqual((await sqlc.collect({ ...db, query: two, values: { v: 'v' } }, ctx(env))).map(x => [x.metric, x.reason_code]), [['*', 'sql_result_shape']]);
     // the cancelled query leaves the server (the lock it waits for is still held: one that was not cancelled stays)
     const running = async () => (await lockDb.request().query("SELECT COUNT(*) AS n FROM sys.dm_exec_requests r CROSS APPLY sys.dm_exec_sql_text(r.sql_handle) t WHERE t.text LIKE '%FROM lockme%' AND r.session_id <> @@SPID")).recordset[0].n;
     for (let i = 0; i < 25 && await running(); i++) await sleep(200);
@@ -116,6 +126,20 @@ test('T-ADAPTER: validators, result shape, reasons, secrets, limits, deadline an
 test('SQL statement guard: comments and strings cannot hide each other; sequences, open quotes', () => {
   const ok = ['select iif(a > 1, 1, 0) v from t', 'select case when x = 1 then 1 end v from t', 'select [while], [send] from t', 'select 1', 'SELECT a FROM t -- note\n', "select 'a''b; delete', [in]]to] from t", 'with c as (select 1 a) select a from c;', 'select "insert" from t', "select '--' as dash, v from t", 'select 1 /* outer /* inner */ still a comment */'];
   const no = ['SELECT 1 RECEIVE TOP(1) * FROM q', 'select 1 while 1=1 select 1', 'SELECT 1 CHECKPOINT', "SELECT 1 WRITETEXT t.c 0x01 'x'", 'SELECT 1 DISABLE TRIGGER ALL ON DATABASE', 'select 1 -- note\rdelete from t', "select '--' ; delete from t", "select 1 /* ' */ ; drop table t --'", "select 1 -- ' \n; delete from t --'", 'select next value for dbo.seq', 'SELECT NEXT  VALUE\nFOR s', "select 'open", 'select [open', 'select 1 /* open', 'select 1 /* a /* b */ ; delete from t', 'select * into x from t', '', null, {}, 'exec sp_who'];
+  // what people write against an MES database, and must go through
+  ok.push(';WITH c AS (SELECT 1 AS a) SELECT a FROM c;', 'SELECT USE여부, IF상태, SP_QTY FROM dbo.SP_STOCK', 'SELECT a FROM t UNION ALL SELECT b FROM u EXCEPT SELECT c FROM w', 'SELECT (SELECT MAX(x) FROM u) AS m FROM t WHERE a IN (SELECT a FROM w)',
+    'WITH c AS (SELECT 1 AS a), d AS (SELECT a FROM c) SELECT a FROM d', "SELECT n.value('(a)[1]', 'int') AS v FROM dbo.TB_IF CROSS APPLY dbo.TB_IF.MSG.nodes('/r') AS r(n)", 'SELECT COUNT(*) AS v FROM MES.dbo.T_LOT WITH (NOLOCK)',
+    'SELECT a FROM t ORDER BY a OFFSET 5 ROWS FETCH NEXT 5 ROWS ONLY', "SELECT N'\u200b' AS v", 'SELECT\u00a01 AS v', ...Object.values(DMV).map(p => p.query));
+  // a lock word that is not a hint; the methods of an xml column named in full; the name of a file function where it is only a text
+  ok.push('SELECT 1 AS rowlock', 'SELECT rowlock, a FROM t', 'SELECT a FROM t AS tablock WHERE a = 1', "SELECT dbo.T.MSG.value('(/a)[1]', 'int') AS v FROM dbo.T", "SELECT x.T.MSG.value(N'(/a)[1]', 'int') AS v FROM x.T", "SELECT 'fn_trace_gettable' AS v");
+  no.push('SELECT a FROM t WITH (INDEX = 1 HOLDLOCK)', 'SELECT a FROM t WITH (INDEX(ix_a, ix_b) XLOCK)', 'SELECT a FROM t WITH (NOLOCK HOLDLOCK)', 'SELECT a FROM t WITH (INDEX(1) TABLOCK)', 'SELECT a FROM t OPTION (TABLE HINT(t, UPDLOCK))', 'SELECT a FROM srv.db.dbo.value (NOLOCK)', 'SELECT a FROM srv.db.dbo.query (n)',
+    "SELECT * FROM sys.[fn_xe_file_target_read_file](N'x', NULL, NULL, NULL)", "SELECT * FROM sys.[FN_GET_AUDIT_FILE](N'x', NULL, NULL)", "SELECT * FROM \"fn_trace_gettable\"(N'x', 1)");
+  // two statements without a semicolon; a second one that is no SELECT; lock hints; another server; files read by the server's own account;
+  // a character nobody sees, which the server takes for a blank
+  no.push('SELECT TOP 1 q AS v FROM a WHERE d = 1 SELECT 0 AS v', 'WITH c AS (SELECT 1 AS a) SELECT a FROM c SELECT 2 AS a', 'SELECT 1AS v SELECT 2AS v', "SELECT 1 AS n SETUSER N'x'", 'SELECT 1 AS n OPEN SYMMETRIC KEY k DECRYPTION BY CERTIFICATE c', "SELECT 1 AS n END CONVERSATION 'x'", 'SELECT 1DELETE FROM t',
+    'SELECT a FROM t WITH (HOLDLOCK)', 'SELECT a FROM t WITH (NOLOCK, TABLOCKX)', 'SELECT a FROM t (UpdLock)', 'SELECT a FROM t WITH (/* x */ serializable)', 'SELECT a FROM t WITH (READCOMMITTEDLOCK)',
+    'SELECT a FROM srv.db.dbo.t', 'SELECT a FROM [srv].[db].[dbo].[t]', 'SELECT a FROM srv...t', 'SELECT a FROM srv . db /* x */ . dbo . t', 'SELECT a FROM srv.db..t (NOLOCK)', 'SELECT a FROM 서버.db.dbo.t', 'SELECT a FROM srv.db.dbo.value', 'SELECT LOT.dbo.T.QTY FROM LOT.dbo.T',
+    "SELECT * FROM sys.fn_xe_file_target_read_file(N'x', NULL, NULL, NULL)", "SELECT * FROM fn_trace_gettable(N'x', 1)", 'SELECT a FROM srv\u0001.db.dbo.t', 'SELECT NEXT\u200bVALUE\u200bFOR s', 'SELECT\u00851 AS v');
   for (const q of ok) assert.strictEqual(sqlc.guard(q), null, q);
   // a measured SQL value: numbers, numeric text, bit — never an empty string, text, a date or binary (C4)
   for (const [v, want] of [[5, 5], ['7.5', 7.5], [' 3 ', 3], [true, 1], [false, 0], [10n, 10], ['', null], ['  ', null], ['n/a', null], [null, null], [undefined, null], [new Date(), null], [Buffer.from('1'), null], [NaN, null], ['1e999', null], [{}, null]]) assert.strictEqual(sqlc.numberOf(v), want, String(v));

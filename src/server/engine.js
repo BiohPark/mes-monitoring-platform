@@ -7,8 +7,10 @@ const { sql, expressLimitBytes, storeDown } = require('./db');
 const rag = require('./rag');
 const { adapters } = require('./collectors');
 const { makeClassifier } = require('./classify');
-const { createAlerts } = require('./alerts');
+const { createAlerts, evalKeyOf } = require('./alerts');
 const { activeFor, startOf } = require('./maintenance');
+const { byTarget, servicesOf, pickSample } = require('./services');
+const { LINKS } = require('./maint-view');
 const { writerLock, adminLock } = require('./retention');
 const { whole } = require('./settings');
 const { createPerf } = require('./perf');
@@ -91,20 +93,20 @@ function createEngine({ pool, log = () => {}, now = () => new Date(), env = proc
   let generation = 0; let resultSeq = 0;   // S-29: every result is (generation, seq); generation rises on every start
 
   async function ensureSelfSignal(req = () => pool.request()) {
-    selfSignalId = await ensurePlatformSignal(req, SELF, 1);
-    capSignalId = await ensurePlatformSignal(req, CAP, null, 70);   // the row matches CAP_POLICY (the engine evaluates with CAP_POLICY)
+    selfSignalId = await ensurePlatformSignal(req, SELF, SELF_POLICY);   // (the rows say what the engine evaluates with)
+    capSignalId = await ensurePlatformSignal(req, CAP, CAP_POLICY);
     return selfSignalId;
   }
   // the platform's own signals (created at start, not by the migration: a new one needs no new 001)
-  async function ensurePlatformSignal(req, SIG, redOn, amberOn = null) {
-    const r = await req().input('t', sql.NVarChar(128), SIG.target).input('c', sql.NVarChar(32), SIG.category).input('m', sql.NVarChar(64), SIG.metric).input('n', sql.NVarChar(128), SIG.name).input('ro', sql.Float, redOn).input('ao', sql.Float, amberOn).batch(`
+  async function ensurePlatformSignal(req, SIG, P) {
+    const r = await req().input('t', sql.NVarChar(128), SIG.target).input('c', sql.NVarChar(32), SIG.category).input('m', sql.NVarChar(64), SIG.metric).input('n', sql.NVarChar(128), SIG.name).input('ro', sql.Float, P.red_on).input('ao', sql.Float, P.amber_on).input('tf', sql.NVarChar(8), P.target_fail_state).batch(`
       IF NOT EXISTS (SELECT 1 FROM target WHERE name = @t) INSERT target (name, kind) VALUES (@t, 'platform');
       DECLARE @tid int = (SELECT id FROM target WHERE name = @t), @cid int = (SELECT id FROM signal_category WHERE code = @c);
       IF NOT EXISTS (SELECT 1 FROM signal WHERE category_id = @cid AND target_id = @tid AND metric = @m)
         INSERT signal (name, category_id, target_id, metric, source_id, stale_after_s) VALUES (@n, @cid, @tid, @m, NULL, 0);
       DECLARE @sid int = (SELECT id FROM signal WHERE category_id = @cid AND target_id = @tid AND metric = @m);
       IF NOT EXISTS (SELECT 1 FROM rag_policy WHERE signal_id = @sid)
-        INSERT rag_policy (signal_id, direction, amber_on, red_on, inclusive, enter_n, exit_n, gray_escalate_s) VALUES (@sid, 'high', @ao, @ro, 1, 1, 1, 0);
+        INSERT rag_policy (signal_id, direction, amber_on, red_on, inclusive, enter_n, exit_n, target_fail_state, gray_escalate_s) VALUES (@sid, 'high', @ao, @ro, 1, 1, 1, @tf, 0);
       SELECT @sid AS id;`);
     return r.recordset[0].id;
   }
@@ -134,6 +136,10 @@ function createEngine({ pool, log = () => {}, now = () => new Date(), env = proc
     // (the exact spelling too: the screens compare it as text)
     if (!target.enabled || target.name !== SELF.target) await put('target', target, `enabled = 1, name = N'${SELF.target}'`);
     for (const [SIG, s] of own) {
+      // (its thresholds are the engine's: the row is what the chart draws its lines from)
+      const P = SIG === CAP ? CAP_POLICY : SELF_POLICY; const lit = v => (v == null ? 'NULL' : typeof v === 'string' ? `'${v}'` : Number(v));
+      const pol = (await req().input('id', sql.Int, s.id).query('SELECT * FROM rag_policy WITH (UPDLOCK) WHERE signal_id = @id')).recordset[0];
+      if (pol && Object.keys(P).some(k => pol[k] !== P[k])) await put('rag_policy', pol, `${Object.keys(P).map(k => `${k} = ${lit(P[k])}`).join(', ')}, version = version + 1`);
       const fed = s.source_id != null;
       if (!s.enabled || fed || s.stale_after_s !== 0 || s.hold_reason != null || s.metric !== SIG.metric) await put('signal', s, `enabled = 1, source_id = NULL, stale_after_s = 0, hold_reason = NULL, metric = N'${SIG.metric}'${fed ? ', config_version = config_version + 1' : ''}`);
       const st = (await req().input('id', sql.Int, s.id).query('SELECT * FROM signal_state WITH (UPDLOCK, ROWLOCK) WHERE signal_id = @id')).recordset[0];
@@ -168,18 +174,55 @@ function createEngine({ pool, log = () => {}, now = () => new Date(), env = proc
     // signals before sources: a source changed in between makes its signals' versions newer than the ones read here,
     // so results collected with the new source configuration fail the version check (dropped), never the other way
     const signals = await pool.request().query(`SELECT s.id, s.config_version, s.name, s.category_id, c.code AS category, s.target_id, t.name AS target_name, t.enabled AS target_enabled,
-          s.metric, s.source_id, s.stale_after_s, s.hold_reason, s.enabled, src.enabled AS source_enabled, s.service_group_id,
+          s.metric, s.instance, s.source_id, s.stale_after_s, s.hold_reason, s.enabled, src.enabled AS source_enabled, s.service_group_id,
           p.direction, p.amber_on, p.red_on, p.inclusive, p.enter_n, p.exit_n, p.target_fail_state, p.gray_escalate_s, p.id AS policy_id
         FROM signal s JOIN signal_category c ON c.id = s.category_id JOIN target t ON t.id = s.target_id LEFT JOIN rag_policy p ON p.signal_id = s.id
           LEFT JOIN source src ON src.id = s.source_id`);
-    const [sources, states, fcm, windows] = await Promise.all([
+    const [sources, states, fcm, holds] = await Promise.all([
       pool.request().query('SELECT * FROM source'),
       pool.request().query('SELECT * FROM signal_state'),
       pool.request().query('SELECT * FROM failure_class_map'),
-      pool.request().query('SELECT id, scope, scope_id, kind, start_utc, end_utc, weekdays, local_start, duration_min, tz, enabled FROM maintenance_window WHERE enabled = 1'),
+      readHolds(pool.request()),
     ]);
     const st = new Map(states.recordset.map(r => [r.signal_id, r]));
-    return { sources: new Map(sources.recordset.map(r => [r.id, r])), signals: signals.recordset, states: st, classify: makeClassifier(fcm.recordset), windows: windows.recordset };
+    return { sources: new Map(sources.recordset.map(r => [r.id, r])), signals: placed(signals.recordset, holds), states: st, classify: makeClassifier(fcm.recordset), holds };
+  }
+
+  // The maintenance windows, and which service every system belongs to (what a service's window applies to). Read with the
+  // configuration, and asked for once more under the storage writer lock, which the saves of both take: a window that was
+  // saved, or a system that got its own service, while the sources were being waited for must not come too late to keep an
+  // alert from opening. HOLDS_AT is what tells that something was saved: no row is deleted, and every save moves its
+  // updated_utc on (it is read before the rows: a save in between is found at the next look). READPAST: rows that are being
+  // written and are not saved yet — an import that only creates runs without the storage lock — do not hold up the engine.
+  // Windows that are over are left out: they are kept for good, and this is asked for every signal in every cycle.
+  const HOLDS_AT = [['maintenance_window', "WHERE enabled = 1 AND (kind = 'weekly' OR end_utc > DATEADD(day, -1, SYSUTCDATETIME()))"], ['service_target', '']]
+    .map(([x, where]) => `(SELECT CONCAT(COUNT_BIG(*), ':', SUM(DATEDIFF_BIG(millisecond, '2020-01-01', updated_utc))) FROM ${x} WITH (READPAST) ${where})`).join(" + '/' + ");
+  // locked: asked under the storage lock, where such an import must not be waited for (it waits for that lock to commit)
+  async function readHolds(req, { locked = false } = {}) {
+    const [at, windows, links] = (await req.query(`SELECT ${HOLDS_AT} AS holds_at;
+      SELECT id, scope, scope_id, kind, start_utc, end_utc, weekdays, local_start, duration_min, tz, enabled FROM maintenance_window WHERE enabled = 1; ${locked ? LINKS.replace('FROM service_target', 'FROM service_target WITH (READPAST)') : LINKS}`)).recordsets;
+    return { at: at[0].holds_at, windows, index: byTarget(links) };
+  }
+  const placed = (signals, holds) => { for (const x of signals) x.services = servicesOf(x, holds.index); return signals; };
+  // S-30: held by its hold_reason, else by a maintenance window active at the cycle time (the earliest-started one, then
+  // the lowest id, is recorded)
+  const holdOf = (cfg, s, ts) => {
+    if (s.hold_reason) return { by: 'hold', windowId: null };
+    const wins = activeFor(cfg.holds.windows, s, ts.getTime()).map(w => ({ id: w.id, start: startOf(w, ts.getTime()) })).sort((a, b) => a.start - b.start || a.id - b.id);
+    return wins.length ? { by: 'maintenance', windowId: wins[0].id } : { by: null, windowId: null };
+  };
+  // a signal as it is saved now, asked under the lock: what it means, whether it is on, and what holdNow goes by
+  const savedNow = async (req, id) => (await req().input('id', sql.Int, id).query(`SELECT s.config_version, s.hold_reason, s.service_group_id, s.enabled, t.enabled AS target_enabled, s.source_id, src.enabled AS source_enabled, SYSUTCDATETIME() AS now_utc, ${HOLDS_AT} AS holds_at
+    FROM signal s JOIN target t ON t.id = s.target_id LEFT JOIN source src ON src.id = s.source_id WHERE s.id = @id`)).recordset[0] || null;
+  // the hold as it is saved now. row: savedNow's (with the database's time then). ts is when the cycle began to write; with many signals this one's turn comes later, and a
+  // window that somebody started "now" in between — by the database's clock, which may be ahead of ours — begins after ts:
+  // it holds as well (one that ran at ts and is over holds this once more)
+  async function holdNow(req, cfg, s, ts, row) {
+    if (row.holds_at !== cfg.holds.at) { cfg.holds = await readHolds(req(), { locked: true }); placed(cfg.signals, cfg.holds); }
+    s.hold_reason = row.hold_reason;
+    if (s.service_group_id !== row.service_group_id) { s.service_group_id = row.service_group_id; placed([s], cfg.holds); }
+    const h = holdOf(cfg, s, ts); const at = new Date(Math.max(now().getTime(), row.now_utc.getTime()));
+    return h.by || at <= ts ? h : holdOf(cfg, s, at);
   }
 
   const policyOf = s => (s.policy_id == null ? { ...DEFAULT_POLICY } : {
@@ -367,7 +410,6 @@ function createEngine({ pool, log = () => {}, now = () => new Date(), env = proc
     if (alerting) await alerts.onTransition(req, signal, tr, notes);
   }
 
-  const evalKeyOf = signal => `${alerts.dedupKey(signal)}#v${signal.config_version ?? 1}`;   // what the state was built on
   async function apply(req, notes, signal, prev, result) {
     let next = result.next;
     const key = evalKeyOf(signal);
@@ -652,11 +694,6 @@ function createEngine({ pool, log = () => {}, now = () => new Date(), env = proc
     for (const s of cfg.signals) {
       if (s.id === selfSignalId || s.id === capSignalId) continue;   // the platform's own signals: evaluated below, never held
       const prev = cfg.states.get(s.id) || null;
-      // S-30: held by its hold_reason, else by a maintenance window active at the cycle time (the earliest-started one,
-      // then the lowest id, is recorded)
-      const wins = s.hold_reason ? [] : activeFor(cfg.windows, s, ts.getTime()).map(w => ({ id: w.id, start: startOf(w, ts.getTime()) })).sort((a, b) => a.start - b.start || a.id - b.id);
-      const heldBy = s.hold_reason ? 'hold' : wins.length ? 'maintenance' : null;
-      const windowId = heldBy === 'maintenance' ? wins[0].id : null;
       if (down) { unfinished.add(s.id); if (!active(s)) offPending.add(s.id); continue; }
       if (!active(s)) {   // switched off: no collection, no notification; open alerts close and the state starts over when back on
         const why = !s.enabled ? 'signal_disabled' : !s.target_enabled ? 'target_disabled' : 'source_disabled';
@@ -666,14 +703,14 @@ function createEngine({ pool, log = () => {}, now = () => new Date(), env = proc
         try {
           await inTx(async (req, notes) => {
             // decided again under the lock: switched back on while this cycle waited -> nothing to do here
-            const now2 = (await req().input('id', sql.Int, s.id).query(`SELECT s.enabled, t.enabled AS te, src.enabled AS se, s.source_id FROM signal s JOIN target t ON t.id = s.target_id
-              LEFT JOIN source src ON src.id = s.source_id WHERE s.id = @id`)).recordset[0];
-            if (now2 && now2.enabled && now2.te && (now2.source_id == null || now2.se)) return;
+            const now2 = await savedNow(req, s.id);
+            if (now2 && active(now2)) return;
             const cur = await restate(req, s, (await req().input('id', sql.Int, s.id).query('SELECT * FROM signal_state WITH (UPDLOCK, ROWLOCK) WHERE signal_id = @id')).recordset[0] || null, ts);
             if (cur && !(cur.state === 'gray' && cur.gray_kind === 'unknown' && cur.last_reason_code === why && !cur.hold_kind)) {
               const r = rag.forceGray(cur, 'unknown', why, ts); await apply(req, notes, s, cur, { ...r, next: { ...r.next, hold_kind: null, hold_window_id: null } });
             }
-            await alerts.closeFor(req, s, why, ts, (cur && cur.hold_kind) || heldBy ? null : notes);   // off wins over a hold; silent when held
+            const held = now2 ? (await holdNow(req, cfg, s, ts, now2)).by : null;
+            await alerts.closeFor(req, s, why, ts, (cur && cur.hold_kind) || held ? null : notes);   // off wins over a hold; silent when held
           });
           offPending.delete(s.id);
         } catch (e) { saveFailed++; offPending.add(s.id); log({ event: 'signal_eval_failed', signal_id: s.id, code: e.code || e.name }); noteFail(s, e, null, false); }
@@ -695,8 +732,10 @@ function createEngine({ pool, log = () => {}, now = () => new Date(), env = proc
           // S-29, under the storage writer lock: the signal still means what this cycle read (else its results are
           // dropped and it waits for the next cycle), and the state is read again (a retried transaction sees what an
           // earlier attempt committed)
-          const ver = (await req().input('id', sql.Int, s.id).query('SELECT config_version FROM signal WHERE id = @id')).recordset[0];
-          if (!ver || ver.config_version !== (s.config_version ?? 1)) { att.disc++; return null; }
+          // (switched off meanwhile, itself, its system or its source: nothing opens for it any more; the next cycle closes what is open)
+          const ver = await savedNow(req, s.id);
+          if (!ver || ver.config_version !== (s.config_version ?? 1) || !active(ver)) { att.disc++; return null; }
+          const { by: heldBy, windowId } = await holdNow(req, cfg, s, ts, ver);
           const row = (await req().input('id', sql.Int, s.id).query('SELECT * FROM signal_state WITH (UPDLOCK, ROWLOCK) WHERE signal_id = @id')).recordset[0] || null;
           let base = await restate(req, s, row, ts, mine);
           const wasHeld = !!(base && base.hold_kind);
@@ -782,8 +821,7 @@ function createEngine({ pool, log = () => {}, now = () => new Date(), env = proc
                 cursor = { last_gen: r.gen, last_seq: r.seq };
                 if (r.keys && r.keys.get(s.id) !== evalKey) { att.disc++; continue; }   // collected for another target, metric or meaning
                 const out = r.samples;
-                let one = out.find(x => x.metric === '*') || out.find(x => x.metric === s.metric);
-                if (!one) one = { value: null, quality: 'collector_fail', reason_code: src.source_type === 'sql_scan' ? 'sql_result_shape' : 'http_body_parse' };
+                const one = pickSample(out, s, src.source_type);
                 const at = r.ts_utc || ts;
                 let sample = { ts_utc: at, value: one.quality === 'ok' ? one.value : null, quality: 'ok', reason_code: null };
                 if (one.quality !== 'ok') {

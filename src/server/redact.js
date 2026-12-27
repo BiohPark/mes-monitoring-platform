@@ -30,8 +30,14 @@ function maskDriver(u) {
 function maskUrls(s) {
   if (!s.includes('://')) return s;
   const u = s.replace(/^\s*[a-z][a-z0-9+.:-]{0,60}:\/\//i.test(s) ? /:\/\/[^/?#]*@/g : /:\/\/[^/?#\s]*@/g, '://***@');
-  if (/^\s*https?:\/\//i.test(u)) return maskUrl(u);
-  return u.replace(/https?:\/\/[^ \t\r\n]+|:\/\/.*/gis, x => (x[0] === ':' ? maskDriver(x) : maskUrl(x)));
+  // (a web address in front goes to its end or to the next address, which is masked by its own rule)
+  let out = ''; let rest = u;
+  while (/^\s*https?:\/\//i.test(rest)) {
+    const at = rest.indexOf('://') + 3; const i = rest.slice(at).search(/\s[a-z][a-z0-9+.:-]{0,60}:\/\//i);
+    if (i < 0) return out + maskUrl(rest);
+    out += maskUrl(rest.slice(0, at + i)); rest = rest.slice(at + i);
+  }
+  return out + rest.replace(/https?:\/\/[^ \t\r\n]+|:\/\/.*/gis, x => (x[0] === ':' ? maskDriver(x) : maskUrl(x)));
 }
 
 // values under secret-looking keys become "***"; a text value that is itself JSON (a row stored with its JSON columns
@@ -57,6 +63,9 @@ function maskText(text) {
   try { return maskDeep(JSON.parse(text)); } catch { return '(unreadable)'; }
 }
 
+// a stored text that is shown as it is (a name): an address in it without what stands before its "@"
+const maskPlain = v => (typeof v === 'string' ? maskUrls(v) : v);
+
 // For a copy that leaves the site: which fields differ, by name only — and only names this product gives its fields
 // (a configuration object's own keys can be anything a person typed).
 function changedKeys(before, after, known) {
@@ -74,4 +83,4 @@ function csvCell(v) {
   return /[",\r\n]/.test(s) ? `"${s.replace(/"/g, '""')}"` : s;
 }
 
-module.exports = { SECRETISH, secretKey, hasSecret, maskDeep, maskText, changedKeys, csvCell };
+module.exports = { SECRETISH, secretKey, hasSecret, maskDeep, maskText, maskPlain, changedKeys, csvCell };

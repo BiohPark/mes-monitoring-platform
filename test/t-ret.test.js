@@ -168,9 +168,10 @@ test('S-29: late samples, retry cursor, config version, one storage writer', { s
     // the meaning changes after the cycle read it: the result is dropped, nothing is written for the old meaning
     fake.setMode('ok');
     // (the engine's transaction reads the version; another connection changes it just before — not blocked by the applock)
+    const VERSION = /^SELECT s\.config_version[\s\S]* WHERE s\.id = @id$/;
     const query0 = sql.Request.prototype.query; let bumped = false;
     sql.Request.prototype.query = function (text, ...a) {
-      if (!bumped && /SELECT config_version FROM signal WHERE id = @id/.test(text)) { bumped = true; return pool.request().query(`UPDATE signal SET config_version = config_version + 1 WHERE id = ${sig.id}`).then(() => query0.call(this, text, ...a)); }
+      if (!bumped && VERSION.test(text)) { bumped = true; return pool.request().query(`UPDATE signal SET config_version = config_version + 1 WHERE id = ${sig.id}`).then(() => query0.call(this, text, ...a)); }
       return query0.call(this, text, ...a);
     };
     let res; try { res = await app.engine.runCycle({ force: true }); } finally { sql.Request.prototype.query = query0; }

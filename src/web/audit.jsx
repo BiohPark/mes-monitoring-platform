@@ -59,18 +59,20 @@ export function AuditPage({ query }) {
   const at = /^[1-9]\d{0,17}$/.test(query.at || '') ? query.at : null;
   const key = JSON.stringify([f, at]);
   const [st, setSt] = useState({ key: null, rows: [], next: null, more: false, error: null, busy: false });
-  const seq = useRef(0); const keyRef = useRef(key); keyRef.current = key;
+  const seq = useRef(0); const ctl = useRef(null); const keyRef = useRef(key); keyRef.current = key;
   const load = (before, prev) => {
     const n = ++seq.current;
+    if (ctl.current) ctl.current.abort();
+    ctl.current = new AbortController();
     setSt(s => ({ ...s, key, rows: prev, busy: true, error: null, ...(prev.length ? {} : { next: null, more: false }) }));   // (a first page owes nothing to the list before it)
     const qs = new URLSearchParams({ ...f, limit: String(PAGE), ...(before ? { before_id: before } : {}) });
-    api(`/api/v1/admin/audit?${qs}`, { raw: 'json' }).then(r => {
+    api(`/api/v1/admin/audit?${qs}`, { raw: 'json', signal: ctl.current.signal }).then(r => {
       const rows = r.data;
       if (n === seq.current) setSt({ key, rows: [...prev, ...rows], next: r.headers.get('x-next-before-id'), more: r.headers.get('x-has-more') === 'true', error: null, busy: false });
     }, e => { if (n === seq.current) setSt(s => ({ ...s, busy: false, error: e })); });
   };
   // a new address starts over (an answer for the one before is dropped)
-  useEffect(() => { load(at ? String(BigInt(at) + 1n) : null, []); return () => { seq.current++; }; }, [key]);   // eslint-disable-line react-hooks/exhaustive-deps
+  useEffect(() => { load(at ? String(BigInt(at) + 1n) : null, []); return () => { seq.current++; if (ctl.current) ctl.current.abort(); }; }, [key]);   // eslint-disable-line react-hooks/exhaustive-deps
   const rows = st.key === key ? st.rows : [];
 
   // --- the filter form: what is typed stays here until it is asked for; times are typed in the display zone

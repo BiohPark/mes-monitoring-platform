@@ -26,6 +26,7 @@ GRANT INSERT, UPDATE ON dbo.board TO mmp_runtime;
 GRANT INSERT, UPDATE ON dbo.app_user TO mmp_runtime;
 GRANT INSERT, UPDATE ON dbo.setting TO mmp_runtime;
 GRANT INSERT, UPDATE ON dbo.service_group TO mmp_runtime;
+GRANT INSERT, UPDATE ON dbo.service_target TO mmp_runtime;
 GRANT INSERT, UPDATE ON dbo.maintenance_window TO mmp_runtime;
 -- live state
 GRANT INSERT, UPDATE ON dbo.signal_state TO mmp_runtime;

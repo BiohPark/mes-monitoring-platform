@@ -113,7 +113,7 @@ test('U2b: quick maintenance from the signal page, the banner, the screen (later
     const adm = await loggedInPage(browser, app.base, 'admin', require('./helpers').ADMIN_PW);
     await c.post('/api/v1/admin/maintenance', { name: '야간 배치', reason: '정기 작업', scope: 'target', scope_id: tg.id, kind: 'once', start_utc: new Date(Date.now() + 20 * 60e3).toISOString(), end_utc: new Date(Date.now() + 80 * 60e3).toISOString() });
     await adm.goto(`${app.base}/#/maintenance`); await adm.locator('[data-testid=mw-coming] li').waitFor();
-    assert.match(await adm.innerText('[data-testid=mw-coming] li'), /^야간 배치 · 대상 「press-1」 · .* ~ .* · 적용 1개 · admin · 정기 작업$/);
+    assert.match(await adm.innerText('[data-testid=mw-coming] li'), /^야간 배치 · 시스템 「press-1」 · .* ~ .* · 적용 1개 · admin · 정기 작업$/);
     assert.match(await adm.innerText('[data-testid=mw-band-soon]'), /^1시간 안에 시작하는 점검 1건 · .*\d\d:\d\d$/);
     assert.deepStrictEqual(await adm.locator('[data-testid=mw-scope] option').evaluateAll(os => os.map(o => o.value)), ['signal', 'target']);
     assert.strictEqual(await adm.getAttribute('[data-testid=mw-admin]', 'href'), '#/admin/maintenance');

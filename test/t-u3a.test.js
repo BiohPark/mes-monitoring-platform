@@ -66,7 +66,7 @@ test('U3a: forms end to end — test collection, save, next cycle; field errors;
     assert.strictEqual((await api('/api/v1/admin/sources'))[0].timeout_ms, 4000);
 
     // --- target, signal and policy by form; the next cycle collects and judges
-    await page.click('nav[aria-label="관리 항목"] a:text-is("대상")'); await seen('[data-testid=admin-targets] table');
+    await page.click('nav[aria-label="관리 항목"] a:text-is("시스템")'); await seen('[data-testid=admin-targets] table');
     await page.fill('#fld-name', 'e2e-target'); await save(); await saved();
     const tg = (await api('/api/v1/admin/targets')).find(x => x.name === 'e2e-target');
     await page.click('nav[aria-label="관리 항목"] a:text-is("신호")'); await seen('[data-testid=admin-signals] table');
@@ -93,6 +93,12 @@ test('U3a: forms end to end — test collection, save, next cycle; field errors;
     await page.click('button:text-is("지금 한 번 수집")');
     await seen('[data-testid=draft-test] ul.would [data-state=red]');
     assert.match(await page.innerText('[data-testid=draft-test] ul.would'), /이 값 하나만 보면\s*위험\s*e2e queue/);
+    // a signal that reads something this answer does not have: said by name
+    const lost = await c.post('/api/v1/admin/signals', { name: 'e2e lost', category_id: cats.app, target_id: tg.id, source_id: src.id, metric: 'depth' });
+    await page.click('button:text-is("지금 한 번 수집")');
+    await seen('[data-testid=draft-test] [data-testid=probe-missing] li:has-text("e2e lost"):has(code:text-is("depth"))');
+    assert.strictEqual(await page.locator('[data-testid=probe-missing] li').count(), 1, 'the other one has its value');
+    await c.put(`/api/v1/admin/signals/${lost.id}`, { enabled: false });
 
     // --- what the form does not show is sent back as it was: no new meaning of the signals for a change of the name
     const cfg = { url, x_note: { owner: 'line-a', n: [1, 2] }, conditions: [{ field: 'body.queue', op: '>=', value: '2', note: 'text operand' }, { field: 'status', op: '==', value: 200 }, { field: 'body.missing', op: '==', value: null }, { field: 'body.status', op: 'contains' }], values: { queue: 'body.queue' } };
@@ -108,6 +114,25 @@ test('U3a: forms end to end — test collection, save, next cycle; field errors;
     assert.strictEqual(JSON.stringify(src.config_json), JSON.stringify(cfg), 'byte for byte, key order included');
     assert.deepStrictEqual(src.failure_overrides_json, { http_auth: 'target' });
     assert.strictEqual(await version(), v0, 'the signals keep their meaning');
+
+    // --- a source saved under an earlier release, with a body next to a method that sends none: the form saves it without
+    // that body, and its signals go on (nothing else was asked than before)
+    await pool.request().input('id', sql.Int, src.id).query(`UPDATE source SET config_json = JSON_MODIFY(JSON_MODIFY(config_json, '$.method', 'GET'), '$.body', '{}') WHERE id = @id`);
+    await open('sources');
+    await page.click('button[aria-label="고치기: e2e-http renamed"]');
+    await page.fill('#fld-timeout_ms', '4500'); await save(); await saved();
+    src = (await api('/api/v1/admin/sources'))[0];
+    assert.deepStrictEqual([src.timeout_ms, src.config_json.method, 'body' in src.config_json, await version()], [4500, 'GET', false, v0]);
+    // with POST nothing of it is changed unseen: as it is, it can only be switched off
+    await pool.request().input('id', sql.Int, src.id).query(`UPDATE source SET config_json = JSON_MODIFY(JSON_MODIFY(config_json, '$.method', 'POST'), '$.body', 'x') WHERE id = @id`);
+    await open('sources');
+    await page.click('button[aria-label="고치기: e2e-http renamed"]');
+    await save(); await seen('[data-field="config_json.method"] .err');
+    await page.uncheck('#fld-enabled'); await save(); await saved();
+    src = (await api('/api/v1/admin/sources'))[0];
+    assert.deepStrictEqual([src.enabled, src.config_json.method, src.config_json.body, await version()], [false, 'POST', 'x', v0]);
+    src = await c.put(`/api/v1/admin/sources/${src.id}`, { enabled: true, timeout_ms: 4000, config_json: cfg });
+    await open('sources'); await page.click('button[aria-label="고치기: e2e-http renamed"]');
     // one operand edited: only that one changes, and keeps the type chosen for it
     await page.fill('[data-field="config_json.conditions"] input[aria-label="값"] >> nth=1', '201'); await save(); await saved();
     src = (await api('/api/v1/admin/sources'))[0];
@@ -126,7 +151,7 @@ test('U3a: forms end to end — test collection, save, next cycle; field errors;
     assert.strictEqual((await api('/api/v1/admin/sources')).length, 1);
     let asked = 0;
     page.once('dialog', d => { asked++; d.dismiss(); });
-    await page.click('nav[aria-label="관리 항목"] a:text-is("대상")');
+    await page.click('nav[aria-label="관리 항목"] a:text-is("시스템")');
     await sleep(200);
     assert.deepStrictEqual([asked, await hash(), await val('#fld-name')], [1, '#/admin/sources', 'e2e-http (복사)'], 'asked, and stayed');
     page.once('dialog', d => { asked++; d.dismiss(); });
@@ -136,7 +161,7 @@ test('U3a: forms end to end — test collection, save, next cycle; field errors;
     const copyRow = (await api('/api/v1/admin/sources')).find(x => x.name === 'e2e-http (복사)');
     assert.deepStrictEqual([copyRow.enabled, copyRow.config_json], [false, { url, values: { queue: 'body.queue' } }]);
     await seen('[data-testid=admin-sources] tbody tr.off:last-child');   // switched-off rows come last, dimmed (once the list has been read again)
-    await page.click('nav[aria-label="관리 항목"] a:text-is("대상")'); await seen('[data-testid=admin-targets] table');
+    await page.click('nav[aria-label="관리 항목"] a:text-is("시스템")'); await seen('[data-testid=admin-targets] table');
     assert.strictEqual(asked, 2, 'nothing unsaved after a save: not asked');
 
     // --- advanced JSON: applied to the fields, then saved; text that is not JSON is refused and loses nothing
@@ -171,7 +196,7 @@ test('U3a: forms end to end — test collection, save, next cycle; field errors;
     await page.uncheck('#fld-enabled');
     assert.match(await page.innerText('[data-testid=off-note]'), /신호 1개의 수집·판정이 멈추고/);
     await page.check('#fld-enabled');
-    assert.match(await page.innerText(`[data-testid=admin-targets] tr:has(td:text-is("e2e-target"))`), /신호 1개/);
+    assert.match(await page.innerText(`[data-testid=admin-targets] tr:has(td:text-is("e2e-target"))`), /신호 2개/);   // (the list counts the one that is switched off as well)
 
     // --- threshold preview: the lines follow the form; the counts are asked for and say when they are out of date
     const now = Date.now();

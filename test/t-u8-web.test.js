@@ -46,7 +46,7 @@ test('U8: phone lists, wall lists, the chart line, words for codes, diagnostics,
       assert.ok(r.over && /gradient/.test(r.shade), `${h}: there is more to scroll to, and it shows`);
       }
     }
-    assert.deepStrictEqual((await page.locator('main .scroll').nth(1).locator('thead th').allInnerTexts()).slice(0, 3), ['신호', '사유', '대상'], 'the list of unknowns too');
+    assert.deepStrictEqual((await page.locator('main .scroll').nth(1).locator('thead th').allInnerTexts()).slice(0, 3), ['신호', '사유', '시스템'], 'the list of unknowns too');
     // the shade belongs to the edge there is more behind: it is covered at an end by a layer that moves with the content
     const shade = () => page.locator('main .scroll').first().evaluate(e => { const s = getComputedStyle(e); return [s.backgroundAttachment, s.backgroundPositionX, (s.backgroundImage.match(/gradient/g) || []).length]; });
     assert.deepStrictEqual(await shade(), ['local, local, scroll, scroll', '0%, 100%, 0%, 100%', 4]);
@@ -56,7 +56,7 @@ test('U8: phone lists, wall lists, the chart line, words for codes, diagnostics,
     // a heading stands over its own column
     await open('#/signals'); await seen('main tbody tr');
     const cell = await page.locator('main table').first().evaluate((x, name) => { const heads = [...x.querySelectorAll('thead th')].map(e => e.textContent); const r = [...x.querySelectorAll('tbody tr')].find(e => e.textContent.includes(name)); return Object.fromEntries(heads.map((k, i) => [k, r.children[i].textContent])); }, LONG);
-    assert.strictEqual(cell['신호'], LONG); assert.match(cell['값'], /msg\/s$/); assert.strictEqual(cell['대상'], '포장 라인 3호기 제어 서버');
+    assert.strictEqual(cell['신호'], LONG); assert.match(cell['값'], /msg\/s$/); assert.strictEqual(cell['시스템'], '포장 라인 3호기 제어 서버');
     await page.setViewportSize({ width: 1366, height: 900 });
 
     // --- the average line on what it is drawn over: the panel, the provisional shade, the min-max band

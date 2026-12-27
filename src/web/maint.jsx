@@ -136,6 +136,7 @@ export function MaintPage({ me }) {
   const active = ws.filter(w => w.phase === 'active'); const coming = ws.filter(w => w.phase === 'upcoming'); const rest = ws.filter(w => !['active', 'upcoming'].includes(w.phase));
   const who = w => (w.created_by ? ` · ${w.created_by}` : '');
   const why = w => (w.reason ? ` · ${w.reason}` : '');
+  const shared = w => (w.shared ? ` · ${t('mw.shared', { n: w.shared })}` : '');   // (a service's window: what it leaves alone)
   return <Page title={t('page.maintenance')}>
     {me.role === 'admin' ? <p className="no-print"><a href={href(['admin', 'maintenance'])} data-testid="mw-admin">{t('mw.to_form')}</a></p> : null}
     {can ? <section className="widget"><h2>{t('mw.quick_title')}</h2><p className="muted hint">{t(me.role === 'admin' ? 'mw.quick_hint_admin' : 'mw.quick_hint')}</p><QuickForm me={me} /></section> : null}
@@ -144,7 +145,7 @@ export function MaintPage({ me }) {
       <div role="status">{acted ? <p className="ok" data-testid="mw-acted">{acted} {t('mw.next_cycle')}</p> : null}</div>
       <section className="widget" data-testid="mw-active"><h2>{t('mw.active', { n: active.length })}</h2>
         {!active.length ? <p className="muted">{t('mw.none_active')}</p> : <ul className="mw-list">{active.map(w => <li key={w.id} data-id={w.id}>
-          <b>{windowName(w)}</b> · {scopeWord(w)} · {w.current.endless ? t('mw.endless') : t('mw.until', { until: until(w.current.end_utc), left: dur(Math.max(0, (Date.parse(w.current.end_utc) - now) / 1000)) })} · {t('mw.signals', { n: w.signals })}
+          <b>{windowName(w)}</b> · {scopeWord(w)} · {w.current.endless ? t('mw.endless') : t('mw.until', { until: until(w.current.end_utc), left: dur(Math.max(0, (Date.parse(w.current.end_utc) - now) / 1000)) })} · {t('mw.signals', { n: w.signals })}{shared(w)}
           {w.kind === 'weekly' ? ` · ${weekly(w)}` : ''}{who(w)}{why(w)}
           {w.pending ? <span className="warn" data-testid="mw-pending"> · {t('mw.pending')}</span> : null}{w.will_alert ? <span className="warn" data-testid="mw-will-alert"> · {t('mw.will_alert', { n: w.will_alert })}</span> : null}
           {w.kind === 'weekly' && me.role === 'admin' ? <span className="muted"> · {t('mw.weekly_end')}</span> : null}
@@ -152,7 +153,7 @@ export function MaintPage({ me }) {
       </section>
       <section className="widget" data-testid="mw-coming"><h2>{t('mw.coming', { n: coming.length })}</h2>
         {!coming.length ? <p className="muted">{t('mw.none_coming')}</p> : <ul className="mw-list">{coming.map(w => <li key={w.id} data-id={w.id}>
-          <b>{windowName(w)}</b> · {scopeWord(w)} · {span(w.next[0])} · {t('mw.signals', { n: w.signals })}{w.kind === 'weekly' ? ` · ${weekly(w)}` : ''}
+          <b>{windowName(w)}</b> · {scopeWord(w)} · {span(w.next[0])} · {t('mw.signals', { n: w.signals })}{shared(w)}{w.kind === 'weekly' ? ` · ${weekly(w)}` : ''}
           {w.next.length > 1 ? ` · ${t('mw.then', { list: w.next.slice(1).map(o => full(o.start_utc)).join(', ') })}` : ''}{who(w)}{why(w)}</li>)}</ul>}
       </section>
       {rest.length ? <section className="widget" data-testid="mw-rest"><h2>{t('mw.rest')}</h2>

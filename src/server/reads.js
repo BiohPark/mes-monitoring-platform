@@ -6,6 +6,9 @@
 const { sql } = require('./db');
 const { keyOf, localParts, HOUR, SYSTEM_SIGNAL, SHOWN_COLS, inForce, closedFor, liveSeconds } = require('./retention');
 const { localToUtc } = require('./maintenance');
+const { LINKS } = require('./maint-view');
+const { ofBefore } = require('./alerts');
+const { withServices } = require('./services');
 const { whole, zoneOr } = require('./settings');
 const { staleAfterMs, silenceLimitMs } = require('./rag');
 
@@ -159,7 +162,7 @@ async function transitions(pool, reply, id, q) {
 // (the next pages). A list is read again from its first page to see changes.
 const ALERT_COLS = `a.id, a.dedup_key, a.signal_id, a.status, a.reason_code, a.opened_utc, a.ack_utc, a.ack_by, a.ack_expires_utc, a.assignee, a.note_count,
   a.resolved_utc, a.resolved_reason, a.notify_count, a.repeat_count, a.last_channel_result, s.name AS signal_name, s.target_id AS target_now, t.name AS target_name,
-  s.enabled AS signal_enabled, st.state, st.gray_kind, st.hold_kind, e.action AS e_action, e.at_utc AS e_at, e.before_json AS e_before`;
+  s.enabled AS signal_enabled, s.metric AS s_metric, s.instance AS s_instance, s.config_version AS s_version, st.eval_key AS s_built_on, st.state, st.gray_kind, st.hold_kind, e.action AS e_action, e.at_utc AS e_at, e.before_json AS e_before`;
 // (the signal as it is shown now; and, for an alert that is open, the newest of ack / unack / ack_expired in its trail:
 // one seek on ix_audit_entity per open alert)
 const ALERT_FROM = `FROM alert a JOIN signal s ON s.id = a.signal_id JOIN target t ON t.id = s.target_id LEFT JOIN signal_state st ON st.signal_id = a.signal_id
@@ -181,11 +184,13 @@ function trail(r, noteMax = NOTE_MAX) {
   if (r.action === 'take' || r.action === 'release') { out.assignee = text(a.assignee) ?? null; out.was = text(b.assignee) ?? null; }
   return out;
 }
-// a row as the screens read it: the signal's state as the signal list gives it (no state row yet: gray, unknown);
+// a row as the screens read it: the signal's state as the signal list gives it (no state row yet, or one of what the
+// signal was before it was changed: gray, unknown);
 // ack_ended when the last thing that happened to its acknowledgement was its end by time
-function alertRow({ e_action: act, e_at: at, e_before: before, target_now: _now, ...r }) {
+function alertRow({ e_action: act, e_at: at, e_before: before, target_now: target, s_metric: metric, s_instance: instance, s_version: version, s_built_on: builtOn, ...r }) {
+  const known = r.state && (r.hold_kind || !ofBefore({ id: r.signal_id, target_id: target, metric, instance, config_version: version }, builtOn));
   const ended = r.status === 'open' && act === 'ack_expired' ? { by: trail({ action: act, before_json: before }).ack_by, at_utc: at } : null;
-  return { ...r, state: r.state || 'gray', gray_kind: r.state ? r.gray_kind : 'unknown', ack_ended: ended };
+  return { ...r, state: known ? r.state : 'gray', gray_kind: known ? r.gray_kind : 'unknown', ack_ended: ended };
 }
 // The target an alert was about is in its key (signal:target:metric, alerts.js dedupKey). A signal that watches another
 // target by now does not take its old alerts along: they are named after the target they were about.
@@ -258,7 +263,7 @@ async function alertEvents(pool, reply, id, q, whole = false) {
 // --- what was changed in a signal and in its rule (U3b), out of the trail: newest first. Named fields only. Everybody
 // who reads signals gets when and which fields; values and who are the administrator's (a name or a hold reason of
 // the past is not everybody's). At most CHANGE_ROWS rows of the trail are looked at: `truncated` says there were more.
-const CHANGE_FIELDS = { signal: ['name', 'metric', 'unit', 'target_id', 'source_id', 'stale_after_s', 'hold_reason', 'enabled'],
+const CHANGE_FIELDS = { signal: ['name', 'metric', 'instance', 'unit', 'category_id', 'target_id', 'source_id', 'stale_after_s', 'hold_reason', 'enabled'],
   rag_policy: ['direction', 'amber_on', 'red_on', 'inclusive', 'enter_n', 'exit_n', 'target_fail_state', 'gray_escalate_s'] };
 const CHANGE_ROWS = 500;
 // (a text that is itself a JSON object or list is not a value this product wrote into one of these fields; "[line 1] cpu" is a name)
@@ -285,7 +290,7 @@ async function signalChanges(pool, id, q, full) {
     const fields = [];
     for (const f of CHANGE_FIELDS[r.entity] || []) {
       const x = plain(b[f]); const y = plain(a[f]);
-      if (x === undefined || y === undefined || x === y || (r.action === 'create' && y == null)) continue;
+      if (x === undefined || y === undefined || x === y || (r.action === 'create' && (y == null || y === ''))) continue;
       fields.push(full ? { field: f, before: r.action === 'create' ? null : x, after: y } : { field: f });
     }
     if (fields.length) changes.push({ id: String(r.id), at_utc: r.at_utc, entity: r.entity, action: r.action, ...(full ? { actor: r.actor } : {}), changes: fields });
@@ -315,10 +320,11 @@ async function auditRows(pool, a, n) {
     WHERE (@b IS NULL OR id < @b) AND (@e IS NULL OR entity = @e) AND (@eid IS NULL OR entity_id = @eid) AND (@who IS NULL OR actor = @who) AND (@act IS NULL OR action = @act)
       AND (@from IS NULL OR at_utc >= @from) AND (@to IS NULL OR at_utc < @to) ORDER BY id DESC OPTION (RECOMPILE)`)).recordset;
 }
-// The list also says what a row itself does not name: the signal of a threshold rule, the source that was tested once
+// The list also says what a row itself does not name: the signal of a threshold rule, the two ends of a service's part, the source that was tested once
 // (entity_name, as it is called today). Asked for the rows of the page only, and only when it has such rows.
 const NAMED = [
   { of: r => r.entity === 'rag_policy', sql: ids => `SELECT p.id, s.name FROM rag_policy p JOIN signal s ON s.id = p.signal_id WHERE p.id IN (${ids})` },
+  { of: r => r.entity === 'service_target', sql: ids => `SELECT x.id, CONCAT(g.name, N' – ', t.name) AS name FROM service_target x JOIN service_group g ON g.id = x.service_group_id JOIN target t ON t.id = x.target_id WHERE x.id IN (${ids})` },
   { of: r => r.entity === 'source' && r.action === 'probe', sql: ids => `SELECT id, name FROM source WHERE id IN (${ids})` },
 ];
 async function auditList(pool, reply, q) {
@@ -375,9 +381,11 @@ async function monthly(pool, month) {
   const h0 = ceilHour(start); const h1 = ceilHour(next);
   // closed: before the boundary and not the hour being finalized now (its rows are final only signal by signal)
   const bnd = await closedFor(pool);
-  const sigs = (await req().query(`SELECT s.id, s.name, s.unit, c.code AS category, c.name AS category_name, tg.name AS target, s.service_group_id, g.name AS service_group
+  const sigs = (await req().query(`SELECT s.id, s.name, s.unit, c.code AS category, c.name AS category_name, tg.name AS target, s.target_id, s.service_group_id, g.name AS service_group
     FROM signal s JOIN signal_category c ON c.id = s.category_id JOIN target tg ON tg.id = s.target_id LEFT JOIN service_group g ON g.id = s.service_group_id
     WHERE NOT ${SYSTEM_SIGNAL}`)).recordset;
+  // (a signal of a system several services use counts for each of them, and once in the total)
+  const svc = (await req().query(`${LINKS}; SELECT id, name FROM service_group`)).recordsets; withServices(sigs, svc[0]); const svcName = new Map(svc[1].map(g => [g.id, g.name]));
   const sec = new Map(sigs.map(s => [s.id, zero()]));
   const finalTo = bnd ? new Date(Math.min(h1.getTime(), bnd.getTime())) : h0;
   if (finalTo > h0) {
@@ -407,8 +415,8 @@ async function monthly(pool, month) {
   for (const s of sigs) {
     const sc = sec.get(s.id); const a = al.get(s.id) || {};
     if (!KEYS.some(k => sc[k]) && !a.n && !a.carried) continue;
-    rows.push({ signal_id: s.id, name: s.name, category: s.category, target: s.target, service_group: s.service_group, unit: s.unit, ...measures(sc, a) });
-    fold(byCat, s.category, s.category_name, sc, a); fold(byGroup, s.service_group_id, s.service_group, sc, a);
+    rows.push({ signal_id: s.id, name: s.name, category: s.category, target: s.target, service_group: s.service_group, services: s.services.map(id => ({ id, name: svcName.get(id) })), unit: s.unit, ...measures(sc, a) });
+    fold(byCat, s.category, s.category_name, sc, a); for (const id of s.services.length ? s.services : [null]) fold(byGroup, id, id == null ? null : svcName.get(id), sc, a);
     addSec(total.sec, sc); addAl(total.al, a);
   }
   const group = map => [...map.values()].map(o => ({ key: o.key, name: o.label, ...measures(o.sec, o.al) }));

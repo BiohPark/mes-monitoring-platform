@@ -34,7 +34,12 @@ test('Diagnostics: full view, share text without site data, one source collected
       return src;
     };
     let sigUp = null; const sUp = await mk('up', upPort); const sDown = await mk('down', downPort); const sHang = await mk('hang', hangPort);
-    const sPost = await mk('post', upPort, { method: 'POST' });
+    await assert.rejects(mk('refused', upPort, { method: 'POST' }), e => e.status === 400 && /GET or HEAD/.test(e.body.errors[0]));
+    await assert.rejects(mk('refused', upPort, { body: '{}' }), e => e.status === 400 && /body is not allowed/.test(e.body.errors[0]));
+    // a source saved while POST was still accepted
+    const sPost = await mk('post', upPort);
+    await pool.request().input('id', sPost.id).query("UPDATE source SET config_json = JSON_MODIFY(JSON_MODIFY(config_json, '$.method', 'POST'), '$.body', '{}') WHERE id = @id");
+    const postSignal = (await pool.request().input('id', sPost.id).query('SELECT id FROM signal WHERE source_id = @id')).recordset[0].id;
     await app.engine.runCycle({ force: true });
     // site data where a share text could pick it up: site tables in the same database (the sa login here is "too
     // powerful" on them, so they show in the permission findings) — one with ":" in its name — a site column added to
@@ -69,7 +74,7 @@ test('Diagnostics: full view, share text without site data, one source collected
     // one source now: the result, nothing saved
     const before = await counts(pool);
     const ok = await c.post(`/api/v1/admin/diagnostics/sources/${sUp.id}/probe`, {});
-    { const { would, ...up } = ok.samples.find(x => x.metric === 'up'); assert.deepStrictEqual(up, { metric: 'up', quality: 'ok', reason_code: null, value: 1 }); assert.ok(Array.isArray(would) && would.every(w => ['green', 'amber', 'red'].includes(w.state)), 'what the value would be, per signal (U3a)'); }
+    { const { would, ...up } = ok.samples.find(x => x.metric === 'up'); assert.deepStrictEqual(up, { metric: 'up', instance: '', quality: 'ok', reason_code: null, value: 1 }); assert.ok(Array.isArray(would) && would.every(w => ['green', 'amber', 'red'].includes(w.state)), 'what the value would be, per signal (U3a)'); }
     assert.strictEqual(ok.samples.find(x => x.metric === 'status').value, 200);
     const bad = await c.post(`/api/v1/admin/diagnostics/sources/${sDown.id}/probe`, {});
     assert.strictEqual(bad.samples[0].reason_code, 'http_5xx');
@@ -98,20 +103,25 @@ test('Diagnostics: full view, share text without site data, one source collected
     assert.ok(raced, 'the test started during the cycle');
     await raced; await new Promise(r => setTimeout(r, 300));
     assert.strictEqual(hang.hits - hitsBefore, 1, 'one call to the source: the test\'s, not the cycle\'s too');
-    // a POST source is sent only when asked twice
-    let token = null;
-    await assert.rejects(c.post(`/api/v1/admin/diagnostics/sources/${sPost.id}/probe`, {}), e => e.status === 409 && e.body.error === 'confirm_required' && !!(token = e.body.confirm));
-    await assert.rejects(c.post(`/api/v1/admin/diagnostics/sources/${sPost.id}/probe`, { confirm: true }), e => e.status === 409, 'a bare yes is not a confirmation');
-    // the source changed after it was shown: the earlier confirmation does not carry over
-    await c.put(`/api/v1/admin/sources/${sPost.id}`, { timeout_ms: 3001 });
-    await assert.rejects(c.post(`/api/v1/admin/diagnostics/sources/${sPost.id}/probe`, { confirm: token }), e => e.status === 409 && !!(token = e.body.confirm));
-    const posted = await c.post(`/api/v1/admin/diagnostics/sources/${sPost.id}/probe`, { confirm: token });
-    { const { would, ...up } = posted.samples.find(x => x.metric === 'up'); assert.deepStrictEqual(up, { metric: 'up', quality: 'ok', reason_code: null, value: 1 }, 'the POST was sent and answered'); }
+    // the source that was saved with POST: nothing is sent, in the cycle or in a test, and its signal says why
+    const st4 = (await pool.request().input('id', postSignal).query('SELECT state, gray_kind, last_reason_code FROM signal_state WHERE signal_id = @id')).recordset[0];
+    assert.deepStrictEqual(st4, { state: 'gray', gray_kind: 'unknown', last_reason_code: 'http_method_denied' });
+    const sent = up.hits;
+    const denied = await c.post(`/api/v1/admin/diagnostics/sources/${sPost.id}/probe`, {});
+    assert.deepStrictEqual(denied.samples.map(x => [x.metric, x.quality, x.reason_code]), [['*', 'collector_fail', 'http_method_denied']]);
+    assert.strictEqual(up.hits, sent, 'the target was not called');
+    // it can be switched off as it is, not on again, and a save with GET puts it right
+    await assert.rejects(c.put(`/api/v1/admin/sources/${sPost.id}`, { timeout_ms: 3001 }), e => e.status === 400 && /GET or HEAD/.test(e.body.errors[0]));
+    assert.strictEqual((await c.put(`/api/v1/admin/sources/${sPost.id}`, { enabled: false })).enabled, false);
+    await assert.rejects(c.put(`/api/v1/admin/sources/${sPost.id}`, { enabled: true }), e => e.status === 400);
+    await assert.rejects(c.put(`/api/v1/admin/sources/${sPost.id}`, { config_json: { url: `http://127.0.0.1:${upPort}/other`, method: 'POST' } }), e => e.status === 400, 'switched off, but another configuration: checked');
+    await c.put(`/api/v1/admin/sources/${sPost.id}`, { enabled: true, config_json: { url: `http://127.0.0.1:${upPort}/health` } });
+    { const { would, ...one } = (await c.post(`/api/v1/admin/diagnostics/sources/${sPost.id}/probe`, {})).samples.find(x => x.metric === 'up'); assert.deepStrictEqual(one, { metric: 'up', instance: '', quality: 'ok', reason_code: null, value: 1 }); }
     // a test needs a JSON body: a form or a bodiless request from another page on the same host is refused
     const bare = await fetch(`${app.base}/api/v1/admin/diagnostics/sources/${sUp.id}/probe`, { method: 'POST', headers: { cookie: await cookieOf(app.base) } });
     assert.strictEqual(bare.status, 415);
     const audits = (await pool.request().query("SELECT COUNT(*) AS n FROM audit_log WHERE action = 'probe'")).recordset[0].n;
-    assert.strictEqual(audits, 5, 'every test that ran through the API is audited, the refused ones are not');
+    assert.strictEqual(audits, 6, 'every test that ran through the API is audited, the refused ones are not');
     // a stop does not wait for a test of a source that never answers
     const slow = await c.post('/api/v1/admin/sources', { source_type: 'http_check', name: 'slow', interval_s: 60, timeout_ms: 60000, config_json: { url: `http://127.0.0.1:${hangPort}/health` } });
     const t0 = Date.now(); const pending = c.post(`/api/v1/admin/diagnostics/sources/${slow.id}/probe`, {});

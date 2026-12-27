@@ -1,8 +1,10 @@
 {
   "mmp_bundle": 1,
+  "requires_schema": 4,
   "name": "demo",
-  "service_groups": [{ "name": "Demo service" }],
+  "service_groups": [{ "name": "Demo service", "contact": "Demo desk, ext. 100" }],
   "targets": [{ "name": "demo-app", "kind": "system" }],
+  "service_targets": [{ "service_group": "Demo service", "target": "demo-app", "role": "app" }],
   "sources": [
     { "name": "demo-web-health", "source_type": "http_check", "interval_s": 10, "timeout_ms": 2000,
       "config_json": { "url": "${FAKE_HEALTH_URL}",

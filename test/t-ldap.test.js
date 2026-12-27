@@ -448,7 +448,7 @@ test('LDAP and the program: starts with wrong settings (that sign-in closed), ch
     try {
       await old.request().batch("DECLARE @s nvarchar(max) = N''; SELECT @s += N'ALTER TABLE ' + QUOTENAME(OBJECT_NAME(parent_object_id)) + N' DROP CONSTRAINT ' + QUOTENAME(name) + N';' FROM sys.foreign_keys; EXEC (@s); SET @s = N''; SELECT @s += N'DROP TABLE ' + QUOTENAME(name) + N';' FROM sys.tables; EXEC (@s);");
       const files = migrationFiles();
-      await migrate(old, { files: files.slice(0, 1) });
+      await migrate(old, { files: files.slice(0, 1), grants: false });   // (grants.sql names the tables of all migrations)
       await old.request().input('h', sql.NVarChar(256), await hashPassword(ADMIN_PW)).query("INSERT app_user (login, pw_hash, role) VALUES ('admin', @h, 'admin')");
       // a backup from before the upgrade, and one with an administrator of the directory: only who can sign in by MMP's own password is counted
       const checked = async () => { const own = dbConfig({ ...dbEnv(), MMP_DB_NAME: db }); return (await restoreCheck(own, { file: (await backup(own)).file, files })).admins; };

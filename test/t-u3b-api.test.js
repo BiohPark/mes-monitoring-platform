@@ -171,7 +171,7 @@ test('Signal changes: named fields of the signal and its rule, newest first; val
     const adm = await c.get(`/api/v1/signals/${a.id}/changes`);
     assert.strictEqual(adm.truncated, false);
     assert.deepStrictEqual(adm.changes.map(x => [x.entity, x.action, x.actor, x.changes.map(f => f.field).join(',')]),
-      [['signal', 'update', 'admin', 'name,hold_reason'], ['rag_policy', 'update', 'admin', 'red_on'], ['rag_policy', 'create', 'admin', 'direction,amber_on,red_on,inclusive,enter_n,exit_n,target_fail_state,gray_escalate_s'], ['signal', 'create', 'admin', 'name,metric,unit,target_id,stale_after_s,enabled']]);
+      [['signal', 'update', 'admin', 'name,hold_reason'], ['rag_policy', 'update', 'admin', 'red_on'], ['rag_policy', 'create', 'admin', 'direction,amber_on,red_on,inclusive,enter_n,exit_n,target_fail_state,gray_escalate_s'], ['signal', 'create', 'admin', 'name,metric,unit,category_id,target_id,stale_after_s,enabled']]);
     assert.deepStrictEqual(adm.changes[1].changes, [{ field: 'red_on', before: 90, after: 85 }]);
     assert.deepStrictEqual(adm.changes[0].changes[0], { field: 'name', before: 'chg-a', after: 'chg-a2' });
     // everybody else who reads signals: when and which fields — no value, nobody's name

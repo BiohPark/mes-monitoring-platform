@@ -118,6 +118,11 @@ test('U5: a signal without a source stays unknown and does not turn the platform
     const named = rows.filter(x => x.entity_name);
     assert.deepStrictEqual([...new Set(named.map(x => `${x.entity}:${x.action}:${x.entity_name}`))].sort(), ['rag_policy:create:lone', 'rag_policy:update:lone', 'source:probe:gate']);
     assert.ok(rows.some(x => x.entity === 'rag_policy' && x.entity_id === '1; DROP' && !('entity_name' in x)), 'what is not a number is not looked up');
+    // (a name is masked like the rest of the row: somebody typed the whole address)
+    await c.put(`/api/v1/admin/signals/${lone.id}`, { name: 'http://reader:hunter2@press.example/x' });
+    const said = await c.get('/api/v1/admin/audit?limit=50');
+    assert.strictEqual(said.find(x => x.entity === 'rag_policy' && x.action === 'update' && x.entity_name).entity_name, 'http://***@press.example/x');
+    assert.ok(!JSON.stringify(said).includes('hunter2'));
   } finally { await app.close(); await pool.close(); }
 });
 
@@ -145,14 +150,15 @@ test('U5: a value is shown as current only while it is', { skip: skipNoDb, timeo
     const rows = await c.get('/api/v1/signals');
     assert.deepStrictEqual(of(rows, 'value_current'), [true, false, false, true, false, false, false, false, true], 'a hold does not make an old value a current one');
     assert.deepStrictEqual(of(rows, 'last_value'), Array(9).fill(95.5), 'people see the last good value, named so');
-    // read before the unit was changed: not a value of the signal as it is now, for anybody (the engine has not run since)
-    await pool.request().query(`UPDATE signal_state SET eval_key = CONCAT(signal_id, ':x:m#v1') WHERE signal_id = ${ids[0]}`);
+    // read before the unit was changed: neither value nor state of the signal as it is now, for anybody (the engine has not run since)
+    await pool.request().query(`UPDATE signal_state SET eval_key = CONCAT(signal_id, ':${tg.id}:m0#v1') WHERE signal_id = ${ids[0]}`);
     const first = async () => { const r = (await c.get('/api/v1/signals')).find(x => x.id === ids[0]); return [r.last_value, r.value_current]; };
     assert.deepStrictEqual(await first(), [95.5, true]);
     await pool.request().query(`UPDATE signal SET unit = 's', config_version = 2 WHERE id = ${ids[0]}`);
     assert.deepStrictEqual(await first(), [null, false]);
-    assert.strictEqual((await c.get('/api/v1/summary')).red.find(x => x.id === ids[0]).value, null);
-    await pool.request().query(`UPDATE signal_state SET eval_key = CONCAT(signal_id, ':x:m#v2') WHERE signal_id = ${ids[0]}`);
+    const sum = await c.get('/api/v1/summary');
+    assert.deepStrictEqual([sum.red.some(x => x.id === ids[0]), sum.unknown_gray.filter(x => x.id === ids[0]).map(x => x.reason_code)], [false, ['key_changed']]);
+    await pool.request().query(`UPDATE signal_state SET eval_key = CONCAT(signal_id, ':${tg.id}:m0#v2') WHERE signal_id = ${ids[0]}`);
     assert.deepStrictEqual(await first(), [95.5, true]);
     // a wall shows the current ones only: the others do not leave the server
     const PW = 'wall-password-1234';

@@ -18,7 +18,7 @@ test('T-FAIL-C: collector failures go unknown Gray, escalate the self signal, le
   const pool = await freshDb('failc');
   const BAD = 'wrong-reader-pw-Zq81x';
   const env = { ...(await ensureReader('failc')), MMP_SRC_BAD_PASSWORD: BAD };
-  register({ type: 'boom_test', validate: () => [], collect: async () => { throw new Error('adapter blew up'); } });
+  register({ type: 'boom_test', validate: () => [], readOnly: () => null, denied: 'http_method_denied', collect: async () => { throw new Error('adapter blew up'); } });
   const fakes = { badjson: createFakeTarget(), big: createFakeTarget(), auth: createFakeTarget() };
   const ports = {};
   for (const [k, f] of Object.entries(fakes)) { ports[k] = await f.listen(); f.setMode(k); }

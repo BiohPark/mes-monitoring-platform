@@ -30,8 +30,9 @@ export function MonthlyReport({ query }) {
   const bySvc = useMemo(() => {
     if (!d) return [];
     const m = new Map();
-    for (const r of d.signals) { const k = r.service_group || ''; if (!m.has(k)) m.set(k, []); m.get(k).push(r); }
-    return [...m.entries()].sort((a, b) => (a[0] === '' ? 1 : b[0] === '' ? -1 : a[0].localeCompare(b[0]))).map(([k, rows]) => [k, rows.sort((a, b) => a.target.localeCompare(b.target) || a.name.localeCompare(b.name))]);
+    // a signal of a system several services use is a line under each of them
+    for (const r of d.signals) for (const g of r.services.length ? r.services : [{ id: 0, name: '' }]) { if (!m.has(g.id)) m.set(g.id, { name: g.name, rows: [] }); m.get(g.id).rows.push(r); }
+    return [...m.entries()].sort(([i, a], [j, b]) => (i === 0 ? 1 : j === 0 ? -1 : a.name.localeCompare(b.name))).map(([k, { name, rows }]) => [k, name, rows.sort((a, b) => a.target.localeCompare(b.target) || a.name.localeCompare(b.name))]);
   }, [d]);
   if (st.error && !d) return <div className="report"><h1 className="page-title" tabIndex={-1}>{t("report.title_short")}</h1><p className="err" role="alert" data-testid="report-err">{st.error.status === 400 ? t("report.bad_month") : t("common.failed")}</p></div>;
   if (!d) return <div className="report"><h1 className="page-title" tabIndex={-1}>{t('report.title_short')}</h1><Loading /></div>;
@@ -72,14 +73,14 @@ export function MonthlyReport({ query }) {
       </section>
       <div className="scroll"><table className="report-table" data-testid="report-table">
         <thead><tr>{['signal', 'avail', 'red', 'amber', 'unknown', 'hold', 'off', 'obs', 'cov', 'alerts', 'mttr'].map(c => <th key={c} scope="col">{t(`report.col.${c}`)}</th>)}</tr></thead>
-        {bySvc.map(([svc, rows]) => <tbody key={svc || '-'}>
+        {bySvc.map(([k, svc, rows]) => <tbody key={k}>
           <tr className="svc"><th scope="rowgroup" colSpan={11}>{svc || t('report.no_service')}</th></tr>
           {rows.map(r => <tr key={r.signal_id} data-id={r.signal_id}><th scope="row">{r.target} / {r.name}</th><td>{pct(r.availability)}</td><td>{hours(r.seconds.red)}</td><td>{hours(r.seconds.amber)}</td>
             <td>{hours(r.seconds.unknown)}</td><td>{hours(r.seconds.hold)}</td><td>{hours(r.seconds.disabled)}</td><td>{hours(r.observed_s)}</td><td>{pct(r.coverage)}</td>
             <td>{r.new_alerts}{r.carried_open ? ` (+${r.carried_open})` : ''}</td><td>{r.mttr_s == null ? t('report.na') : dur(r.mttr_s)}</td></tr>)}
         </tbody>)}
       </table></div>
-      <p className="muted report-notes" data-testid="report-notes">{t('report.notes')}{d.provisional ? ` ${t('report.notes_provisional')}` : ''}</p>
+      <p className="muted report-notes" data-testid="report-notes">{t('report.notes')}{d.signals.some(r => r.services.length > 1) ? ` ${t('report.notes_shared')}` : ''}{d.provisional ? ` ${t('report.notes_provisional')}` : ''}</p>
     </>}
   </div>;
 }

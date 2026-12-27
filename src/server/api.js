@@ -14,6 +14,7 @@ const { adapters } = require('./collectors');
 const { makeClassifier } = require('./classify');
 const { fileNameOk } = require('./alertlog');
 const { parsePolicy } = require('./collectors/dest');
+const { withoutBody } = require('./collectors/http');
 const rag = require('./rag');
 const { readAsset, typeOf, inSea } = require('./assets');
 const { probeHost } = require('./hostcheck');
@@ -22,6 +23,8 @@ const bundle = require('./bundle');
 const reads = require('./reads');
 const maintView = require('./maint-view');
 const { inWindow, applies: mwApplies } = require('./maintenance');
+const { ROLES, withServices, instanceKey, instanceError, pickSample } = require('./services');
+const { ofBefore } = require('./alerts');
 const POLICY_DEFAULT = { direction: 'high', amber_on: null, red_on: null, inclusive: true, enter_n: 3, exit_n: 2, target_fail_state: 'red', gray_escalate_s: 900 };   // as the engine's (engine.js DEFAULT_POLICY)
 
 // Sessions (B5a), in seconds: a person's ends 12 h after its last use and at most 7 days after the login; a wall
@@ -34,7 +37,7 @@ const SESSION = { person: { idle: 12 * 3600, max: 7 * 86400, renew: 300, cap: 20
 const sha = v => crypto.createHash('sha256').update(v).digest();
 const WIDGETS = ['category_tiles', 'red_list', 'unknown_gray_list', 'problem_list', 'platform_status', 'signal_table'];
 const settings = require('./settings');   // what may be saved, how a stored value is read
-const { SECRETISH, hasSecret, maskText, changedKeys, csvCell } = require('./redact');
+const { SECRETISH, hasSecret, maskText, maskPlain, changedKeys, csvCell } = require('./redact');
 const { BOARDS: PRESETS } = require('./presets');
 const PRESET_UIDS = new Set(PRESETS.map(b => b.uid.toLowerCase()));
 
@@ -46,7 +49,7 @@ class Invalid extends Error { constructor(errors, fields = {}, code = 'invalid')
 // "config.<path>: ..."; adapter checks name their configuration key first. A text that names no field the form has is
 // left out here (it is still in `errors`).
 const CONFIG_WORDS = { url: 'url', method: 'method', body: 'body', conditions: 'conditions', condition: 'conditions', a: 'conditions', values: 'values', value: 'values',
-  headers: 'headers', header: 'headers', auth: 'auth', 'auth.type': 'auth', server: 'server', port: 'port', database: 'database', trust_cert: 'trust_cert', user_env: 'user_env', password_env: 'password_env', 'query:': 'query', encrypt: 'encrypt' };
+  headers: 'headers', header: 'headers', auth: 'auth', 'auth.type': 'auth', server: 'server', port: 'port', database: 'database', trust_cert: 'trust_cert', user_env: 'user_env', password_env: 'password_env', 'query:': 'query', encrypt: 'encrypt', instance_column: 'instance_column' };
 const WORDS = { definition: 'definition_json', failure_overrides: 'failure_overrides_json', 'failure_overrides:': 'failure_overrides_json', 'scope_id:': 'scope_id', 'wall_board_uid:': 'wall_board_uid', a: 'start_utc', 'definition:': 'definition_json', rotation: 'kind' };
 function fieldsOf(cols, errs, config = null) {
   const out = {};
@@ -66,7 +69,8 @@ function fieldsOf(cols, errs, config = null) {
   return out;
 }
 // a unique key was violated: which one, said so that the form can point at it
-const DUPLICATE = { signal: ['metric', 'a signal with this category, target and metric already exists'], rag_policy: ['signal_id', 'this signal already has a policy (edit that one)'],
+const DUPLICATE = { signal: ['metric', 'a signal with this category, target, metric and instance already exists'], rag_policy: ['signal_id', 'this signal already has a policy (edit that one)'],
+  service_target: ['target_id', 'this target already belongs to this service (edit that one)'],
   app_user: ['login', 'login already exists'], board: ['uid', 'uid already exists'] };
 const duplicate = table => { const [f, m] = DUPLICATE[table] || ['name', 'name already exists']; return new Invalid([m], { [f]: [m] }); };
 
@@ -458,24 +462,31 @@ function createApi({ pool, engine, log = () => {}, cookieSecure: cookieSecureOpt
   async function signalRows(alerts = false) {
     // the signals the engine works on (engine.js active()): signal, target and its source switched on
     const rs = await pool.request().query(`SELECT s.id, s.name, c.code AS category, c.name AS category_name, s.target_id, t.name AS target, s.metric, s.source_id, s.hold_reason, s.enabled,
-        s.unit, s.service_group_id, g.name AS service_group,
-        st.state, st.gray_kind, st.since_utc, st.last_quality, st.last_reason_code, v.last_value, st.last_sample_utc, st.pending_state, st.pending_count,
+        s.unit, s.instance, s.service_group_id, g.name AS service_group, s.config_version, st.eval_key,
+        st.state, st.gray_kind, st.since_utc, st.last_quality, st.last_reason_code, st.last_value, st.last_sample_utc, st.pending_state, st.pending_count,
         st.hold_kind, CASE WHEN st.hold_kind IS NOT NULL THEN st.raw_state END AS raw_state, st.hold_window_id AS maintenance_window_id, mw.name AS maintenance_window,
         -- whether last_value was read by the last collection. A signal keeps its last good value while its collection fails or its samples
         -- stopped, or has not been collected since it was switched on again (under a hold the reason of that is in raw_reason_code): history then, and beside the word Red it would read as the cause
-        CASE WHEN v.last_value IS NOT NULL AND st.last_quality = 'ok' AND COALESCE(st.raw_reason_code, st.last_reason_code, '') NOT IN ('stale', 'no_data', 'not_collectable', 'source_unsupported', 'switched_on', 'key_changed') THEN 1 ELSE 0 END AS value_current
+        CASE WHEN st.last_value IS NOT NULL AND st.last_quality = 'ok' AND COALESCE(st.raw_reason_code, st.last_reason_code, '') NOT IN ('stale', 'no_data', 'not_collectable', 'source_unsupported', 'switched_on', 'key_changed') THEN 1 ELSE 0 END AS value_current
       FROM signal s JOIN signal_category c ON c.id = s.category_id JOIN target t ON t.id = s.target_id LEFT JOIN signal_state st ON st.signal_id = s.id
         LEFT JOIN source src ON src.id = s.source_id LEFT JOIN service_group g ON g.id = s.service_group_id LEFT JOIN maintenance_window mw ON mw.id = st.hold_window_id
-        -- a value read before the signal's unit, metric or source was changed is not shown under the new one (until the engine's next
-        -- cycle starts the state over: the version is the end of eval_key, engine.js evalKeyOf)
-        OUTER APPLY (SELECT CASE WHEN st.eval_key IS NULL OR st.eval_key LIKE CONCAT('%#v', s.config_version) THEN st.last_value END AS last_value) v
       WHERE s.enabled = 1 AND t.enabled = 1 AND (s.source_id IS NULL OR src.enabled = 1)
         AND NOT (c.code = 'platform' AND t.name = 'platform' AND s.metric = 'capacity_pct')   -- an alarm shown in the platform block, not a site signal
       ORDER BY c.sort, t.name, s.name;
+      ${maintView.LINKS}; SELECT id, name FROM service_group;
       ${alerts ? "SELECT id, signal_id, status, ack_by, ack_expires_utc FROM alert WHERE status <> 'resolved'" : ''}`);
     // (the newest of a signal's open alerts wins: ordered here, the set is small)
-    const by = alerts ? new Map([...rs.recordsets[1]].sort((x, y) => Number(x.id) - Number(y.id)).map(a => [a.signal_id, { id: a.id, status: a.status, ack_by: a.ack_by, ack_expires_utc: a.ack_expires_utc }])) : null;
-    return rs.recordsets[0].map(({ maintenance_window_id: mwId, maintenance_window: mwName, ...r }) => ({ ...r, value_current: !!r.value_current, maintenance_window: mwId != null ? { id: mwId, name: mwName } : null, state: r.state || 'gray', gray_kind: r.state ? r.gray_kind : 'unknown', last_reason_code: r.state ? r.last_reason_code : 'no_data' , ...(by ? { alert: by.get(r.id) || null } : {}) }));
+    const by = alerts ? new Map([...rs.recordsets[3]].sort((x, y) => Number(x.id) - Number(y.id)).map(a => [a.signal_id, { id: a.id, status: a.status, ack_by: a.ack_by, ack_expires_utc: a.ack_expires_utc }])) : null;
+    // the services a signal counts for: its own, or every one its system is part of (services.js)
+    const names = new Map(rs.recordsets[2].map(g => [g.id, g.name])); withServices(rs.recordsets[0], rs.recordsets[1]);
+    return rs.recordsets[0].map(({ maintenance_window_id: mwId, maintenance_window: mwName, eval_key: builtOn, config_version: version, ...row }) => {
+      // A state of what the signal was before its system, metric, instance, unit or source was changed says nothing about what
+      // it is now: unknown, without the old value and alert, as the engine will write it at its next cycle. (A hold goes on.)
+      const other = row.state && ofBefore({ ...row, config_version: version }, builtOn);
+      const r = !other ? row : { ...row, last_value: null, value_current: 0, last_quality: null, last_sample_utc: null, pending_state: null, pending_count: 0,
+        ...(row.hold_kind ? { raw_state: 'gray' } : { state: 'gray', gray_kind: 'unknown', last_reason_code: 'key_changed', since_utc: null }) };
+      return { ...r, services: r.services.map(id => ({ id, name: names.get(id) || `#${id}` })), value_current: !!r.value_current, maintenance_window: mwId != null ? { id: mwId, name: mwName } : null, state: r.state || 'gray', gray_kind: r.state ? r.gray_kind : 'unknown', last_reason_code: r.state ? r.last_reason_code : 'no_data', ...(by ? { alert: (!other && by.get(r.id)) || null } : {}) };
+    });
   }
 
   const bothSettled = async ps => { const r = await Promise.allSettled(ps); const bad = r.find(x => x.status === 'rejected'); if (bad) throw bad.reason; return r.map(x => x.value); };
@@ -738,6 +749,11 @@ function createApi({ pool, engine, log = () => {}, cookieSecure: cookieSecureOpt
 
   // a name: required, and no longer than its column (said here, not by a truncation error from the database)
   const nameErr = (o, errs, max = 128) => { if (!o.name || typeof o.name !== 'string') errs.push('name is required'); else if (o.name.length > max) errs.push(`name must be at most ${max} characters`); };
+  // whom to call: one line of text, or nothing
+  const contactErr = (o, errs) => {
+    if (o.contact === '' || o.contact === undefined) o.contact = null;
+    if (o.contact != null && (typeof o.contact !== 'string' || o.contact.length > 128 || /[\u0000-\u001f\u007f]/.test(o.contact))) errs.push('contact must be one line of at most 128 characters');   // eslint-disable-line no-control-regex
+  };
   // The platform's own rows: the target `platform` and the engine's two signals on it (engine.js SELF, CAP). The engine
   // finds them by these fixed names and judges them by rules of its own; every report and count leaves them out by the
   // same names. So nobody renames them, switches them off, or makes a row that would pass for one of them. Asked of the
@@ -763,6 +779,10 @@ function createApi({ pool, engine, log = () => {}, cookieSecure: cookieSecureOpt
       if (now.target && !was.target) errs.push('target_id is reserved: that target is the platform\'s own');
       if (now.category && !was.category) errs.push('category_id is reserved: that category is for the platform\'s own signals');
       if (now.own && !errs.length) errs.push('metric is reserved: the platform has its own signal of that name there');
+    } else if (table === 'service_target') {
+      // (the platform's own trouble is the platform's: it is no part of a business service)
+      const r = (await req().input('t', sql.Int, Number(o.target_id)).query("SELECT 1 AS x FROM target WHERE id = @t AND name = N'platform'")).recordset[0];
+      if (r) errs.push('target_id is reserved: that target is the platform\'s own');
     } else if (table === 'rag_policy') {
       const r = (await req().input('s', sql.Int, Number(o.signal_id)).query(`SELECT 1 AS x FROM signal s JOIN signal_category c ON c.id = s.category_id JOIN target tg ON tg.id = s.target_id WHERE s.id = @s AND ${SYSTEM_SIGNAL}`)).recordset[0];
       if (r) errs.push('signal_id is reserved: the thresholds of the platform\'s own signals are fixed');
@@ -771,8 +791,8 @@ function createApi({ pool, engine, log = () => {}, cookieSecure: cookieSecureOpt
   }
 
   const ENTITIES = {
-    targets: { table: 'target', cols: { name: 'str', kind: 'str', enabled: 'bit' },
-      async check(o, errs, before) { nameErr(o, errs); if (!o.kind || typeof o.kind !== 'string') o.kind = before ? before.kind : 'system'; else if (o.kind.length > 32) errs.push('kind must be at most 32 characters'); } },
+    targets: { table: 'target', cols: { name: 'str', kind: 'str', contact: 'str', enabled: 'bit' },
+      async check(o, errs, before) { nameErr(o, errs); contactErr(o, errs); if (!o.kind || typeof o.kind !== 'string') o.kind = before ? before.kind : 'system'; else if (o.kind.length > 32) errs.push('kind must be at most 32 characters'); } },
     sources: { table: 'source', cols: { source_type: 'str', path: 'str', name: 'str', config_json: 'json', failure_overrides_json: 'json', secret_env_names: 'str', interval_s: 'int', timeout_ms: 'int', max_rows: 'int', max_bytes: 'int', enabled: 'bit' },
       defaults: { path: 'agentless', interval_s: 60, timeout_ms: 5000, max_rows: 100, max_bytes: 1048576, enabled: true, config_json: {} },
       async check(o, errs, before, actor, { req }) {
@@ -782,7 +802,9 @@ function createApi({ pool, engine, log = () => {}, cookieSecure: cookieSecureOpt
         if (!['agentless', 'installed'].includes(o.path)) errs.push('path must be agentless or installed');
         const cfg = o.config_json || {};
         noSecretValues(cfg, 'config', errs);
-        if (a) errs.push(...a.validate(cfg));
+        // switched off as it was: a configuration that was allowed when it was saved must not keep the source running
+        const kept = before && !o.enabled && o.source_type === before.source_type && asks(o.source_type, cfg) === asks(before.source_type, storedConfig(before));
+        if (a && !kept) errs.push(...a.validate(cfg));
         if (!isInt(o.interval_s, 1, 86400)) errs.push('interval_s must be 1..86400');
         if (!isInt(o.timeout_ms, 100, 120000)) errs.push('timeout_ms must be 100..120000');
         if (!isInt(o.max_rows, 1, 100000)) errs.push('max_rows must be 1..100000');
@@ -798,14 +820,27 @@ function createApi({ pool, engine, log = () => {}, cookieSecure: cookieSecureOpt
         }
         o.secret_env_names = envNamesOf(cfg) || null;
       } },
-    signals: { table: 'signal', cols: { name: 'str', category_id: 'int', target_id: 'int', metric: 'str', source_id: 'int', stale_after_s: 'int', hold_reason: 'str', enabled: 'bit', unit: 'str', service_group_id: 'int', config_version: 'int' },
-      defaults: { stale_after_s: 300, enabled: true, source_id: null, hold_reason: null, unit: null, service_group_id: null },
-      async check(o, errs, before, actor, { req }) {
+    signals: { table: 'signal', cols: { name: 'str', category_id: 'int', target_id: 'int', metric: 'str', instance: 'str', source_id: 'int', stale_after_s: 'int', hold_reason: 'str', enabled: 'bit', required: 'bit', unit: 'str', service_group_id: 'int', config_version: 'int' },
+      defaults: { stale_after_s: 300, enabled: true, source_id: null, hold_reason: null, unit: null, service_group_id: null, instance: '', required: true },
+      async check(o, errs, before, actor, { req, notes }) {
         nameErr(o, errs);
         if (!/^[A-Za-z0-9_.]{1,64}$/.test(o.metric || '')) errs.push('metric must be letters, digits, _ or .');
+        if (o.instance == null) o.instance = '';
+        if (typeof o.instance === 'string') o.instance = o.instance.normalize('NFC');   // (as it is compared: what a Mac or a Korean IME sends in parts is one name)
+        { const no = instanceError(o.instance); if (no) errs.push(no); }
         if (!(await exists('signal_category', o.category_id, req))) errs.push('category_id does not exist');
         if (!(await exists('target', o.target_id, req))) errs.push('target_id does not exist');
-        if (o.source_id != null && !(await exists('source', o.source_id, req))) errs.push('source_id does not exist');
+        if (o.source_id != null) {
+          const src = await exists('source', o.source_id, req) ? (await req().input('i', sql.Int, Number(o.source_id)).query('SELECT source_type, config_json FROM source WHERE id = @i')).recordset[0] : null;
+          if (!src) errs.push('source_id does not exist');
+          // An instance on a source that gives one value for each metric, or none on one that gives a value for each row,
+          // would be Gray for good. (A signal that is that way already can still be saved: its source was changed later.)
+          else if (!errs.length && (!before || before.source_id !== Number(o.source_id) || before.metric !== o.metric || instanceKey(before.instance) !== instanceKey(o.instance))) {
+            const many = src.source_type === 'sql_scan' && (storedConfig(src) || {}).instance_column != null && o.metric !== 'row_count';
+            if (o.instance && !many) (notes || errs).push('instance must be empty: the source gives one value for each metric');
+            else if (!o.instance && many) (notes || errs).push('instance is required: the source gives a value for each row, told apart by its instance column');
+          }
+        }
         if (o.service_group_id != null && !(await exists('service_group', o.service_group_id, req))) errs.push('service_group_id does not exist');
         if (o.unit != null && (typeof o.unit !== 'string' || o.unit.length > 16)) errs.push('unit must be text of at most 16 characters');
         if (!isInt(o.stale_after_s, 0, 7 * 86400)) errs.push('stale_after_s must be 0..604800');
@@ -911,8 +946,15 @@ function createApi({ pool, engine, log = () => {}, cookieSecure: cookieSecureOpt
         } else if (!before) errs.push('password is required');
         delete o.password;
       } },
-    service_groups: { table: 'service_group', cols: { name: 'str', enabled: 'bit' }, defaults: { enabled: true },
-      async check(o, errs) { if (!o.name || String(o.name).length > 128) errs.push('name is required (at most 128 characters)'); } },
+    service_groups: { table: 'service_group', cols: { name: 'str', contact: 'str', enabled: 'bit' }, defaults: { enabled: true },
+      async check(o, errs) { contactErr(o, errs); if (!o.name || String(o.name).length > 128) errs.push('name is required (at most 128 characters)'); } },
+    // the systems a service runs on (services.js): what the service's screen lists, and whose signals count for it
+    service_targets: { table: 'service_target', cols: { service_group_id: 'int', target_id: 'int', role: 'str', enabled: 'bit' }, defaults: { role: 'other', enabled: true },
+      async check(o, errs, before, actor, { req }) {
+        if (!(await exists('service_group', o.service_group_id, req))) errs.push('service_group_id does not exist');
+        if (!(await exists('target', o.target_id, req))) errs.push('target_id does not exist');
+        if (!ROLES.includes(o.role)) errs.push(`role must be one of ${ROLES.join(', ')}`);
+      } },
     // maintenance windows (S-31): what they do to state and alerts is the engine's (S-30, maintenance.js)
     maintenance: { table: 'maintenance_window',
       cols: { name: 'str', reason: 'str', scope: 'str', scope_id: 'int', kind: 'str', start_utc: 'date', end_utc: 'date', weekdays: 'int', local_start: 'str', duration_min: 'int', tz: 'str', enabled: 'bit', created_by: 'str' },
@@ -950,6 +992,10 @@ function createApi({ pool, engine, log = () => {}, cookieSecure: cookieSecureOpt
   const TYPES = { str: sql.NVarChar(sql.MAX), json: sql.NVarChar(sql.MAX), int: sql.Int, float: sql.Float, bit: sql.Bit, date: sql.DateTime2(0) };
   // one text for one content: object keys in order (the order of a list is part of its content)
   const canon = v => JSON.stringify(v, (k, x) => (x && typeof x === 'object' && !Array.isArray(x) ? Object.fromEntries(Object.keys(x).sort().map(key => [key, x[key]])) : x));
+  // what a source asks. (A body left from when POST was allowed was sent with nothing else: without it it asks the same.)
+  const asks = (type, cfg) => canon(type === 'http_check' ? withoutBody(cfg) : cfg);
+  // a source's configuration as it is stored (text that is not JSON, written by hand: equal to nothing)
+  const storedConfig = r => { try { return typeof r.config_json === 'string' ? JSON.parse(r.config_json) : r.config_json ?? null; } catch { return undefined; } };
   const fromRow = (spec, r) => {
     const o = { ...r };
     for (const [k, t] of Object.entries(spec.cols)) if (t === 'json' && o[k] != null) { try { o[k] = JSON.parse(o[k]); } catch { /* leave text */ } }
@@ -972,6 +1018,7 @@ function createApi({ pool, engine, log = () => {}, cookieSecure: cookieSecureOpt
       { const no = await notMyTurn(txReq); if (no) { await tx.rollback(); return reply.code(503).send(no); } }
       const role = await actorRole(txReq, req.user, true);
       if (role !== 'admin' && role !== 'operator') { await tx.rollback(); return reply.code(403).send({ error: 'not allowed' }); }
+      await writerLock(txReq, 5000);   // a window decides what an alert may do: before or after the engine's writing for a signal, not in it
       // the database's now in whole seconds, as a window stores its times — cut, not rounded: a window that starts "now" has started
       const now = new Date((await txReq().query("SELECT DATEADD(second, DATEDIFF(second, '2020-01-01', SYSUTCDATETIME()), CAST('2020-01-01' AS datetime2(0))) AS n")).recordset[0].n);
       // (the name the account has now: a rename may have been saved while this request waited for its turn)
@@ -1003,6 +1050,7 @@ function createApi({ pool, engine, log = () => {}, cookieSecure: cookieSecureOpt
     if (!sig) return bad([`scope_id: no such ${body.scope} that is switched on`], { scope_id: [`no such ${body.scope} that is switched on`] });
     // (no row locks: every write to these rows holds the administration lock this transaction has)
     const live = (await txReq().input('n', sql.DateTime2(0), now).query("SELECT * FROM maintenance_window WHERE enabled = 1 AND (kind = 'weekly' OR (start_utc <= @n AND end_utc > @n))")).recordset.filter(w => inWindow(w, now.getTime()));
+    if (body.scope === 'signal') withServices([sig], (await txReq().query(maintView.LINKS)).recordset);   // (a service's window may hold it through its system)
     const held = body.scope === 'signal' ? live.find(w => mwApplies(w, sig)) : live.find(w => w.kind === 'once' && w.scope === 'target' && w.scope_id === body.scope_id);
     if (held) { const cur = maintView.cover(held, now.getTime()).current; return { status: 409, body: { error: 'already_held', window: { id: held.id, name: held.name, scope: held.scope, kind: held.kind, end_utc: cur.endless ? null : new Date(cur.end).toISOString() } } }; }
     const tz = await siteTz(txReq);
@@ -1054,18 +1102,20 @@ function createApi({ pool, engine, log = () => {}, cookieSecure: cookieSecureOpt
     // taken when the table needs it): merge the body into the row as it is, check, write, apply the rules that follow
     // from the change (signal versions, sessions, the last administrator), audit. Used by the forms' save below and by
     // the configuration import (bundle.js), so both go through the same checks. Throws Invalid, or Answer for a reply
-    // the caller should send as it is.
-    async function writeRow(txReq, { before = null, body, actor, back = null, pwHash = null, samePw = false }) {
+    // the caller should send as it is. notes: a list the import gives — what a form would refuse but a running site may
+    // already have (and an import has to be able to bring back) is said there instead.
+    async function writeRow(txReq, { before = null, body, actor, back = null, pwHash = null, samePw = false, notes = null }) {
       let id;
       const o = before ? { ...fromRow({ ...spec, hidden: [] }, before) } : { ...(spec.defaults || {}) };
       // (a hidden column — the password hash — is never taken from a request: only `password` sets it; nor are the
       // version counters, which the checks keep)
       for (const [c, v] of Object.entries(body)) if ((c in spec.cols && c !== 'config_version' && c !== 'version' && !(spec.hidden || []).includes(c)) || c === 'password') o[c] = v;
       // the signal's meaning: a new version when what it measures changes (thresholds do not count)
-      if (spec.table === 'signal' && before && ['target_id', 'metric', 'source_id', 'unit'].some(c => String(o[c] ?? '') !== String(before[c] ?? ''))) o.config_version = before.config_version + 1;   // "7" and 7 are the same target
+      // (its category too: the class of a failure can depend on it. An instance written in another letter case is the same one)
+      if (spec.table === 'signal' && before && (['target_id', 'metric', 'source_id', 'unit', 'category_id'].some(c => String(o[c] ?? '') !== String(before[c] ?? '')) || instanceKey(o.instance) !== instanceKey(before.instance))) o.config_version = before.config_version + 1;   // "7" and 7 are the same target
       if (before && key === 'uid') o.uid = before.uid;
       const errs = [];
-      await spec.check(o, errs, before, actor, { req: txReq, pwHash, samePw });
+      await spec.check(o, errs, before, actor, { req: txReq, pwHash, samePw, notes });
       if (errs.length) throw new Invalid(errs, fieldsOf(spec.cols, errs, 'config_json' in spec.cols ? 'config_json' : null));
       const own = await reservedErrors(spec.table, before, o, txReq);
       if (own.length) throw new Invalid(own, fieldsOf(spec.cols, own), 'reserved');
@@ -1107,7 +1157,7 @@ function createApi({ pool, engine, log = () => {}, cookieSecure: cookieSecureOpt
         if (['login', 'auth', 'disabled'].some(c => o[c] !== before[c])) await txReq().input('id', sql.Int, id).query('UPDATE app_user SET dir_tries = 0, dir_tried_utc = NULL WHERE id = @id');
       }
       // a source collecting differently (type or configuration): every signal it feeds means something new
-      if (spec.table === 'source' && before && (o.source_type !== before.source_type || canon(o.config_json ?? null) !== canon(before.config_json == null ? null : typeof before.config_json === 'string' ? JSON.parse(before.config_json) : before.config_json))) {
+      if (spec.table === 'source' && before && (o.source_type !== before.source_type || asks(o.source_type, o.config_json ?? null) !== asks(before.source_type, storedConfig(before)))) {
         await txReq().input('id', sql.Int, id).query('UPDATE signal SET config_version = config_version + 1 WHERE source_id = @id');
       }
       const after = await getOne(id, txReq);
@@ -1148,7 +1198,9 @@ function createApi({ pool, engine, log = () => {}, cookieSecure: cookieSecureOpt
         if (!(await actorOk(txReq, req.user))) { await tx.rollback(); return reply.code(403).send({ error: 'not allowed' }); }
         // a change to what a signal means (S-29) is made under the storage writer lock (admin lock, then storage lock; the
         // engine never takes the admin lock): no ingest transaction runs between its version check and its commit
-        if (spec.table === 'signal' || spec.table === 'source') await writerLock(txReq, 5000);   // within the save's 10 s turn; busy is 503
+        // Which service a system belongs to, when maintenance is and what is switched off decide whether an alert may open: the
+        // engine asks again under the same lock (holdNow, active), so once such a save is answered nothing opens against it.
+        if (['signal', 'source', 'target', 'service_target', 'maintenance_window'].includes(spec.table)) await writerLock(txReq, 5000);   // within the save's 10 s turn; busy is 503
         if (k != null) {
           before = await getOne(k, txReq, true);
           if (!before) { await tx.rollback(); return reply.code(404).send({ error: 'not found' }); }
@@ -1167,7 +1219,7 @@ function createApi({ pool, engine, log = () => {}, cookieSecure: cookieSecureOpt
         await tx.commit();
       } catch (e) { await tx.rollback().catch(() => {}); if (e instanceof Answer) return reply.code(e.status).send(e.body); if (isBusy(e)) return reply.code(503).send({ error: 'busy', hint: 'the database is busy; try again' }); throw e; }
       // a collection waiting in line is not started on what was read before this save (engine.js)
-      if (['source', 'signal', 'target'].includes(spec.table) && engine.configChanged) engine.configChanged();
+      if (['source', 'signal', 'target', 'service_target'].includes(spec.table) && engine.configChanged) engine.configChanged();
       if (spec.table === 'board') { capsGen++; capsKept.clear(); }
       return reply.code(before ? 200 : 201).send(fromRow(spec, after));
     }
@@ -1242,37 +1294,48 @@ function createApi({ pool, engine, log = () => {}, cookieSecure: cookieSecureOpt
       const src = (await pool.request().input('id', sql.Int, req.params.id).query('SELECT * FROM source WHERE id = @id')).recordset[0];
       if (!src) return reply.code(404).send({ error: 'not found' });
       if (engine.running.has(src.id)) return reply.code(429).send({ error: 'busy', hint: 'the engine is collecting this source now; try again in a moment' });
-      // a request that is not a plain read (POST with a body) may change something on the target: only when asked twice
       let cfg = {}; try { cfg = JSON.parse(src.config_json || '{}'); } catch { /* the adapter reports it */ }
-      // the confirmation names the source as it was shown (its last save): a change in between asks again
-      const token = `${src.id}@${new Date(src.updated_utc).toISOString()}`;
-      if (src.source_type === 'http_check' && cfg.method && !['GET', 'HEAD'].includes(cfg.method) && req.body.confirm !== token) return reply.code(409).send({ error: 'confirm_required', method: cfg.method, confirm: token });
       if (!engine.gateFree) return reply.code(429).send({ error: 'busy', hint: 'every collection place is taken; try again in a moment' });   // before the audit row: a test that cannot start leaves none
       // audited (by the engine's `before`, once the test has its place) before the target is touched: a test that ran always has its row, a failed write stops it, and one that found no place leaves none
       const gone = goneOf(reply);
       const r = await engine.probe(src, { signal: gone.signal, before: () => audit(req.user.login, 'probe', 'source', src.id, null, { method: cfg.method || null }) });
       if (r.busy) return reply.code(429).send({ error: 'busy', hint: 'this source is still being tested or collected' });
-      const out = { source_id: src.id, ms: r.ms, timed_out: !!r.timed_out, samples: await withWould(src.id, r.samples.map(x => ({ metric: x.metric, quality: x.quality, reason_code: x.reason_code || null, value: x.value ?? null }))) };
-      log({ event: 'probe_done', ms: out.ms, count: out.samples.length, reason: (out.samples.find(x => x.quality !== 'ok') || {}).reason_code || null });
+      const out = { source_id: src.id, ms: r.ms, timed_out: !!r.timed_out, ...listed(await withWould(src.id, src.source_type, r.samples.map(x => ({ metric: x.metric, instance: x.instance === undefined ? '' : x.instance, quality: x.quality, reason_code: x.reason_code || null, value: x.value ?? null })))) };
+      log({ event: 'probe_done', ms: out.ms, count: r.samples.length, reason: (out.samples.find(x => x.quality !== 'ok') || {}).reason_code || null });
       return out;
     } finally { probing = false; }
   });
 
   // What one collected value would be by itself under each signal's thresholds (U3a): for the signals of a saved
-  // source that the engine evaluates (signal and target switched on) and whose metric the sample carries. One sample's
+  // source that the engine evaluates (signal and target switched on) and whose metric and instance the sample carries. One sample's
   // threshold class only — the consecutive-N rule, holds and staleness are the engine's. default: no policy saved (the
   // engine's default applies); held: the signal is shown as held now.
-  async function withWould(sourceId, samples) {
-    const sigs = (await pool.request().input('s', sql.Int, sourceId).query(`SELECT s.id, s.name, s.metric, st.hold_kind, p.direction, p.amber_on, p.red_on, p.inclusive, p.signal_id AS has_policy
+  // missing: the signals this answer has no value for (no such column, no such instance, or what is there is not a number).
+  // read: the samples a signal reads.
+  async function withWould(sourceId, sourceType, samples) {
+    const sigs = (await pool.request().input('s', sql.Int, sourceId).query(`SELECT s.id, s.name, s.metric, s.instance, st.hold_kind, p.direction, p.amber_on, p.red_on, p.inclusive, p.signal_id AS has_policy
       FROM signal s JOIN target t ON t.id = s.target_id LEFT JOIN rag_policy p ON p.signal_id = s.id LEFT JOIN signal_state st ON st.signal_id = s.id
       WHERE s.source_id = @s AND s.enabled = 1 AND t.enabled = 1 ORDER BY s.id`)).recordset;
-    // the engine reads one sample per signal: a '*' sample (a failure of the whole collection) if there is one, otherwise
-    // the first that carries the signal's metric — only that one is judged here
-    if (samples.some(x => x.metric === '*')) return samples;
-    const first = new Set();
-    return samples.map(x => { const lead = !first.has(x.metric); first.add(x.metric); return (!lead || x.quality !== 'ok' || typeof x.value !== 'number' ? x : { ...x, would: sigs.filter(g => g.metric === x.metric).map(g => ({ signal_id: g.id, name: g.name,
-      state: rag.classifyValue(g.has_policy ? g : POLICY_DEFAULT, x.value), default: !g.has_policy, held: !!g.hold_kind })) }); });
+    // the engine reads one sample per signal (services.js pickSample): only that one is judged here
+    if (samples.some(x => x.metric === '*')) return { samples };   // (nothing came at all: that is about every signal)
+    const own = new Set(samples); const reads = new Map(); const missing = [];
+    for (const g of sigs) {
+      const x = pickSample(samples, g, sourceType);
+      if (!own.has(x) || x.quality !== 'ok') missing.push({ signal_id: g.id, name: g.name, metric: g.metric, instance: g.instance, reason_code: x.reason_code });
+      if (!own.has(x)) continue;
+      if (!reads.has(x)) reads.set(x, []);
+      reads.get(x).push(g);
+    }
+    return { missing, read: samples.map(x => reads.has(x)), samples: samples.map(x => (x.quality !== 'ok' || typeof x.value !== 'number' ? x : { ...x, would: (reads.get(x) || []).map(g => ({ signal_id: g.id, name: g.name,
+      state: rag.classifyValue(g.has_policy ? g : POLICY_DEFAULT, x.value), default: !g.has_policy, held: !!g.hold_kind })) })) };
   }
+  // A query of one row per drive or job can bring thousands of values: the answer carries the first ones and those that a
+  // signal reads, and says how many it left out.
+  const LISTED = 200;
+  const listed = ({ samples, read = [], missing = [] }) => {
+    const kept = samples.filter((x, i) => i < LISTED || read[i]);
+    return { samples: kept, more: samples.length - kept.length, ...(missing.length ? { missing: missing.slice(0, LISTED), missing_more: Math.max(0, missing.length - LISTED) } : {}) };
+  };
 
   // "Collect once now" for a draft that is not saved (the form of U3a): the same checks as a save, read-only requests
   // only (refused before anything is sent), the engine's deadline and cancel, nothing stored. One test at a time, shared
@@ -1292,7 +1355,7 @@ function createApi({ pool, engine, log = () => {}, cookieSecure: cookieSecureOpt
       if (cfg == null || typeof cfg !== 'object' || Array.isArray(cfg)) errs.push('config_json must be an object');
       else {
         // read-only first: a request that could change something is named as that (422), whatever else is wrong with it
-        const ro = a && a.readOnly ? a.readOnly(cfg) : null;
+        const ro = a ? a.readOnly(cfg) : null;
         if (ro) return reply.code(422).send({ error: 'read_only_required', hint: ro });
         noSecretValues(cfg, 'config', errs); if (a) errs.push(...a.validate(cfg));
       }
@@ -1323,7 +1386,6 @@ function createApi({ pool, engine, log = () => {}, cookieSecure: cookieSecureOpt
         }
       }
       if (errs.length) return reply.code(400).send({ error: 'validation', details: errs, errors: errs, fields: fieldsOf(ENTITIES.sources.cols, errs, 'config_json') });
-      if (!a.readOnly) return reply.code(422).send({ error: 'read_only_required', hint: 'this source type has no read-only rule' });
       if (!engine.gateFree) return reply.code(429).send({ error: 'busy', hint: 'every collection place is taken; try again in a moment' });
       // audited the same way; the configuration itself is not copied into the trail
       const gone = goneOf(reply);
@@ -1332,11 +1394,11 @@ function createApi({ pool, engine, log = () => {}, cookieSecure: cookieSecureOpt
       const classify = makeClassifier(fcm);
       const samples = r.samples.map(x => {
         const c = x.quality === 'ok' ? { quality: 'ok', reason_code: null } : classify(b.source_type, x.reason_code, category ? category.code : null, overrides);
-        return { metric: x.metric, quality: c.quality, reason_code: c.reason_code, value: x.quality === 'ok' ? x.value ?? null : null };
+        return { metric: x.metric, instance: x.instance === undefined ? '' : x.instance, quality: c.quality, reason_code: c.reason_code, value: x.quality === 'ok' ? x.value ?? null : null };
       });
       log({ event: 'draft_test_done', ms: r.ms, count: samples.length, reason: (samples.find(x => x.quality !== 'ok') || {}).reason_code || null });
       reply.header('cache-control', 'no-store');
-      return { ms: r.ms, timed_out: !!r.timed_out, classified_for: category ? category.code : null, samples: sid > 0 ? await withWould(sid, samples) : samples };
+      return { ms: r.ms, timed_out: !!r.timed_out, classified_for: category ? category.code : null, ...listed(sid > 0 ? await withWould(sid, b.source_type, samples) : { samples }) };
     } finally { probing = false; }
   });
 
@@ -1413,10 +1475,10 @@ function createApi({ pool, engine, log = () => {}, cookieSecure: cookieSecureOpt
     try {
       { const no = await notMyTurn(txReq); if (no) { await tx.rollback(); return reply.code(503).send(no); } }
       if (!(await actorOk(txReq, req.user))) { await tx.rollback(); return reply.code(403).send({ error: 'not allowed' }); }
-      // the storage lock, as a form save of a source or signal takes it — but only when existing ones can change
-      // (update): rows that are only created change no signal's meaning, and a long create-only import or preview
-      // must not hold the engine's writes
-      if (mode === 'update' && (pre.resolved.sources.length || pre.resolved.signals.length)) await writerLock(txReq, 5000);
+      // the storage lock, as a form save of a source, a signal or a system's service takes it — but only when existing ones
+      // can change (update): rows that are only created change no signal's meaning, and a long create-only import or preview
+      // must not hold the engine's writes (a link that is created takes the lock at the end: below)
+      if (mode === 'update' && ['targets', 'sources', 'signals', 'service_targets'].some(k => pre.resolved[k].length)) await writerLock(txReq, 5000);
       const idRow = (await txReq().query('SELECT DB_NAME() AS d, @@SERVERNAME AS s, (SELECT CONVERT(varchar(33), create_date, 126) FROM sys.databases WHERE database_id = DB_ID()) AS c')).recordset[0];
       out = await bundle.run({ ENTITIES, txReq, fromRow, actor: req.user.login, Invalid, values: body.values || {}, labels: pre.labels }, pre.resolved, { mode });
       print = bundle.fingerprint(pre.digest, mode, `${idRow.s}/${idRow.d}/${idRow.c}`, out);
@@ -1426,10 +1488,13 @@ function createApi({ pool, engine, log = () => {}, cookieSecure: cookieSecureOpt
       if (print !== body.plan) { await tx.rollback(); return reply.code(409).send({ error: 'plan_changed', hint: 'the configuration or the bundle changed since the preview: preview again', ...answer, applied: false }); }
       // one row for the import itself: which bundle (its name and digest), how it went — never the values
       await audit(req.user.login, 'import', 'config', pre.resolved.name || '-', null, { bundle_sha256: pre.digest, mode, counts: out.counts, impact: out.impact }, txReq);
+      const wrote = kinds => out.plan.some(p => kinds.includes(p.kind) && (p.action === 'create' || p.action === 'update'));
+      // a system that is linked to a service comes under that service's maintenance: like the form's save, not between the
+      // engine's decision for a signal and its commit. What counts is the commit, so the lock is taken just before it
+      if (mode !== 'update' && wrote(['service_targets'])) await writerLock(txReq, 5000);
       await tx.commit();
       // (only when something was written: an import that found everything the same must not put collections off)
-      const wrote = kinds => out.plan.some(p => kinds.includes(p.kind) && (p.action === 'create' || p.action === 'update'));
-      if (wrote(['targets', 'sources', 'signals']) && engine.configChanged) engine.configChanged();
+      if (wrote(['targets', 'sources', 'signals', 'service_targets']) && engine.configChanged) engine.configChanged();
       if (wrote(['boards'])) { capsGen++; capsKept.clear(); }
       return reply.send({ ...answer, applied: true, ok: true });
     } catch (e) { await tx.rollback().catch(() => {}); if (isBusy(e)) return reply.code(503).send({ error: 'busy', hint: 'the database is busy; try again' }); throw e; }
@@ -1446,7 +1511,7 @@ function createApi({ pool, engine, log = () => {}, cookieSecure: cookieSecureOpt
       { const no = await notMyTurn(txReq); if (no) { await tx.rollback(); return reply.code(503).send(no); } }
       if (!(await actorOk(txReq, req.user))) { await tx.rollback(); return reply.code(403).send({ error: 'not allowed' }); }
       const out = await bundle.exportAll({ txReq, fromRow, ENTITIES, presetUids: PRESET_UIDS });
-      await audit(req.user.login, 'export', 'config', '-', null, { counts: Object.fromEntries(bundle.KINDS.map(k => [k, out[k].length])) }, txReq);
+      await audit(req.user.login, 'export', 'config', '-', null, { counts: Object.fromEntries(bundle.KINDS.map(k => [k, (out[k] || []).length])) }, txReq);
       await tx.commit();
       return reply.send(out);
     } catch (e) { await tx.rollback().catch(() => {}); if (isBusy(e)) return reply.code(503).send({ error: 'busy', hint: 'the database is busy; try again' }); throw e; }
@@ -1511,7 +1576,7 @@ function createApi({ pool, engine, log = () => {}, cookieSecure: cookieSecureOpt
     return { key, value: v };
   }
   // --- the audit trail (B5c): read with filters and paging; stored JSON comes back with secret-looking values masked
-  app.get('/api/v1/admin/audit', { preHandler: admin }, readsRoute(async (req, reply) => (await reads.auditList(pool, reply, req.query)).map(r => ({ ...r, before_json: r.before_json == null ? null : JSON.stringify(maskText(r.before_json)), after_json: r.after_json == null ? null : JSON.stringify(maskText(r.after_json)) }))));
+  app.get('/api/v1/admin/audit', { preHandler: admin }, readsRoute(async (req, reply) => (await reads.auditList(pool, reply, req.query)).map(r => ({ ...r, ...('entity_name' in r ? { entity_name: maskPlain(r.entity_name) } : {}), before_json: r.before_json == null ? null : JSON.stringify(maskText(r.before_json)), after_json: r.after_json == null ? null : JSON.stringify(maskText(r.after_json)) }))));
   // Export as CSV: the same filters, in the request body (a request that is recorded is not a GET), at most `exportMax`
   // rows and `exportBytes` of CSV, newest first. The row in the trail is committed before a byte is sent. redact: a copy that leaves the site —
   // no values (which fields changed, by the names this product gives them), people as user-<n>, no identifiers that

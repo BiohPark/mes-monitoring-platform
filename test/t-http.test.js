@@ -74,7 +74,7 @@ test('HTTP destination: only allowed addresses, judged after the name is resolve
   } finally { await f.close(); }
 });
 
-test('HTTP transport: what the collector did before still holds — encodings, limits after decoding, no-body answers, one deadline, cancel, POST, redirects', async () => {
+test('HTTP transport: what the collector did before still holds — encodings, limits after decoding, no-body answers, one deadline, cancel, nothing but GET and HEAD, redirects', async () => {
   const f = createFakeTarget(); const port = await f.listen();
   const url = `http://127.0.0.1:${port}/health`;
   const q = { values: { queue: 'body.queue' } };
@@ -121,10 +121,15 @@ test('HTTP transport: what the collector did before still holds — encodings, l
     assert.ok(Date.now() - t0 < 1000);
     await sleep(100);
     assert.strictEqual(await f.open(), 0, 'cancelled requests leave no socket behind');
-    // POST as before
+    // a source saved when POST was accepted, or a row written around the API: nothing reaches the target
+    f.setMode('ok');
+    const before = f.hits;
+    for (const method of ['POST', 'PUT', 'DELETE', 'get', 7, {}]) assert.deepStrictEqual(why(await httpc.collect({ url, method, body: '{}' }, ctx())), ['collector_fail', 'http_method_denied'], String(method));
+    assert.strictEqual(f.hits, before, 'no request was sent');
+    for (const method of [undefined, null, '', 'GET', 'HEAD']) assert.strictEqual(why(await httpc.collect({ url, method, body: 'x' }, ctx()))[0], 'ok', String(method));
     f.setMode('echo');
-    await httpc.collect({ url, method: 'POST', body: '{"가":1}' }, ctx());
-    assert.deepStrictEqual([f.lastMethod, f.lastBody, f.lastHeaders['content-type'], f.lastHeaders['content-length']], ['POST', '{"가":1}', 'text/plain;charset=UTF-8', String(Buffer.byteLength('{"가":1}'))]);
+    await httpc.collect({ url, method: 'GET', body: 'x' }, ctx());
+    assert.deepStrictEqual([f.lastMethod, f.lastBody, f.lastHeaders['content-length']], ['GET', '', undefined], 'a leftover body is not sent');
     // a redirect is an answer, not an instruction
     f.setMode('redirect');
     const hits = f.hits;

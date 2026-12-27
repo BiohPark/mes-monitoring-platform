@@ -187,14 +187,17 @@ not in the release folder you installed from.
    typed input (the command is in operations.md "Settings and secrets"), and restart the task the same way.
 2. **Where HTTP collection may go** — the setting `http_allow`. Its default `loopback,private` already covers this
    machine and the private address ranges; nothing outside the list is contacted. Change
-   it under 관리 → 설정; what may be listed is in operations.md "Where collection may connect, and how". An HTTP
-   source normally only reads (`GET`); one configured to `POST` can change its target: the draft test refuses to send one, and the saved source's
-   test under 진단 asks first.
-3. **대상** (targets) — one per server or system: a name your team uses.
+   it under 관리 → 설정; what may be listed is in operations.md "Where collection may connect, and how". What MMP
+   sends to a monitored system is `GET`, `HEAD` or one `SELECT` — nothing else can be configured. An address that answers
+   only to `POST` needs a `GET` address beside it (a health URL its owner adds).
+3. **시스템** (targets) — one per server or system: a name your team uses, and under 담당 whom to call (a role and an
+   extension, not a person's name). **업무** (services) — what the plant would say has stopped: packing, shipping. **업무 구성** —
+   which systems each service runs on; a database that two services share is linked to both.
 4. **수집 원천** (sources) — how to ask: `sql_scan` (server, database, the two variable *names*, one `SELECT`, which columns
-   are which numbers) or `http_check` (URL, expected status, values from the JSON body). Use **지금 한 번 수집** before
+   are which numbers, and which column tells the rows apart when each row is a drive or a line of its own) or `http_check` (URL, expected status, values from the JSON body). Use **지금 한 번 수집** before
    saving: it asks once and stores nothing.
-5. **신호** (signals) — one number of one source for one target, with a category and optionally a service group.
+5. **신호** (signals) — one number of one source for one system, with a category. It counts for every service its system is
+   part of; 전용 업무 is only for what is one service's own on a shared system.
 6. **임계 정책** (policies) — direction, Amber / Red thresholds, how many in a row; the preview shows how the last 24 hours
    would have been judged.
 7. **보드** (boards) and the wall — the preset summary board works as it is; a wall account gets the boards it should rotate.

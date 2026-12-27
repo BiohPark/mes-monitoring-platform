@@ -108,14 +108,16 @@ test('U10b: the start puts the platform\'s own rows back', { skip: skipNoDb, tim
     const [on, off] = (await rowsOf(pool, `INSERT signal (name, category_id, target_id, metric, enabled) OUTPUT inserted.id VALUES (N'site on', ${cat}, ${tid}, 'a', 1), (N'site off', ${cat}, ${tid}, 'b', 0)`)).map(r => r.id);
     await app.close(); app = null;
     // as an earlier build let an administrator leave them
-    await pool.request().query(`UPDATE target SET enabled = 0, name = N'Platform' WHERE id = ${tid}; UPDATE signal SET enabled = 0, hold_reason = N'x' WHERE id = ${self}; UPDATE signal SET source_id = ${src} WHERE id = ${cap}`);
+    await pool.request().query(`UPDATE target SET enabled = 0, name = N'Platform' WHERE id = ${tid}; UPDATE signal SET enabled = 0, hold_reason = N'x' WHERE id = ${self}; UPDATE signal SET source_id = ${src} WHERE id = ${cap}; UPDATE rag_policy SET amber_on = 5, red_on = 6 WHERE signal_id = ${cap}`);
+    const capPolicy = (await rowsOf(pool, `SELECT id FROM rag_policy WHERE signal_id = ${cap}`))[0].id;
     app = await startApp(pool);
-    assert.deepStrictEqual(restored(app), [['signal', on], ['target', tid], ['signal', self], ['signal', cap]]);
+    assert.deepStrictEqual(restored(app), [['signal', on], ['target', tid], ['signal', self], ['rag_policy', capPolicy], ['signal', cap]]);
+    assert.deepStrictEqual(await rowsOf(pool, `SELECT direction, amber_on, red_on, target_fail_state, version FROM rag_policy WHERE id = ${capPolicy}`), [{ direction: 'high', amber_on: 70, red_on: null, target_fail_state: 'amber', version: 2 }], 'the thresholds the engine judges by are the ones the chart draws');
     assert.deepStrictEqual(await rowsOf(pool, `SELECT name, enabled FROM target WHERE id = ${tid}`), [{ name: 'platform', enabled: true }]);
     assert.deepStrictEqual(await rowsOf(pool, `SELECT id, enabled, source_id, hold_reason FROM signal WHERE id IN (${self}, ${cap}, ${on}, ${off}) ORDER BY id`),
       [self, cap, on, off].map(id => ({ id, enabled: id === self || id === cap, source_id: null, hold_reason: null })), 'site signals that did not work do not start by themselves');
     const trail = await rowsOf(pool, "SELECT actor, action, entity, entity_id, before_json, after_json FROM audit_log WHERE actor = 'system' AND action = 'update' ORDER BY id");
-    assert.deepStrictEqual(trail.map(a => [a.entity, a.entity_id]), [['signal', String(on)], ['target', String(tid)], ['signal', String(self)], ['signal', String(cap)]]);
+    assert.deepStrictEqual(trail.map(a => [a.entity, a.entity_id]), [['signal', String(on)], ['target', String(tid)], ['signal', String(self)], ['rag_policy', String(capPolicy)], ['signal', String(cap)]]);
     assert.deepStrictEqual([JSON.parse(trail[1].before_json).enabled, JSON.parse(trail[1].after_json).enabled], [false, true]);
     await app.close(); app = await startApp(pool);
     assert.deepStrictEqual(restored(app), [], 'once');

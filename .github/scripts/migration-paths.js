@@ -37,7 +37,8 @@ function folderWith(n) {
 }
 async function run(pool, dir) {
   const events = [];
-  const applied = await migrate(pool, { dir, log: e => events.push(e) });
+  // (grants.sql is for the whole schema: it names tables a folder of the first few files does not have yet)
+  const applied = await migrate(pool, { dir, grants: dir === DIR, log: e => events.push(e) });
   return { applied, changed: events.filter(e => e.event === 'migration_changed_after_apply') };
 }
 async function shape(pool) {

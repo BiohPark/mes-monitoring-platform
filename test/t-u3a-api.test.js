@@ -29,7 +29,7 @@ test('U3a API: a refused save names the fields; duplicates name the real key; ha
     assert.deepStrictEqual((await bad(c.post('/api/v1/admin/targets', { name: 't1' }), 400)).fields, { name: ['name already exists'] });
     const sig = await c.post('/api/v1/admin/signals', { name: 's1', category_id: cats.app, target_id: t.id, metric: 'm' });
     b = await bad(c.post('/api/v1/admin/signals', { name: 'other name', category_id: cats.app, target_id: t.id, metric: 'm' }), 400);
-    assert.deepStrictEqual(Object.keys(b.fields), ['metric']); assert.match(b.errors[0], /category, target and metric/);
+    assert.deepStrictEqual(Object.keys(b.fields), ['metric']); assert.match(b.errors[0], /category, target, metric and instance/);
     const pol = await c.post('/api/v1/admin/policies', { signal_id: sig.id, red_on: 10, version: 99 });
     assert.strictEqual(pol.version, 1, 'a version in the request is not taken');
     assert.deepStrictEqual(Object.keys((await bad(c.post('/api/v1/admin/policies', { signal_id: sig.id }), 400)).fields), ['signal_id']);

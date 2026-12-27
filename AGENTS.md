@@ -39,6 +39,8 @@ src/server/
   rag.js             pure: sample + policy + previous state -> next state
   alerts.js outbox.js alertlog.js    alert life cycle, notification queue, the rotated alert file
   maintenance.js maint-view.js       maintenance windows: evaluation (pure) and the read model
+  services.js        pure: which business services a signal counts for, which sample of a collection is a signal's
+                     (services.js and maintenance.js are bundled into the web too: no `require` of anything in them)
   retention.js       hourly rollup, finalize, purge (the other storage writer)
   api.js             Fastify routes: sessions, summary, boards, signals, alerts, admin CRUD (ENTITIES), audit
   reads.js           read contract: series, states, alert lists, monthly report
@@ -54,7 +56,8 @@ src/server/
   settings.js        the settings' limits, defaults and rules (pure): what may be saved, how a stored value is read
   presets.js         boards and SQL presets created on first start
   control.js logger.js gate.js assets.js build-info.js
-src/web/             React (esbuild, hash router). strings.js = every Korean text. *.mjs = pure logic with node tests
+src/web/             React (esbuild, hash router). strings.js = every Korean text. *.mjs = pure logic with node tests;
+                     what the server decides as well is imported from the server's pure module, never written twice
 db/migrations/       NNN_name.sql, applied in order inside one transaction; db/grants.sql re-applied on every migrate
 ops/                 Windows PowerShell 5.1 scripts (install, upgrade, rollback, backup, stop, secrets, trial kit); common.ps1
 build/               build.mjs (bundle), sea.mjs (single executable), release.mjs (release folder), licenses.mjs (gate)
@@ -91,7 +94,7 @@ npm run sea:win && npm run release:win      # mmp.exe and dist/release/ (sea:mac
   jobs. Inside it, the lock rules of [docs/storage-gate.md](docs/storage-gate.md) apply (bucket row before samples,
   seek-only joins, no `HOLDLOCK`).
 - `mmp_admin_save` — taken by admin saves (`notMyTurn` in `api.js`: the lock, and the database still ours under it) and
-  by the start, which puts the platform's own rows right. A save that changes a source or a signal takes the storage-writer lock *after* it — never the other way round — and, when the change alters what the numbers mean
+  by the start, which puts the platform's own rows right. A save that changes a source, a signal, a service's link to a system or a maintenance window takes the storage-writer lock *after* it — never the other way round (the engine asks again under that lock whether a signal is held: `holdNow` in `engine.js`) — and, when the change alters what the numbers mean
   (source type or configuration, a signal's target, metric or source), bumps `config_version` so results of the old
   meaning are not stored under the new one.
 - What people do to an alert (acknowledge, take, note — `alerts.js`, called from `api.js`) is its own short transaction

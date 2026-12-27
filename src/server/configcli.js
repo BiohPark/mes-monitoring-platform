@@ -85,6 +85,7 @@ function printPlan(r, out) {
   for (const p of r.plan || []) {
     const extra = p.fields && p.fields.length ? `  [${p.fields.join(', ')}]` : '';
     out(`${String(p.action).padEnd(12)} ${p.kind.padEnd(14)} ${p.key}${extra}${p.action === 'error' ? `  (${p.path})` : ''}`);   // (the key is as the bundle writes it: a placeholder stays one)
+    for (const n of p.notes || []) out(`             ~ ${n}`);
     for (const e of p.errors || []) out(`             ! ${e.code}${e.detail ? `: ${e.detail}` : ''}`);
   }
   if (r.counts) out(`counts: ${Object.entries(r.counts).map(([k, v]) => `${k} ${v}`).join(' · ')}`);
@@ -135,7 +136,7 @@ async function run(argv, env, io = {}) {
       const r = await call('POST', '/api/v1/admin/config/export', {});
       if (r.status !== 200 || !r.json) { err(`export refused (${r.status})`); return r.status >= 500 ? 3 : 2; }
       try { fs.writeFileSync(file, JSON.stringify(r.json, null, 2) + '\n', { flag: 'wx' }); } catch (e) { err(`cannot write the export file (${e.code || 'error'})`); return 1; }
-      out(`exported: ${['service_groups', 'targets', 'sources', 'signals', 'boards'].map(k => `${(r.json[k] || []).length} ${k}`).join(', ')}`);
+      out(`exported: ${['service_groups', 'targets', 'service_targets', 'sources', 'signals', 'boards'].map(k => `${(r.json[k] || []).length} ${k}`).join(', ')}`);
       out('this file names the site: keep it at the site');
       return 0;
     }
