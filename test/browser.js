@@ -3,6 +3,7 @@
 // playwright-core is a dev dependency of this project; Chromium is the one it installs for itself
 // (`npx playwright-core install chromium`). MMP_PLAYWRIGHT_CORE (module dir) and MMP_CHROMIUM (executable) override them.
 // Tests skip when either is missing.
+const assert = require('node:assert');
 const fs = require('node:fs');
 const path = require('node:path');
 const { execFileSync } = require('node:child_process');
@@ -61,4 +62,28 @@ async function loggedInPage(browser, base, login, password) {
   return ctx.newPage();
 }
 
-module.exports = { hasBrowser, skipNoBrowser, ensureBuilt, launch, loggedInPage, ROOT };
+// Rendered contrast. The colours are read from the page as it is shown; a faded element or ancestor, or a see-through
+// background, fails.
+const L = c => { const [r, g, b] = c.match(/\d+(\.\d+)?/g).slice(0, 3).map(Number).map(v => v / 255).map(v => (v <= 0.03928 ? v / 12.92 : ((v + 0.055) / 1.055) ** 2.4)); return 0.2126 * r + 0.7152 * g + 0.0722 * b; };
+const ratio = (a, b) => { const x = L(a); const y = L(b); return (Math.max(x, y) + 0.05) / (Math.min(x, y) + 0.05); };
+const colours = page => page.evaluate(() => [...document.querySelectorAll('#probe .pill, #probe .tile .name, #probe .band, .tile .label, .tile .counts, .widget h2, .svc .pill, .sv-head .pill, .why p, .chip-s, .do-now p, .sum-verdict, .warn, .muted, .err, .ok, caption, a, input, select, textarea, button, td, th')]
+  .filter(e => e.getClientRects().length && e.textContent.trim() !== '' || /^(INPUT|SELECT|TEXTAREA)$/.test(e.tagName) && e.getClientRects().length).map(e => {
+    const s = getComputedStyle(e);
+    let op = 1; for (let x = e; x; x = x.parentElement) op *= Number(getComputedStyle(x).opacity);
+    let bgEl = e; let bg = 'rgba(0, 0, 0, 0)';
+    while (bgEl && (bg = getComputedStyle(bgEl).backgroundColor) === 'rgba(0, 0, 0, 0)') bgEl = bgEl.parentElement;
+    let under = bgEl && bgEl.parentElement; let ubg = 'rgba(0, 0, 0, 0)';
+    while (under && (ubg = getComputedStyle(under).backgroundColor) === 'rgba(0, 0, 0, 0)') under = under.parentElement;
+    return { what: `${e.tagName}.${e.className}`, color: s.color, bg: bgEl ? bg : getComputedStyle(document.documentElement).backgroundColor, op, edge: s.borderTopColor, edgeW: parseFloat(s.borderTopWidth), under: under ? ubg : 'rgb(15, 20, 25)' };
+  }));
+const readable = (pairs, where) => {
+  assert.ok(pairs.length > 10, `${where}: ${pairs.length} elements`);
+  for (const p of pairs) {
+    assert.strictEqual(p.op, 1, `${where} ${p.what} is not faded`);
+    assert.ok(!/rgba/.test(p.bg), `${where} ${p.what} background ${p.bg} is opaque`);
+    assert.ok(ratio(p.color, p.bg) >= 4.5, `${where} ${p.what} text ${p.color} on ${p.bg}: ${ratio(p.color, p.bg).toFixed(2)}`);
+    if (/^(INPUT|SELECT|TEXTAREA|BUTTON)\./.test(p.what)) assert.ok(ratio(p.edge, p.under) >= 3 || ratio(p.bg, p.under) >= 3, `${where} ${p.what} edge ${ratio(p.edge, p.under).toFixed(2)}`);
+  }
+};
+
+module.exports = { hasBrowser, skipNoBrowser, ensureBuilt, launch, loggedInPage, ratio, colours, readable, ROOT };

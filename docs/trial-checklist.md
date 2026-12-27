@@ -54,17 +54,18 @@ one run, when that is allowed here.
       it and type it in the browser). Every other password is made at random and never shown. Takes a few minutes.
       Expect the last share block to end with `step import ok` and `exit 0`.
 - [ ] Open `http://localhost:8480/` **on this PC** (the trial answers nowhere else), sign in as `admin`.
-      요약 says 「전체 정상 · 신호 4개」 after about half a minute (until the first readings arrive the four signals
-      are 모름).
+      상황판 shows one service, `Trial`, and after about half a minute 「업무 1개 모두 정상」 and in its row 「필수 신호
+      4개 모두 정상」 (until the first readings arrive it is 확인 불가).
 
 ## 3. An alert, on purpose
 
 - [ ] `.\ops\trial.ps1 -Provoke red` — one synthetic number goes over its Red threshold. MMP reads it every 10 seconds
-      and needs two readings in a row: within about a minute 요약 shows **위험 1**, and 알림 has a new alert.
+      and needs two readings in a row: within about a minute 상황판 shows `Trial` as **위험**, with the signal, its value and the
+      new alert's number; one click on the number opens it in 알림.
 - [ ] In 알림: open it, **확인** it with a note, look at the 인계 tab.
 - [ ] `.\ops\trial.ps1 -Provoke clear` — within about a minute the signal is Green again and the alert is closed
       (it is under 이력).
-- [ ] `.\ops\trial.ps1 -Provoke amber` then `clear` — 주의 without an alert.
+- [ ] `.\ops\trial.ps1 -Provoke amber` then `clear` — `Trial` is **주의**, without an alert.
 
 Answer `alert`: `ok` · `no_alert` (never appeared) · `no_close` (did not close) · `slow` (more than 3 minutes).
 
@@ -75,7 +76,7 @@ Answer `alert`: `ok` · `no_alert` (never appeared) · `no_close` (did not close
       Answer `boot`: `ok` (ready before you signed in) · `after_signin` · `not_started`.
 - [ ] `.\ops\trial.ps1 -Check -Kill` — kills MMP's process and waits for Task Scheduler to bring it back (up to about
       two minutes). Expect `step kill ok`.
-- [ ] With 요약 open in the browser: in the installation folder (`cd 'C:\Program Files\MMP'`) run
+- [ ] With 상황판 open in the browser: in the installation folder (`cd 'C:\Program Files\MMP'`) run
       `.\ops\stop.ps1 -Disable`. That stops MMP altogether, the web page's server included: within about
       15 seconds a band across the page says 「서버에 연결할 수 없습니다」 and the time of the last answer. Then
       `Enable-ScheduledTask MMP; Start-ScheduledTask MMP`: the band goes within a minute.

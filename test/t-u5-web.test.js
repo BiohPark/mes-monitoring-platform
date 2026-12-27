@@ -36,7 +36,7 @@ test('U5: reasons in words, the verdict by the worst, current values, history in
 
     // --- the summary: Korean title, reasons in words with the code in the title, a value only while it is one
     await open('#/summary'); await seen('[data-testid=problems]');
-    assert.strictEqual(await page.innerText('h1'), '요약');
+    assert.strictEqual(await page.innerText('h1'), '상황판');
     assert.match(await row('[data-testid=problems]', '디스크 사용률').innerText(), /95\.12 %/);
     assert.strictEqual(await row('[data-testid=problems]', '디스크 사용률').locator('.val').getAttribute('title'), '95.123456');
     const failing = row('[data-testid=problems]', '접속 확인');

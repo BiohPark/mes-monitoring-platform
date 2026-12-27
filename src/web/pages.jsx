@@ -8,6 +8,7 @@ import { useWindow, useChanges, rangeOf, RangeTabs, SignalChart } from './signal
 import { AuditPage } from './audit';
 import { fixedWindow, periodsOf } from './alerts.mjs';
 import { flat } from './flat.mjs';
+import { isPlatform } from './evidence.mjs';
 import { useMaint, QuickForm, WindowActions, windowName } from './maint';
 import { AdminTab, ProbeResult } from './admin';
 import { SettingsPage } from './settings';
@@ -23,7 +24,7 @@ export function Signals({ query }) {
   const q = (query.q || '').toLowerCase();
   const svcs = [...new Map(rows.flatMap(r => r.services.map(g => [String(g.id), g.name]))).entries()].sort((a, b) => a[1].localeCompare(b[1]));
   const shown = rows.filter(r => (!query.state || stateKey(r.state, r.gray_kind) === query.state) && (!query.cat || r.category === query.cat)
-    && (!query.svc || (query.svc === 'none' ? !r.services.length : r.services.some(g => String(g.id) === query.svc)))
+    && (!query.svc || (query.svc === 'none' ? !r.services.length && !isPlatform(r) : r.services.some(g => String(g.id) === query.svc)))
     && (!q || `${r.name} ${r.target}`.toLowerCase().includes(q)));
   return <Page title={t('page.signals')}>
     <form className="filters" role="search" aria-label={t('signals.filter')} onSubmit={e => e.preventDefault()}>
@@ -37,6 +38,7 @@ export function Signals({ query }) {
     </form>
     {s.error && !s.data ? <p className="err" role="alert">{t('common.failed')}</p> : !s.data ? <Loading /> : <>
       <p role="status" className="muted" data-testid="signals-count">{t('signals.caption', { shown: shown.length, total: rows.length })}</p>
+      {s.error ? <p className="warn" role="alert" data-testid="signals-stale">{t('board.stale')}</p> : null}
       {shown.length ? <SignalTable rows={shown} /> : <p>{t('signals.none')}</p>}
     </>}
   </Page>;
@@ -99,7 +101,7 @@ export function Signal({ id, query = {}, me = { role: 'viewer' } }) {
     {sig.error && !sig.data ? <p className="err" role="alert">{t('common.failed')}</p> : sig.data && !r && off ? <section className="widget" data-testid="signal-head">
       <p><b>{off.name}</b> · {t('signal.meta', { category: off.category_name || off.category, target: off.target })}</p><p data-testid="signal-off">{t('signal.off')}</p>{past}</section>
       : sig.data && !r && win.missing ? <p className="err" role="alert">{t('signal.notfound', { id })}</p> : sig.data && !r && win.seriesError ? <p className="err" role="alert">{t('common.failed')}</p> : !r ? <Loading /> : <section className="widget" data-testid="signal-head">
-      <p><StateBadge state={r.state} grayKind={r.gray_kind} /> <b>{r.name}</b> · {t('signal.meta', { category: r.category_name || r.category, target: r.target })}{r.instance ? ` · ${t('signal.instance', { v: r.instance })}` : ''}{r.services.length ? ` · ${t('signal.services', { list: r.services.map(g => g.name).join(', ') })}` : ''}</p>
+      <p><StateBadge state={r.state} grayKind={r.gray_kind} /> <b>{r.name}</b> · {r.category_name || r.category} · <a href={href(['systems', r.target_id])} data-testid="signal-system">{t('page.system', { name: r.target })}</a>{r.instance ? ` · ${t('signal.instance', { v: r.instance })}` : ''}{r.services.length && !isPlatform(r) ? <> · {t('signals.service')} {r.services.map((g, i) => <span key={g.id}>{i ? ', ' : null}<a href={href(['services', g.id])}>{g.name}</a></span>)}</> : null}</p>
       <p data-testid="signal-now">{t(r.value_current || r.last_value == null ? 'col.value' : 'signal.last_good')} {r.last_value == null ? t('common.none') : <Value v={r.last_value} unit={r.unit} />} · {t('col.reason')} {r.last_reason_code ? <Reason code={r.last_reason_code} full /> : t('common.none')} · {t('col.last_sample')} {full(r.last_sample_utc)}</p>
       {r.hold_kind && <p data-testid="signal-hold">{r.hold_kind === 'maintenance' ? t('signal.held_maintenance', { name: r.maintenance_window ? windowName(r.maintenance_window) : '' }) : t('signal.held')}
         {' · '}{t('signal.raw_state')} <StateBadge state={r.raw_state || 'gray'} grayKind={r.raw_state === 'gray' || !r.raw_state ? 'unknown' : null} /></p>}

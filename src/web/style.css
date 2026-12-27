@@ -26,7 +26,7 @@ nav .grow { flex: 1; }
 nav .muted, nav .who { overflow-wrap: anywhere; min-width: 0; }
 main { padding: 16px; }
 main:focus { outline: none; }
-.page-title { font-size: 20px; margin: 0 0 12px; }
+.page-title { font-size: 20px; margin: 0 0 12px; overflow-wrap: anywhere; word-break: keep-all; }
 .page-title:focus, #form-title:focus { outline: none; }
 #form-title { scroll-margin-top: 8px; }
 .band { background: var(--band); color: #fff; font-weight: 700; padding: 10px 16px; font-size: 18px; }
@@ -74,7 +74,7 @@ label.block { display: grid; gap: 4px; }
 /* a narrow screen scrolls the table inside its own box; a Korean name is not broken after every syllable */
 .scroll th, .scroll td { word-break: keep-all; } .nw, .val { white-space: nowrap; }
 @media screen and (max-width: 700px) { main .scroll > table { min-width: 560px; } main .wall .scroll > table { min-width: 0; }
-  main .scroll td.sig { max-width: 130px; overflow-wrap: anywhere; } main .scroll .raw-state { white-space: normal; }
+  main .scroll td.sig { max-width: 130px; overflow-wrap: anywhere; } main .scroll .raw-state { white-space: normal; } main .scroll td .pill { padding: 1px 6px; }
   main .scroll .val { display: inline-block; width: max-content; max-width: 130px; white-space: normal; overflow-wrap: break-word; } }   /* (neither a long name nor a long value pushes the value out of sight) */
 .kv th { width: 14em; color: var(--muted); } .kv td { overflow-wrap: anywhere; }
 [data-testid=diagnostics] textarea { width: 100%; min-height: 200px; font-family: ui-monospace, Consolas, monospace; font-size: 12px; }
@@ -121,7 +121,7 @@ details.adv { margin: 12px 0; } details.adv > summary { cursor: pointer; color: 
   :root { --bg: #fff; --panel: #fff; --line: #888; --edge: #555; --text: #000; --muted: #333; --link: #000; --err: #8a1c12; --ok: #0d5c2c; --warn: #6b4a00; --band: #fff;
     --st-green-bg: #fff; --st-green-fg: #000; --st-amber-bg: #fff; --st-amber-fg: #000; --st-red-bg: #fff; --st-red-fg: #000;
     --st-gray-bg: #fff; --st-gray-fg: #000; --st-hold-bg: #fff; --st-hold-fg: #000; }
-  .band { color: #000; border: 3px solid #000; }
+  .band { color: #000; border: 3px solid #000; } .band-info { background: #fff; border: 1px solid #555; }
   input, select, textarea { background: #fff; color: #000; }
   .tile.s-red, .pill.s-red { border-width: 3px; }
   .tile.s-amber, .pill.s-amber { border-style: dashed; } .tile.s-gray, .pill.s-gray, .tile.s-hold, .pill.s-hold { border-style: dotted; }
@@ -230,3 +230,25 @@ td.json { overflow-wrap: anywhere; word-break: normal; }
   .sum-verdict[class*=" v-"] { border: 2px solid #000; }
   .scroll { overflow: visible; }
 }
+/* --- the overview of the services, a service, a system (services.jsx): one row each — the state, the name, why, the alert — and a card where the screen is narrow */
+.sb-head { margin: 0 0 8px; } .sb-top { display: flex; flex-wrap: wrap; gap: 8px 24px; align-items: center; justify-content: space-between; margin-bottom: 12px; } .sb-top .sum-verdict { margin: 0; }
+.sb-links, .sb-foot { display: flex; flex-wrap: wrap; gap: 6px 20px; margin: 0; } .sb-foot { margin-top: 14px; }
+.svc-list, .plain { list-style: none; margin: 0; padding: 0; }
+.svc { display: grid; grid-template-columns: 7em minmax(9em, 15em) minmax(0, 1fr) minmax(0, max-content); gap: 4px 16px; align-items: start; padding: 10px 14px; margin-bottom: 6px; background: var(--panel); border-left: 6px solid var(--edge); border-radius: 6px; word-break: keep-all; overflow-wrap: anywhere; }
+.svc.e-red, .sv-head.e-red { border-left-color: #e5534b; } .svc.e-unknown, .sv-head.e-unknown { border-left: 6px dashed var(--st-hold-bg); } .svc.e-amber, .sv-head.e-amber { border-left-color: var(--st-amber-bg); }
+.svc.e-hold, .sv-head.e-hold { border-left: 6px dotted var(--st-hold-bg); } .svc.e-green, .sv-head.e-green { border-left-color: #2f9e5f; }
+.svc-name { font-size: 15px; font-weight: 400; margin: 0; } h2.svc-name { font-size: 17px; font-weight: 700; color: var(--text); }
+.svc-side { display: grid; gap: 2px; justify-items: end; text-align: right; max-width: 18em; }
+.why p, .do-now p, .sv-head p { margin: 0; } .why .beside { font-size: 13px; }
+.widget .svc { padding: 8px 0 8px 12px; margin: 0; border-radius: 0; border-bottom: 1px solid var(--line); background: none; } .widget .svc:last-child { border-bottom: 0; }
+.plain li { padding: 5px 0; border-bottom: 1px solid var(--line); overflow-wrap: anywhere; word-break: keep-all; } .plain li:last-child { border-bottom: 0; }
+.chip-s { border: 1px solid var(--edge); border-radius: 4px; padding: 0 5px; font-size: 12px; color: var(--muted); white-space: nowrap; }
+.sv-head, .do-now, main .widget > p { overflow-wrap: anywhere; word-break: keep-all; } .sv-head { border-left: 6px solid var(--edge); min-height: 0; } .sv-head .pill { font-size: 16px; padding: 3px 14px; margin-bottom: 8px; } .sv-head .why { font-size: 16px; margin-bottom: 8px; }
+.widget.do-now { border: 2px solid var(--focus); min-height: 0; font-size: 16px; } .widget.do-now h2 { color: var(--text); } .do-now p + p { margin-top: 4px; }
+/* not the present any more: said above, and drained of colour — the words and the shapes stay readable */
+.old, .old h2.svc-name, .old b { color: var(--muted); } .old .pill, .old .tile, .old .sum-verdict[class*=" v-"] { background: transparent; color: var(--muted); outline: 1px dashed var(--edge); } .old .svc, .old .sv-head { border-left-color: var(--edge); }
+@media screen and (max-width: 900px) { .svc { grid-template-columns: 7em minmax(0, 1fr); } .svc > .why, .svc > .svc-side { grid-column: 2; } .svc-side { justify-items: start; text-align: left; max-width: none; } }
+@media screen and (max-width: 500px) { .svc { grid-template-columns: minmax(0, 1fr); } .svc > .why, .svc > .svc-side { grid-column: 1; } }
+@media print { .svc { grid-template-columns: 7em minmax(0, 13em) minmax(0, 1fr); } .svc > .svc-side { grid-column: 3; justify-items: start; text-align: left; max-width: none; }
+  .svc, .sv-head { break-inside: avoid; background: none; } .svc[class*=" e-"], .sv-head[class*=" e-"], .widget.do-now { border-color: #000; } .widget .svc { border-bottom-color: var(--line); } .old .pill, .old .tile { outline-color: #000; } }
+@media (forced-colors: active) { .chip-s, .widget.do-now { border-color: CanvasText; } }

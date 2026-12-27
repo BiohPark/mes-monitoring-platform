@@ -13,6 +13,8 @@ const TABLE = {
   'GET /api/v1/health': 'public', 'POST /api/v1/login': 'public', 'POST /api/v1/logout': 'public', 'GET /*': 'public',
   'GET /api/v1/me': ALL, 'GET /api/v1/boards': ALL, 'GET /api/v1/boards/:uid': ALL, 'GET /api/v1/summary': ALL, 'GET /api/v1/signals': ALL,
   'GET /api/v1/signals/:id/transitions': PEOPLE, 'GET /api/v1/signals/:id/series': PEOPLE, 'GET /api/v1/signals/:id/states': PEOPLE, 'GET /api/v1/signals/:id/daily': PEOPLE, 'GET /api/v1/signals/:id/changes': PEOPLE, 'POST /api/v1/admin/boards/:k/revert': ADMIN,
+  // (a contact is for whoever has to call somebody: every signed-in person, never a wall)
+  'GET /api/v1/services/:id': PEOPLE, 'GET /api/v1/systems/:id': PEOPLE,
   'GET /api/v1/reports/monthly': PEOPLE, 'GET /api/v1/alerts': PEOPLE, 'POST /api/v1/me/password': PEOPLE,
   ...Object.fromEntries(['ack', 'unack', 'take', 'release', 'note'].map(a => [`POST /api/v1/alerts/:id/${a}`, ['operator', 'admin']])), 'GET /api/v1/alerts/:id/events': PEOPLE, 'GET /api/v1/maintenance': PEOPLE, 'POST /api/v1/maintenance/quick': ['operator', 'admin'], 'POST /api/v1/maintenance/:id/end': ['operator', 'admin'], 'POST /api/v1/maintenance/:id/extend': ['operator', 'admin'], 'GET /api/v1/alerts/:id': PEOPLE, 'POST /api/v1/admin/audit/export': ADMIN,
   ...Object.fromEntries(ENTITIES.flatMap(e => [[`GET /api/v1/admin/${e}`, ADMIN], [`POST /api/v1/admin/${e}`, ADMIN], [`PUT /api/v1/admin/${e}/:k`, ADMIN]])),
@@ -48,7 +50,7 @@ test('T-ROLE: every route answers each role as the table says; a wall account ge
     assert.deepStrictEqual(Object.keys(TABLE).filter(k => !have.includes(k)), [], 'a table row the server does not have');
     for (const r of app.routes.filter(x => x.method === 'HEAD')) assert.ok(`GET ${r.url}` in TABLE, `HEAD ${r.url}`);
 
-    const pathOf = url => url.replace('/alerts/:id', `/alerts/${alertId}`).replace(':uid', 'wall-table').replace(':id', String(sig.id)).replace(':key', 'no_such_setting').replace(':k', url.includes('/boards/') ? 'wall-table' : '999999').replace('/reports/monthly', '/reports/monthly?month=2026-11').replace('/*', '/index.html').replace(/\/(series|states)$/, '/$1?from=2026-12-01T00:00:00Z&to=2026-12-01T06:00:00Z');
+    const pathOf = url => url.replace('/alerts/:id', `/alerts/${alertId}`).replace('/services/:id', `/services/${group.id}`).replace('/systems/:id', `/systems/${tg.id}`).replace(':uid', 'wall-table').replace(':id', String(sig.id)).replace(':key', 'no_such_setting').replace(':k', url.includes('/boards/') ? 'wall-table' : '999999').replace('/reports/monthly', '/reports/monthly?month=2026-11').replace('/*', '/index.html').replace(/\/(series|states)$/, '/$1?from=2026-12-01T00:00:00Z&to=2026-12-01T06:00:00Z');
     const sessions = { nobody: '' };
     for (const r of ALL) { const res = await fetch(`${app.base}/api/v1/login`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ login: `r-${r}`, password: PW }) }); sessions[r] = res.headers.get('set-cookie').split(';')[0]; }
     const ask = async (who, method, url) => (await fetch(app.base + pathOf(url), { method, headers: { cookie: sessions[who], ...(method === 'GET' ? {} : { 'content-type': 'application/json' }) }, body: method === 'GET' ? undefined : '{}' })).status;

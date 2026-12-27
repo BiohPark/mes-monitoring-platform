@@ -72,7 +72,7 @@ export const FORMS = {
     ],
   },
   signals: {
-    name: 'name', copy: true, system: true, blank: { name: '', category_id: null, target_id: null, source_id: null, metric: '', instance: '', unit: null, stale_after_s: 300, service_group_id: null, hold_reason: null, enabled: true },
+    name: 'name', copy: true, system: true, blank: { name: '', category_id: null, target_id: null, source_id: null, metric: '', instance: '', unit: null, stale_after_s: 300, service_group_id: null, required: true, hold_reason: null, enabled: true },
     cols: [{ key: 'name', label: 'f.name' }, { key: 'target_id', label: 'f.signal.target', ref: 'targets' }, { key: 'metric', label: 'f.signal.metric' }, { key: 'instance', label: 'f.signal.instance' }, { key: 'source_id', label: 'f.signal.source', ref: 'sources' },
       { key: 'enabled', label: 'f.enabled', fmt: 'bool' }, { key: '@policy', label: 'f.signal.policy' }],
     fields: [
@@ -84,7 +84,8 @@ export const FORMS = {
       { key: 'instance', kind: 'text', label: 'f.signal.instance', hint: 'h.signal.instance', max: 64, empty: '' },
       { key: 'unit', kind: 'text', label: 'f.signal.unit', max: 16 },
       { key: 'stale_after_s', kind: 'int', label: 'f.signal.stale', hint: 'h.signal.stale', required: true, min: 0, max: 604800 },
-      { key: 'service_group_id', kind: 'ref', label: 'f.signal.group', hint: 'h.signal.group', ref: 'service_groups', none: 'o.all_services' },   // (`required` has no control: nothing on a screen follows it yet)
+      { key: 'service_group_id', kind: 'ref', label: 'f.signal.group', hint: 'h.signal.group', ref: 'service_groups', none: 'o.all_services' },
+      { key: 'required', kind: 'bool', label: 'f.signal.required', hint: 'h.signal.required' },
       { key: 'hold_reason', kind: 'text', label: 'f.signal.hold', hint: 'h.signal.hold' },
       { key: 'enabled', kind: 'bool', label: 'f.enabled' },
     ],

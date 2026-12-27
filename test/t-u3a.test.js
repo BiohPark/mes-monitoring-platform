@@ -245,7 +245,7 @@ test('U3a: forms end to end — test collection, save, next cycle; field errors;
     await page.click('button[aria-label="고치기: e2e-http"]');
     await page.click('button:text-is("지금 한 번 수집")');
     await seen('button:text-is("수집하는 중…")');
-    await page.click('nav a:text-is("요약")');
+    await page.click('nav a:text-is("상황판")');
     await seen('[data-testid=board-t1-summary]');
     // the hanging test is the only request that could still be open: it is gone from the page and from the engine
     let left = -1; for (let i = 0; i < 40 && left !== 0; i++) { await sleep(100); left = await page.evaluate(() => window.__mmp.fetches.size); }

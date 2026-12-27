@@ -1,5 +1,5 @@
 'use strict';
-// T-TIMER: go round every screen (summary, signal list with a filter, signal detail, alerts, administration, a wall that
+// T-TIMER: go round every screen (overview, a service, a system, the board, signal list with a filter, signal detail, alerts, administration, a wall that
 // really rotates between two boards) N times. Timers, in-flight fetches, DOM nodes and event listeners go back to the
 // baseline, and the JS heap growth stays under a bound (after forced GC).
 const test = require('node:test');
@@ -27,6 +27,7 @@ test('T-TIMER: no timer, fetch, DOM node, listener or memory left behind by any 
     const src = await c.post('/api/v1/admin/sources', { source_type: 'http_check', name: 'timer-http', interval_s: 5, timeout_ms: 500, config_json: { url: 'http://127.0.0.1:9/x' } });
     await c.post('/api/v1/admin/sources', { source_type: 'http_check', name: 'timer-mute', interval_s: 3600, timeout_ms: 120000, enabled: false, config_json: { url: `http://127.0.0.1:${mute.address().port}/x` } });
     const sig = await c.post('/api/v1/admin/signals', { name: 'timer-sig', category_id: cats.app, target_id: tg.id, metric: 'up', source_id: src.id });
+    const svc = await c.post('/api/v1/admin/service_groups', { name: 'timer-svc' }); await c.post('/api/v1/admin/service_targets', { service_group_id: svc.id, target_id: tg.id, role: 'app' });
     await c.post('/api/v1/admin/boards', { uid: 't-b2', kind: 'board', title: 'B2', definition_json: { widgets: [{ id: 'p', kind: 'platform_status' }] } });
     await c.post('/api/v1/admin/boards', { uid: 't-rot', kind: 'rotation', title: 'Rot', definition_json: { boards: ['t1-summary', 't-b2'], interval_s: 5 } });
     app.engine.start();
@@ -42,7 +43,9 @@ test('T-TIMER: no timer, fetch, DOM node, listener or memory left behind by any 
     const seen = (sel, timeout = 10000) => page.locator(sel).first().waitFor({ timeout });
     const visit = async (hash, ready) => { await page.evaluate(h => { location.hash = h; }, hash); await seen(ready); };
     const round = async () => {
-      await visit('#/summary', '[data-testid=board-t1-summary] .tiles');
+      await visit('#/summary', '[data-testid=svc-list] > li'); await seen('[data-testid=sb-head]:has-text("MMP 정상")');
+      await visit(`#/services/${svc.id}`, '[data-testid=sv-signals] li'); await visit(`#/systems/${tg.id}`, '[data-testid=sv-sources] li');
+      await visit('#/board/t1-summary', '[data-testid=board-t1-summary] .tiles');
       await visit('#/signals?state=gray', '[data-testid=signals-count]');
       // each screen has its data (every request it started has answered) before the next one opens
       await visit(`#/signals/${sig.id}`, '[data-testid=signal-head]'); await seen('[data-testid=periods]'); await seen('[data-testid=daily], main p:text-is("일별 집계가 아직 없습니다(한 시간이 끝난 뒤 생깁니다).")');

@@ -208,7 +208,7 @@ function Panel({ id, row, active, listTick, me, can, reload, closeHref }) {
       {!closed ? ` · ${a.assignee ? t('alerts.held_by', { who: a.assignee }) : t('alerts.held_none')}` : ''}</p>
     <Opened a={a} o={one && one.opened} before={one && one.previous} />
     {newer ? <p className="warn" data-testid="alert-newer">{t('alerts.newer')} <a href={href(['alerts'], { open: newer.id })}>{t('alerts.newer_link', { id: newer.id })}</a></p> : null}
-    <p className="no-print"><a href={href(['signals', String(a.signal_id)], alertWindow(a, Date.now()))} data-testid="alert-chart">{t('alerts.chart')}</a> · <a href={closeHref} data-testid="alert-close">{t('alerts.close')}</a></p>
+    <p className="no-print"><a href={href(['signals', String(a.signal_id)], alertWindow(a, Date.now()))} data-testid="alert-chart">{t('alerts.chart')}</a> · <a href={href(['systems', String(a.target_id)])} data-testid="alert-system">{t('page.system', { name: a.target_name })}</a>{((one && one.services) || []).map(g => <span key={g.id}> · <a href={href(['services', String(g.id)])} data-testid="alert-service">{t('page.service', { name: g.name })}</a></span>)} · <a href={closeHref} data-testid="alert-close">{t('alerts.close')}</a></p>
     {can ? <div className="alert-form no-print">
       <label>{closed ? t('alerts.note_closed') : t('alerts.note')}<textarea value={text} maxLength={NOTE_MAX} rows={3} readOnly={busy} onChange={e => setText(e.target.value)} onKeyDown={noteKey} data-testid="alert-note" /></label>
       <p className="muted hint">{t('alerts.note_left', { n: NOTE_MAX - text.length })}</p>

@@ -1,13 +1,13 @@
 // Boards: the summary shared by widgets, the "data stopped" band (decided in the browser, FR-SELF-3), widgets, the wall.
 import { Component, createContext, useCallback, useContext, useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { t } from './strings';
-import { reg, useApi, useInterval, setDisplayTz, hhmm, full, dur, href, until, go, displayTz, wallOf } from './lib';
+import { reg, useApi, useInterval, setDisplayTz, hhmm, full, second, moment, dur, href, until, go, displayTz, wallOf } from './lib';
 import { fitRows } from './fit.mjs';
 import { turn } from './turn.mjs';
+import { staleOf } from './stale.mjs';
 import { StateBadge, Shape, stateCls, stateLabel, Loading, Reason, Value } from './ui';
 
 const SummaryCtx = createContext({ data: null, error: null, receivedMs: null });
-const fmtSec = d => new Intl.DateTimeFormat('ko-KR', { timeZone: displayTz(), hour12: false, hour: '2-digit', minute: '2-digit', second: '2-digit' }).format(new Date(d));
 export const useSummary = () => useContext(SummaryCtx);   // (a screen that reads it is drawn again when the display zone or a site rule arrives)
 // What is typed into a filter with a stretch of time (`from`, `to` of the address, as wall time) beside its other fields.
 // The display zone is known with the first summary, which may come after the form: the form takes it over then — but
@@ -31,25 +31,20 @@ export function SummaryProvider({ children, band = false }) {   // band: the cal
   // receivedMs: when this browser last got a summary (shown); receivedMono: the same on a clock that a time
   // correction does not move (judged)
   const value = useMemo(() => ({ data: d, error: s.error, receivedMs: got.current, receivedMono: gotMono.current }), [d, s.error]);
-  return <SummaryCtx.Provider value={value}>{band ? null : <StaleBand />}{children}</SummaryCtx.Provider>;
+  return <SummaryCtx.Provider value={value}>{band ? null : <StaleBand people />}{children}</SummaryCtx.Provider>;
 }
-// its own 1-second clock, so only the band re-renders every second
-// Two different troubles, two different things to do: this browser gets no answer (the network, the server), or the
-// server answers but its collection has stopped (an old heartbeat).
-export function StaleBand() {
-  const { data: d, error, receivedMs, receivedMono } = useContext(SummaryCtx);
-  const [, tick] = useState(0);
+// Is what is shown the present? { kind, at } or null (stale.mjs), looked at every second: whoever asks is drawn again with it,
+// so it belongs in a small component of its own.
+export function useStale(people = false) {
+  const s = useContext(SummaryCtx); const [, tick] = useState(0);
   useInterval(() => tick(x => x + 1), 1000);
-  const hb = d && d.platform.last_heartbeat_utc ? new Date(d.platform.last_heartbeat_utc).getTime() : null;
-  const staleMs = ((d && d.platform.self_stale_s) || 30) * 1000;
-  // no answer for 15 s (one is asked for every 5 s: three missed — a request that hangs counts as missed), or none
-  // ever came and asking failed; judged before the heartbeat, which an old answer cannot speak for
-  const unreachable = (!d && !!error) || (receivedMono != null && performance.now() - receivedMono > 15000);
-  if (unreachable) return <div className="band" role="alert" data-testid="stale-band" data-kind="unreachable">{t('band.unreachable', { at: receivedMs ? fmtSec(receivedMs) : t('band.never') })}</div>;
-  // the heartbeat's age on the server's clock (the summary's own time) plus how long ago it came — not this PC's clock
-  const age = d && hb != null ? (new Date(d.generated_utc).getTime() - hb) + (receivedMono != null ? performance.now() - receivedMono : 0) : null;
-  const stopped = !!d && (hb == null || age > staleMs);
-  return stopped ? <div className="band" role="alert" data-testid="stale-band" data-kind="stopped">{t('band.stopped', { at: hb ? fmtSec(hb) : t('band.never') })}</div> : null;
+  return staleOf(s, performance.now(), people);
+}
+// Different troubles, different things to do: this browser gets no answer (the network, the server), the server answers but
+// its collection has stopped, or — said to people, not on a wall — it collects and cannot save all of it.
+export function StaleBand({ people = false }) {
+  const s = useStale(people);
+  return s ? <div className="band" role="alert" data-testid="stale-band" data-kind={s.kind}>{t(`band.${s.kind}`, { at: s.at ? moment(s.at) : t('band.never') })}</div> : null;
 }
 
 // --- widgets (registry). Each one is isolated: its error shows only in its own box (FR-BRD-5), and it tries again after
@@ -184,7 +179,7 @@ export function Verdict({ v: given, at }) {
       + (v.oldest_red_since_utc ? ` — ${t('verdict.oldest', { d: dur((Date.now() - new Date(v.oldest_red_since_utc)) / 1000) })}` : '');
   // coloured by the worst there is, as the tiles are: a line of unknowns or warnings in the colour of Red would be read as Red
   const worst = v.red ? ' v-red' : v.unknown ? ' v-gray' : v.amber ? ' v-amber' : '';
-  return <p className={`sum-verdict${worst}`} data-testid="verdict">{word}{at ? <span className="muted"> · {t('verdict.at', { at: fmtSec(at) })}</span> : null}</p>;
+  return <p className={`sum-verdict${worst}`} data-testid="verdict">{word}{at ? <span className="muted"> · {t('verdict.at', { at: second(at) })}</span> : null}</p>;
 }
 export function SummaryVerdict() {
   const { data } = useContext(SummaryCtx);
@@ -231,7 +226,7 @@ export function SignalTable({ rows }) {
 const WIDGETS = { category_tiles: CategoryTiles, red_list: RedList, unknown_gray_list: GrayList, problem_list: ProblemList, platform_status: PlatformStatus, signal_table: () => <SignalTable /> };
 
 // the start page's board carries an English title from its preset; a title somebody gave it is shown as given
-const boardTitle = (uid, title) => (uid === 't1-summary' && title === 'Summary' ? t('page.summary') : title);
+const boardTitle = (uid, title) => (uid === 't1-summary' && title === 'Summary' ? t('board.by_kind') : title);
 export function Board({ uid, onTitle, onReady }) {
   const wall = useContext(WallCtx); const { data: answer } = useContext(SummaryCtx);
   const [failing, setFailing] = useState(false);
@@ -289,8 +284,8 @@ function WallFrame({ uid, exit }) {
     <StaleBand />
     <div className="wall-top" data-testid="wall-top">
       {strip ? <div className="wall-strip" data-testid="wall-strip"><Verdict v={v} /></div> : <span className="grow" />}
-      <span className="wall-clock" data-testid="wall-clock">{fmtSec(now)}</span>
-      <span className="muted" data-testid="wall-received">{t('wall.received', { at: receivedMs ? fmtSec(receivedMs) : t('band.never') })}</span>
+      <span className="wall-clock" data-testid="wall-clock">{second(now)}</span>
+      <span className="muted" data-testid="wall-received">{t('wall.received', { at: receivedMs ? second(receivedMs) : t('band.never') })}</span>
       {places.length > 1 ? <span className="muted" data-testid="wall-place">{t('wall.place', { i: places.indexOf(at) + 1, n: places.length })}</span> : null}
     </div>
     {r.error && r.data ? <p className="warn" role="status" data-testid="wall-def-stale">{t('wall.def_stale')}</p> : null}

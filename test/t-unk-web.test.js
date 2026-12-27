@@ -33,17 +33,17 @@ test('T-UNK: the console tells an unknown from a Red — list, panel, the alert 
     const go = async (hash, sel) => { await page.goto(`${app.base}/${hash}`); await page.waitForSelector(sel); return page.innerText(sel); };
     await go('#/alerts', 'tr[data-id]');
     const kinds = await page.locator('tr[data-id]').evaluateAll(trs => trs.map(tr => [tr.dataset.id, tr.cells[1].innerText]));
-    assert.deepStrictEqual(kinds, [[of(red), '위험'], [of(turned), '위험'], [of(lost), '모름']], 'what is Red comes first');
+    assert.deepStrictEqual(kinds, [[of(red), '위험'], [of(turned), '위험'], [of(lost), '확인 불가']], 'what is Red comes first');
 
-    assert.match(await go(`#/alerts?open=${of(lost)}`, '[data-testid=alert-opened]'), /부터 모름 · 마지막으로 읽은 값 42 건 \(.*\)$/);
-    assert.ok(await page.locator('text=모름 알림: 이 신호를 정한 시간 넘게').count());
-    assert.match(await go(`#/alerts?open=${of(turned)}`, '[data-testid=alert-previous]'), new RegExp(`^앞 알림 #${before} · 모름 · 종료\\(위험으로 바뀜\\)$`));
+    assert.match(await go(`#/alerts?open=${of(lost)}`, '[data-testid=alert-opened]'), /부터 확인 불가 · 마지막으로 읽은 값 42 건 \(.*\)$/);
+    assert.ok(await page.locator('text=확인 불가 알림: 이 신호를 정한 시간 넘게').count());
+    assert.match(await go(`#/alerts?open=${of(turned)}`, '[data-testid=alert-previous]'), new RegExp(`^앞 알림 #${before} · 확인 불가 · 종료\\(위험으로 바뀜\\)$`));
     assert.match(await page.innerText('[data-testid=alert-opened]'), /^열릴 때 값 95 건 · /);
-    await page.click('[data-testid=alert-previous] a'); await page.waitForSelector(`h2:has-text("#${before} · 모름 · turned")`);
+    await page.click('[data-testid=alert-previous] a'); await page.waitForSelector(`h2:has-text("#${before} · 확인 불가 · turned")`);
 
-    assert.match(await go('#/alerts?tab=handover', '[data-testid=handover-open]'), /지금 열린 알림 3건 \(위험 2 · 모름 1\)/);
+    assert.match(await go('#/alerts?tab=handover', '[data-testid=handover-open]'), /지금 열린 알림 3건 \(위험 2 · 확인 불가 1\)/);
     const closed = await page.innerText('[data-testid=handover-closed]');
-    assert.match(closed, /모름 · back .*종료\(다시 관측됨\)/); assert.match(closed, /모름 · turned .*종료\(위험으로 바뀜\)/);
-    assert.match(await go(`#/signals/${lost.id}`, '[data-testid=signal-alert]'), new RegExp(`#${of(lost)} · 모름 · 미확인`));
+    assert.match(closed, /확인 불가 · back .*종료\(다시 관측됨\)/); assert.match(closed, /확인 불가 · turned .*종료\(위험으로 바뀜\)/);
+    assert.match(await go(`#/signals/${lost.id}`, '[data-testid=signal-alert]'), new RegExp(`#${of(lost)} · 확인 불가 · 미확인`));
   } finally { await browser.close(); await app.close(); for (const f of fakes) await f.close(); await pool.close(); }
 });

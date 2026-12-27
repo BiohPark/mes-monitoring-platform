@@ -39,10 +39,12 @@ src/server/
   rag.js             pure: sample + policy + previous state -> next state
   alerts.js outbox.js alertlog.js    alert life cycle, notification queue, the rotated alert file
   maintenance.js maint-view.js       maintenance windows: evaluation (pure) and the read model
-  services.js        pure: which business services a signal counts for, which sample of a collection is a signal's
-                     (services.js and maintenance.js are bundled into the web too: no `require` of anything in them)
+  services.js        pure: which business services a signal counts for, which sample of a collection is a signal's, what a service is
+                     judged to be from its signals (docs/adr/011)
+                     (services.js, maintenance.js and rag.js are bundled into the web too: no `require` of anything in them)
   retention.js       hourly rollup, finalize, purge (the other storage writer)
-  api.js             Fastify routes: sessions, summary, boards, signals, alerts, admin CRUD (ENTITIES), audit
+  api.js             Fastify routes: sessions, summary, services, systems, boards, signals, alerts, admin CRUD (ENTITIES), audit
+  summary.js         the present: one reading of every signal, and the overview, a service, a system and the wall's summary made from it (GET /signals makes its own)
   reads.js           read contract: series, states, alert lists, monthly report
   collectors/        index.js (registry), http.js, sql.js, dest.js (where HTTP may go), creds.js (MMP_SRC_ only)
   classify.js reasons.js             failure classes; the list of reason codes that may be repeated outward
@@ -57,11 +59,13 @@ src/server/
   presets.js         boards and SQL presets created on first start
   control.js logger.js gate.js assets.js build-info.js
 src/web/             React (esbuild, hash router). strings.js = every Korean text. *.mjs = pure logic with node tests;
-                     what the server decides as well is imported from the server's pure module, never written twice
+                     what the server decides as well is imported from the server's pure module, never written twice.
+                     services.jsx = overview, service, system; evidence.mjs = the sentences on them (why, since when, whom to tell);
+                     stale.mjs = whether what is on the screen is still the present
 db/migrations/       NNN_name.sql, applied in order inside one transaction; db/grants.sql re-applied on every migrate
 ops/                 Windows PowerShell 5.1 scripts (install, upgrade, rollback, backup, stop, secrets, trial kit); common.ps1
 build/               build.mjs (bundle), sea.mjs (single executable), release.mjs (release folder), licenses.mjs (gate)
-test/                node --test; helpers.js (fresh database per file), browser.js (Playwright Chromium)
+test/                node --test; helpers.js (fresh database per file), browser.js (Playwright Chromium), plant.js (a synthetic plant for the overview's tests)
 .github/             workflows/ci.yml: tests, license gate, migration paths, Windows executable, Windows install/upgrade end to end
 tools/               fake-target.js, demo-setup.js (synthetic demo)
 examples/            demo.mmp.json + demo.values.json: a synthetic configuration bundle (the only values file that may be tracked);
@@ -118,6 +122,8 @@ triggers of its own to the MMP database.
 - *An admin entity or field*: `ENTITIES` in `api.js` (cols, check) → migration + `grants.sql` → the route in
   `test/t-role.test.js`'s table (every route is listed with who may call it) → a new tab also in `ADMIN_TABS`
   (`src/web/pages.jsx`) and `TABS` (`src/web/changes.mjs`, the change history's links) → form + strings.
+- *A reason why a service is not Green*: `REASONS` and `judge` in `services.js` → its sentence (`ev.v.`, `ev.do.` in `strings.js`, `evidence.mjs`) →
+  the table in docs/adr/011 and operations.md ("Overview, service and system pages") → `t-judge`, `t-evidence`.
 - *An API route*: add it to `t-role`'s table; a `GET` changes no application data and writes no audit row (session
   bookkeeping — renewal, expiry — is the one exception);
   every change request is JSON + same-origin; wall accounts get only what their boards show (`forWall`).

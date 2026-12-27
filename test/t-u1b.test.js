@@ -155,7 +155,7 @@ test('U1b: values, thresholds, state band, sample gaps; ranges; refresh keeps th
       await page.waitForFunction(g => location.hash === `#/signals?svc=${g}`, grp.id);
       assert.deepStrictEqual(await page.locator('main tbody tr td:nth-child(2) a').allInnerTexts(), ['chart-a']);
       await page.selectOption('[data-testid=svc-filter]', 'none');
-      assert.deepStrictEqual((await page.locator('main tbody tr td:nth-child(2) a').allInnerTexts()).sort(), ['Platform', 'chart-b'], 'signals without a service');
+      assert.deepStrictEqual((await page.locator('main tbody tr td:nth-child(2) a').allInnerTexts()).sort(), ['chart-b'], 'signals without a service (the platform\'s own is no service\'s to have)');
     }
     await sleep(200);
     assert.deepStrictEqual(await page.evaluate(() => window.__mmp.fetches.size), 0, 'nothing left in flight');

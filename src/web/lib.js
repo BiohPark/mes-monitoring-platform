@@ -155,8 +155,11 @@ export function zonedToUtc(text, zone = tz) {
   return c.length ? new Date(c[0]) : null;
 }
 export const hhmm = d => fmt(d, { hour: '2-digit', minute: '2-digit' });
-// a time people act on (an acknowledgement's end): the hour today, with its date on any other day
-export const until = d => (d && fmt(d, { year: 'numeric', month: '2-digit', day: '2-digit' }) !== fmt(Date.now(), { year: 'numeric', month: '2-digit', day: '2-digit' }) ? fmt(d, { month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit' }) : hhmm(d));
+const day = d => fmt(d, { year: 'numeric', month: '2-digit', day: '2-digit' }); const otherDay = d => !!d && day(d) !== day(Date.now());
+// a time people act on (an acknowledgement's end): the hour today, with its date on any other day; `moment`: to the second
+export const until = d => (otherDay(d) ? fmt(d, { month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit' }) : hhmm(d));
+export const second = d => fmt(d, { hour: '2-digit', minute: '2-digit', second: '2-digit' });
+export const moment = d => (otherDay(d) ? fmt(d, { month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit', second: '2-digit' }) : second(d));
 export const minute = d => fmt(d, { year: 'numeric', month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit' });
 export const full = d => fmt(d, { year: 'numeric', month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit', second: '2-digit' });
 export const dur = s => (s == null ? t('common.none') : s < 60 ? t('dur.s', { n: Math.round(s) }) : s < 3600 ? t('dur.m', { n: Math.floor(s / 60) })

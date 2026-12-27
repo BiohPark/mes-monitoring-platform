@@ -217,7 +217,7 @@ many signals would start again as unknown and how many open alerts would close. 
 bundle and a reason; fix the bundle or the values file and preview again. Steps 1 and 2 above (secrets, `http_allow`)
 are still done by hand: a bundle carries no secret and no setting.
 
-Check the result on 요약: a signal that stays Gray says why (a reason code); `secret_env_missing` means step 1 was
+Check the result on 상황판: a signal that stays Gray says why (a reason code); `secret_env_missing` means step 1 was
 not done for that name or MMP was not restarted.
 
 ## 6. When something is wrong  **[reads — except `--probe-host` and `--out`, which need a yes]**

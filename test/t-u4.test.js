@@ -40,7 +40,7 @@ test('U4: the monthly report (screen, print), the summary verdict and links, a r
     const hash = () => page.evaluate(() => decodeURIComponent(location.hash));
 
     // --- the report, from the menu: last month by default
-    await page.goto(`${app.base}/#/summary`); await seen('[data-testid=verdict]');
+    await page.goto(`${app.base}/#/summary`); await seen('[data-testid=svc-list]');
     await page.click('nav a:text-is("보고")'); await seen('[data-testid=report-table]');
     const [y, m] = last.split('-');
     assert.strictEqual(await page.innerText('[data-testid=report-title]'), `월간 보고 · ${y}년 ${Number(m)}월`);
@@ -69,12 +69,13 @@ test('U4: the monthly report (screen, print), the summary verdict and links, a r
     assert.strictEqual(await page.locator('[data-testid=report-signoff]').count(), 0);
     await page.setViewportSize({ width: 1280, height: 800 });
 
-    // --- the summary: one line, links from the tiles, the problem list in its order with what is left
-    await page.goto(`${app.base}/#/summary`); await seen('[data-testid=problems]');
-    assert.match(await page.innerText('[data-testid=verdict]'), /^위험 12 · 모름 4 · 주의 6 — 가장 오래된 위험 2일 2시간 · .* 기준$/);
+    // --- the first screen where no service is in use: one line, links from the tiles, the problem list in its order with what is left
+    await c.put(`/api/v1/admin/service_groups/${svc.id}`, { enabled: false });
+    await page.goto(`${app.base}/#/summary`); await seen('[data-testid=problems]'); await seen('[data-testid=svc-none]');
+    assert.match(await page.innerText('[data-testid=verdict]'), /^위험 12 · 확인 불가 4 · 주의 6 — 가장 오래된 위험 2일 2시간 · .* 기준$/);
     const kinds = await page.locator('[data-testid=problems] tbody tr').evaluateAll(rs => rs.map(r => r.dataset.k));
     assert.deepStrictEqual(kinds, Array(10).fill('red'));
-    assert.strictEqual(await page.innerText('[data-testid=problems] [data-testid=list-left]'), '외 위험 2 · 모름 4 · 주의 6');
+    assert.strictEqual(await page.innerText('[data-testid=problems] [data-testid=list-left]'), '외 위험 2 · 확인 불가 4 · 주의 6');
     assert.match(await page.innerText('[data-testid=problems] tbody tr >> nth=0'), /신호-00[\s\S]*\d\d\. \d\d\. \d\d:\d\d/, 'two days ago: with its date');
     await page.click('[data-testid=tile-app] a[data-count=red]'); await seen('[data-testid=signals-count]');
     assert.strictEqual(await hash(), '#/signals?cat=app&state=red');
@@ -91,7 +92,7 @@ test('U4: the monthly report (screen, print), the summary verdict and links, a r
     await wall.goto(`${app.base}/`); await wseen('[data-testid=wall][data-board=w-prob] [data-testid=problems]');
     assert.strictEqual(await wall.evaluate(() => location.hash), '#/wall/w-rot');
     assert.strictEqual(await wall.innerText('[data-testid=wall-place]'), '1/2');
-    assert.match(await wall.innerText('[data-testid=wall-strip]'), /^위험 12 · 모름 4 · 주의 6 — 가장 오래된 위험 2일 2시간/);
+    assert.match(await wall.innerText('[data-testid=wall-strip]'), /^위험 12 · 확인 불가 4 · 주의 6 — 가장 오래된 위험 2일 2시간/);
     const c1 = await wall.innerText('[data-testid=wall-clock]'); await sleep(1500);
     assert.notStrictEqual(await wall.innerText('[data-testid=wall-clock]'), c1, 'the clock moves');
     // nothing scrolls and nothing reaches below the wall's body: the page, the body, every widget

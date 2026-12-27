@@ -7,14 +7,14 @@ const assert = require('node:assert');
 const fs = require('node:fs');
 const path = require('node:path');
 const { sql, skipNoDb, freshDb, startApp, client, catIds, ADMIN_PW, sleep } = require('./helpers');
-const { skipNoBrowser, ensureBuilt, launch, loggedInPage, ROOT } = require('./browser');
+const { skipNoBrowser, ensureBuilt, launch, loggedInPage, ratio, colours, readable, ROOT } = require('./browser');
 const { createFakeTarget } = require('../tools/fake-target');
 
 test('Strings: no Hangul outside strings.js, every t() key exists', () => {
   const dir = path.join(ROOT, 'src/web');
   const dict = fs.readFileSync(path.join(dir, 'strings.js'), 'utf8');
   const keys = new Set([...dict.matchAll(/'([\w.]+)':/g)].map(m => m[1]));
-  for (const f of fs.readdirSync(dir).filter(x => /\.(js|jsx|html)$/.test(x) && x !== 'strings.js')) {
+  for (const f of fs.readdirSync(dir).filter(x => /\.(js|jsx|mjs|html)$/.test(x) && x !== 'strings.js')) {
     const src = fs.readFileSync(path.join(dir, f), 'utf8');
     const hangul = src.split('\n').map((l, i) => [i + 1, l]).filter(([, l]) => /[가-힣]/.test(l.replace(/\/\/.*$/, '')));
     assert.deepStrictEqual(hangul.map(([n]) => `${f}:${n}`), [], 'text belongs in strings.js');
@@ -23,9 +23,6 @@ test('Strings: no Hangul outside strings.js, every t() key exists', () => {
     if (f === 'forms.js') for (const m of src.matchAll(/'((?:f|h|o|role)\.[\w.]+)'/g)) assert.ok(keys.has(m[1]), `${f}: missing key ${m[1]}`);
   }
 });
-
-const L = c => { const [r, g, b] = c.match(/\d+(\.\d+)?/g).slice(0, 3).map(Number).map(v => v / 255).map(v => (v <= 0.03928 ? v / 12.92 : ((v + 0.055) / 1.055) ** 2.4)); return 0.2126 * r + 0.7152 * g + 0.0722 * b; };
-const ratio = (a, b) => { const x = L(a); const y = L(b); return (Math.max(x, y) + 0.05) / (Math.min(x, y) + 0.05); };
 
 test('U1a: URL state, keyboard, contrast, reflow, roles, late answers, daily table', { skip: skipNoDb || skipNoBrowser, timeout: 240e3 }, async t => {
   ensureBuilt();
@@ -105,7 +102,7 @@ test('U1a: URL state, keyboard, contrast, reflow, roles, late answers, daily tab
     assert.strictEqual((await active()).id, 'main');
     assert.strictEqual(await hash(), '#/summary', 'the skip link does not change the route');
     await fresh('#/summary'); await seen('[data-testid=board-t1-summary] .tiles');
-    for (const _ of [1, 2, 3]) await page.keyboard.press('Tab');   // skip link, 요약, 신호
+    for (const _ of [1, 2, 3]) await page.keyboard.press('Tab');   // skip link, 상황판, 신호
     assert.strictEqual((await active()).text, '신호');
     const ring = await page.evaluate(() => { const s = getComputedStyle(document.activeElement); return { style: s.outlineStyle, width: parseFloat(s.outlineWidth), color: s.outlineColor, bg: getComputedStyle(document.querySelector('nav')).backgroundColor }; });
     assert.strictEqual(ring.style, 'solid'); assert.ok(ring.width >= 2, `ring ${ring.width}px`);
@@ -121,30 +118,13 @@ test('U1a: URL state, keyboard, contrast, reflow, roles, late answers, daily tab
 
     // --- 3. rendered contrast on three screens (states, text, links, form fields and edges, error text), then on paper.
     // Colours are read from the rendered page; any faded element or ancestor, or a see-through background, fails.
-    const measure = () => page.evaluate(() => [...document.querySelectorAll('#probe .pill, #probe .tile .name, #probe .band, .tile .label, .tile .counts, .widget h2, .muted, .err, .ok, caption, a, input, select, textarea, button, td, th')]
-      .filter(e => e.getClientRects().length && e.textContent.trim() !== '' || /^(INPUT|SELECT|TEXTAREA)$/.test(e.tagName) && e.getClientRects().length).map(e => {
-        const s = getComputedStyle(e);
-        let op = 1; for (let x = e; x; x = x.parentElement) op *= Number(getComputedStyle(x).opacity);
-        let bgEl = e; let bg = 'rgba(0, 0, 0, 0)';
-        while (bgEl && (bg = getComputedStyle(bgEl).backgroundColor) === 'rgba(0, 0, 0, 0)') bgEl = bgEl.parentElement;
-        let under = bgEl && bgEl.parentElement; let ubg = 'rgba(0, 0, 0, 0)';
-        while (under && (ubg = getComputedStyle(under).backgroundColor) === 'rgba(0, 0, 0, 0)') under = under.parentElement;
-        return { what: `${e.tagName}.${e.className}`, color: s.color, bg: bgEl ? bg : getComputedStyle(document.documentElement).backgroundColor, op, edge: s.borderTopColor, edgeW: parseFloat(s.borderTopWidth), under: under ? ubg : 'rgb(15, 20, 25)' };
-      }));
+    const measure = () => colours(page);
     const probe = () => page.evaluate(() => {   // one of each state, and the band, with the real stylesheet
       const box = document.createElement('div'); box.id = 'probe'; box.className = 'widget';
       box.innerHTML = ['green', 'amber', 'red', 'gray', 'hold'].map(s => `<span class="pill s-${s}">x</span><div class="tile s-${s}"><div class="name">x</div></div>`).join('') + '<div class="band">x</div>';
       document.querySelector('main').append(box);
     });
-    const check = (pairs, where) => {
-      assert.ok(pairs.length > 10, `${where}: ${pairs.length} elements`);
-      for (const p of pairs) {
-        assert.strictEqual(p.op, 1, `${where} ${p.what} is not faded`);
-        assert.ok(!/rgba/.test(p.bg), `${where} ${p.what} background ${p.bg} is opaque`);
-        assert.ok(ratio(p.color, p.bg) >= 4.5, `${where} ${p.what} text ${p.color} on ${p.bg}: ${ratio(p.color, p.bg).toFixed(2)}`);
-        if (/^(INPUT|SELECT|TEXTAREA|BUTTON)\./.test(p.what)) assert.ok(ratio(p.edge, p.under) >= 3 || ratio(p.bg, p.under) >= 3, `${where} ${p.what} edge ${ratio(p.edge, p.under).toFixed(2)}`);
-      }
-    };
+    const check = readable;
     await fresh('#/summary'); await seen('[data-testid=board-t1-summary] .tiles'); await probe();
     check(await measure(), 'summary');
     // state never rests on colour alone: every real tile and badge carries its shape

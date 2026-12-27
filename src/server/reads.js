@@ -186,11 +186,12 @@ function trail(r, noteMax = NOTE_MAX) {
 }
 // a row as the screens read it: the signal's state as the signal list gives it (no state row yet, or one of what the
 // signal was before it was changed: gray, unknown);
+// target_id: the system it is about (ofItsTarget, else the one the signal watches);
 // ack_ended when the last thing that happened to its acknowledgement was its end by time
 function alertRow({ e_action: act, e_at: at, e_before: before, target_now: target, s_metric: metric, s_instance: instance, s_version: version, s_built_on: builtOn, ...r }) {
   const known = r.state && (r.hold_kind || !ofBefore({ id: r.signal_id, target_id: target, metric, instance, config_version: version }, builtOn));
   const ended = r.status === 'open' && act === 'ack_expired' ? { by: trail({ action: act, before_json: before }).ack_by, at_utc: at } : null;
-  return { ...r, state: known ? r.state : 'gray', gray_kind: known ? r.gray_kind : 'unknown', ack_ended: ended };
+  return { ...r, target_id: r.target_id ?? target, state: known ? r.state : 'gray', gray_kind: known ? r.gray_kind : 'unknown', ack_ended: ended };
 }
 // The target an alert was about is in its key (signal:target:metric, alerts.js dedupKey). A signal that watches another
 // target by now does not take its old alerts along: they are named after the target they were about.
@@ -199,7 +200,7 @@ async function ofItsTarget(pool, rows) {
   const ids = [...new Set(rows.map(was).filter(x => x != null))];
   if (!ids.length) return rows;
   const by = new Map((await pool.request().query(`SELECT id, name FROM target WHERE id IN (${ids.join(', ')})`)).recordset.map(x => [x.id, x.name]));
-  return rows.map(r => { const id = was(r); return id == null ? r : { ...r, target_name: by.get(id) ?? `#${id}` }; });
+  return rows.map(r => { const id = was(r); return id == null ? r : { ...r, target_id: id, target_name: by.get(id) ?? `#${id}` }; });
 }
 // the newest note of each alert (a note, or the note that came with an acknowledgement — an acknowledgement without
 // one is not looked at): the newest five such rows of each alert that has notes, the first that reads as a note
@@ -264,7 +265,13 @@ async function alertOne(pool, id, notes = false) {
   const was = (factsIn(json) || {}).previous;
   const previous = typeof was === 'string' && /^[1-9]\d{0,15}$/.test(was) ? (await pool.request().input('id', sql.BigInt, was).input('s', sql.Int, rows[0].signal_id)
     .query('SELECT id, severity, status, assignee, ack_by, opened_utc, resolved_utc, resolved_reason FROM alert WHERE id = @id AND signal_id = @s')).recordset[0] || null : null;
-  return { ...(notes ? await lastNotes(pool, rows) : rows)[0], opened: openedRow(json), previous };
+  return { ...(notes ? await lastNotes(pool, rows) : rows)[0], opened: openedRow(json), previous, services: await countsFor(pool, rows[0]) };
+}
+// the services an alert's signal counts for now, as far as they are switched on; none when it watches another system by now, or is one of MMP's own
+async function countsFor(pool, { signal_id: id, target_id: target }) {
+  const [own, links, groups] = (await pool.request().input('s', sql.Int, id).input('t', sql.Int, target).query(`SELECT s.id, s.target_id, s.service_group_id FROM signal s JOIN signal_category c ON c.id = s.category_id JOIN target tg ON tg.id = s.target_id WHERE s.id = @s AND s.target_id = @t AND NOT ${SYSTEM_SIGNAL};
+    ${LINKS} AND target_id = @t; SELECT id, name FROM service_group WHERE enabled = 1`)).recordsets;
+  return own.length ? withServices(own, links)[0].services.map(g => groups.find(x => x.id === g)).filter(Boolean) : [];
 }
 
 // one alert's history: its rows of the audit trail, newest first (trail() above). whole: notes as they were written
@@ -280,7 +287,7 @@ async function alertEvents(pool, reply, id, q, whole = false) {
 // --- what was changed in a signal and in its rule (U3b), out of the trail: newest first. Named fields only. Everybody
 // who reads signals gets when and which fields; values and who are the administrator's (a name or a hold reason of
 // the past is not everybody's). At most CHANGE_ROWS rows of the trail are looked at: `truncated` says there were more.
-const CHANGE_FIELDS = { signal: ['name', 'metric', 'instance', 'unit', 'category_id', 'target_id', 'source_id', 'stale_after_s', 'hold_reason', 'enabled'],
+const CHANGE_FIELDS = { signal: ['name', 'metric', 'instance', 'unit', 'category_id', 'target_id', 'source_id', 'required', 'stale_after_s', 'hold_reason', 'enabled'],
   rag_policy: ['direction', 'amber_on', 'red_on', 'inclusive', 'enter_n', 'exit_n', 'target_fail_state', 'gray_escalate_s'] };
 const CHANGE_ROWS = 500;
 // (a text that is itself a JSON object or list is not a value this product wrote into one of these fields; "[line 1] cpu" is a name)

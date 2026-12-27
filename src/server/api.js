@@ -24,8 +24,7 @@ const reads = require('./reads');
 const maintView = require('./maint-view');
 const { inWindow, applies: mwApplies } = require('./maintenance');
 const { ROLES, withServices, instanceKey, instanceError, pickSample } = require('./services');
-const { ofBefore } = require('./alerts');
-const POLICY_DEFAULT = { direction: 'high', amber_on: null, red_on: null, inclusive: true, enter_n: 3, exit_n: 2, target_fail_state: 'red', gray_escalate_s: 900 };   // as the engine's (engine.js DEFAULT_POLICY)
+const { createSummary, POLICY_DEFAULT } = require('./summary');
 
 // Sessions (B5a), in seconds: a person's ends 12 h after its last use and at most 7 days after the login; a wall
 // account's ends 30 days after its last use (a wall screen must not fall to the login by itself); a directory account's
@@ -458,130 +457,21 @@ function createApi({ pool, engine, log = () => {}, cookieSecure: cookieSecureOpt
   app.get('/api/v1/me', { preHandler: anyRole }, async req => ({ login: req.user.login, role: req.user.role, auth: req.user.auth, ...(req.user.role === 'wall' ? { wall_board_uid: wallHome(req.user) } : {}) }));
 
   // --- read side
-  // alerts: also each signal's alert that is not closed (the newest), read in the same batch — one connection
-  async function signalRows(alerts = false) {
-    // the signals the engine works on (engine.js active()): signal, target and its source switched on
-    const rs = await pool.request().query(`SELECT s.id, s.name, c.code AS category, c.name AS category_name, s.target_id, t.name AS target, s.metric, s.source_id, s.hold_reason, s.enabled,
-        s.unit, s.instance, s.service_group_id, g.name AS service_group, s.config_version, st.eval_key,
-        st.state, st.gray_kind, st.since_utc, st.last_quality, st.last_reason_code, st.last_value, st.last_sample_utc, st.pending_state, st.pending_count,
-        st.hold_kind, CASE WHEN st.hold_kind IS NOT NULL THEN st.raw_state END AS raw_state, st.hold_window_id AS maintenance_window_id, mw.name AS maintenance_window,
-        -- whether last_value was read by the last collection. A signal keeps its last good value while its collection fails or its samples
-        -- stopped, or has not been collected since it was switched on again (under a hold the reason of that is in raw_reason_code): history then, and beside the word Red it would read as the cause
-        CASE WHEN st.last_value IS NOT NULL AND st.last_quality = 'ok' AND COALESCE(st.raw_reason_code, st.last_reason_code, '') NOT IN ('stale', 'no_data', 'not_collectable', 'source_unsupported', 'switched_on', 'key_changed') THEN 1 ELSE 0 END AS value_current
-      FROM signal s JOIN signal_category c ON c.id = s.category_id JOIN target t ON t.id = s.target_id LEFT JOIN signal_state st ON st.signal_id = s.id
-        LEFT JOIN source src ON src.id = s.source_id LEFT JOIN service_group g ON g.id = s.service_group_id LEFT JOIN maintenance_window mw ON mw.id = st.hold_window_id
-      WHERE s.enabled = 1 AND t.enabled = 1 AND (s.source_id IS NULL OR src.enabled = 1)
-        AND NOT (c.code = 'platform' AND t.name = 'platform' AND s.metric = 'capacity_pct')   -- an alarm shown in the platform block, not a site signal
-      ORDER BY c.sort, t.name, s.name;
-      ${maintView.LINKS}; SELECT id, name FROM service_group;
-      ${alerts ? "SELECT id, signal_id, status, severity, ack_by, ack_expires_utc FROM alert WHERE status <> 'resolved'" : ''}`);
-    // (the newest of a signal's open alerts wins: ordered here, the set is small)
-    const by = alerts ? new Map([...rs.recordsets[3]].sort((x, y) => Number(x.id) - Number(y.id)).map(a => [a.signal_id, { id: a.id, status: a.status, severity: a.severity, ack_by: a.ack_by, ack_expires_utc: a.ack_expires_utc }])) : null;
-    // the services a signal counts for: its own, or every one its system is part of (services.js)
-    const names = new Map(rs.recordsets[2].map(g => [g.id, g.name])); withServices(rs.recordsets[0], rs.recordsets[1]);
-    return rs.recordsets[0].map(({ maintenance_window_id: mwId, maintenance_window: mwName, eval_key: builtOn, config_version: version, ...row }) => {
-      // A state of what the signal was before its system, metric, instance, unit or source was changed says nothing about what
-      // it is now: unknown, without the old value and alert, as the engine will write it at its next cycle. (A hold goes on.)
-      const other = row.state && ofBefore({ ...row, config_version: version }, builtOn);
-      const r = !other ? row : { ...row, last_value: null, value_current: 0, last_quality: null, last_sample_utc: null, pending_state: null, pending_count: 0,
-        ...(row.hold_kind ? { raw_state: 'gray' } : { state: 'gray', gray_kind: 'unknown', last_reason_code: 'key_changed', since_utc: null }) };
-      return { ...r, services: r.services.map(id => ({ id, name: names.get(id) || `#${id}` })), value_current: !!r.value_current, maintenance_window: mwId != null ? { id: mwId, name: mwName } : null, state: r.state || 'gray', gray_kind: r.state ? r.gray_kind : 'unknown', last_reason_code: r.state ? r.last_reason_code : 'no_data', ...(by ? { alert: (!other && by.get(r.id)) || null } : {}) };
-    });
-  }
-
-  const bothSettled = async ps => { const r = await Promise.allSettled(ps); const bad = r.find(x => x.status === 'rejected'); if (bad) throw bad.reason; return r.map(x => x.value); };
-  async function summary() {
-    // two connections: the signal rows, and the six small reads as one batch
-    // (both are waited for even when one fails: the next summary does not start beside a read still running)
-    const [sigs, small] = await bothSettled([signalRows(true), pool.request().query(`
-      SELECT id, code, name, sort FROM signal_category WHERE code <> 'platform' ORDER BY sort;
-      SELECT TOP (1) at_utc, cycle_ms, sources_run, target_fail, collector_fail, skipped, process_start_utc, restart_count FROM heartbeat ORDER BY id DESC;
-      SELECT [key], value FROM setting WHERE [key] IN ('self_stale_s', 'display_tz', 'ack_expire_h');
-      SELECT COUNT(*) AS n FROM state_transition WHERE kind = 'shown' AND at_utc < DATEADD(minute, 5, SYSUTCDATETIME()) AND at_utc >= CAST(CAST(CAST((SYSUTCDATETIME() AT TIME ZONE 'UTC') AT TIME ZONE 'Korea Standard Time' AS date) AS datetime2) AT TIME ZONE 'Korea Standard Time' AT TIME ZONE 'UTC' AS datetime2);
-      SELECT COUNT(*) AS n FROM alert WHERE status <> 'resolved';
-      -- the engine's own signals by their fixed key (enabled or not; a site signal in the platform category is not them)
-      SELECT s.metric, st.state, st.last_reason_code, st.last_value, st.last_sample_utc FROM signal s JOIN signal_category c ON c.id = s.category_id
-        JOIN target tg ON tg.id = s.target_id LEFT JOIN signal_state st ON st.signal_id = s.id WHERE ${SYSTEM_SIGNAL};`)]);
-    const [cats, hb, st, tr, al, sys] = small.recordsets.map(recordset => ({ recordset }));
-    const set = Object.fromEntries(st.recordset.map(r => [r.key, r.value]));
-    const nowMs = Date.now();
-    const tiles = cats.recordset.map(c => {
-      const mine = sigs.filter(s => s.category === c.code);
-      const counts = { green: 0, amber: 0, red: 0, gray_unknown: 0, gray_hold: 0 };
-      for (const s of mine) counts[s.state === 'gray' ? `gray_${s.gray_kind || 'unknown'}` : s.state]++;
-      const agg = rag.aggregate(mine) || { state: 'gray', gray_kind: 'unknown' };
-      return { code: c.code, name: c.name, state: agg.state, gray_kind: agg.gray_kind, counts, total: mine.length, empty: mine.length === 0 };
-    });
-    const live = sigs.filter(s => !(s.category === 'platform' && s.target === 'platform' && ['self', 'capacity_pct'].includes(s.metric)));
-    // a row of a problem list: the signal, since when, and its open alert (whether somebody acknowledged it, and who — the
-    // name is for people: a wall's answer leaves it out, forWall)
-    const nowValue = s => (s.value_current ? s.last_value : null);
-    const item = s => ({ id: s.id, name: s.name, target: s.target, metric: s.metric, unit: s.unit, since_utc: s.since_utc, duration_s: s.since_utc ? Math.round((nowMs - new Date(s.since_utc)) / 1000) : null, reason_code: s.last_reason_code,
-      alert: s.alert ? { id: s.alert.id, severity: s.alert.severity, acked: s.alert.status === 'ack', ack_by: s.alert.status === 'ack' ? s.alert.ack_by : null } : null });
-    const self = sys.recordset.find(s => s.metric === 'self'); const cap = sys.recordset.find(s => s.metric === 'capacity_pct');
-    const h = hb.recordset[0];
-    return {
-      generated_utc: new Date(nowMs).toISOString(),
-      tiles,
-      red: live.filter(s => s.state === 'red').map(s => ({ ...item(s), value: nowValue(s) })),
-      amber: live.filter(s => s.state === 'amber').map(s => ({ ...item(s), value: nowValue(s) })),
-      unknown_gray: live.filter(s => s.state === 'gray' && s.gray_kind !== 'hold').map(item),
-      // the one line: how many of what, and how long the oldest Red has been so (signals the site watches, not the platform's own)
-      verdict: { total: live.length, red: live.filter(s => s.state === 'red').length, amber: live.filter(s => s.state === 'amber').length,
-        unknown: live.filter(s => s.state === 'gray' && s.gray_kind !== 'hold').length, hold: live.filter(s => s.state === 'gray' && s.gray_kind === 'hold').length,
-        oldest_red_since_utc: live.filter(s => s.state === 'red').map(s => s.since_utc).filter(Boolean).sort((a, b) => new Date(a) - new Date(b))[0] || null },
-      hold_gray_count: live.filter(s => s.state === 'gray' && s.gray_kind === 'hold').length,
-      transitions_today: tr.recordset[0].n,
-      open_alerts: al.recordset[0].n,
-      platform: {
-        state: self && self.state ? self.state : 'gray', reason_code: self ? self.last_reason_code : null,
-        // A7: data used against the Express limit (Amber at 70 %); not part of the platform's state or health
-        capacity: cap && cap.state ? { state: cap.state, pct: cap.last_value == null ? null : Math.round(cap.last_value * 10) / 10, reason_code: cap.last_reason_code, at_utc: cap.last_sample_utc } : null,
-        last_heartbeat_utc: h ? h.at_utc : null, cycle_ms: h ? h.cycle_ms : null, process_start_utc: h ? h.process_start_utc : null, restart_count: h ? h.restart_count : null,
-        self_stale_s: settings.whole('self_stale_s', set.self_stale_s), display_tz: settings.zoneOr(set.display_tz), ack_expire_h: settings.ackHours(set.ack_expire_h),
-        health: healthOf(), last_full_save_utc: engine.health.lastFullSaveMs ? new Date(engine.health.lastFullSaveMs).toISOString() : null, save_failures: engine.health.lastSaveFailures,
-      },
-    };
-  }
-  // One summary is computed at a time, whatever the number of screens asking. A request that arrives while one is being
-  // computed gets the next one (started after it arrived, so never older than the request), shared with the others waiting.
-  let sumNow = null; let sumNext = null;
-  const startSummary = () => (sumNow = summary().finally(() => { sumNow = null; }));
-  const sharedSummary = () => (!sumNow ? startSummary() : (sumNext ||= sumNow.then(() => {}, () => {}).then(() => { sumNext = null; return startSummary(); })));
-  // a wall account gets what the widgets of its boards show, and the few fields the "data stopped" band needs
-  const WALL_BAND = ['state', 'last_heartbeat_utc', 'self_stale_s', 'display_tz', 'health'];
-  const WALL_SIGNAL = ['id', 'name', 'category', 'category_name', 'target', 'state', 'gray_kind', 'value_current', 'last_value', 'unit', 'last_reason_code', 'last_sample_utc'];
-  // a list row as a wall shows it: whether it is acknowledged, not by whom, and no alert number (a wall cannot open one)
-  const wallRow = r => ({ id: r.id, name: r.name, target: r.target, metric: r.metric, since_utc: r.since_utc, duration_s: r.duration_s, reason_code: r.reason_code,
-    ...('value' in r ? { value: r.value } : {}), ...(r.value != null ? { unit: r.unit } : {}), alert: r.alert ? { acked: r.alert.acked } : null });
-  // which counts of the problem line a wall may have: those its boards already show in some form
-  const COUNT_KINDS = { red: ['category_tiles', 'red_list', 'problem_list', 'signal_table'], unknown: ['category_tiles', 'unknown_gray_list', 'problem_list', 'signal_table'], amber: ['category_tiles', 'problem_list', 'signal_table'] };
-  const VERDICT_KINDS = ['category_tiles', 'red_list', 'unknown_gray_list', 'problem_list', 'signal_table'];
-  const forWall = (s, kinds) => ({
-    generated_utc: s.generated_utc,
-    ...(kinds.has('category_tiles') ? { tiles: s.tiles } : {}),
-    ...(kinds.has('red_list') || kinds.has('problem_list') ? { red: s.red.map(wallRow) } : {}),
-    ...(kinds.has('problem_list') ? { amber: s.amber.map(wallRow) } : {}),
-    ...(kinds.has('unknown_gray_list') || kinds.has('problem_list') ? { unknown_gray: s.unknown_gray.map(wallRow) } : {}),
-    ...(kinds.has('unknown_gray_list') ? { hold_gray_count: s.hold_gray_count } : {}),
-    // the wall's problem strip: counts its boards already show in some form; the oldest Red only with a list that shows Red
-    ...(VERDICT_KINDS.some(k => kinds.has(k)) ? { verdict: { ...Object.fromEntries(Object.entries(COUNT_KINDS).filter(([, ks]) => ks.some(k => kinds.has(k))).map(([c]) => [c, s.verdict[c]])),
-      ...(kinds.has('red_list') || kinds.has('problem_list') || kinds.has('signal_table') ? { oldest_red_since_utc: s.verdict.oldest_red_since_utc } : {}) } } : {}),
-    ...(kinds.has('platform_status') ? { transitions_today: s.transitions_today, open_alerts: s.open_alerts } : {}),
-    platform: { ...Object.fromEntries((kinds.has('platform_status') ? [...WALL_BAND, 'reason_code', 'cycle_ms', 'restart_count'] : WALL_BAND).map(k => [k, s.platform[k]])),
-      ...(kinds.has('platform_status') ? { capacity: s.platform.capacity && Object.fromEntries(['state', 'pct', 'reason_code'].map(k => [k, s.platform.capacity[k]])) } : {}) },
-  });
+  const { signalRows, sharedSummary, service, system, forWall, WALL_SIGNAL } = createSummary({ pool, engine, healthOf });
   // (a wall's rights are read again after the summary it waited for: a board switched off meanwhile is not shown with the new numbers)
   app.get('/api/v1/summary', { preHandler: anyRole }, async req => { if (req.user.role !== 'wall') return sharedSummary(); const s = await sharedSummary(); const caps = await wallCaps(req.user); return forWall(s, caps.kinds); });
   app.get('/api/v1/signals', { preHandler: anyRole }, async (req, reply) => {
     const caps = await wallCaps(req.user);
-    if (!caps) return signalRows(true);
+    if (!caps) return signalRows();
     if (!caps.kinds.has('signal_table')) return reply.code(403).send({ error: 'not allowed', hint: 'no board of this wall account has a signal table' });
     return (await signalRows()).map(r => ({ ...Object.fromEntries(WALL_SIGNAL.map(k => [k, r[k]])), last_value: r.value_current ? r.last_value : null }));   // (what the table shows, no more)
   });
   // query contract v0.1 (reads.js): paged lists keep their array body, paging is in headers (X-Has-More, X-Next-Before-Id)
   const readsRoute = fn => async (req, reply) => { try { return await fn(req, reply); } catch (e) { if (e instanceof reads.Bad) return reply.code(e.status).send(e.body); throw e; } };
   const reader = person;   // history, series, reports and alerts: not the wall account (it shows its board)
+  const found = async (reply, v) => (await v) || reply.code(404).send({ error: 'not found' });
+  app.get('/api/v1/services/:id', { preValidation: reader, schema: idParam('id') }, (req, reply) => found(reply, service(req.params.id)));
+  app.get('/api/v1/systems/:id', { preValidation: reader, schema: idParam('id') }, (req, reply) => found(reply, system(req.params.id)));
   app.get('/api/v1/signals/:id/transitions', { preValidation: reader, schema: idParam('id') }, readsRoute((req, reply) => reads.transitions(pool, reply, req.params.id, req.query)));
   app.get('/api/v1/signals/:id/series', { preValidation: reader, schema: idParam('id') }, readsRoute(req => reads.series(pool, req.params.id, req.query)));
   app.get('/api/v1/signals/:id/states', { preValidation: reader, schema: idParam('id') }, readsRoute(req => reads.states(pool, req.params.id, req.query)));
@@ -1640,7 +1530,7 @@ function createApi({ pool, engine, log = () => {}, cookieSecure: cookieSecureOpt
     return reply.type(typeOf(name)).send(buf);
   });
 
-  return { app, summary, routes, limiter, reloadTls, tlsFacts: () => tlsFacts };
+  return { app, routes, limiter, reloadTls, tlsFacts: () => tlsFacts };
 }
 
 module.exports = { createApi, WIDGETS };
